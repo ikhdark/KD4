@@ -8,7 +8,11 @@ use crate::{ImageBuffer, Pixel, Primitive};
 /// # Arguments
 ///
 /// * `image_buffer` - source image.
-/// * `sigma` - value controls image flattening level.
+/// * `sigma` - value controls image flattening level. Zero leaves the input unchanged.
+///
+/// # Panics
+///
+/// On a nonempty input, panics if `sigma` is not finite or the derived box radius cannot be represented.
 ///
 /// This method assumes alpha pre-multiplication for images that contain non-constant alpha.
 ///
@@ -109,52 +113,42 @@ fn test_radius_size(bound: usize, radius: usize) {
 }
 
 fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<usize> {
-    let w_ideal = f32::sqrt((12.0 * sigma.powi(2) / (n as f32)) + 1.0);
+    assert!(sigma.is_finite(), "Sigma must be finite");
+    let sigma_sq = f64::from(sigma).powi(2);
+    let w_ideal = (12.0 * sigma_sq / n as f64 + 1.0).sqrt();
     let mut w_l = w_ideal.floor();
     if w_l % 2.0 == 0.0 {
         w_l -= 1.0;
     }
     let w_u = w_l + 2.0;
-
-    let m_ideal = 0.25 * (n as f32) * (w_l + 3.0) - 3.0 * sigma.powi(2) * (w_l + 1.0).recip();
-
-    let m = f32::round(m_ideal) as usize;
+    let m_ideal = 0.25 * n as f64 * (w_l + 3.0) - 3.0 * sigma_sq / (w_l + 1.0);
+    let m = m_ideal.round() as usize;
 
     (0..n)
-        .map(|i| if i < m { w_l as usize } else { w_u as usize })
-        .map(|i| ceil_to_odd(i.saturating_sub(1) / 2))
-        .collect::<Vec<_>>()
+        .map(|i| if i < m { w_l } else { w_u })
+        .map(|width| {
+            assert!(width < usize::MAX as f64, "Box width is too large");
+            (width as usize - 1) / 2
+        })
+        .filter(|&radius| radius != 0)
+        .collect()
 }
 
 #[inline]
-fn ceil_to_odd(x: usize) -> usize {
-    if x.is_multiple_of(2) {
-        x + 1
-    } else {
-        x
+fn rounding_saturating_mul<T: Primitive>(v: f64, w: f64) -> T {
+    let sample = v * w;
+    if super::is_float_sample::<T>() {
+        return T::from(sample).unwrap();
     }
-}
-
-#[inline]
-#[allow(clippy::manual_clamp)]
-fn rounding_saturating_mul<T: Primitive>(v: f32, w: f32) -> T {
-    // T::DEFAULT_MAX_VALUE is equal to 1.0 only in cases where storage type if `f32/f64`,
-    // that means it should be safe to round here.
-    if T::DEFAULT_MAX_VALUE.to_f32().unwrap() != 1.0 {
-        T::from(
-            (v * w)
-                .round()
-                .min(T::DEFAULT_MAX_VALUE.to_f32().unwrap())
-                .max(T::DEFAULT_MIN_VALUE.to_f32().unwrap()),
-        )
-        .unwrap()
+    let min = T::DEFAULT_MIN_VALUE;
+    let max = T::DEFAULT_MAX_VALUE;
+    let sample = sample.round();
+    if sample <= min.to_f64().unwrap() {
+        min
+    } else if sample >= max.to_f64().unwrap() {
+        max
     } else {
-        T::from(
-            (v * w)
-                .min(T::DEFAULT_MAX_VALUE.to_f32().unwrap())
-                .max(T::DEFAULT_MIN_VALUE.to_f32().unwrap()),
-        )
-        .unwrap()
+        T::from(sample).unwrap()
     }
 }
 
@@ -216,10 +210,10 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
     test_radius_size(width as usize, radius);
 
     let kernel_size = radius * 2 + 1;
-    let edge_count = ((kernel_size / 2) + 1) as f32;
+    let edge_count = ((kernel_size / 2) + 1) as f64;
     let half_kernel = kernel_size / 2;
 
-    let weight = 1f32 / (radius * 2 + 1) as f32;
+    let weight = 1f64 / (radius * 2 + 1) as f64;
 
     let width_bound = width as usize - 1;
 
@@ -233,42 +227,57 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
         .chunks_exact_mut(dst_stride)
         .zip(src.chunks_exact(src_stride))
     {
-        let mut weight1: f32 = 0.;
-        let mut weight2: f32 = 0.;
-        let mut weight3: f32 = 0.;
+        let mut weight1: f64 = 0.;
+        let mut weight2: f64 = 0.;
+        let mut weight3: f64 = 0.;
 
         let chunk0 = &src[..CN];
 
         // replicate edge
-        let mut weight0 = chunk0[0].to_f32().unwrap() * edge_count;
+        let mut weight0 = chunk0[0].to_f64().unwrap() * edge_count;
         if CN > 1 {
-            weight1 = chunk0[1].to_f32().unwrap() * edge_count;
+            weight1 = chunk0[1].to_f64().unwrap() * edge_count;
         }
         if CN > 2 {
-            weight2 = chunk0[2].to_f32().unwrap() * edge_count;
+            weight2 = chunk0[2].to_f64().unwrap() * edge_count;
         }
         if CN == 4 {
-            weight3 = chunk0[3].to_f32().unwrap() * edge_count;
+            weight3 = chunk0[3].to_f64().unwrap() * edge_count;
         }
 
-        for x in 1..=half_kernel {
-            let px = x.min(width_bound) * CN;
+        for x in 1..=half_kernel.min(width_bound) {
+            let px = x * CN;
             let chunk0 = &src[px..px + CN];
-            weight0 += chunk0[0].to_f32().unwrap();
+            weight0 += chunk0[0].to_f64().unwrap();
             if CN > 1 {
-                weight1 += chunk0[1].to_f32().unwrap();
+                weight1 += chunk0[1].to_f64().unwrap();
             }
             if CN > 2 {
-                weight2 += chunk0[2].to_f32().unwrap();
+                weight2 += chunk0[2].to_f64().unwrap();
             }
             if CN == 4 {
-                weight3 += chunk0[3].to_f32().unwrap();
+                weight3 += chunk0[3].to_f64().unwrap();
+            }
+        }
+
+        if half_kernel > width_bound {
+            let last = &src[width_bound * CN..][..CN];
+            let repeats = (half_kernel - width_bound) as f64;
+            weight0 += last[0].to_f64().unwrap() * repeats;
+            if CN > 1 {
+                weight1 += last[1].to_f64().unwrap() * repeats;
+            }
+            if CN > 2 {
+                weight2 += last[2].to_f64().unwrap() * repeats;
+            }
+            if CN == 4 {
+                weight3 += last[3].to_f64().unwrap() * repeats;
             }
         }
 
         for x in 0..half_kernel.min(width as usize) {
             let next = (x + half_kernel + 1).min(width_bound) * CN;
-            let previous = (x as i64 - half_kernel as i64).max(0) as usize * CN;
+            let previous = x.saturating_sub(half_kernel) * CN;
 
             let dst_chunk = &mut dst[x * CN..x * CN + CN];
             dst_chunk[0] = rounding_saturating_mul(weight0, weight);
@@ -285,26 +294,26 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
             let next_chunk = &src[next..next + CN];
             let previous_chunk = &src[previous..previous + CN];
 
-            weight0 += next_chunk[0].to_f32().unwrap();
+            weight0 += next_chunk[0].to_f64().unwrap();
             if CN > 1 {
-                weight1 += next_chunk[1].to_f32().unwrap();
+                weight1 += next_chunk[1].to_f64().unwrap();
             }
             if CN > 2 {
-                weight2 += next_chunk[2].to_f32().unwrap();
+                weight2 += next_chunk[2].to_f64().unwrap();
             }
             if CN == 4 {
-                weight3 += next_chunk[3].to_f32().unwrap();
+                weight3 += next_chunk[3].to_f64().unwrap();
             }
 
-            weight0 -= previous_chunk[0].to_f32().unwrap();
+            weight0 -= previous_chunk[0].to_f64().unwrap();
             if CN > 1 {
-                weight1 -= previous_chunk[1].to_f32().unwrap();
+                weight1 -= previous_chunk[1].to_f64().unwrap();
             }
             if CN > 2 {
-                weight2 -= previous_chunk[2].to_f32().unwrap();
+                weight2 -= previous_chunk[2].to_f64().unwrap();
             }
             if CN == 4 {
-                weight3 -= previous_chunk[3].to_f32().unwrap();
+                weight3 -= previous_chunk[3].to_f64().unwrap();
             }
         }
 
@@ -313,8 +322,7 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
 
         let mut last_processed_item = half_kernel;
 
-        if ((half_kernel * 2 + 1) * CN < row_length) && ((max_x_before_clamping * CN) < row_length)
-        {
+        if kernel_size < row_length / CN {
             let data_section = src;
             let advanced_kernel_part = &data_section[(half_kernel * 2 + 1) * CN..];
             let section_length = max_x_before_clamping - half_kernel;
@@ -338,26 +346,26 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
                     dst_chunk[3] = rounding_saturating_mul(weight3, weight);
                 }
 
-                weight0 += src_next[0].to_f32().unwrap();
+                weight0 += src_next[0].to_f64().unwrap();
                 if CN > 1 {
-                    weight1 += src_next[1].to_f32().unwrap();
+                    weight1 += src_next[1].to_f64().unwrap();
                 }
                 if CN > 2 {
-                    weight2 += src_next[2].to_f32().unwrap();
+                    weight2 += src_next[2].to_f64().unwrap();
                 }
                 if CN == 4 {
-                    weight3 += src_next[3].to_f32().unwrap();
+                    weight3 += src_next[3].to_f64().unwrap();
                 }
 
-                weight0 -= src_previous[0].to_f32().unwrap();
+                weight0 -= src_previous[0].to_f64().unwrap();
                 if CN > 1 {
-                    weight1 -= src_previous[1].to_f32().unwrap();
+                    weight1 -= src_previous[1].to_f64().unwrap();
                 }
                 if CN > 2 {
-                    weight2 -= src_previous[2].to_f32().unwrap();
+                    weight2 -= src_previous[2].to_f64().unwrap();
                 }
                 if CN == 4 {
-                    weight3 -= src_previous[3].to_f32().unwrap();
+                    weight3 -= src_previous[3].to_f64().unwrap();
                 }
             }
 
@@ -366,7 +374,7 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
 
         for x in last_processed_item..width as usize {
             let next = (x + half_kernel + 1).min(width_bound) * CN;
-            let previous = (x as i64 - half_kernel as i64).max(0) as usize * CN;
+            let previous = x.saturating_sub(half_kernel) * CN;
             let dst_chunk = &mut dst[x * CN..x * CN + CN];
             dst_chunk[0] = rounding_saturating_mul(weight0, weight);
             if CN > 1 {
@@ -382,26 +390,26 @@ fn box_blur_horizontal_pass_impl<T, const CN: usize>(
             let next_chunk = &src[next..next + CN];
             let previous_chunk = &src[previous..previous + CN];
 
-            weight0 += next_chunk[0].to_f32().unwrap();
+            weight0 += next_chunk[0].to_f64().unwrap();
             if CN > 1 {
-                weight1 += next_chunk[1].to_f32().unwrap();
+                weight1 += next_chunk[1].to_f64().unwrap();
             }
             if CN > 2 {
-                weight2 += next_chunk[2].to_f32().unwrap();
+                weight2 += next_chunk[2].to_f64().unwrap();
             }
             if CN == 4 {
-                weight3 += next_chunk[3].to_f32().unwrap();
+                weight3 += next_chunk[3].to_f64().unwrap();
             }
 
-            weight0 -= previous_chunk[0].to_f32().unwrap();
+            weight0 -= previous_chunk[0].to_f64().unwrap();
             if CN > 1 {
-                weight1 -= previous_chunk[1].to_f32().unwrap();
+                weight1 -= previous_chunk[1].to_f64().unwrap();
             }
             if CN > 2 {
-                weight2 -= previous_chunk[2].to_f32().unwrap();
+                weight2 -= previous_chunk[2].to_f64().unwrap();
             }
             if CN == 4 {
-                weight3 -= previous_chunk[3].to_f32().unwrap();
+                weight3 -= previous_chunk[3].to_f64().unwrap();
             }
         }
     }
@@ -424,10 +432,10 @@ fn box_blur_vertical_pass_impl<T: Primitive>(
 
     let kernel_size = radius * 2 + 1;
 
-    let edge_count = ((kernel_size / 2) + 1) as f32;
+    let edge_count = ((kernel_size / 2) + 1) as f64;
     let half_kernel = kernel_size / 2;
 
-    let weight = 1f32 / (radius * 2 + 1) as f32;
+    let weight = 1f64 / (radius * 2 + 1) as f64;
 
     let buf_size = width as usize * n;
 
@@ -441,20 +449,24 @@ fn box_blur_vertical_pass_impl<T: Primitive>(
     // and then doing blur by averaging the whole row ( which is in buffer )
     // and subtracting and adding next and previous rows in horizontal manner.
 
-    let mut buffer = vec![0f32; buf_cap];
+    let mut buffer = vec![0f64; buf_cap];
 
     for (x, (v, bf)) in src.iter().zip(buffer.iter_mut()).enumerate() {
-        let mut w = v.to_f32().unwrap() * edge_count;
-        for y in 1..=half_kernel {
-            let y_src_shift = y.min(height_bound) * src_stride;
-            w += src[y_src_shift + x].to_f32().unwrap();
+        let mut w = v.to_f64().unwrap() * edge_count;
+        for y in 1..=half_kernel.min(height_bound) {
+            let y_src_shift = y * src_stride;
+            w += src[y_src_shift + x].to_f64().unwrap();
+        }
+        if half_kernel > height_bound {
+            w += src[height_bound * src_stride + x].to_f64().unwrap()
+                * (half_kernel - height_bound) as f64;
         }
         *bf = w;
     }
 
     for (dst, y) in dst.chunks_exact_mut(dst_stride).zip(0..height as usize) {
         let next = (y + half_kernel + 1).min(height_bound) * src_stride;
-        let previous = (y as i64 - half_kernel as i64).max(0) as usize * src_stride;
+        let previous = y.saturating_sub(half_kernel) * src_stride;
 
         let next_row = &src[next..next + width as usize * n];
         let previous_row = &src[previous..previous + width as usize * n];
@@ -469,8 +481,8 @@ fn box_blur_vertical_pass_impl<T: Primitive>(
 
             *dst = rounding_saturating_mul(weight0, weight);
 
-            weight0 += src_next.to_f32().unwrap();
-            weight0 -= src_previous.to_f32().unwrap();
+            weight0 += src_next.to_f64().unwrap();
+            weight0 -= src_previous.to_f64().unwrap();
 
             *buffer = weight0;
         }

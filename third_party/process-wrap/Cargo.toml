@@ -62,7 +62,9 @@ default = [
 job-object = [
     "dep:windows",
     "windows/Win32_Security",
-    "windows/Win32_System_Diagnostics_ToolHelp",
+    "windows/Win32_System_Diagnostics_Debug",
+    "windows/Win32_System_Diagnostics_ProcessSnapshotting",
+    "windows/Win32_System_Kernel",
     "windows/Win32_System_IO",
     "windows/Win32_System_JobObjects",
     "windows/Win32_System_Threading",
@@ -75,18 +77,27 @@ reset-sigmask = []
 std = [
     "dep:nix",
     "dep:indexmap",
+    "dep:windows",
+    "windows/Win32_System_Threading",
 ]
 tokio1 = [
     "dep:nix",
     "dep:futures",
     "dep:indexmap",
     "dep:tokio",
+    "dep:windows",
+    "windows/Win32_System_Threading",
 ]
 tracing = ["dep:tracing"]
 
 [lib]
 name = "process_wrap"
 path = "src/lib.rs"
+
+[[test]]
+name = "windows_audit"
+path = "tests/windows_audit.rs"
+required-features = ["std", "tokio1"]
 
 [dependencies.futures]
 version = "0.3.30"

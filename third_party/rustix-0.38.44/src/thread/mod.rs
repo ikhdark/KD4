@@ -45,8 +45,17 @@ pub use setns::*;
 ///
 /// # Safety
 ///
-/// This is a very low-level feature for implementing synchronization
-/// primitives. See the references links above.
+/// Every futex address used by `op` must point to a live, initialized 32-bit
+/// word aligned for `AtomicU32` and accessible for any reads or writes that
+/// `op` performs. Keep the storage valid throughout the call. Use atomic
+/// accesses to synchronize with concurrent Rust threads and the kernel.
+/// Pass null for `uaddr2` only when the operation does not use it.
+///
+/// For `Wait`, `LockPi`, and `WaitBitset`, `utime` must be null or point to a
+/// valid, aligned, initialized `Timespec` that remains readable and unchanged
+/// throughout the call. The backend may read it when converting the timeout.
+/// For other operations, `utime` is not dereferenced: its address is converted
+/// to the fourth argument's `u32` value (`val2`). Use only defined `FutexFlags`.
 ///
 /// [Linux `futex` system call]: https://man7.org/linux/man-pages/man2/futex.2.html
 /// [Linux `futex` feature]: https://man7.org/linux/man-pages/man7/futex.7.html

@@ -63,6 +63,9 @@ impl Settings {
                         codec.set_max_recv_header_list_size(max as usize);
                     }
 
+                    if let Some(minimum) = local.min_header_table_size() {
+                        codec.set_recv_header_table_size(minimum as usize);
+                    }
                     if let Some(val) = local.header_table_size() {
                         codec.set_recv_header_table_size(val as usize);
                     }
@@ -136,6 +139,9 @@ impl Settings {
             let is_initial = self.mark_remote_initial_settings_as_received();
             streams.apply_remote_settings(&settings, is_initial)?;
 
+            if let Some(minimum) = settings.min_header_table_size() {
+                dst.set_send_header_table_size(minimum as usize);
+            }
             if let Some(val) = settings.header_table_size() {
                 dst.set_send_header_table_size(val as usize);
             }

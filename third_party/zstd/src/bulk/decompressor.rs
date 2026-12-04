@@ -10,6 +10,8 @@ use zstd_safe;
 #[derive(Default)]
 pub struct Decompressor<'a> {
     context: zstd_safe::DCtx<'a>,
+    #[cfg(feature = "experimental")]
+    magicless: bool,
 }
 
 impl Decompressor<'static> {
@@ -22,6 +24,8 @@ impl Decompressor<'static> {
     pub fn with_dictionary(dictionary: &[u8]) -> io::Result<Self> {
         let mut decompressor = Decompressor {
             context: crate::create_dctx()?,
+            #[cfg(feature = "experimental")]
+            magicless: false,
         };
 
         decompressor.set_dictionary(dictionary)?;
@@ -43,6 +47,8 @@ impl<'a> Decompressor<'a> {
     {
         let mut decompressor = Decompressor {
             context: crate::create_dctx()?,
+            #[cfg(feature = "experimental")]
+            magicless: false,
         };
 
         decompressor.set_prepared_dictionary(dictionary)?;
@@ -87,16 +93,16 @@ impl<'a> Decompressor<'a> {
     /// Returns the number of bytes written, or an error if something happened
     /// (for instance if the destination buffer was too small).
     ///
-    /// [`crate::decompressed_size()`] says how big the result will be, when
-    /// the frame records it - there is no need to keep the size alongside the
-    /// data yourself.
+    /// [`crate::decompressed_size()`] is a size hint from the first frame
+    /// only, not a validated or aggregate size.
     ///
     /// Only as many bytes as returned at the start of `destination` are
     /// meaningful: zstd may overwrite the rest, even if it was zero-filled
     /// beforehand. A `Vec` avoids this: the output goes into its spare
     /// capacity, and its length is then set to the number of bytes written.
-    /// The `Vec` is never re-allocated, so create it with `Vec::with_capacity`
-    /// (or `reserve`) for the full decompressed size.
+    /// The `Vec` is never reallocated. Choose a capacity within your output
+    /// budget; if allocating it here, use `Vec::try_reserve_exact` to handle
+    /// allocation failure.
     pub fn decompress_to_buffer<C: zstd_safe::WriteBuf + ?Sized>(
         &mut self,
         source: &[u8],
@@ -113,12 +119,22 @@ impl<'a> Decompressor<'a> {
     /// or an error will be returned.
     ///
     /// The output buffer is allocated up front, and can be as large as
-    /// `capacity`: see [`crate::bulk::decompress()`] for its size.
+    /// `capacity`: see [`crate::bulk::decompress()`] for its size with
+    /// standard frames. Without magic bytes, the given capacity is used as is.
     pub fn decompress(
         &mut self,
         data: &[u8],
         capacity: usize,
     ) -> io::Result<Vec<u8>> {
+        #[cfg(feature = "experimental")]
+        if self.magicless {
+            // Both size probes assume standard framing and can mistake the
+            // leading bytes of a magicless frame for a standard frame.
+            let mut buffer = crate::vec_with_capacity(capacity)?;
+            self.decompress_to_buffer(data, &mut buffer)?;
+            return Ok(buffer);
+        }
+
         // When every frame records its size, we know exactly how much this
         // produces, so a smaller capacity cannot work. Say so with both
         // numbers rather than letting zstd report a bare "destination buffer
@@ -161,25 +177,26 @@ impl<'a> Decompressor<'a> {
         self.context
             .set_parameter(parameter)
             .map_err(map_error_code)?;
+        #[cfg(feature = "experimental")]
+        if let zstd_safe::DParameter::Format(format) = parameter {
+            self.magicless = format == zstd_safe::FrameFormat::Magicless;
+        }
         Ok(())
     }
 
     crate::decoder_parameters!();
 
-    /// Get an upper bound on the decompressed size of data, if available
+    /// Get an upper bound on the decompressed size of standard zstd frames.
     ///
-    /// This can be used to pre-allocate enough capacity for `decompress_to_buffer`
-    /// and is used by `decompress` to ensure that it does not over-allocate if
-    /// you supply a large `capacity`.
+    /// This can be used to allocate enough capacity for `decompress_to_buffer`.
+    /// If every frame in `data` records its content size, this sums those
+    /// sizes, including for concatenated frames. Skippable frames add zero.
+    /// With the `experimental` feature, zstd can also estimate an upper bound
+    /// for frames without a recorded size.
     ///
-    /// Returns `None` if the size cannot be determined, or does not fit a
-    /// `usize`. That happens when the frame does not record its decompressed
-    /// size - which is normal for anything a streaming compressor produced
-    /// without being told the length up front.
-    ///
-    /// With the `experimental` feature this sums every frame in `data`.
-    /// Without it, the answer is limited to a single frame, since the function
-    /// that adds them up is part of zstd's experimental API.
+    /// Returns `None` when the size cannot be determined or does not fit a
+    /// `usize`, for example on invalid framing or, without `experimental`,
+    /// on a frame without a recorded size. This does not validate frame content.
     pub fn upper_bound(data: &[u8]) -> Option<usize> {
         // Walking the frames ourselves gives the exact total, and needs
         // nothing experimental. Failing that, zstd can bound a frame that
@@ -219,8 +236,10 @@ fn total_decompressed_size(mut data: &[u8]) -> Option<u64> {
     let mut total = 0u64;
 
     while !data.is_empty() {
-        let frame_len = zstd_safe::find_frame_compressed_size(data).ok()?;
+        // Check the header first; the block walk is wasted on a frame with
+        // no recorded size.
         let content = zstd_safe::get_frame_content_size(data).ok()??;
+        let frame_len = zstd_safe::find_frame_compressed_size(data).ok()?;
 
         total = total.checked_add(content)?;
         data = data.get(frame_len..)?;

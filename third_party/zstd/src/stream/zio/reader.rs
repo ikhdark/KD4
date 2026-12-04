@@ -74,12 +74,36 @@ impl<R, D> Reader<R, D> {
 
     /// Flush any internal buffer.
     ///
-    /// For encoders, this ensures all input consumed so far is compressed.
+    /// Returns the number of bytes written without reading any more input.
     pub fn flush(&mut self, output: &mut [u8]) -> io::Result<usize>
     where
         D: Operation,
     {
-        self.operation.flush(&mut OutBuffer::around(output))
+        if output.is_empty() {
+            return Ok(0);
+        }
+
+        match self.state {
+            State::Reading => {
+                let mut dst = OutBuffer::around(output);
+                self.operation.flush(&mut dst)?;
+                Ok(dst.pos())
+            }
+            State::PastEof => self.finish_output(output),
+            State::Finished => Ok(0),
+        }
+    }
+
+    // EOF is known: only finish() may drain the codec from here on.
+    fn finish_output(&mut self, output: &mut [u8]) -> io::Result<usize>
+    where
+        D: Operation,
+    {
+        let mut dst = OutBuffer::around(output);
+        if self.operation.finish(&mut dst, self.finished_frame)? == 0 {
+            self.state = State::Finished;
+        }
+        Ok(dst.pos())
     }
 }
 
@@ -305,26 +329,7 @@ where
 
                     // We need more data! Try again!
                 }
-                State::PastEof => {
-                    let mut dst = OutBuffer::around(buf);
-
-                    // We already sent all the input we could get to zstd. Time to flush out the
-                    // buffer and be done with it.
-
-                    // Phase 2: flush out the operation's buffer
-                    // Keep calling `finish()` until the buffer is empty.
-                    let hint = self
-                        .operation
-                        .finish(&mut dst, self.finished_frame)?;
-                    // eprintln!("Hint: {} ; Output: {:?}", hint, dst);
-                    if hint == 0 {
-                        // This indicates that the footer is complete.
-                        // This is the only way to terminate the stream cleanly.
-                        self.state = State::Finished;
-                    }
-
-                    return Ok(dst.pos());
-                }
+                State::PastEof => return self.finish_output(buf),
                 State::Finished => {
                     return Ok(0);
                 }

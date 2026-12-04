@@ -75,6 +75,17 @@ impl PerMessageCompressionContext {
     }
 }
 
+impl super::Extensions {
+    pub(crate) fn reset_message_compressor(&mut self) {
+        #[cfg(feature = "deflate")]
+        if let Some(PerMessageCompressionContext::Deflate(context)) =
+            &mut self.per_message_compression
+        {
+            context.reset_compressor();
+        }
+    }
+}
+
 impl<E> DecompressionError<E> {
     pub(crate) fn map<T>(self, f: impl FnOnce(E) -> T) -> DecompressionError<T> {
         match self {

@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -125,7 +125,7 @@ impl<'r> CanonicalizeOptions<'r> {
     ///
     /// Same as [`crate::canonicalize`].
     pub fn canonicalize(self, value: &Value) -> Result<CanonicalSchema, CanonicalizationError> {
-        self.prepare(value)?.canonicalize()
+        self.prepare(value)?.reduce(value, None, false)
     }
 
     /// Prepare `value` for canonicalizing its subschemas.
@@ -186,15 +186,15 @@ pub struct PreparedDocument<'a> {
     draft: Draft,
     pattern_options: PatternEngineOptions,
     validate_formats: bool,
-    // `None` when the draft is unknown: nothing resolves, and every selection stays verbatim.
+    format_override: Option<bool>,
+    // `None` when the draft is unknown: nothing resolves.
     resolution: Option<(Registry<'a>, Uri<String>)>,
     regexes: SharedRegexes,
-    /// The definition bodies the reads of this document have parsed so far, which its later reads
-    /// reuse. Grown out of those reads, so a document read once pays nothing for it.
-    seed: Mutex<Option<Arc<Seed>>>,
+    seed: Seed,
+    locations: OnceLock<DocumentLocations<'a>>,
 }
 
-impl PreparedDocument<'_> {
+impl<'a> PreparedDocument<'a> {
     /// The draft the document was read under.
     #[must_use]
     pub fn draft(&self) -> Draft {
@@ -207,7 +207,7 @@ impl PreparedDocument<'_> {
     ///
     /// Same as [`crate::canonicalize`].
     pub fn canonicalize(&self) -> Result<CanonicalSchema, CanonicalizationError> {
-        self.reduce(self.document)
+        self.reduce(self.document, None, true)
     }
 
     /// Canonicalize the subschema at `pointer`, in the document's context.
@@ -215,12 +215,17 @@ impl PreparedDocument<'_> {
     /// # Errors
     ///
     /// Same as [`crate::canonicalize`], plus [`CanonicalizationError::PointerNotFound`] when
-    /// `pointer` names nothing.
+    /// `pointer` names nothing, and [`CanonicalizationError::UnsupportedResult`] if an opaque
+    /// selection cannot be detached safely from the document's reference context.
     pub fn canonicalize_at(&self, pointer: &str) -> Result<CanonicalSchema, CanonicalizationError> {
         let target = referencing::pointer(self.document, pointer)
             .ok_or_else(|| CanonicalizationError::PointerNotFound(pointer.to_string()))?;
         match target {
-            Value::Bool(_) | Value::Object(_) => self.reduce(target),
+            Value::Bool(_) | Value::Object(_) => self.reduce(
+                target,
+                (!std::ptr::eq(target, self.document)).then_some(pointer),
+                true,
+            ),
             other @ (Value::Null | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
                 Err(CanonicalizationError::InvalidSchemaType(other.to_string()))
             }
@@ -229,7 +234,9 @@ impl PreparedDocument<'_> {
 
     /// The subschemas that admit no value, by pointer, each with why.
     ///
-    /// A pointer left out is not proven satisfiable: an unmodeled document reports nothing, like
+    /// A pointer visited in multiple dynamic contexts is omitted rather than assigning one
+    /// context's result to every visit. A pointer left out is not proven satisfiable: an
+    /// unmodeled document reports nothing, like
     /// [`Satisfiability::Unknown`](crate::canonical::Satisfiability).
     ///
     /// # Errors
@@ -291,6 +298,7 @@ impl PreparedDocument<'_> {
         }
         let mut empties = Vec::new();
         let mut located = AHashMap::default();
+        let mut named_bodies = AHashMap::new();
         locate_unsatisfiable(
             self.document,
             &mut String::new(),
@@ -299,6 +307,7 @@ impl PreparedDocument<'_> {
             &named,
             &mut empties,
             &mut located,
+            &mut named_bodies,
         );
         Ok(empties
             .into_iter()
@@ -309,48 +318,66 @@ impl PreparedDocument<'_> {
             .collect())
     }
 
-    /// The definition bodies earlier reads of this document parsed. A poisoned cache reads as
-    /// empty: a body is only ever a parse this document would repeat.
-    fn seed(&self) -> Option<Arc<Seed>> {
-        self.seed.lock().ok()?.clone()
-    }
-
-    /// Keep the bodies a read reached, so however many subschemas are selected next, each body is
-    /// parsed once for the document rather than once per read.
-    fn grow_seed(&self, grown: Seed) {
-        if let Ok(mut seed) = self.seed.lock() {
-            *seed = Some(Arc::new(grown));
+    fn reduce(
+        &self,
+        target: &Value,
+        pointer: Option<&str>,
+        use_seed: bool,
+    ) -> Result<CanonicalSchema, CanonicalizationError> {
+        let mut draft = self.draft;
+        let location = pointer.filter(|_| self.resolution.is_some())
+            .map(|pointer| self.locations().selection(self.document, pointer, target));
+        if let Some((scope, known)) = location {
+            draft = if known { scope.draft } else { scope.draft.detect(target) };            if draft == Draft::Unknown {
+                return Err(CanonicalizationError::UnsupportedResult);
+            }
+            if !known || draft != self.draft {
+                validate_schema(draft, target)?;
+            }
         }
-    }
-
-    fn reduce(&self, target: &Value) -> Result<CanonicalSchema, CanonicalizationError> {
-        let opaque = |target: &Value, reason: RawReason, pointer: Option<Arc<str>>| {
-            CanonicalSchema::new(
+        let validate_formats = if draft == self.draft {
+            self.validate_formats
+        } else {
+            self.format_override
+                .unwrap_or_else(|| formats_are_assertions_by_default(draft))
+        };
+        let opaque = |target: &Value, reason: RawReason, reason_pointer: Option<Arc<str>>| {
+            if pointer.is_some() && has_reference_keyword(target) {
+                return Err(CanonicalizationError::UnsupportedResult);
+            }
+            Ok(CanonicalSchema::new(
                 Schema::new(SchemaKind::Raw(RawJson::new(
                     target.clone(),
                     reason,
-                    pointer,
+                    reason_pointer,
                 ))),
-                self.draft,
+                draft,
                 self.pattern_options,
-                self.validate_formats,
+                validate_formats,
                 Arc::new(DefinitionMap::new()),
                 Arc::new(BTreeSet::new()),
-            )
+            ))
         };
         let Some((registry, base_uri)) = &self.resolution else {
-            return Ok(opaque(target, RawReason::UnknownDialect, None));
+            return opaque(target, RawReason::UnknownDialect, None);
         };
-        let resolver = registry.resolver(base_uri.clone());
-        let context =
-            CanonicalizationContext::new(self.draft, self.pattern_options, self.validate_formats)
-                .sharing_regexes(Arc::clone(&self.regexes));
-        let seed = self.seed();
-        let (parsed, grown) = parse::parse(target, &context, &resolver, seed.as_deref())?;
-        if let Some(grown) = grown {
-            self.grow_seed(grown);
+        let mut resolver = registry.resolver(base_uri.clone());
+        if let Some((scope, _)) = location {
+            let mut resource = scope.resource;
+            let mut ancestors = Vec::new();
+            while let Some(index) = resource {
+                let entry = &self.locations().resources[index];
+                ancestors.push(entry.schema);
+                resource = entry.parent;
+            }
+            for schema in ancestors.into_iter().rev() {
+                resolver = resolver.in_subresource(schema)?;
+            }
         }
-        let Some(parsed) = parsed else {
+        let context = CanonicalizationContext::new(draft, self.pattern_options, validate_formats)
+            .sharing_regexes(Arc::clone(&self.regexes));
+        let seed = use_seed.then_some(&self.seed);
+        let Some(parsed) = parse::parse(target, &context, &resolver, seed)? else {
             let reason = raw_reason(&context);
             // Only an unmodeled construct sits at one node; a run out of allowance gave up on the
             // document as a whole.
@@ -358,25 +385,136 @@ impl PreparedDocument<'_> {
                 .then(|| context.declined_at())
                 .flatten()
                 .and_then(|address| pointer_to(target, &mut String::new(), address));
-            return Ok(opaque(target, reason, pointer));
+            return opaque(target, reason, pointer);
         };
         let parsed = emptiness::fold_definitions(parsed, target, &context, &resolver)?;
         // Folded now every body is known, so this entry point and the set operations agree.
         let parsed = refold::through_targets(parsed, &context);
-        let (inner, definitions, local) = (
-            parsed.root,
-            Arc::new(parsed.definitions),
-            Arc::new(parsed.local_definitions),
-        );
+        let local = if parsed.definitions.is_empty() {
+            BTreeSet::new()
+        } else {
+            let held = &self.locations().held;
+            parsed
+                .definitions
+                .keys()
+                .filter(|key| {
+                    parsed
+                        .sources
+                        .get(*key)
+                        .is_some_and(|source| held.contains(source))
+                })
+                .cloned()
+                .collect()
+        };
+        let (inner, definitions, local) =
+            (parsed.root, Arc::new(parsed.definitions), Arc::new(local));
         Ok(CanonicalSchema::new(
             inner,
-            self.draft,
+            draft,
             self.pattern_options,
-            self.validate_formats,
+            validate_formats,
             definitions,
             local,
         ))
     }
+    fn locations(&self) -> &DocumentLocations<'a> {
+        self.locations
+            .get_or_init(|| DocumentLocations::new(self.document, self.draft))
+    }
+}
+
+fn node_address(value: &Value) -> usize {
+    std::ptr::from_ref(value) as usize
+}
+
+#[derive(Clone, Copy)]
+struct SchemaScope {
+    draft: Draft,
+    resource: Option<usize>,
+}
+
+struct ScopedResource<'a> {
+    schema: referencing::ResourceRef<'a>,
+    parent: Option<usize>,
+}
+
+struct DocumentLocations<'a> {
+    held: AHashSet<usize>,
+    scopes: AHashMap<usize, SchemaScope>,
+    resources: Vec<ScopedResource<'a>>,
+}
+
+impl<'a> DocumentLocations<'a> {
+    fn new(document: &'a Value, draft: Draft) -> Self {
+        let mut held = AHashSet::new();
+        let mut pending = vec![document];
+        while let Some(value) = pending.pop() {
+            held.insert(node_address(value));
+            match value {
+                Value::Object(map) => pending.extend(map.values()),
+                Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        let mut scopes = AHashMap::new();
+        let mut resources = Vec::new();
+        let mut pending = vec![(document, SchemaScope { draft, resource: None })];
+        while let Some((value, mut scope)) = pending.pop() {
+            if scopes.contains_key(&node_address(value)) {
+                continue;
+            }
+            let schema = scope.draft.create_resource_ref(value);
+            // A pointer walk using the root's draft alone can miss IDs in an embedded dialect.
+            // The base URI already accounts for the root ID (or its explicit override).
+            if !std::ptr::eq(value, document) && schema.id().is_some() {
+                let parent = scope.resource.replace(resources.len());
+                resources.push(ScopedResource { schema, parent });
+            }
+            scopes.insert(node_address(value), scope);
+            pending.extend(scope.draft.subresources_of(value).map(|child| (child, SchemaScope {
+                draft: scope.draft.detect(child),
+                resource: scope.resource,
+            })));
+        }
+        Self { held, scopes, resources }
+    }
+
+    fn selection(&self, document: &Value, pointer: &str, target: &Value) -> (SchemaScope, bool) {
+        if let Some(&scope) = self.scopes.get(&node_address(target)) {
+            return (scope, true);
+        }
+        // Annotation values inherit the nearest schema's scope without being meta-validated.
+        let mut pointer = pointer;
+        while let Some((parent, _)) = pointer.rsplit_once('/') {
+            if let Some(scope) = referencing::pointer(document, parent)
+                .and_then(|value| self.scopes.get(&node_address(value)))
+            {
+                return (*scope, false);
+            }
+            pointer = parent;
+        }
+        (self.scopes[&node_address(document)], false)
+    }
+}
+
+fn has_reference_keyword(target: &Value) -> bool {
+    let mut pending = vec![target];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                if ["$ref", "$dynamicRef", "$recursiveRef"]
+                    .iter()
+                    .any(|key| map.contains_key(*key))
+                {
+                    return true;
+                }
+                pending.extend(map.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Validate the document and index it for reference resolution.
@@ -399,9 +537,11 @@ fn prepare<'a, 'r: 'a>(
             draft,
             pattern_options,
             validate_formats: options.validate_formats.unwrap_or(false),
+            format_override: options.validate_formats,
             resolution: None,
             regexes: SharedRegexes::default(),
-            seed: Mutex::new(None),
+            seed: Seed::default(),
+            locations: OnceLock::new(),
         });
     }
     let validate_formats = options
@@ -424,9 +564,11 @@ fn prepare<'a, 'r: 'a>(
         draft,
         pattern_options,
         validate_formats,
+        format_override: options.validate_formats,
         resolution: Some((registry, base_uri)),
         regexes: SharedRegexes::default(),
-        seed: Mutex::new(None),
+        seed: Seed::default(),
+        locations: OnceLock::new(),
     })
 }
 
@@ -450,16 +592,22 @@ fn detect_draft<'r>(
 
 /// Whether the body `key` names is unsatisfiable, reading through a chain of pointers as
 /// [`CanonicalSchema::satisfiability`] does.
-fn names_unsatisfiable_body(parsed: &parse::ParseOutput, key: &str) -> bool {
+fn names_unsatisfiable_body<'p>(
+    parsed: &'p parse::ParseOutput,
+    key: &'p str,
+    known: &mut AHashMap<&'p str, bool>,
+) -> bool {
     let mut key = key;
-    let mut walked: Vec<&str> = Vec::new();
-    loop {
-        if walked.contains(&key) {
-            return false;
+    let mut walked = AHashSet::new();
+    let empty = loop {
+        if let Some(empty) = known.get(key) {
+            break *empty;
         }
-        walked.push(key);
+        if !walked.insert(key) {
+            break false;
+        }
         match parsed.parsed_definitions.get(key) {
-            Some(parse::ParsedBody::Unsatisfiable) => return true,
+            Some(parse::ParsedBody::Unsatisfiable) => break true,
             Some(parse::ParsedBody::Reference(next)) => {
                 key = next.as_ref();
                 continue;
@@ -471,11 +619,11 @@ fn names_unsatisfiable_body(parsed: &parse::ParseOutput, key: &str) -> bool {
         } else {
             match parsed.definitions.get(key) {
                 Some(body) => body,
-                None => return false,
+                None => break false,
             }
         };
         match body.kind() {
-            SchemaKind::False => return true,
+            SchemaKind::False => break true,
             SchemaKind::Reference(next) => key = next.as_ref(),
             SchemaKind::MultiType(_)
             | SchemaKind::TypedGroup { .. }
@@ -491,9 +639,11 @@ fn names_unsatisfiable_body(parsed: &parse::ParseOutput, key: &str) -> bool {
             | SchemaKind::AnyOf(_)
             | SchemaKind::OneOf(_)
             | SchemaKind::True
-            | SchemaKind::Raw(_) => return false,
+            | SchemaKind::Raw(_) => break false,
         }
-    }
+    };
+    known.extend(walked.into_iter().map(|key| (key, empty)));
+    empty
 }
 
 /// Walk `value` alongside what the parse made of each node, naming the unsatisfiable ones by pointer.
@@ -605,6 +755,7 @@ fn locate_unsatisfiable<'v>(
     named: &AHashSet<usize>,
     empties: &mut Vec<(String, &'v Value, Emptiness<'v>)>,
     located: &mut AHashMap<usize, (String, &'v Value)>,
+    named_bodies: &mut AHashMap<&'v str, bool>,
 ) {
     let address = std::ptr::from_ref(value) as usize;
     if named.contains(&address) {
@@ -617,7 +768,9 @@ fn locate_unsatisfiable<'v>(
             Some(parse::ParsedNode::Unsatisfiable(reason)) => {
                 empties.push((pointer.clone(), value, Emptiness::Recorded(reason)));
             }
-            Some(parse::ParsedNode::Reference(key)) if names_unsatisfiable_body(parsed, key) => {
+            Some(parse::ParsedNode::Reference(key))
+                if names_unsatisfiable_body(parsed, key, named_bodies) =>
+            {
                 empties.push((pointer.clone(), value, Emptiness::ReferenceBody));
             }
             Some(parse::ParsedNode::Reference(_)) | None => {}
@@ -629,7 +782,16 @@ fn locate_unsatisfiable<'v>(
             for (key, child) in map {
                 pointer.push('/');
                 referencing::write_escaped_str(pointer, key);
-                locate_unsatisfiable(child, pointer, parsed, settled, named, empties, located);
+                locate_unsatisfiable(
+                    child,
+                    pointer,
+                    parsed,
+                    settled,
+                    named,
+                    empties,
+                    located,
+                    named_bodies,
+                );
                 pointer.truncate(restore);
             }
         }
@@ -638,7 +800,16 @@ fn locate_unsatisfiable<'v>(
             for (index, child) in items.iter().enumerate() {
                 pointer.push('/');
                 pointer.push_str(index_buffer.format(index));
-                locate_unsatisfiable(child, pointer, parsed, settled, named, empties, located);
+                locate_unsatisfiable(
+                    child,
+                    pointer,
+                    parsed,
+                    settled,
+                    named,
+                    empties,
+                    located,
+                    named_bodies,
+                );
                 pointer.truncate(restore);
             }
         }
@@ -734,8 +905,144 @@ mod tests {
         if let Some(budget) = budget {
             context = context.within(budget);
         }
-        let (parsed, _) = parse::parse(document, &context, &resolver, None).expect("parses");
+        let parsed = parse::parse(document, &context, &resolver, None).expect("parses");
         (parsed.is_some(), context.intersections_taken())
+    }
+
+    #[test]
+    fn audit_prepared_selection_keeps_embedded_resource_scope() {
+        let doc = json!({
+            "$id": "https://example.com/root",
+            "$defs": {
+                "X": {"type": "integer"},
+                "Scoped": {"$id": "child", "$defs": {"X": {"type": "string"}},
+                    "allOf": [{"$ref": "#/$defs/X"}]}
+            }
+        });
+        let prepared = options().prepare(&doc).unwrap();
+        for pointer in ["/$defs/Scoped", "/$defs/Scoped/allOf/0"] {
+            let selected = prepared.canonicalize_at(pointer).unwrap().to_json_schema();
+            let validator = crate::validator_for(&selected).unwrap();
+            assert!(validator.is_valid(&json!("text")), "{selected}");
+            assert!(!validator.is_valid(&json!(1)), "{selected}");
+        }
+    }
+
+    #[test]
+    fn audit_prepared_selection_uses_embedded_dialect_identifier() {
+        let doc = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/root",
+            "definitions": {"X": {"type": "integer"}},
+            "$defs": {"Legacy": {
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "id": "https://example.com/legacy",
+                "definitions": {"X": {"type": "string"}, "A": {"$ref": "#/definitions/X"}}
+            }}
+        });
+        let prepared = options().prepare(&doc).unwrap();
+        let selected = prepared.canonicalize_at("/$defs/Legacy/definitions/A").unwrap();
+        assert_eq!(selected.draft(), referencing::Draft::Draft4);
+        let emitted = selected.to_json_schema();
+        let validator = crate::validator_for(&emitted).unwrap();
+        assert!(validator.is_valid(&json!("text")), "{emitted}");
+        assert!(!validator.is_valid(&json!(1)), "{emitted}");
+    }
+
+    #[test]
+    fn audit_prepared_raw_rejects_detached_references_and_validates_annotations() {
+        let doc = json!({
+            "$defs": {"B": {"type": "object"}, "A": {"$ref": "#/$defs/B",
+                "dependencies": {}, "unevaluatedProperties": false}},
+            "default": {"minimum": "bad"}
+        });
+        let document = options().prepare(&doc).unwrap();
+        assert!(matches!(
+            document.canonicalize_at("/$defs/A"),
+            Err(super::CanonicalizationError::UnsupportedResult)
+        ));
+        assert!(matches!(
+            document.canonicalize_at("/default"),
+            Err(super::CanonicalizationError::ValidationError(_))
+        ));
+        assert!(document.canonicalize().is_ok());
+    }
+
+    #[test]
+    fn audit_prepared_dynamic_scope_does_not_depend_on_order() {
+        let doc = json!({
+            "$id": "https://example.com/doc",
+            "$defs": {
+                "Base": {"$id": "https://example.com/base", "$dynamicAnchor": "node",
+                    "type": "object", "properties": {"next": {"$dynamicRef": "#node"}}},
+                "Wrapper": {"$id": "https://example.com/wrapper", "$dynamicAnchor": "node",
+                    "$ref": "https://example.com/base", "required": ["tag"]},
+                "Plain": {"$ref": "https://example.com/base"},
+                "Wrapped": {"$ref": "https://example.com/wrapper"}
+            }
+        });
+        let prepared = options().prepare(&doc).unwrap();
+        let cold = options()
+            .prepare(&doc)
+            .unwrap()
+            .canonicalize_at("/$defs/Wrapped")
+            .unwrap();
+        let plain = prepared.canonicalize_at("/$defs/Plain").unwrap();
+        let warm = prepared.canonicalize_at("/$defs/Wrapped").unwrap();
+        let incomplete = json!({"tag": 1, "next": {}});
+        let complete = json!({"tag": 1, "next": {"tag": 2}});
+        assert_eq!(cold, warm);
+        assert!(crate::is_valid(&plain.to_json_schema(), &incomplete));
+        let validator = crate::validator_for(&warm.to_json_schema()).unwrap();
+        assert!(validator.is_valid(&complete));
+        assert!(!validator.is_valid(&incomplete));
+    }
+
+    #[test]
+    fn audit_prepared_siblings_remain_private_across_union() {
+        let old = json!({"$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"type": "integer"}}});
+        let new = json!({"$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"type": "string"}}});
+        let left = options()
+            .prepare(&old)
+            .unwrap()
+            .canonicalize_at("/$defs/A")
+            .unwrap();
+        let right = options()
+            .prepare(&new)
+            .unwrap()
+            .canonicalize_at("/$defs/A")
+            .unwrap();
+        let combined = left.union(&right).unwrap().to_json_schema();
+        let validator = crate::validator_for(&combined).unwrap();
+        assert!(validator.is_valid(&json!(1)));
+        assert!(validator.is_valid(&json!("x")));
+        assert!(!validator.is_valid(&json!(true)));
+    }
+
+    #[test]
+    fn audit_reference_names_remain_distinct_and_uri_safe() {
+        let operand = |ty| {
+            json!({
+                "$defs": {"x": {"type": ty}, "x-2": {"type": "string"},
+                    "urn:jsonschema:canonical:a#b ~ /": {"type": "null"}},
+                "anyOf": [{"$ref": "#/$defs/x"}, {"$ref": "#/$defs/%78-2"},
+                    {"$ref": "#/$defs/urn:jsonschema:canonical:a%23b%20~0%20~1"}]
+            })
+        };
+        let a = options().canonicalize(&operand("integer")).unwrap();
+        let b = options().canonicalize(&operand("boolean")).unwrap();
+        for combined in [a.union(&b).unwrap(), b.union(&a).unwrap()] {
+            let emitted = combined.to_json_schema();
+            let validator = crate::validator_for(&emitted).unwrap();
+            for expected in [json!(1), json!(true), json!("x"), json!(null)] {
+                assert!(
+                    validator.is_valid(&expected),
+                    "{emitted} dropped {expected}"
+                );
+            }
+            assert!(!validator.is_valid(&json!([])));
+            assert!(emitted.to_string().contains("canonical:a%23b%20~0%20~1"));
+        }
     }
 
     fn all_of_two_way_unions(count: usize) -> Value {

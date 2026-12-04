@@ -219,7 +219,41 @@ mod tests {
     }
 
     #[test]
-    fn evaluation_outputs_cover_prefix_items() {
+    fn schema_audit_prefix_items_output() {
+        let schema = json!({"prefixItems": [{"type": "integer"}, {"type": "string"}]});
+        let validator = crate::validator_for(&schema).unwrap();
+        for (instance, annotation) in [
+            (json!([]), None),
+            (json!([1]), Some(json!(true))),
+            (json!([1, "x"]), Some(json!(true))),
+            (json!([1, "x", 3]), Some(json!(1))),
+            (json!([1, 2]), None),
+        ] {
+            let evaluation = validator.evaluate(&instance);
+            let actual = evaluation
+                .iter_annotations()
+                .find(|entry| entry.schema_location == "/prefixItems");
+            assert_eq!(
+                actual.map(|entry| entry.annotations.value()),
+                annotation.as_ref()
+            );
+            if !evaluation.flag().valid {
+                let list = serde_json::to_value(evaluation.list()).unwrap();
+                let child = list["details"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["evaluationPath"] == "/prefixItems/1/type")
+                    .unwrap();
+                assert_eq!(child["instanceLocation"], "/1");
+                let tree = serde_json::to_value(evaluation.hierarchical()).unwrap();
+                assert_eq!(tree["details"][0]["details"][1]["instanceLocation"], "/1");
+            }
+        }
+    }
+
+    #[test]
+    fn evaluation_outputs_cover_properties() {
         // Validator execution order: type (1) → required (26) → properties (40)
         let schema = json!({
             "type": "object",

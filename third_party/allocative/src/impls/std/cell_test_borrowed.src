@@ -1,0 +1,2 @@
+# A mutably borrowed value is counted shallowly and reported incomplete.
+{root} {wrapper}

@@ -23,6 +23,10 @@
 //!   - inotify is automatically enabled when built natively, this feature is only needed for cross-compilation
 //! - `serialization-compat-6` restores the serialization behavior of notify 6, off by default
 //!
+//! This vendored copy is maintained on Windows. On Linux, it selects [`PollWatcher`]
+//! rather than exposing the native inotify backend. On macOS, kqueue takes precedence
+//! over FSEvents when both features are enabled. With neither feature, it selects polling.
+//!
 //! Native FreeBSD builds use inotify on 14.5+ and kqueue on older releases. When
 //! cross-compiling for FreeBSD 14.5+, enable `freebsd_inotify` explicitly.
 //!
@@ -301,7 +305,11 @@ pub(crate) fn bounded<T>(cap: usize) -> (BoundSender<T>, Receiver<T>) {
     std::sync::mpsc::sync_channel(cap)
 }
 
-#[cfg(all(target_os = "macos", not(feature = "macos_kqueue")))]
+#[cfg(all(
+    target_os = "macos",
+    feature = "macos_fsevent",
+    not(feature = "macos_kqueue"),
+))]
 pub use crate::fsevent::FsEventWatcher;
 #[cfg(any(
     target_os = "android",
@@ -322,7 +330,11 @@ pub use poll::PollWatcher;
 #[cfg(target_os = "windows")]
 pub use windows::ReadDirectoryChangesWatcher;
 
-#[cfg(all(target_os = "macos", not(feature = "macos_kqueue")))]
+#[cfg(all(
+    target_os = "macos",
+    feature = "macos_fsevent",
+    not(feature = "macos_kqueue"),
+))]
 pub mod fsevent;
 #[cfg(any(
     target_os = "android",
@@ -359,6 +371,12 @@ mod paths;
 mod walk;
 
 /// The set of requirements for watcher event handling functions.
+///
+/// Keep callbacks short and avoid synchronous calls back into the same watcher.
+/// Some backends execute callbacks on the worker that services these calls, so
+/// waiting for the watcher from its callback can deadlock. FSEvents mutations
+/// that restart the stream also wait for the callback thread to exit. Queue any
+/// watcher operations for another thread and return without waiting for them.
 ///
 /// # Example implementation
 ///
@@ -428,7 +446,7 @@ impl EventHandler for std::sync::mpsc::Sender<Result<Event>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WatcherKind {
-    /// Inotify backend (Linux, Android, and FreeBSD 14.5+)
+    /// Inotify backend (Android and FreeBSD 14.5+)
     Inotify,
     /// FS-Event backend (mac)
     Fsevent,
@@ -615,7 +633,11 @@ pub trait Watcher {
 ))]
 pub type RecommendedWatcher = INotifyWatcher;
 /// The recommended [`Watcher`] implementation for the current platform
-#[cfg(all(target_os = "macos", not(feature = "macos_kqueue")))]
+#[cfg(all(
+    target_os = "macos",
+    feature = "macos_fsevent",
+    not(feature = "macos_kqueue"),
+))]
 pub type RecommendedWatcher = FsEventWatcher;
 /// The recommended [`Watcher`] implementation for the current platform
 #[cfg(target_os = "windows")]
@@ -633,7 +655,10 @@ pub type RecommendedWatcher = KqueueWatcher;
 /// The recommended [`Watcher`] implementation for the current platform
 #[cfg(not(any(
     target_os = "android",
-    target_os = "macos",
+    all(
+        target_os = "macos",
+        any(feature = "macos_fsevent", feature = "macos_kqueue")
+    ),
     target_os = "windows",
     target_os = "freebsd",
     target_os = "openbsd",

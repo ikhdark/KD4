@@ -10,10 +10,10 @@ use crate::connection::Connection;
 use crate::database::Database;
 use crate::error::Error;
 
-use super::inner::{is_beyond_max_lifetime, DecrementSizeGuard, PoolInner};
+use super::inner::{
+    is_beyond_max_lifetime, CapacityLoan, DecrementSizeGuard, PoolInner, CLEANUP_TIMEOUT,
+};
 use crate::pool::options::PoolConnectionMetadata;
-
-const CLOSE_ON_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A connection managed by a [`Pool`][crate::pool::Pool].
 ///
@@ -27,6 +27,7 @@ pub struct PoolConnection<DB: Database> {
 pub(super) struct Live<DB: Database> {
     pub(super) raw: DB::Connection,
     pub(super) created_at: Instant,
+    pub(super) loan: Option<CapacityLoan>,
 }
 
 pub(super) struct Idle<DB: Database> {
@@ -120,7 +121,11 @@ impl<DB: Database> PoolConnection<DB> {
     ///
     /// If you don't want to impact the pool's capacity, use [`.detach()`][Self::detach] instead.
     pub fn leak(mut self) -> DB::Connection {
-        self.take_live().raw
+        let live = self.take_live();
+        if let Some(loan) = live.loan {
+            loan.forget();
+        }
+        live.raw
     }
 
     fn take_live(&mut self) -> Live<DB> {
@@ -143,13 +148,16 @@ impl<DB: Database> PoolConnection<DB> {
 
         async move {
             let returned_to_pool = if let Some(floating) = floating {
-                floating.return_to_pool().await
+                // Bound hooks, cleanup pings (including queued rollbacks) and close.
+                crate::rt::timeout(CLEANUP_TIMEOUT, floating.return_to_pool())
+                    .await
+                    .unwrap_or(false)
             } else {
                 false
             };
 
             if !returned_to_pool {
-                pool.min_connections_maintenance(None).await;
+                pool.min_connections_maintenance().await;
             }
         }
     }
@@ -166,12 +174,12 @@ impl<DB: Database> PoolConnection<DB> {
         async move {
             if let Some(floating) = floating {
                 // Don't hold the connection forever if it hangs while trying to close
-                crate::rt::timeout(CLOSE_ON_DROP_TIMEOUT, floating.close())
+                crate::rt::timeout(CLEANUP_TIMEOUT, floating.close())
                     .await
                     .ok();
             }
 
-            pool.min_connections_maintenance(None).await;
+            pool.min_connections_maintenance().await;
         }
     }
 }
@@ -242,11 +250,16 @@ impl<DB: Database> DerefMut for Idle<DB> {
 }
 
 impl<DB: Database> Floating<DB, Live<DB>> {
-    pub fn new_live(conn: DB::Connection, guard: DecrementSizeGuard<DB>) -> Self {
+    pub fn new_live(
+        conn: DB::Connection,
+        guard: DecrementSizeGuard<DB>,
+        loan: Option<CapacityLoan>,
+    ) -> Self {
         Self {
             inner: Live {
                 raw: conn,
                 created_at: Instant::now(),
+                loan,
             },
             guard,
         }

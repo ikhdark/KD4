@@ -58,7 +58,8 @@ pub(super) fn nonnegative_ret(raw: c::c_int) -> io::Result<()> {
 #[cfg(not(any(windows, target_os = "wasi")))]
 #[inline]
 pub(super) unsafe fn ret_infallible(raw: c::c_int) {
-    debug_assert_eq!(raw, 0, "unexpected error: {:?}", io::Errno::last_os_error());
+    // Callers may read native output after this check, even in release builds.
+    assert_eq!(raw, 0, "unexpected error: {:?}", io::Errno::last_os_error());
 }
 
 #[inline]

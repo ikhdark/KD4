@@ -31,7 +31,7 @@ impl From<String> for CertificateInput {
         // Heuristic for PEM encoded inputs:
         // https://tools.ietf.org/html/rfc7468
         if trimmed.starts_with("-----BEGIN") && trimmed.ends_with("-----") {
-            CertificateInput::Inline(value.as_bytes().to_vec())
+            CertificateInput::Inline(value.into_bytes())
         } else {
             CertificateInput::File(PathBuf::from(value))
         }

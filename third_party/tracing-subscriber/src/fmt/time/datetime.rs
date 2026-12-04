@@ -249,18 +249,27 @@ impl From<std::time::SystemTime> for DateTime {
                 debug_assert!(duration.as_secs() <= i64::MAX as u64);
                 (duration.as_secs() as i64, duration.subsec_nanos())
             }
-            Err(error) => {
-                let duration = error.duration();
-                debug_assert!(duration.as_secs() <= i64::MAX as u64);
-                let (secs, nanos) = (duration.as_secs() as i64, duration.subsec_nanos());
-                if nanos == 0 {
-                    (-secs, 0)
-                } else {
-                    (-secs - 1, 1_000_000_000 - nanos)
-                }
-            }
+            Err(error) => pre_epoch_timestamp(error.duration()),
         };
+        Self::from_unix_timestamp(t, nanos)
+    }
+}
 
+fn pre_epoch_timestamp(duration: std::time::Duration) -> (i64, u32) {
+    // Negate in a wider type: the magnitude of i64::MIN does not fit in i64.
+    let secs = -i128::from(duration.as_secs());
+    let nanos = duration.subsec_nanos();
+    let (secs, nanos) = if nanos == 0 {
+        (secs, 0)
+    } else {
+        (secs - 1, 1_000_000_000 - nanos)
+    };
+    debug_assert!(secs >= i128::from(i64::MIN));
+    (secs as i64, nanos)
+}
+
+impl DateTime {
+    fn from_unix_timestamp(t: i64, nanos: u32) -> Self {
         // 2000-03-01 (mod 400 year, immediately after feb29
         const LEAPOCH: i64 = 946_684_800 + 86400 * (31 + 29);
         const DAYS_PER_400Y: i32 = 365 * 400 + 97;
@@ -338,6 +347,32 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn minimum_unix_timestamp() {
+        // Windows SystemTime cannot represent these instants. Exercise the
+        // same conversion with the durations its pre-epoch branch would see.
+        let cases = [
+            (
+                Duration::from_secs(1_u64 << 63),
+                0,
+                "-292277022657-01-27T08:29:52.000000Z",
+            ),
+            (
+                Duration::new(i64::MAX as u64, 500_000_000),
+                500_000_000,
+                "-292277022657-01-27T08:29:52.500000Z",
+            ),
+        ];
+        for (duration, expected_nanos, expected) in cases {
+            let (seconds, nanos) = pre_epoch_timestamp(duration);
+            assert_eq!((seconds, nanos), (i64::MIN, expected_nanos));
+            assert_eq!(
+                format!("{}", DateTime::from_unix_timestamp(seconds, nanos)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn test_datetime() {

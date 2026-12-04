@@ -106,6 +106,56 @@ macro_rules! overflow {
     };
 }
 
+// The Serde size hint is supplied by a deserializer, not a guarantee that
+// all of those entries exist. Limit the initial reservation, as Serde does.
+pub(crate) fn cautious_capacity<T>(hint: usize) -> usize {
+    hint.min(1024 * 1024 / core::mem::size_of::<T>())
+}
+
+#[cfg(any(feature = "arbitrary_precision", feature = "raw_value"))]
+pub(crate) struct PrivateMapKey(pub(crate) &'static str);
+
+#[cfg(any(feature = "arbitrary_precision", feature = "raw_value"))]
+impl<'de> de::Deserializer<'de> for PrivateMapKey {
+    type Error = Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        // An ordinary JSON object key never emits a newtype from
+        // deserialize_any. Serde's buffered content preserves the wrapper.
+        visitor.visit_newtype_struct(de::value::BorrowedStrDeserializer::new(self.0))
+    }
+
+    fn deserialize_str<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_string<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        self.deserialize_str(visitor)
+    }
+
+    forward_to_deserialize_any! {
+        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char seq bytes
+        byte_buf map struct option unit newtype_struct ignored_any unit_struct
+        tuple_struct tuple enum
+    }
+}
+
 pub(crate) enum ParserNumber {
     F64(f64),
     U64(u64),

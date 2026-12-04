@@ -2,6 +2,15 @@ use crate::hpack::huffman::table::{ENCODE_CODES, ENCODE_CODE_LENGTHS};
 
 use bytes::{BufMut, BytesMut};
 
+pub fn encoded_len(src: &[u8]) -> usize {
+    // u64 also covers the maximum possible input length on 32-bit targets.
+    let bits: u64 = src
+        .iter()
+        .map(|&b| u64::from(ENCODE_CODE_LENGTHS[b as usize]))
+        .sum();
+    usize::try_from((bits + 7) / 8).unwrap_or(usize::MAX)
+}
+
 pub fn encode(src: &[u8], dst: &mut BytesMut) {
     let mut bits = 0u64;
     let mut bits_len = 0;

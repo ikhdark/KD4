@@ -1,8 +1,0 @@
-{
-  "files": {
-    "Cargo.lock": "310020552bd75f2fda8e4e02c0896411243f2d75001fdd32bc47bec131f2e40d",
-    "Cargo.toml": "996c201830dba0d90b41f6bd37b0bbe16c87db8e3277c61b137e8c2a48e2bcf4",
-    "main.rs": "d06f8960887da61ec7c8d7692036293d1a4f87d6a7d79411721aa19a39185407"
-  },
-  "schema": "kdr-kd4-lab-workspace-v2"
-}

@@ -4,7 +4,7 @@ use std::{borrow::Cow, fmt::Debug, iter::FromIterator, str::FromStr};
 use bytes::BytesMut;
 use http::HeaderValue;
 
-use super::{from_comma_delimited, from_delimited};
+use super::{is_token, parse_parameter_value, split_quoted, trim_ows};
 
 /// The `Sec-Websocket-Extensions` header.
 ///
@@ -43,6 +43,17 @@ impl SecWebsocketExtensions {
     #[inline]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// Compare parsed agreements, ignoring non-semantic parameter ordering.
+    #[cfg(feature = "handshake")]
+    pub(crate) fn same_agreement(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self.iter().zip(other).all(|(a, b)| {
+                a.name == b.name
+                    && a.params.len() == b.params.len()
+                    && a.params.iter().all(|param| b.params.contains(param))
+            })
     }
 
     /// Returns a [`HeaderValue`] with the encoded contents of this header.
@@ -105,7 +116,18 @@ impl headers::Header for SecWebsocketExtensions {
     where
         I: Iterator<Item = &'i HeaderValue>,
     {
-        from_comma_delimited(values).map(SecWebsocketExtensions)
+        let mut extensions = Vec::new();
+        for value in values {
+            let value =
+                std::str::from_utf8(value.as_bytes()).map_err(|_| headers::Error::invalid())?;
+            for extension in split_quoted(value, ',').map(trim_ows).filter(|s| !s.is_empty()) {
+                extensions.push(extension.parse()?);
+            }
+        }
+        if extensions.is_empty() {
+            return Err(headers::Error::invalid());
+        }
+        Ok(Self(extensions))
     }
     fn encode<E: Extend<headers::HeaderValue>>(&self, values: &mut E) {
         values.extend(std::iter::once(self.header_value()))
@@ -148,11 +170,11 @@ impl FromStr for WebsocketProtocolExtension {
     type Err = headers::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (name, tail) = s.split_once(';').map(|(n, t)| (n, Some(t))).unwrap_or((s, None));
-
-        let params = from_delimited(&mut tail.into_iter(), ';')?;
-
-        Ok(Self { name: name.trim().to_owned().into(), params })
+        let mut parts = split_quoted(s, ';').map(trim_ows);
+        let name =
+            parts.next().filter(|s| is_token(s.as_bytes())).ok_or_else(headers::Error::invalid)?;
+        let params = parts.map(str::parse).collect::<Result<_, _>>()?;
+        Ok(Self { name: name.to_owned().into(), params })
     }
 }
 
@@ -170,14 +192,16 @@ impl std::fmt::Display for WebsocketProtocolExtension {
 }
 
 impl FromStr for WebsocketExtensionParam {
-    type Err = ();
+    type Err = headers::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (name, value) = s.split_once('=').map(|(n, t)| (n, Some(t))).unwrap_or((s, None));
-
-        let value = value.map(|value| value.trim().to_owned());
-
-        Ok(Self { name: name.trim().to_owned().into(), value })
+        let (name, value) = s.split_once('=').map_or((s, None), |(n, v)| (n, Some(v)));
+        let name = trim_ows(name);
+        if !is_token(name.as_bytes()) {
+            return Err(headers::Error::invalid());
+        }
+        let value = value.map(trim_ows).map(parse_parameter_value).transpose()?;
+        Ok(Self { name: name.to_owned().into(), value })
     }
 }
 

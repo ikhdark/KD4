@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use http::header::USER_AGENT;
 use http::{HeaderMap, HeaderValue, Method};
 use js_sys::Promise;
@@ -116,7 +118,9 @@ impl Client {
     /// Start building a `Request` with the `Method` and `Url`.
     ///
     /// Returns a `RequestBuilder`, which will allow setting headers and
-    /// request body before sending.
+    /// request body before sending. Browser Fetch does not accept embedded
+    /// URL credentials; use a URL without user information and set
+    /// authentication explicitly with [`RequestBuilder::basic_auth`] instead.
     ///
     /// # Errors
     ///
@@ -151,9 +155,15 @@ impl Client {
         let headers: &mut HeaderMap = req.headers_mut();
         // insert default headers in the request headers
         // without overwriting already appended headers.
-        for (key, value) in self.config.headers.iter() {
+        for key in self.config.headers.keys() {
             if let Entry::Vacant(entry) = headers.entry(key) {
-                entry.insert(value.clone());
+                let mut values = self.config.headers.get_all(key).iter();
+                if let Some(first) = values.next() {
+                    let mut entry = entry.insert_entry(first.clone());
+                    for value in values {
+                        entry.append(value.clone());
+                    }
+                }
             }
         }
     }
@@ -202,20 +212,7 @@ async fn fetch(req: Request) -> crate::Result<Response> {
         init.set_referrer(referrer);
     }
 
-    if let Some(policy) = &req.referrer_policy {
-        let policy = match policy.as_str() {
-            "no-referrer" => web_sys::ReferrerPolicy::NoReferrer,
-            "no-referrer-when-downgrade" => web_sys::ReferrerPolicy::NoReferrerWhenDowngrade,
-            "origin" => web_sys::ReferrerPolicy::Origin,
-            "origin-when-cross-origin" => web_sys::ReferrerPolicy::OriginWhenCrossOrigin,
-            "same-origin" => web_sys::ReferrerPolicy::SameOrigin,
-            "strict-origin" => web_sys::ReferrerPolicy::StrictOrigin,
-            "strict-origin-when-cross-origin" => {
-                web_sys::ReferrerPolicy::StrictOriginWhenCrossOrigin
-            }
-            "unsafe-url" => web_sys::ReferrerPolicy::UnsafeUrl,
-            _ => web_sys::ReferrerPolicy::None,
-        };
+    if let Some(policy) = req.referrer_policy {
         init.set_referrer_policy(policy);
     }
 
@@ -225,18 +222,29 @@ async fn fetch(req: Request) -> crate::Result<Response> {
         .map_err(crate::error::builder)?;
 
     for (name, value) in req.headers() {
+        // WebIDL ByteString maps bytes to Unicode code points 0..=255,
+        // not to the UTF-8-encoded text of the header value.
+        let value: Cow<'_, str> = match value.to_str() {
+            Ok(ascii) => Cow::Borrowed(ascii),
+            Err(_) => Cow::Owned(value.as_bytes().iter().copied().map(char::from).collect()),
+        };
         js_headers
-            .append(
-                name.as_str(),
-                value.to_str().map_err(crate::error::builder)?,
-            )
+            .append(name.as_str(), &value)
             .map_err(crate::error::wasm)
             .map_err(crate::error::builder)?;
     }
     init.headers(&js_headers.into());
 
-    // When req.cors is true, do nothing because the default mode is 'cors'
-    if !req.cors {
+    // Fetch only permits this cache policy in same-origin mode. Don't silently
+    // override an explicitly requested no-cors mode.
+    if req.cache == Some(web_sys::RequestCache::OnlyIfCached) {
+        if !req.cors {
+            return Err(crate::error::builder(
+                "only-if-cached is incompatible with no-cors mode",
+            ));
+        }
+        init.mode(web_sys::RequestMode::SameOrigin);
+    } else if !req.cors {
         init.mode(web_sys::RequestMode::NoCors);
     }
 
@@ -256,7 +264,7 @@ async fn fetch(req: Request) -> crate::Result<Response> {
 
     let mut abort = AbortGuard::new()?;
     if let Some(timeout) = req.timeout() {
-        abort.timeout(*timeout);
+        abort.timeout(*timeout)?;
     }
     init.signal(Some(&abort.signal()));
 
@@ -266,38 +274,45 @@ async fn fetch(req: Request) -> crate::Result<Response> {
 
     // Await the fetch() promise
     let p = js_fetch(&js_req);
-    let js_resp = super::promise::<web_sys::Response>(p)
+    let js_resp = super::promise::<web_sys::Response>(p, &abort)
         .await
-        .map_err(|error| {
-            if error.to_string() == "JsValue(\"reqwest::errors::TimedOut\")" {
-                crate::error::TimedOut.into()
-            } else {
-                error
-            }
-        })
         .map_err(crate::error::request)?;
 
-    // Convert from the js Response
-    let mut resp = http::Response::builder().status(js_resp.status());
+    // Opaque filtered responses have no inspectable URL, status, or body.
+    // The HTTP response type cannot represent their status (0).
+    let status = js_resp.status();
+    if status == 0 {
+        return Err(crate::error::request(
+            "opaque Fetch responses cannot be represented by reqwest",
+        ));
+    }
 
-    let url = Url::parse(&js_resp.url()).expect_throw("url parse");
+    let url = Url::parse(&js_resp.url()).map_err(crate::error::request)?;
+    let mut resp = http::Response::builder().status(status);
 
     let js_headers = js_resp.headers();
     for item in js_headers.entries() {
-        let item = item.expect_throw("headers iterator doesn't throw");
-        let item: js_sys::Array = item.dyn_into().expect_throw("header item is an array");
-
+        let item: js_sys::Array = item
+            .map_err(crate::error::wasm)
+            .map_err(crate::error::request)?
+            .dyn_into()
+            .map_err(|_| crate::error::request("expected a Fetch header entry"))?;
         let name = item
             .get(0)
             .as_string()
-            .expect_throw("header name is a string");
-
+            .ok_or_else(|| crate::error::request("expected a Fetch header name"))?;
         let value = item
             .get(1)
             .as_string()
-            .expect_throw("header value is a string");
+            .ok_or_else(|| crate::error::request("expected a Fetch header value"))?;
+        let value = value
+            .chars()
+            .map(|ch| u32::from(ch).try_into())
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(crate::error::request)?;
+        let value = HeaderValue::from_bytes(&value).map_err(crate::error::request)?;
 
-        resp = resp.header(&name, &value);
+        resp = resp.header(name, value);
     }
 
     resp.body(js_resp)
@@ -348,9 +363,7 @@ impl ClientBuilder {
 
     /// Sets the default headers for every request
     pub fn default_headers(mut self, headers: HeaderMap) -> ClientBuilder {
-        for (key, value) in headers.iter() {
-            self.config.headers.insert(key, value.clone());
-        }
+        crate::util::replace_headers(&mut self.config.headers, headers);
         self
     }
 }

@@ -15,6 +15,8 @@ use super::{normalized_number, BoundInteger};
 pub(crate) struct BoundRational {
     limit: Number,
     value: Option<BigFraction>,
+    #[cfg(not(feature = "arbitrary-precision"))]
+    inexact_text: Option<std::sync::Arc<str>>,
 }
 
 /// What a divisor becomes over the integers it admits.
@@ -34,11 +36,18 @@ impl BoundRational {
         let limit = normalized_number(limit);
         limit.as_f64()?;
         let value = denoted(&limit);
-        Some(Self { limit, value })
+        #[cfg(not(feature = "arbitrary-precision"))]
+        let inexact_text = value.is_none().then(|| limit.to_string().into());
+        Some(Self {
+            limit,
+            value,
+            #[cfg(not(feature = "arbitrary-precision"))]
+            inexact_text,
+        })
     }
 
     /// The rational the divisor denotes, when this build holds it.
-    fn exact_value(&self) -> Option<&BigFraction> {
+    pub(super) fn exact_value(&self) -> Option<&BigFraction> {
         self.value.as_ref()
     }
 
@@ -97,10 +106,11 @@ impl BoundRational {
         let (mine, theirs) = (self.exact_value()?, other.exact_value()?);
         let numerator = mine.numer()?.lcm(theirs.numer()?);
         let denominator = mine.denom()?.gcd(theirs.denom()?);
-        let combined = Self::new(&decimal(&BigFraction::new(numerator, denominator))?)?;
+        let intended = BigFraction::new(numerator, denominator);
+        let combined = Self::new(&decimal(&intended)?)?;
         // A text the validator reads as a different number cannot stand for the pair, and nor
         // can one it reads with different arithmetic.
-        (combined.exact_value().is_some()
+        (combined.exact_value() == Some(&intended)
             && combined.shares_arithmetic(self)
             && combined.shares_arithmetic(other))
         .then_some(combined)
@@ -246,9 +256,22 @@ impl Ord for BoundRational {
     fn cmp(&self, other: &Self) -> Ordering {
         // A divisor with no rational still needs a place in the order, and its text is all
         // there is to sort it by.
-        self.value
-            .cmp(&other.value)
-            .then_with(|| self.limit.to_string().cmp(&other.limit.to_string()))
+        self.value.cmp(&other.value).then_with(|| {
+            if self.limit == other.limit {
+                return Ordering::Equal;
+            }
+            #[cfg(feature = "arbitrary-precision")]
+            {
+                self.limit.as_str().cmp(other.limit.as_str())
+            }
+            #[cfg(not(feature = "arbitrary-precision"))]
+            {
+                if let (Some(left), Some(right)) = (&self.inexact_text, &other.inexact_text) {
+                    return left.cmp(right);
+                }
+                self.limit.to_string().cmp(&other.limit.to_string())
+            }
+        })
     }
 }
 

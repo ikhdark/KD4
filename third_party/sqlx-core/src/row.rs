@@ -10,7 +10,7 @@ use crate::value::ValueRef;
 
 /// Represents a single row from the database.
 ///
-/// [`FromRow`]: crate::row::FromRow
+/// [`FromRow`]: crate::from_row::FromRow
 /// [`Query::fetch`]: crate::query::Query::fetch
 pub trait Row: Unpin + Send + Sync + 'static {
     type Database: Database<Row = Self>;
@@ -102,7 +102,7 @@ pub trait Row: Unpin + Send + Sync + 'static {
     /// # Errors
     ///
     ///  * [`ColumnNotFound`] if the column by the given name was not found.
-    ///  * [`ColumnIndexOutOfBounds`] if the `usize` index was greater than the number of columns in the row.
+    ///  * [`ColumnIndexOutOfBounds`] if the `usize` index was greater than or equal to the number of columns in the row.
     ///  * [`ColumnDecode`] if the value could not be decoded into the requested type.
     ///
     /// [`ColumnDecode`]: Error::ColumnDecode
@@ -142,7 +142,7 @@ pub trait Row: Unpin + Send + Sync + 'static {
     /// # Errors
     ///
     ///  * [`ColumnNotFound`] if the column by the given name was not found.
-    ///  * [`ColumnIndexOutOfBounds`] if the `usize` index was greater than the number of columns in the row.
+    ///  * [`ColumnIndexOutOfBounds`] if the `usize` index was greater than or equal to the number of columns in the row.
     ///  * [`ColumnDecode`] if the value could not be decoded into the requested type.
     ///
     /// [`ColumnDecode`]: Error::ColumnDecode
@@ -168,7 +168,7 @@ pub trait Row: Unpin + Send + Sync + 'static {
     /// # Errors
     ///
     ///  * [`ColumnNotFound`] if the column by the given name was not found.
-    ///  * [`ColumnIndexOutOfBounds`] if the `usize` index was greater than the number of columns in the row.
+    ///  * [`ColumnIndexOutOfBounds`] if the `usize` index was greater than or equal to the number of columns in the row.
     ///
     /// [`ColumnNotFound`]: Error::ColumnNotFound
     /// [`ColumnIndexOutOfBounds`]: Error::ColumnIndexOutOfBounds

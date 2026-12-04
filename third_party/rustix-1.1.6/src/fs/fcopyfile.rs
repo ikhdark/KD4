@@ -67,12 +67,19 @@ pub unsafe fn copyfile_state_get_copied(state: copyfile_state_t) -> io::Result<u
     backend::fs::syscalls::copyfile_state_get_copied(state)
 }
 
-/// `copyfile_state_get(state, flags, dst)`
+/// `copyfile_state_get(state, flag, dst)`
 ///
 /// # Safety
 ///
 /// The `state` operand must be allocated with `copyfile_state_alloc` and not
 /// yet freed with `copyfile_state_free`.
+///
+/// For the native output type selected by `flag`, `dst` must be properly
+/// aligned and valid for writes for the duration of the call. No other access
+/// may conflict with those writes. For example, descriptor queries write a C
+/// `int`, and filename queries write a pointer, not the filename bytes.
+/// Returned filename pointers refer to state-owned storage; do not modify or
+/// free that storage, or use the pointer after the state replaces or frees it.
 ///
 /// # References
 ///  - [Apple]

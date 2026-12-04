@@ -9,6 +9,7 @@ pub struct Reset {
 }
 
 impl Reset {
+    /// Create a reset for a nonzero stream ID.
     pub fn new(stream_id: StreamId, error: Reason) -> Reset {
         Reset {
             stream_id,
@@ -25,6 +26,9 @@ impl Reset {
     }
 
     pub fn load(head: Head, payload: &[u8]) -> Result<Reset, Error> {
+        if head.stream_id().is_zero() {
+            return Err(Error::InvalidStreamId);
+        }
         if payload.len() != 4 {
             return Err(Error::InvalidPayloadLength);
         }

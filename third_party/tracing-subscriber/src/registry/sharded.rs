@@ -11,12 +11,17 @@ use crate::{
     sync::RwLock,
 };
 use core::{
+    any::TypeId,
     cell::{self, Cell, RefCell},
-    sync::atomic::{fence, AtomicUsize, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering},
 };
-use std::thread_local;
+use std::{
+    sync::{Arc, Weak},
+    thread_local,
+    vec::Vec,
+};
 use tracing_core::{
-    dispatcher::{self, Dispatch},
+    dispatcher::{self, Dispatch, WeakDispatch},
     span::{self, Current, Id},
     Event, Interest, Metadata, Subscriber,
 };
@@ -91,9 +96,25 @@ use tracing_core::{
 #[cfg_attr(docsrs, doc(cfg(all(feature = "registry", feature = "std"))))]
 #[derive(Debug)]
 pub struct Registry {
-    spans: Pool<DataInner>,
+    spans: Arc<SpanStore>,
     current_spans: ThreadLocal<RefCell<SpanStack>>,
     next_filter_id: u8,
+}
+
+// Owns the pool independently of the movable Registry value. A child only
+// holds a weak reference back to this store; even a deferred Pool::clear
+// (while a SpanRef is held) can release the parent without using TLS dispatch.
+#[derive(Debug)]
+struct SpanStore {
+    pool: Pool<DataInner>,
+    dispatch: RwLock<Option<WeakDispatch>>,
+    has_dispatch: AtomicBool,
+}
+
+#[derive(Debug)]
+struct Parent {
+    id: Id,
+    store: Weak<SpanStore>,
 }
 
 /// Span data stored in a [`Registry`].
@@ -124,7 +145,7 @@ pub struct Data<'a> {
 struct DataInner {
     filter_map: FilterMap,
     metadata: &'static Metadata<'static>,
-    parent: Option<Id>,
+    parent: Option<Parent>,
     ref_count: AtomicUsize,
     // The span's `Extensions` typemap. Allocations for the `HashMap` backing
     // this are pooled and reused in place.
@@ -136,7 +157,11 @@ struct DataInner {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            spans: Pool::new(),
+            spans: Arc::new(SpanStore {
+                pool: Pool::new(),
+                dispatch: RwLock::new(None),
+                has_dispatch: AtomicBool::new(false),
+            }),
             current_spans: ThreadLocal::new(),
             next_filter_id: 0,
         }
@@ -153,52 +178,143 @@ fn id_to_idx(id: &Id) -> usize {
     id.into_u64() as usize - 1
 }
 
-/// A guard that tracks how many [`Registry`]-backed `Layer`s have
-/// processed an `on_close` event.
-///
-/// This is needed to enable a [`Registry`]-backed Layer to access span
-/// data after the `Layer` has recieved the `on_close` callback.
-///
-/// Once all `Layer`s have processed this event, the [`Registry`] knows
-/// that is able to safely remove the span tracked by `id`. `CloseGuard`
-/// accomplishes this through a two-step process:
-/// 1. Whenever a [`Registry`]-backed `Layer::on_close` method is
-///    called, `Registry::start_close` is closed.
-///    `Registry::start_close` increments a thread-local `CLOSE_COUNT`
-///    by 1 and returns a `CloseGuard`.
-/// 2. The `CloseGuard` is dropped at the end of `Layer::on_close`. On
-///    drop, `CloseGuard` checks thread-local `CLOSE_COUNT`. If
-///    `CLOSE_COUNT` is 0, the `CloseGuard` removes the span with the
-///    `id` from the registry, as all `Layers` that might have seen the
-///    `on_close` notification have processed it. If `CLOSE_COUNT` is
-///    greater than 0, `CloseGuard` decrements the counter by one and
-///    _does not_ remove the span from the [`Registry`].
-///
+/// Defers removal until the outermost layer has completed its on_close.
 pub(crate) struct CloseGuard<'a> {
-    id: Id,
     registry: &'a Registry,
-    is_closing: bool,
+    previous: Option<CloseFrame>,
+}
+
+#[derive(Clone, Copy)]
+struct CloseFrame {
+    store: *const SpanStore,
+    id: u64,
+    next: Option<(TypeId, *const ())>,
+    closed: bool,
+}
+
+thread_local! {
+    // Only the direct forwarding path shares a frame. A close triggered by an
+    // on_close hook, including one for the same numeric ID in another
+    // Registry, has a separate frame.
+    static CLOSE_FRAME: Cell<Option<CloseFrame>> = const { Cell::new(None) };
+
+    // Only the specific parent close being polled by the drain may hand off
+    // slot cleanup. Independent closes from callbacks stay synchronous.
+    static PARENT_CLEAR: Cell<Option<ParentClear>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct ParentClear {
+    store: *const SpanStore,
+    id: u64,
+    ready: bool,
+}
+
+struct RestoreParentClear<'a> {
+    store: &'a SpanStore,
+    previous: Option<ParentClear>,
+}
+
+impl Drop for RestoreParentClear<'_> {
+    fn drop(&mut self) {
+        if let Ok(Some(frame)) = PARENT_CLEAR.try_with(|active| active.replace(self.previous)) {
+            if frame.ready {
+                // Unwinding skipped the normal handoff. Run the captured
+                // cleanup before leaving this dispatch, even during a panic.
+                self.store.pool.clear(id_to_idx(&Id::from_u64(frame.id)));
+            }
+        }
+    }
 }
 
 impl Registry {
     fn get(&self, id: &Id) -> Option<Ref<'_, DataInner>> {
-        self.spans.get(id_to_idx(id))
+        self.spans.pool.get(id_to_idx(id))
     }
 
-    /// Returns a guard which tracks how many `Layer`s have
-    /// processed an `on_close` notification via the `CLOSE_COUNT` thread-local.
-    /// For additional details, see [`CloseGuard`].
-    ///
-    pub(crate) fn start_close(&self, id: Id) -> CloseGuard<'_> {
-        CLOSE_COUNT.with(|count| {
-            let c = count.get();
-            count.set(c + 1);
-        });
-        CloseGuard {
-            id,
-            registry: self,
-            is_closing: false,
+    pub(crate) fn start_close<S: Subscriber>(
+        &self,
+        id: &Id,
+        subscriber: &S,
+    ) -> Option<CloseGuard<'_>> {
+        // A custom Subscriber wrapper may not forward the registration hook.
+        // If the actual Layered is the default now, learn
+        // that dispatcher before we need it to finish a parent on any thread.
+        // Never close using an unrelated ambient dispatcher, even if it has a
+        // Registry containing the same numeric span ID.
+        if !self.spans.has_dispatch.load(Ordering::Relaxed) {
+            let owner = dispatcher::get_default(|dispatch| {
+                dispatch
+                    .downcast_ref::<S>()
+                    .filter(|actual| core::ptr::eq(*actual, subscriber))
+                    .map(|_| dispatch.downgrade())
+            });
+            if let Some(owner) = owner {
+                let mut dispatch = self.spans.dispatch.write().expect("Lock poisoned");
+                dispatch.get_or_insert(owner);
+                self.spans.has_dispatch.store(true, Ordering::Relaxed);
+            }
         }
+        let frame = CloseFrame {
+            store: Arc::as_ptr(&self.spans),
+            id: id.into_u64(),
+            next: None,
+            closed: false,
+        };
+        CLOSE_FRAME
+            .try_with(|active| {
+                let previous = active.get();
+                // A custom Subscriber wrapper can forward a close to another
+                // Layered without participating in forward_close itself.
+                if matches!(previous, Some(old) if old.store == frame.store && old.id == frame.id) {
+                    return None;
+                }
+                active.set(Some(frame));
+                Some(CloseGuard {
+                    registry: self,
+                    previous,
+                })
+            })
+            .ok()?
+    }
+
+    pub(crate) fn in_forwarded_close<S: Subscriber>(subscriber: &S, id: &Id) -> bool {
+        let key = (TypeId::of::<S>(), subscriber as *const S as *const ());
+        CLOSE_FRAME
+            .try_with(|active| {
+                matches!(active.get(), Some(frame)
+                if frame.id == id.into_u64() && frame.next == Some(key))
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn forward_close<S: Subscriber>(subscriber: &S, id: Id) -> bool {
+        struct RestoreForwarding(Option<(TypeId, *const ())>);
+
+        impl Drop for RestoreForwarding {
+            fn drop(&mut self) {
+                let _ = CLOSE_FRAME.try_with(|active| {
+                    if let Some(mut frame) = active.get() {
+                        frame.next = self.0;
+                        active.set(Some(frame));
+                    }
+                });
+            }
+        }
+
+        let next = (TypeId::of::<S>(), subscriber as *const S as *const ());
+        let forwarding = CLOSE_FRAME
+            .try_with(|active| {
+                let mut frame = active.get()?;
+                let restore = RestoreForwarding(frame.next.replace(next));
+                active.set(Some(frame));
+                Some(restore)
+            })
+            .ok()
+            .flatten();
+        let closed = subscriber.try_close(id);
+        drop(forwarding);
+        closed
     }
 
     pub(crate) fn has_per_layer_filters(&self) -> bool {
@@ -210,15 +326,16 @@ impl Registry {
     }
 }
 
-thread_local! {
-    /// `CLOSE_COUNT` is the thread-local counter used by `CloseGuard` to
-    /// track how many layers have processed the close.
-    /// For additional details, see [`CloseGuard`].
-    ///
-    static CLOSE_COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
 impl Subscriber for Registry {
+    fn on_register_dispatch(&self, dispatch: &Dispatch) {
+        *self.spans.dispatch.write().expect("Lock poisoned") = Some(dispatch.downgrade());
+        self.spans.has_dispatch.store(true, Ordering::Relaxed);
+    }
+
+    fn __is_transparent_span_close(&self) -> bool {
+        true
+    }
+
     fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
         if self.has_per_layer_filters() {
             return FilterState::take_interest().unwrap_or_else(Interest::always);
@@ -246,13 +363,17 @@ impl Subscriber for Registry {
 
         let id = self
             .spans
+            .pool
             // Check out a `DataInner` entry from the pool for the new span. If
             // there are free entries already allocated in the pool, this will
             // preferentially reuse one; otherwise, a new `DataInner` is
             // allocated and added to the pool.
             .create_with(|data| {
                 data.metadata = attrs.metadata();
-                data.parent = parent;
+                data.parent = parent.map(|id| Parent {
+                    id,
+                    store: Arc::downgrade(&self.spans),
+                });
                 data.filter_map = crate::filter::FILTERING.with(|filtering| filtering.filter_map());
                 #[cfg(debug_assertions)]
                 {
@@ -313,12 +434,15 @@ impl Subscriber for Registry {
         // always at least 1. The only synchronization necessary is between
         // calls to `try_close`: we have to ensure that all threads have
         // dropped their refs to the span before the span is closed.
-        let refs = span.ref_count.fetch_add(1, Ordering::Relaxed);
-        assert_ne!(
-            refs, 0,
-            "tried to clone a span ({:?}) that already closed",
-            id
-        );
+        match span
+            .ref_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
+                (refs != 0 && refs < isize::MAX as usize).then(|| refs + 1)
+            }) {
+            Ok(_) => {}
+            Err(0) => panic!("tried to clone a span ({:?}) that already closed", id),
+            Err(_) => panic!("span reference count overflow for {:?}", id),
+        }
         id.clone()
     }
 
@@ -339,25 +463,7 @@ impl Subscriber for Registry {
     ///
     /// The allocated span slot will be reused when a new span is created.
     fn try_close(&self, id: span::Id) -> bool {
-        let span = match self.get(&id) {
-            Some(span) => span,
-            None if std::thread::panicking() => return false,
-            None => panic!("tried to drop a ref to {:?}, but no such span exists!", id),
-        };
-
-        let refs = span.ref_count.fetch_sub(1, Ordering::Release);
-        if !std::thread::panicking() {
-            assert!(refs < usize::MAX, "reference count overflow!");
-        }
-        if refs > 1 {
-            return false;
-        }
-
-        // Synchronize if we are actually removing the span (stolen
-        // from std::Arc); this ensures that all other `try_close` calls on
-        // other threads happen-before we actually remove the span.
-        fence(Ordering::Acquire);
-        true
+        self.spans.try_close(id)
     }
 }
 
@@ -376,36 +482,146 @@ impl<'a> LookupSpan<'a> for Registry {
     }
 }
 
-// === impl CloseGuard ===
+impl SpanStore {
+    fn try_close(&self, id: Id) -> bool {
+        let span = match self.pool.get(id_to_idx(&id)) {
+            Some(span) => span,
+            None if std::thread::panicking() => return false,
+            None => panic!("tried to drop a ref to {:?}, but no such span exists!", id),
+        };
 
-impl CloseGuard<'_> {
-    pub(crate) fn set_closing(&mut self) {
-        self.is_closing = true;
+        let refs = span.ref_count.fetch_sub(1, Ordering::Release);
+        if !std::thread::panicking() {
+            assert!(refs < usize::MAX, "reference count overflow!");
+        }
+        if refs > 1 {
+            return false;
+        }
+
+        // Synchronize if we are actually removing the span (stolen
+        // from std::Arc); this ensures that all other `try_close` calls on
+        // other threads happen-before we actually remove the span.
+        fence(Ordering::Acquire);
+        // Drop the pool reference before a possible immediate removal.
+        drop(span);
+        let deferred = CLOSE_FRAME
+            .try_with(|active| {
+                if let Some(mut frame) = active.get() {
+                    if core::ptr::eq(frame.store, self) && frame.id == id.into_u64() {
+                        frame.closed = true;
+                        active.set(Some(frame));
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+        if !deferred {
+            self.clear_slot(id.into_u64());
+        }
+        true
+    }
+
+    fn clear_slot(&self, id: u64) {
+        let defer = PARENT_CLEAR
+            .try_with(|active| {
+                let Some(mut frame) = active.get() else {
+                    return false;
+                };
+                if !core::ptr::eq(frame.store, self) || frame.id != id {
+                    return false;
+                }
+                frame.ready = true;
+                active.set(Some(frame));
+                true
+            })
+            .unwrap_or(false);
+        if !defer {
+            self.pool.clear(id_to_idx(&Id::from_u64(id)));
+        }
+    }
+
+    fn release_parents(&self, mut parent: Parent) {
+        let mut pending = Vec::new();
+        loop {
+            let dispatch = self
+                .dispatch
+                .read()
+                .expect("Lock poisoned")
+                .as_ref()
+                .and_then(WeakDispatch::upgrade);
+            let close = |id| match &dispatch {
+                Some(dispatch) => dispatch.try_close(id),
+                None => self.try_close(id),
+            };
+
+            // An opaque wrapper can run code after delegating to the Registry.
+            // Its caller must still see fully synchronous cleanup.
+            if dispatch
+                .as_ref()
+                .is_some_and(|dispatch| !dispatch.__is_transparent_span_close())
+            {
+                close(parent.id);
+                break;
+            }
+            let idx = id_to_idx(&parent.id);
+            let frame = ParentClear {
+                store: self,
+                id: parent.id.into_u64(),
+                ready: false,
+            };
+            let restore = PARENT_CLEAR.try_with(|active| RestoreParentClear {
+                store: self,
+                previous: active.replace(Some(frame)),
+            });
+            let Ok(restore) = restore else {
+                close(parent.id);
+                break;
+            };
+            close(parent.id);
+            let ready = PARENT_CLEAR.with(|active| active.take().is_some_and(|frame| frame.ready));
+            drop(restore);
+            if !ready {
+                break;
+            }
+
+            // Hide this parent before entering its own parent callback. If a
+            // lookup still holds it, the last reader owns the full cleanup,
+            // exactly as with ordinary Pool::clear.
+            let Some(mut slot) = self.pool.begin_clear(idx) else {
+                break;
+            };
+            let next = slot.prepare(|data| data.parent.take());
+            match next {
+                Some(next) => {
+                    // Keep the owning Dispatch alive until this slot has been
+                    // cleared. Both dispatch refs and extension destructors
+                    // are released in the same order as the recursive path.
+                    pending.push((slot, dispatch));
+                    parent = next;
+                }
+                None => {
+                    slot.finish();
+                    break;
+                }
+            }
+        }
+        while let Some((slot, dispatch)) = pending.pop() {
+            slot.finish();
+            drop(dispatch);
+        }
     }
 }
 
 impl Drop for CloseGuard<'_> {
     fn drop(&mut self) {
-        // If this returns with an error, we are already panicking. At
-        // this point, there's nothing we can really do to recover
-        // except by avoiding a double-panic.
-        let _ = CLOSE_COUNT.try_with(|count| {
-            let c = count.get();
-            // Decrement the count to indicate that _this_ guard's
-            // `on_close` callback has completed.
-            //
-            // Note that we *must* do this before we actually remove the span
-            // from the registry, since dropping the `DataInner` may trigger a
-            // new close, if this span is the last reference to a parent span.
-            count.set(c - 1);
-
-            // If the current close count is 1, this stack frame is the last
-            // `on_close` call. If the span is closing, it's okay to remove the
-            // span.
-            if c == 1 && self.is_closing {
-                self.registry.spans.clear(id_to_idx(&self.id));
+        // Restore the prior frame before clearing the slot: extension
+        // destructors or parent release can invoke more close callbacks.
+        if let Ok(Some(frame)) = CLOSE_FRAME.try_with(|active| active.replace(self.previous)) {
+            if frame.closed {
+                self.registry.spans.clear_slot(frame.id);
             }
-        });
+        }
     }
 }
 
@@ -421,7 +637,7 @@ impl<'a> SpanData<'a> for Data<'a> {
     }
 
     fn parent(&self) -> Option<&Id> {
-        self.inner.parent.as_ref()
+        self.inner.parent.as_ref().map(|parent| &parent.id)
     }
 
     fn extensions(&self) -> Extensions<'_> {
@@ -488,26 +704,9 @@ impl Default for DataInner {
 impl Clear for DataInner {
     /// Clears the span's data in place, dropping the parent's reference count.
     fn clear(&mut self) {
-        // A span is not considered closed until all of its children have closed.
-        // Therefore, each span's `DataInner` holds a "reference" to the parent
-        // span, keeping the parent span open until all its children have closed.
-        // When we close a span, we must then decrement the parent's ref count
-        // (potentially, allowing it to close, if this child is the last reference
-        // to that span).
-        // We have to actually unpack the option inside the `get_default`
-        // closure, since it is a `FnMut`, but testing that there _is_ a value
-        // here lets us avoid the thread-local access if we don't need the
-        // dispatcher at all.
-        if self.parent.is_some() {
-            // Note that --- because `Layered::try_close` works by calling
-            // `try_close` on the inner subscriber and using the return value to
-            // determine whether to call the `Layer`'s `on_close` callback ---
-            // we must call `try_close` on the entire subscriber stack, rather
-            // than just on the registry. If the registry called `try_close` on
-            // itself directly, the layers wouldn't see the close notification.
-            let subscriber = dispatcher::get_default(Dispatch::clone);
-            if let Some(parent) = self.parent.take() {
-                let _ = subscriber.try_close(parent);
+        if let Some(parent) = self.parent.take() {
+            if let Some(store) = parent.store.upgrade() {
+                store.release_parents(parent);
             }
         }
 
@@ -839,6 +1038,465 @@ mod tests {
             state.assert_removed("span1");
             state.assert_removed("span2");
         });
+    }
+
+    #[test]
+    fn rejected_clone_does_not_change_the_reference_count() {
+        let dispatch = Dispatch::new(Registry::default());
+        let registry = dispatch.downcast_ref::<Registry>().unwrap();
+        let span = dispatcher::with_default(&dispatch, || tracing::info_span!("overflow_test"));
+        let id = span.id().unwrap();
+        let data = registry.get(&id).unwrap();
+        data.ref_count.store(isize::MAX as usize, Ordering::Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry.clone_span(&id);
+        }));
+        let refs = data.ref_count.swap(1, Ordering::Relaxed);
+        assert!(result.is_err());
+        assert_eq!(refs, isize::MAX as usize);
+        drop(data);
+        drop(span);
+        assert!(registry.span(&id).is_none());
+    }
+
+    #[test]
+    fn bare_registry_reclaims_root_and_parented_spans() {
+        let dispatch = Dispatch::new(Registry::default());
+        let registry = dispatch.downcast_ref::<Registry>().unwrap();
+        let (parent, child) = dispatcher::with_default(&dispatch, || {
+            let parent = tracing::info_span!("bare_parent");
+            let child = tracing::info_span!(parent: &parent, "bare_child");
+            (parent, child)
+        });
+        let parent_id = parent.id().unwrap();
+        let child_id = child.id().unwrap();
+        let child_data = registry.span(&child_id).unwrap();
+        drop(parent);
+        drop(child);
+        // Pool::clear may finish on the thread holding the final lookup.
+        assert_eq!(child_data.parent().unwrap().id(), parent_id);
+        drop(child_data);
+        assert!(registry.span(&child_id).is_none());
+        assert!(registry.span(&parent_id).is_none());
+    }
+
+    #[test]
+    fn parent_closes_on_the_owning_dispatch() {
+        for with_other_dispatch in [false, true] {
+            let (layer, state) = CloseLayer::new();
+            let owner = Dispatch::new(layer.with_subscriber(Registry::default()));
+            let other = Dispatch::new(Registry::default());
+            let child = dispatcher::with_default(&owner, || {
+                let parent = tracing::info_span!("owned_parent");
+                tracing::info_span!(parent: &parent, "owned_child")
+            });
+
+            std::thread::spawn(move || {
+                if with_other_dispatch {
+                    let foreign =
+                        dispatcher::with_default(&other, || tracing::info_span!("foreign"));
+                    dispatcher::with_default(&other, || drop(child));
+                    assert!(other
+                        .downcast_ref::<Registry>()
+                        .unwrap()
+                        .span(&foreign.id().unwrap())
+                        .is_some());
+                } else {
+                    drop(child);
+                }
+            })
+            .join()
+            .unwrap();
+
+            state.assert_closed_in_order(["owned_child", "owned_parent"]);
+            state.assert_removed("owned_child");
+            state.assert_removed("owned_parent");
+            assert_eq!(state.state.lock().unwrap().closed.len(), 2);
+        }
+    }
+
+    #[test]
+    fn boxed_subscriber_preserves_its_parent_notification() {
+        let (layer, state) = CloseLayer::new();
+        let dispatch = Dispatch::new(std::boxed::Box::new(
+            layer.with_subscriber(Registry::default()),
+        ));
+        assert_wrapped_subscriber_closes_parent(dispatch, state);
+    }
+
+    #[test]
+    fn arc_subscriber_preserves_its_parent_notification() {
+        let (layer, state) = CloseLayer::new();
+        let dispatch = Dispatch::new(Arc::new(layer.with_subscriber(Registry::default())));
+        assert_wrapped_subscriber_closes_parent(dispatch, state);
+    }
+
+    fn assert_wrapped_subscriber_closes_parent(dispatch: Dispatch, state: CloseHandle) {
+        let (parent, child) = dispatcher::with_default(&dispatch, || {
+            let parent = tracing::info_span!("wrapped_parent");
+            let child = tracing::info_span!(parent: &parent, "wrapped_child");
+            (parent, child)
+        });
+        std::thread::spawn(move || {
+            drop(parent);
+            drop(child);
+        })
+        .join()
+        .unwrap();
+        state.assert_closed_in_order(["wrapped_child", "wrapped_parent"]);
+        state.assert_removed("wrapped_child");
+        state.assert_removed("wrapped_parent");
+    }
+
+    #[test]
+    fn independent_reentrant_closes_reclaim_both_spans() {
+        use crate::layer::SubscriberExt;
+
+        struct CloseOther(Mutex<Option<tracing::Span>>);
+        impl<S> Layer<S> for CloseOther
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+                if ctx.span(&id).unwrap().name() == "outer_close" {
+                    let other = self.0.lock().unwrap().take();
+                    drop(other);
+                }
+            }
+        }
+
+        for cross_registry in [false, true] {
+            let (layer, state) = CloseLayer::new();
+            let (other_layer, other_state) = CloseLayer::new();
+            let other = Dispatch::new(other_layer.with_subscriber(Registry::default()));
+            let owner = Dispatch::new(
+                Registry::default()
+                    .with(layer)
+                    .with(CloseOther(Mutex::new(None)))
+                    .with(AssertionLayer),
+            );
+            let nested =
+                dispatcher::with_default(if cross_registry { &other } else { &owner }, || {
+                    let parent = tracing::info_span!("nested_parent");
+                    tracing::info_span!(parent: &parent, "nested_close")
+                });
+            *owner
+                .downcast_ref::<CloseOther>()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap() = Some(nested);
+            let outer = dispatcher::with_default(&owner, || tracing::info_span!("outer_close"));
+            drop(outer);
+
+            state.assert_removed("outer_close");
+            let nested_state = if cross_registry { &other_state } else { &state };
+            nested_state.assert_removed("nested_close");
+            nested_state.assert_removed("nested_parent");
+        }
+    }
+
+    #[test]
+    fn panicking_close_removes_span_without_leaking_close_state() {
+        use crate::layer::SubscriberExt;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct PanicOnClose;
+        impl<S> Layer<S> for PanicOnClose
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+                assert_ne!(ctx.span(&id).unwrap().name(), "panicking_close");
+            }
+        }
+
+        let dispatch = Dispatch::new(Registry::default().with(PanicOnClose).with(AssertionLayer));
+        let registry = dispatch.downcast_ref::<Registry>().unwrap();
+        dispatcher::with_default(&dispatch, || {
+            let span = tracing::info_span!("panicking_close");
+            let id = span.id().unwrap();
+            assert!(catch_unwind(AssertUnwindSafe(|| drop(span))).is_err());
+            assert!(registry.span(&id).is_none());
+            let next_span = tracing::info_span!("next_span");
+            let next_id = next_span.id().unwrap();
+            drop(next_span);
+            assert!(registry.span(&next_id).is_none());
+        });
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum CloseEvent {
+        Enter(&'static str),
+        Callback(&'static str),
+        Destroy(&'static str),
+        Return(&'static str),
+    }
+
+    type CloseEvents = Arc<Mutex<Vec<CloseEvent>>>;
+
+    struct TraceOrder(CloseEvents);
+    struct TraceDestroy(&'static str, CloseEvents);
+
+    impl Drop for TraceDestroy {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(CloseEvent::Destroy(self.0));
+        }
+    }
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TraceOrder {
+        fn on_new_span(&self, _: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            let span = ctx.span(id).unwrap();
+            span.extensions_mut()
+                .insert(TraceDestroy(span.name(), self.0.clone()));
+        }
+
+        fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+            let span = ctx.span(&id).unwrap();
+            assert!(span.extensions().get::<TraceDestroy>().is_some());
+            if let Some(parent) = span.parent() {
+                assert!(parent.extensions().get::<TraceDestroy>().is_some());
+            }
+            self.0
+                .lock()
+                .unwrap()
+                .push(CloseEvent::Callback(span.name()));
+        }
+    }
+
+    struct AroundClose<S>(S, CloseEvents);
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Subscriber for AroundClose<S> {
+        fn on_register_dispatch(&self, dispatch: &Dispatch) {
+            self.0.on_register_dispatch(dispatch);
+        }
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            self.0.enabled(meta)
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            self.0.new_span(attrs)
+        }
+        fn record(&self, id: &Id, values: &span::Record<'_>) {
+            self.0.record(id, values);
+        }
+        fn record_follows_from(&self, id: &Id, from: &Id) {
+            self.0.record_follows_from(id, from);
+        }
+        fn event(&self, event: &Event<'_>) {
+            self.0.event(event);
+        }
+        fn enter(&self, id: &Id) {
+            self.0.enter(id);
+        }
+        fn exit(&self, id: &Id) {
+            self.0.exit(id);
+        }
+        fn clone_span(&self, id: &Id) -> Id {
+            self.0.clone_span(id)
+        }
+        fn try_close(&self, id: Id) -> bool {
+            let name = self.0.span(&id).unwrap().name();
+            self.1.lock().unwrap().push(CloseEvent::Enter(name));
+            let closed = self.0.try_close(id);
+            self.1.lock().unwrap().push(CloseEvent::Return(name));
+            closed
+        }
+    }
+
+    #[test]
+    fn ancestry_preserves_callback_and_cleanup_order() {
+        use crate::layer::SubscriberExt;
+        use CloseEvent::*;
+
+        for opaque in [false, true] {
+            let events = CloseEvents::default();
+            let subscriber = Registry::default()
+                .with(TraceOrder(events.clone()))
+                .with(AssertionLayer);
+            let dispatch = if opaque {
+                Dispatch::new(AroundClose(subscriber, events.clone()))
+            } else {
+                Dispatch::new(subscriber)
+            };
+            let leaf = dispatcher::with_default(&dispatch, || {
+                let root = tracing::info_span!("root");
+                let middle = tracing::info_span!(parent: &root, "middle");
+                tracing::info_span!(parent: &middle, "leaf")
+            });
+            events.lock().unwrap().clear();
+            drop(leaf);
+            let expected: &[_] = if opaque {
+                &[
+                    Enter("leaf"),
+                    Callback("leaf"),
+                    Enter("middle"),
+                    Callback("middle"),
+                    Enter("root"),
+                    Callback("root"),
+                    Destroy("root"),
+                    Return("root"),
+                    Destroy("middle"),
+                    Return("middle"),
+                    Destroy("leaf"),
+                    Return("leaf"),
+                ]
+            } else {
+                &[
+                    Callback("leaf"),
+                    Callback("middle"),
+                    Callback("root"),
+                    Destroy("root"),
+                    Destroy("middle"),
+                    Destroy("leaf"),
+                ]
+            };
+            assert_eq!(events.lock().unwrap().as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn ancestry_waits_for_foreign_lookup_to_release_parent() {
+        use crate::layer::SubscriberExt;
+
+        let events = CloseEvents::default();
+        let dispatch = Dispatch::new(Registry::default().with(TraceOrder(events.clone())));
+        let (parent, child) = dispatcher::with_default(&dispatch, || {
+            let root = tracing::info_span!("root");
+            let parent = tracing::info_span!(parent: &root, "middle");
+            let child = tracing::info_span!(parent: &parent, "leaf");
+            (parent, child)
+        });
+        let parent_id = parent.id().unwrap();
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let owner = dispatch.clone();
+        let reader = std::thread::spawn(move || {
+            let registry = owner.downcast_ref::<Registry>().unwrap();
+            let span = registry.span(&parent_id).unwrap();
+            holding.send(()).unwrap();
+            released.recv().unwrap();
+            assert!(registry.span(&parent_id).is_none());
+            assert_eq!(span.parent().unwrap().name(), "root");
+            drop(span);
+        });
+        held.recv().unwrap();
+        drop(parent);
+        drop(child);
+        use CloseEvent::*;
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[Callback("leaf"), Callback("middle"), Destroy("leaf")]
+        );
+        release.send(()).unwrap();
+        reader.join().unwrap();
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[
+                Callback("leaf"),
+                Callback("middle"),
+                Destroy("leaf"),
+                Callback("root"),
+                Destroy("root"),
+                Destroy("middle"),
+            ]
+        );
+    }
+
+    #[test]
+    fn panic_while_closing_parent_cleans_ancestors_and_restores_state() {
+        use crate::layer::SubscriberExt;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct PanicInMiddle;
+        impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for PanicInMiddle {
+            fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+                assert_ne!(ctx.span(&id).unwrap().name(), "panic_middle");
+            }
+        }
+
+        let dispatch = Dispatch::new(Registry::default().with(PanicInMiddle));
+        let registry = dispatch.downcast_ref::<Registry>().unwrap();
+        dispatcher::with_default(&dispatch, || {
+            let root = tracing::info_span!("panic_root");
+            let root_id = root.id().unwrap();
+            let middle = tracing::info_span!(parent: &root, "panic_middle");
+            let middle_id = middle.id().unwrap();
+            let leaf = tracing::info_span!(parent: &middle, "panic_leaf");
+            let leaf_id = leaf.id().unwrap();
+            drop(root);
+            drop(middle);
+            assert!(catch_unwind(AssertUnwindSafe(|| drop(leaf))).is_err());
+            for id in [root_id, middle_id, leaf_id] {
+                assert!(registry.span(&id).is_none());
+            }
+            let next = tracing::info_span!("after_panic");
+            let next_id = next.id().unwrap();
+            drop(next);
+            assert!(registry.span(&next_id).is_none());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_parent_chain_on_bounded_stack() {
+        use crate::layer::SubscriberExt;
+
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FlsAlloc(callback: Option<extern "system" fn(*mut c_void)>) -> u32;
+            fn FlsSetValue(index: u32, value: *mut c_void) -> i32;
+            fn FlsGetValue(index: u32) -> *mut c_void;
+            fn FlsFree(index: u32) -> i32;
+        }
+
+        struct CountClose {
+            count: Arc<AtomicUsize>,
+            fls: u32,
+        }
+        impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CountClose {
+            fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+                assert!(ctx.span(&id).is_some());
+                // A real FLS slot, not Rust's default thread-local storage.
+                assert_eq!(unsafe { FlsGetValue(self.fls) }, 1usize as *mut c_void);
+                self.count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        const DEPTH: usize = 16_384;
+        let fls = unsafe { FlsAlloc(None) };
+        assert_ne!(fls, u32::MAX);
+        struct FreeFls(u32);
+        impl Drop for FreeFls {
+            fn drop(&mut self) {
+                unsafe { FlsFree(self.0) };
+            }
+        }
+        let _free_fls = FreeFls(fls);
+        let count = Arc::new(AtomicUsize::new(0));
+        let dispatch = Dispatch::new(Registry::default().with(CountClose {
+            count: count.clone(),
+            fls,
+        }));
+        let leaf = dispatcher::with_default(&dispatch, || {
+            let mut parent = tracing::info_span!("chain_root");
+            for _ in 1..DEPTH {
+                parent = tracing::info_span!(parent: &parent, "chain_link");
+            }
+            parent
+        });
+
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                assert_ne!(unsafe { FlsSetValue(fls, 1usize as *mut c_void) }, 0);
+                drop(leaf);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), DEPTH);
     }
 
     #[test]

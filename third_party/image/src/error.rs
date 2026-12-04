@@ -516,13 +516,13 @@ impl Error for DecodingError {
 
 impl fmt::Display for LimitError {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-        match self.kind {
+        match &self.kind {
             LimitErrorKind::InsufficientMemory => write!(fmt, "Memory limit exceeded"),
             LimitErrorKind::DimensionError => write!(fmt, "Image size exceeds limit"),
-            LimitErrorKind::Unsupported { .. } => {
-                write!(fmt, "The following strict limits are specified but not supported by the opertation: ")?;
-                Ok(())
-            }
+            LimitErrorKind::Unsupported { limits, supported } => write!(
+                fmt,
+                "Operation does not support the requested strict limits (requested: {limits:?}; supported: {supported:?})"
+            ),
         }
     }
 }

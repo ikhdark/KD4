@@ -5,19 +5,22 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::path::Path;
 use std::slice::{ChunksExact, ChunksExactMut};
+use std::sync::Arc;
 
 use crate::color::{FromColor, FromPrimitive, Luma, LumaA, Rgb, Rgba};
 use crate::error::{
     ImageResult, ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
 };
 use crate::flat::{FlatSamples, SampleLayout, ViewOfPixel};
+use crate::io::encoder::ImageEncoderBoxed;
+use crate::io::free_functions::{encode_color_target, encoder_for_format, save_with_encoder};
 use crate::math::Rect;
-use crate::metadata::cicp::{CicpApplicable, CicpPixelCast, CicpRgb, ColorComponentForCicp};
+use crate::metadata::cicp::{CicpPixelCast, CicpRgb, ColorComponentForCicp};
 use crate::traits::{EncodableLayout, Pixel, PixelWithColorType};
 use crate::utils::expand_packed;
 use crate::{
     metadata::{Cicp, CicpColorPrimaries, CicpTransferCharacteristics, CicpTransform},
-    save_buffer, save_buffer_with_format, write_buffer_with_format, ImageError,
+    ImageError,
 };
 use crate::{DynamicImage, GenericImage, GenericImageView, ImageEncoder, ImageFormat};
 
@@ -350,13 +353,14 @@ where
 
     #[inline(always)]
     fn next(&mut self) -> Option<(u32, u32, &'a P)> {
+        let pixel = self.pixels.next()?;
         if self.x >= self.width {
             self.x = 0;
             self.y += 1;
         }
         let (x, y) = (self.x, self.y);
         self.x += 1;
-        self.pixels.next().map(|p| (x, y, p))
+        Some((x, y, pixel))
     }
 
     #[inline(always)]
@@ -416,19 +420,18 @@ where
 
     #[inline(always)]
     fn next(&mut self) -> Option<(u32, EnumeratePixels<'a, P>)> {
+        let row = self.rows.next()?;
         let y = self.y;
         self.y += 1;
-        self.rows.next().map(|r| {
-            (
+        Some((
+            y,
+            EnumeratePixels {
+                x: 0,
                 y,
-                EnumeratePixels {
-                    x: 0,
-                    y,
-                    width: self.width,
-                    pixels: r,
-                },
-            )
-        })
+                width: self.width,
+                pixels: row,
+            },
+        ))
     }
 
     #[inline(always)]
@@ -488,13 +491,14 @@ where
 
     #[inline(always)]
     fn next(&mut self) -> Option<(u32, u32, &'a mut P)> {
+        let pixel = self.pixels.next()?;
         if self.x >= self.width {
             self.x = 0;
             self.y += 1;
         }
         let (x, y) = (self.x, self.y);
         self.x += 1;
-        self.pixels.next().map(|p| (x, y, p))
+        Some((x, y, pixel))
     }
 
     #[inline(always)]
@@ -545,19 +549,18 @@ where
 
     #[inline(always)]
     fn next(&mut self) -> Option<(u32, EnumeratePixelsMut<'a, P>)> {
+        let row = self.rows.next()?;
         let y = self.y;
         self.y += 1;
-        self.rows.next().map(|r| {
-            (
+        Some((
+            y,
+            EnumeratePixelsMut {
+                x: 0,
                 y,
-                EnumeratePixelsMut {
-                    x: 0,
-                    y,
-                    width: self.width,
-                    pixels: r,
-                },
-            )
-        })
+                width: self.width,
+                pixels: row,
+            },
+        ))
     }
 
     #[inline(always)]
@@ -663,6 +666,7 @@ pub struct ImageBuffer<P: Pixel, Container> {
     height: u32,
     _phantom: PhantomData<P>,
     color: CicpRgb,
+    icc_profile: Option<Arc<[u8]>>,
     data: Container,
 }
 
@@ -684,6 +688,7 @@ where
                 width,
                 height,
                 color: Cicp::SRGB.into_rgb(),
+                icc_profile: None,
                 _phantom: PhantomData,
             })
         } else {
@@ -787,17 +792,9 @@ where
     /// Gets a reference to the pixel at location `(x, y)` or returns `None` if
     /// the index is out of the bounds `(width, height)`.
     pub fn get_pixel_checked(&self, x: u32, y: u32) -> Option<&P> {
-        if x >= self.width {
-            return None;
-        }
-        let num_channels = <P as Pixel>::CHANNEL_COUNT as usize;
-        let i = (y as usize)
-            .saturating_mul(self.width as usize)
-            .saturating_add(x as usize)
-            .saturating_mul(num_channels);
-
+        let indices = self.pixel_indices(x, y)?;
         self.data
-            .get(i..i.checked_add(num_channels)?)
+            .get(indices)
             .map(|pixel_indices| <P as Pixel>::from_slice(pixel_indices))
     }
 
@@ -962,17 +959,9 @@ where
     /// Gets a reference to the mutable pixel at location `(x, y)` or returns
     /// `None` if the index is out of the bounds `(width, height)`.
     pub fn get_pixel_mut_checked(&mut self, x: u32, y: u32) -> Option<&mut P> {
-        if x >= self.width {
-            return None;
-        }
-        let num_channels = <P as Pixel>::CHANNEL_COUNT as usize;
-        let i = (y as usize)
-            .saturating_mul(self.width as usize)
-            .saturating_add(x as usize)
-            .saturating_mul(num_channels);
-
+        let indices = self.pixel_indices(x, y)?;
         self.data
-            .get_mut(i..i.checked_add(num_channels)?)
+            .get_mut(indices)
             .map(|pixel_indices| <P as Pixel>::from_slice_mut(pixel_indices))
     }
 
@@ -1003,6 +992,7 @@ impl<P: Pixel, Container> ImageBuffer<P, Container> {
     /// The default color space is [`Cicp::SRGB`].
     pub fn set_rgb_primaries(&mut self, color: CicpColorPrimaries) {
         self.color.primaries = color;
+        self.icc_profile = None;
     }
 
     /// Define the transfer function for the image.
@@ -1015,9 +1005,20 @@ impl<P: Pixel, Container> ImageBuffer<P, Container> {
     /// The default color space is [`Cicp::SRGB`].
     pub fn set_transfer_function(&mut self, tf: CicpTransferCharacteristics) {
         self.color.transfer = tf;
+        self.icc_profile = None;
     }
 
-    /// Get the Cicp encoding of this buffer's color data.
+    /// The original RGB ICC profile retained when reading pixels, if present.
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        self.icc_profile.as_deref()
+    }
+
+    pub(crate) fn retain_icc_profile(&mut self, bytes: Arc<[u8]>) {
+        self.icc_profile = Some(bytes);
+    }
+
+    /// Get the CICP encoding of this buffer's color data. When a profile is attached,
+    /// this is the fallback; explicit color conversion uses the ICC profile.
     pub fn color_space(&self) -> Cicp {
         self.color.into()
     }
@@ -1027,12 +1028,13 @@ impl<P: Pixel, Container> ImageBuffer<P, Container> {
     /// Returns an error if `cicp` uses features that are not support with an RGB color space, e.g.
     /// a matrix or narrow range (studio encoding) channels.
     pub fn set_color_space(&mut self, cicp: Cicp) -> ImageResult<()> {
-        self.color = cicp.try_into_rgb()?;
+        self.set_rgb_color_space(cicp.try_into_rgb()?);
         Ok(())
     }
 
     pub(crate) fn set_rgb_color_space(&mut self, color: CicpRgb) {
         self.color = color;
+        self.icc_profile = None;
     }
 }
 
@@ -1050,13 +1052,8 @@ where
         Q: AsRef<Path>,
         P: PixelWithColorType,
     {
-        save_buffer(
-            path,
-            self.inner_pixels().as_bytes(),
-            self.width(),
-            self.height(),
-            <P as PixelWithColorType>::COLOR_TYPE,
-        )
+        let format = ImageFormat::from_path(path.as_ref())?;
+        self.save_with_format(path, format)
     }
 }
 
@@ -1069,22 +1066,15 @@ where
     /// Saves the buffer to a file at the specified path in
     /// the specified format.
     ///
-    /// See [`save_buffer_with_format`](fn.save_buffer_with_format.html) for
-    /// supported types.
+    /// See [`crate::save_buffer_with_format`] for
+    /// supported types. Supported RGB color spaces are embedded as ICC profiles
+    /// when possible; otherwise samples are converted to the format's expected color space.
     pub fn save_with_format<Q>(&self, path: Q, format: ImageFormat) -> ImageResult<()>
     where
         Q: AsRef<Path>,
         P: PixelWithColorType,
     {
-        // This is valid as the subpixel is u8.
-        save_buffer_with_format(
-            path,
-            self.inner_pixels().as_bytes(),
-            self.width(),
-            self.height(),
-            <P as PixelWithColorType>::COLOR_TYPE,
-            format,
-        )
+        save_with_encoder(path, format, |encoder| self.write_with_managed_color(encoder, format))
     }
 }
 
@@ -1103,15 +1093,41 @@ where
         W: std::io::Write + std::io::Seek,
         P: PixelWithColorType,
     {
-        // This is valid as the subpixel is u8.
-        write_buffer_with_format(
-            writer,
-            self.inner_pixels().as_bytes(),
-            self.width(),
-            self.height(),
-            <P as PixelWithColorType>::COLOR_TYPE,
-            format,
-        )
+        let encoder = encoder_for_format(format, writer)?;
+        self.write_with_managed_color(encoder, format)
+    }
+
+    fn write_with_managed_color(
+        &self,
+        mut encoder: Box<dyn ImageEncoderBoxed + '_>,
+        format: ImageFormat,
+    ) -> ImageResult<()>
+    where
+        P: PixelWithColorType,
+    {
+        let color = self.color.into();
+        if let Some(target) = encode_color_target(
+            encoder.as_mut(), format, color, P::COLOR_TYPE, self.icc_profile()
+        ) {
+            let mut options = ConvertColorOptions::default();
+            let transform = options.as_profile_transform(color, self.icc_profile(), target, None)?
+                .supported_transform_fn::<P, P>();
+            let mut converted = ImageBuffer::<P, Vec<_>>::new(self.width(), self.height());
+            transform(self.inner_pixels(), converted.inner_pixels_mut());
+            return self.encode_pixels(encoder, converted.inner_pixels().as_bytes());
+        }
+        self.encode_pixels(encoder, self.inner_pixels().as_bytes())
+    }
+
+    fn encode_pixels(
+        &self,
+        encoder: Box<dyn ImageEncoderBoxed + '_>,
+        bytes: &[u8],
+    ) -> ImageResult<()>
+    where
+        P: PixelWithColorType,
+    {
+        encoder.write_image(bytes, self.width(), self.height(), P::COLOR_TYPE)
     }
 }
 
@@ -1147,7 +1163,8 @@ where
             width: 0,
             height: 0,
             _phantom: PhantomData,
-            color: Cicp::SRGB_LINEAR.into_rgb(),
+            color: Cicp::SRGB.into_rgb(),
+            icc_profile: None,
             data: Default::default(),
         }
     }
@@ -1208,6 +1225,7 @@ where
             width: self.width,
             height: self.height,
             color: self.color,
+            icc_profile: self.icc_profile.clone(),
             _phantom: PhantomData,
         }
     }
@@ -1217,6 +1235,7 @@ where
         self.width = source.width;
         self.height = source.height;
         self.color = source.color;
+        self.icc_profile.clone_from(&source.icc_profile);
     }
 }
 
@@ -1300,7 +1319,7 @@ where
         let row_len = width as usize * pix_stride;
         let img_sh = self.width as usize;
 
-        let (sw, sh) = view.strides_wh();
+        let (sc, sw, sh) = view.flat().strides_cwh();
         let view_samples: &[_] = view.samples();
         let inner = self.inner_pixels_mut();
 
@@ -1308,7 +1327,7 @@ where
             |x: u32, y: u32| (y as usize * img_sh + x as usize) * pix_stride;
 
         // Can we use row-by-row byte copy?
-        if sw == pix_stride {
+        if sc == 1 && sw == pix_stride {
             for j in 0..height {
                 let start = img_pixel_indices_unchecked(x, j + y);
                 let img_row = &mut inner[start..][..row_len];
@@ -1328,8 +1347,14 @@ where
             let view_start = j as usize * sh;
 
             for (i, sp) in pixels.enumerate() {
-                let view_pixel = &view_samples[i * sw + view_start..][..pix_stride];
-                sp.copy_from_slice(view_pixel);
+                let base = i * sw + view_start;
+                if sc == 1 {
+                    sp.copy_from_slice(&view_samples[base..][..pix_stride]);
+                } else {
+                    for (c, sample) in sp.iter_mut().enumerate() {
+                        *sample = view_samples[base + c * sc];
+                    }
+                }
             }
         }
 
@@ -1345,10 +1370,14 @@ where
         } = source;
         let dx = x;
         let dy = y;
-        assert!(sx < self.width() && dx < self.width());
-        assert!(sy < self.height() && dy < self.height());
-        if self.width() - dx.max(sx) < width || self.height() - dy.max(sy) < height {
+        let (image_width, image_height) = self.dimensions();
+        if image_width.checked_sub(width) < Some(dx.max(sx))
+            || image_height.checked_sub(height) < Some(dy.max(sy))
+        {
             return false;
+        }
+        if width == 0 || height == 0 {
+            return true;
         }
 
         if sy < dy {
@@ -1399,6 +1428,7 @@ impl<P: Pixel> ImageBuffer<P, Vec<P::Subpixel>> {
             width,
             height,
             color: Cicp::SRGB.into_rgb(),
+            icc_profile: None,
             _phantom: PhantomData,
         }
     }
@@ -1459,6 +1489,12 @@ impl<P: Pixel> ImageBuffer<P, Vec<P::Subpixel>> {
     /// We may want to export this but under what name?
     pub(crate) fn copy_color_space_from<O: Pixel, C>(&mut self, other: &ImageBuffer<O, C>) {
         self.color = other.color;
+        // A retained RGB ICC profile cannot describe newly produced grayscale data.
+        if matches!(P::CHANNEL_COUNT, 3 | 4) {
+            self.icc_profile.clone_from(&other.icc_profile);
+        } else {
+            self.icc_profile = None;
+        }
     }
 }
 
@@ -1518,16 +1554,18 @@ where
 pub trait ConvertBuffer<T> {
     /// Converts `self` to a buffer of type T
     ///
-    /// A generic implementation is provided to convert any image buffer to a image buffer
-    /// based on a `Vec<T>`.
+    /// This legacy per-pixel conversion preserves color metadata but does not consult it when
+    /// converting between RGB and luma. For a color-aware conversion among the supported
+    /// dynamic image types, use [`DynamicImage::convert_color_space`].
     fn convert(&self) -> T;
 }
 
 // concrete implementation Luma -> Rgba
 impl GrayImage {
     /// Expands a color palette by re-using the existing buffer.
-    /// Assumes 8 bit per pixel. Uses an optionally transparent index to
-    /// adjust it's alpha value accordingly.
+    /// Assumes 8 bits per pixel. The optional transparent index gives matching pixels zero
+    /// alpha. Palette entries are interpreted as sRGB;
+    /// the indices' color-space annotation does not describe the palette.
     #[must_use]
     pub fn expand_palette(
         self,
@@ -1539,7 +1577,7 @@ impl GrayImage {
         let entries = data.len();
         data.resize(entries.checked_mul(4).unwrap(), 0);
         let mut buffer = ImageBuffer::from_vec(width, height, data).unwrap();
-        expand_packed(&mut buffer, 4, 8, |idx, pixel| {
+        expand_packed(buffer.inner_pixels_mut(), 4, 8, |idx, pixel| {
             let (r, g, b) = palette[idx as usize];
             let a = if let Some(t_idx) = transparent_idx {
                 if t_idx == idx {
@@ -1557,6 +1595,19 @@ impl GrayImage {
         });
         buffer
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expand_palette_writes_every_logical_pixel() {
+    let palette = [(10, 20, 30), (40, 50, 60)];
+    let one = GrayImage::from_raw(1, 1, vec![1, 0xff]).unwrap();
+    let rgba = one.expand_palette(&palette, Some(1));
+    assert_eq!(rgba.get_pixel(0, 0).0, [40, 50, 60, 0]);
+
+    let indices = GrayImage::from_raw(2, 1, vec![1, 0]).unwrap();
+    let rgba = indices.expand_palette(&palette, None);
+    assert_eq!(rgba.as_raw(), &[40, 50, 60, 255, 10, 20, 30, 255]);
 }
 
 /// This copies the color space information but is somewhat wrong, in numeric terms this conversion
@@ -1640,18 +1691,39 @@ impl ConvertColorOptions {
         })
     }
 
-    pub(crate) fn as_transform_fn<FromType, IntoType>(
+    pub(crate) fn as_profile_transform(
         &mut self,
-        from_color: Cicp,
-        into_color: Cicp,
-    ) -> Result<&'_ CicpApplicable<'_, FromType::Subpixel>, ImageError>
-    where
-        FromType: PixelWithColorType,
-        IntoType: PixelWithColorType,
-    {
-        Ok(self
-            .as_transform(from_color, into_color)?
-            .supported_transform_fn::<FromType, IntoType>())
+        from: Cicp,
+        from_icc: Option<&[u8]>,
+        into: Cicp,
+        into_icc: Option<&[u8]>,
+    ) -> Result<&CicpTransform, ImageError> {
+        if from_icc.is_none() && into_icc.is_none() {
+            return self.as_transform(from, into);
+        }
+        if let Some(transform) = &self.transform {
+            transform.check_applicable(from, into)?;
+        }
+        self.transform = Some(CicpTransform::with_icc(from, from_icc, into, into_icc)?);
+        Ok(self.transform.as_ref().unwrap())
+    }
+
+
+    fn prepare_for_buffer<From: PixelWithColorType, Into: PixelWithColorType>(
+        &mut self,
+        from: Cicp,
+        from_icc: Option<&[u8]>,
+        into: Cicp,
+        into_icc: Option<&[u8]>,
+    ) -> ImageResult<crate::metadata::cicp::PreparedCicp<'_, From::Subpixel>> {
+        use crate::metadata::cicp::PreparedCicp;
+        if self.transform.is_none() && from_icc.is_none() && into_icc.is_none() {
+            if let Some(executor) = CicpTransform::prepare_builtin_rgb::<From, Into>(from, into) {
+                return Ok(PreparedCicp::Rgb(executor));
+            }
+        }
+        self.as_profile_transform(from, from_icc, into, into_icc)
+            .map(|plan| PreparedCicp::Full(plan.supported_transform_fn::<From, Into>()))
     }
 }
 
@@ -1689,6 +1761,19 @@ where
         buffer
     }
 
+    /// Cast into this buffer in its existing color space and dimensions.
+    pub(crate) fn cast_same_space_from<FromType, D>(&mut self, source: &ImageBuffer<FromType, D>)
+    where
+        FromType: PixelWithColorType,
+        SelfPixel: CicpPixelCast<FromType>,
+        D: Deref<Target = [FromType::Subpixel]>,
+        FromType::Subpixel: ColorComponentForCicp,
+        SelfPixel::Subpixel: ColorComponentForCicp + FromPrimitive<FromType::Subpixel>,
+    {
+        let color = source.color;
+        color.cast_pixels_into::<FromType, SelfPixel>(source.inner_pixels(), self.inner_pixels_mut());
+    }
+
     /// Copy pixel data from one buffer to another, calculating equivalent color representations
     /// for the target's color space.
     ///
@@ -1717,8 +1802,12 @@ where
             )));
         }
 
-        let transform = options
-            .as_transform_fn::<FromType, SelfPixel>(from.color_space(), self.color_space())?;
+        let transform = options.prepare_for_buffer::<FromType, SelfPixel>(
+            from.color_space(),
+            from.icc_profile(),
+            self.color_space(),
+            self.icc_profile(),
+        )?;
 
         let from = from.inner_pixels();
         let into = self.inner_pixels_mut();
@@ -1729,7 +1818,7 @@ where
             "Diverging pixel count despite same size",
         );
 
-        transform(from, into);
+        transform.transform(from, into);
 
         Ok(())
     }
@@ -1749,16 +1838,22 @@ where
     where
         IntoType: Pixel<Subpixel = SelfPixel::Subpixel> + PixelWithColorType,
     {
-        let transform =
-            options.as_transform_fn::<SelfPixel, IntoType>(self.color_space(), color)?;
+        let transform = options.prepare_for_buffer::<SelfPixel, IntoType>(
+            self.color_space(),
+            self.icc_profile(),
+            color,
+            None,
+        )?;
 
+        let rgb = color.try_into_rgb()?;
         let (width, height) = self.dimensions();
         let mut target = ImageBuffer::new(width, height);
+        target.set_rgb_color_space(rgb);
 
         let from = self.inner_pixels();
         let into = target.inner_pixels_mut();
 
-        transform(from, into);
+        transform.transform(from, into);
 
         Ok(target)
     }
@@ -1769,24 +1864,28 @@ where
         color: Cicp,
         mut options: ConvertColorOptions,
     ) -> ImageResult<()> {
-        if self.color_space() == color {
+        if self.color_space() == color && self.icc_profile().is_none() {
             return Ok(());
         }
 
-        let transform =
-            options.as_transform_fn::<SelfPixel, SelfPixel>(self.color_space(), color)?;
+        let transform = options.prepare_for_buffer::<SelfPixel, SelfPixel>(
+            self.color_space(),
+            self.icc_profile(),
+            color,
+            None,
+        )?;
 
         let mut scratch = [<SelfPixel::Subpixel as crate::Primitive>::DEFAULT_MIN_VALUE; 1200];
         let chunk_len = scratch.len() / usize::from(<SelfPixel as Pixel>::CHANNEL_COUNT)
             * usize::from(<SelfPixel as Pixel>::CHANNEL_COUNT);
 
-        for chunk in self.data.chunks_mut(chunk_len) {
+        for chunk in self.inner_pixels_mut().chunks_mut(chunk_len) {
             let scratch = &mut scratch[..chunk.len()];
             scratch.copy_from_slice(chunk);
-            transform(scratch, chunk);
+            transform.transform(scratch, chunk);
         }
 
-        self.color = color.into_rgb();
+        self.set_rgb_color_space(color.into_rgb());
 
         Ok(())
     }
@@ -1872,8 +1971,90 @@ impl From<DynamicImage> for Rgba32FImage {
 }
 
 #[cfg(test)]
+#[path = "../../tests/audit_buffers.rs"]
+mod audit_buffers;
+
+#[cfg(test)]
 mod test {
     use super::{GrayImage, ImageBuffer, RgbImage};
+
+    #[test]
+    fn selected_cicp_executors_match_full_plan() {
+        use crate::{Rgb, Rgba};
+        use crate::traits::PixelWithColorType;
+        use super::ConvertColorOptions;
+
+        fn compare<From, Into>(plan: &CicpTransform, from: Cicp, into: Cicp, input: Vec<From::Subpixel>)
+        where
+            From: PixelWithColorType,
+            Into: PixelWithColorType<Subpixel = From::Subpixel>,
+            From::Subpixel: std::fmt::Debug + PartialEq,
+        {
+            let width = (input.len() / usize::from(From::CHANNEL_COUNT)) as u32;
+            let mut source = ImageBuffer::<From, _>::from_raw(width, 1, input).unwrap();
+            source.set_color_space(from).unwrap();
+            let mut target = ImageBuffer::<Into, Vec<From::Subpixel>>::new(width, 1);
+            target.set_color_space(into).unwrap();
+            let mut options = ConvertColorOptions::default();
+            assert!(matches!(
+                options.prepare_for_buffer::<From, Into>(from, None, into, None),
+                Ok(crate::metadata::cicp::PreparedCicp::Rgb(_))
+            ));
+            let explicit = || ConvertColorOptions { transform: Some(plan.clone()), ..Default::default() };
+            let direct = source.to_color_space::<Into>(into, Default::default()).unwrap();
+            let expected = source.to_color_space::<Into>(into, explicit()).unwrap();
+            target.copy_from_color_space(&source, Default::default()).unwrap();
+            assert_eq!(direct.as_raw(), expected.as_raw());
+            assert_eq!(target.as_raw(), expected.as_raw());
+            assert_eq!(target.color_space(), expected.color_space());
+        }
+
+        for from in [Cicp::SRGB, Cicp::SRGB_LINEAR, Cicp::DISPLAY_P3] {
+            for into in [Cicp::SRGB, Cicp::SRGB_LINEAR, Cicp::DISPLAY_P3] {
+                let plan = CicpTransform::new(from, into).unwrap();
+                macro_rules! layouts {
+                    ($sample:expr, $ty:ty) => {{
+                        let [r, g, b, a] = $sample;
+                        compare::<Rgb<$ty>, Rgb<$ty>>(&plan, from, into, vec![r, g, b]);
+                        compare::<Rgb<$ty>, Rgba<$ty>>(&plan, from, into, vec![r, g, b]);
+                        compare::<Rgba<$ty>, Rgb<$ty>>(&plan, from, into, vec![r, g, b, a]);
+                        compare::<Rgba<$ty>, Rgba<$ty>>(&plan, from, into, vec![r, g, b, a]);
+                    }};
+                }
+                layouts!([0, 91, 255, 11], u8);
+                layouts!([65535, 9191, 0, 1111], u16);
+                layouts!([0.0, 0.93, 1.0, 0.3], f32);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_cicp_in_place_matches_full_plan_across_chunks() {
+        use crate::{Rgba, RgbaImage};
+        use super::ConvertColorOptions;
+
+        let mut actual = RgbaImage::from_fn(28, 27, |x, y| {
+            Rgba([(x * y) as u8, (x * 3) as u8, (y * 7) as u8, (255 - y * 3) as u8])
+        });
+        actual.set_color_space(Cicp::DISPLAY_P3).unwrap();
+        let mut expected = actual.clone();
+        expected.apply_color_space(Cicp::SRGB, ConvertColorOptions {
+            transform: CicpTransform::new(Cicp::DISPLAY_P3, Cicp::SRGB),
+            ..Default::default()
+        }).unwrap();
+        actual.apply_color_space(Cicp::SRGB, Default::default()).unwrap();
+        assert_eq!(actual.as_raw(), expected.as_raw());
+        assert_eq!(actual.color_space(), expected.color_space());
+
+        let mut options = ConvertColorOptions::default();
+        assert!(matches!(
+            options.prepare_for_buffer::<Luma<u8>, Rgba<u8>>(
+                Cicp::SRGB, None, Cicp::DISPLAY_P3, None
+            ),
+            Ok(crate::metadata::cicp::PreparedCicp::Full(_))
+        ));
+    }
+
     use crate::math::Rect;
     use crate::metadata::Cicp;
     use crate::metadata::CicpTransform;

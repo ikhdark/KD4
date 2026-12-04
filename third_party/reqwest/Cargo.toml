@@ -21,6 +21,8 @@ include = [
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "src/**/*.rs",
+    "tests/audit_connector.rs",
+    "tests/audit_h3.rs",
 ]
 autolib = false
 autobins = false
@@ -125,6 +127,7 @@ gzip = ["tower-http/decompression-gzip"]
 hickory-dns = [
     "dep:hickory-resolver",
     "dep:once_cell",
+    "tokio/sync",
 ]
 http2 = [
     "dep:h2",
@@ -187,6 +190,19 @@ zstd = ["tower-http/decompression-zstd"]
 [lib]
 name = "reqwest"
 path = "src/lib.rs"
+
+[[test]]
+name = "audit_connector"
+path = "tests/audit_connector.rs"
+
+[[test]]
+name = "audit_h3"
+path = "tests/audit_h3.rs"
+required-features = ["http3"]
+
+[[test]]
+name = "audit_client"
+path = "tests/audit_client.rs"
 
 [dependencies.base64]
 version = "0.23"
@@ -264,6 +280,7 @@ features = [
     "RequestInit",
     "RequestMode",
     "Response",
+    "ResponseType",
     "Window",
     "FormData",
     "Blob",
@@ -307,9 +324,11 @@ optional = true
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.h3]
 version = "0.0.8"
 optional = true
+features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"]
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.h3-quinn]
 version = "0.0.10"
+path = "../h3-quinn"
 optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.hickory-resolver]

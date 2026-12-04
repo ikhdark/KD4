@@ -170,7 +170,12 @@ impl<DB: Database> PoolOptions<DB> {
     /// Be mindful of the connection limits for your database as well as other applications
     /// which may want to connect to the same database (or even multiple instances of the same
     /// application in high-availability deployments).
+    ///
+    /// # Panics
+    /// Panics if `max` is zero.
+    #[track_caller]
     pub fn max_connections(mut self, max: u32) -> Self {
+        assert!(max > 0, "max_connections must be greater than zero");
         self.max_connections = max;
         self
     }
@@ -258,6 +263,8 @@ impl<DB: Database> PoolOptions<DB> {
     /// * If a new connection needs to be opened, that will obviously require I/O, handshaking,
     ///   and initialization commands.
     ///     * If [`after_connect`][Self::after_connect] is set, that will also be executed.
+    ///
+    /// A timeout too large to represent as an instant on this platform is treated as unbounded.
     pub fn acquire_timeout(mut self, timeout: Duration) -> Self {
         self.acquire_timeout = timeout;
         self
@@ -282,6 +289,9 @@ impl<DB: Database> PoolOptions<DB> {
     /// session.
     ///
     /// [`idle_timeout`]: Self::idle_timeout
+    ///
+    /// Zero makes connections immediately eligible for reaping, with sweeps at most
+    /// once per second if this setting determines the sweep interval.
     pub fn max_lifetime(mut self, lifetime: impl Into<Option<Duration>>) -> Self {
         self.max_lifetime = lifetime.into();
         self
@@ -297,6 +307,9 @@ impl<DB: Database> PoolOptions<DB> {
     /// Any connection that remains in the idle queue longer than this will be closed.
     ///
     /// For usage-based database server billing, this can be a cost saver.
+    ///
+    /// Zero makes idle connections immediately eligible for reaping, with sweeps at most
+    /// once per second if this setting determines the sweep interval.
     pub fn idle_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.idle_timeout = timeout.into();
         self
@@ -332,7 +345,8 @@ impl<DB: Database> PoolOptions<DB> {
     /// the queue isn't moving.
     ///
     /// Currently only exposed for benchmarking; `fair = true` seems to be the superior option
-    /// in most cases.
+    /// in most cases. Tokio supports only fair permits; building a pool with this
+    /// setting set to `false` on Tokio panics.
     #[doc(hidden)]
     pub fn __fair(mut self, fair: bool) -> Self {
         self.fair = fair;
@@ -489,6 +503,9 @@ impl<DB: Database> PoolOptions<DB> {
     ///     .connect("postgres:// …").await?;
     /// # Ok(())
     /// # }
+    ///
+    /// Return processing (the hook, connection check and cleanup) may take up to five
+    /// seconds. If it times out, the connection is discarded instead of reused.
     pub fn after_release<F>(mut self, callback: F) -> Self
     where
         for<'c> F: Fn(&'c mut DB::Connection, PoolConnectionMetadata) -> BoxFuture<'c, Result<bool, Error>>
@@ -500,9 +517,11 @@ impl<DB: Database> PoolOptions<DB> {
         self
     }
 
-    /// Set the parent `Pool` from which the new pool will inherit its semaphore.
+    /// Set the parent pool from which the new pool borrows capacity while its
+    /// connections are being established or open.
     ///
-    /// This is currently an internal-only API.
+    /// This is currently an internal-only API. Capacity is reserved through all
+    /// ancestors, and closing a pool also shuts down its descendants.
     ///
     /// ### Panics
     /// If `self.max_connections` is greater than the setting the given pool was created with,
@@ -538,22 +557,19 @@ impl<DB: Database> PoolOptions<DB> {
         self,
         options: <DB::Connection as Connection>::Options,
     ) -> Result<Pool<DB>, Error> {
-        // Don't take longer than `acquire_timeout` starting from when this is called.
-        let deadline = Instant::now() + self.acquire_timeout;
-
+        let deadline = super::PoolDeadline::after(self.acquire_timeout);
         let inner = PoolInner::new_arc(self, options);
 
         if inner.options.min_connections > 0 {
-            // If the idle reaper is spawned then this will race with the call from that task
-            // and may not report any connection errors.
             inner.try_min_connections(deadline).await?;
         }
 
-        // If `min_connections` is nonzero then we'll likely just pull a connection
-        // from the idle queue here, but it should at least get tested first.
-        let conn = inner.acquire().await?;
+        // Verify a connection using the same budget as initialization.
+        let conn = inner.acquire_before(deadline).await?;
         inner.release(conn);
 
+        // Background work must not reserve a startup slot or mask a connection error.
+        super::inner::spawn_maintenance_tasks(&inner, false);
         Ok(Pool(inner))
     }
 
@@ -577,8 +593,9 @@ impl<DB: Database> PoolOptions<DB> {
     /// If [`min_connections`][Self::min_connections] is set, a background task will be spawned to
     /// optimistically establish that many connections for the pool.
     pub fn connect_lazy_with(self, options: <DB::Connection as Connection>::Options) -> Pool<DB> {
-        // `min_connections` is guaranteed by the idle reaper now.
-        Pool(PoolInner::new_arc(self, options))
+        let inner = PoolInner::new_arc(self, options);
+        super::inner::spawn_maintenance_tasks(&inner, true);
+        Pool(inner)
     }
 }
 

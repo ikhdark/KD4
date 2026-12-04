@@ -39,6 +39,11 @@ const DIR_SHIFT: RawOpcode = SIZE_SHIFT + SIZE_BITS;
 
 const NUM_MASK: RawOpcode = (1 << NUM_BITS) - 1;
 const GROUP_MASK: RawOpcode = (1 << GROUP_BITS) - 1;
+// SPARC's extra size bit overlaps the no-data direction bit. Keep the
+// direction shift based on SIZE_BITS (13), but accept 14 bits in the size.
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+const SIZE_MASK: RawOpcode = (1 << (SIZE_BITS + 1)) - 1;
+#[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
 const SIZE_MASK: RawOpcode = (1 << SIZE_BITS) - 1;
 const DIR_MASK: RawOpcode = (1 << DIR_BITS) - 1;
 
@@ -115,4 +120,20 @@ fn check_known_opcodes() {
         ),
         linux_raw_sys::ioctl::FS_IOC_SETVERSION as RawOpcode
     );
+}
+
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+#[test]
+fn check_overlapping_size_bit() {
+    for (direction, bits) in [
+        (Direction::Read, 2),
+        (Direction::Write, 4),
+        (Direction::ReadWrite, 6),
+    ] {
+        for size in [8191, 8192, 16383] {
+            let expected = (bits << 29) | (size << 16) | 0x7801;
+            assert_eq!(compose_opcode(direction, 0x78, 1, size), expected);
+        }
+    }
+    assert_eq!(compose_opcode(Direction::None, 0x78, 1, 0), 0x20007801);
 }

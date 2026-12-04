@@ -23,22 +23,25 @@ use core::ops::{Index, Range};
 
 use crate::types::{IntKeyMap, int_key_map_with_capacity};
 
-use crate::algorithms::utils::{HashBucket, common_prefix_len, common_suffix_len, is_empty_range};
+use crate::algorithms::utils::{HashBucket, check_deadline, common_edge_len, emit_singleton, emit_unmatched, is_empty_range};
 use crate::algorithms::{DiffHook, IdentifyDistinct, NoFinishHook, myers, preflight};
 use crate::deadline_support::{Instant, deadline_exceeded};
 
 #[derive(Clone, Copy)]
 struct DiffOptions {
     run_preflight: bool,
+    shared_hash: bool,
     use_raw_myers: bool,
 }
 
 const HEURISTIC_OPTIONS: DiffOptions = DiffOptions {
     run_preflight: true,
+    shared_hash: false,
     use_raw_myers: false,
 };
 const RAW_OPTIONS: DiffOptions = DiffOptions {
     run_preflight: false,
+    shared_hash: false,
     use_raw_myers: true,
 };
 
@@ -103,6 +106,34 @@ where
     )
 }
 
+pub(crate) fn diff_deadline_same<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+{
+    diff_deadline_impl(
+        d,
+        old,
+        old_range,
+        new,
+        new_range,
+        deadline,
+        DiffOptions {
+            shared_hash: true,
+            ..HEURISTIC_OPTIONS
+        },
+    )
+}
+
 /// Raw Hunt-style diff algorithm with deadline and without shared heuristics.
 pub fn diff_deadline_raw<Old, New, D>(
     d: &mut D,
@@ -139,6 +170,7 @@ where
     New::Output: PartialEq<Old::Output> + Hash + Eq,
 {
     if options.run_preflight
+        && options.shared_hash
         && preflight::maybe_emit_replace_fast_path(
             d,
             old,
@@ -153,10 +185,10 @@ where
 
     // Trim before building the shared integer domain. Identical inputs then
     // need no allocation, and sparse edits only remap their changed middle.
-    let prefix = common_prefix_len(old, old_range.clone(), new, new_range.clone());
+    let prefix = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
     let old_after_prefix = old_range.start + prefix..old_range.end;
     let new_after_prefix = new_range.start + prefix..new_range.end;
-    let suffix = common_suffix_len(old, old_after_prefix.clone(), new, new_after_prefix.clone());
+    let suffix = common_edge_len(old, old_after_prefix.clone(), new, new_after_prefix.clone(), deadline, true);
     let old_middle = old_after_prefix.start..old_after_prefix.end - suffix;
     let new_middle = new_after_prefix.start..new_after_prefix.end - suffix;
 
@@ -172,10 +204,29 @@ where
         }
     } else if new_middle.is_empty() {
         d.delete(old_middle.start, old_middle.len(), new_middle.start)?;
+    } else if old_middle.len().min(new_middle.len()) == 1 {
+        if !emit_singleton(d, old, old_middle.clone(), new, new_middle.clone(), deadline)? {
+            d.delete(old_middle.start, old_middle.len(), new_middle.start)?;
+            d.insert(old_middle.end, new_middle.start, new_middle.len())?;
+        }
     } else {
         // Build a shared integer domain first so we can use a compact key type
         // for match lists while supporting differing old/new output types.
-        let h = IdentifyDistinct::<usize>::new_matching_old(old, old_middle, new, new_middle);
+        let Some(h) = IdentifyDistinct::<usize>::build(
+            old,
+            old_middle.clone(),
+            new,
+            new_middle.clone(),
+            true,
+            options.shared_hash,
+            deadline,
+        ) else {
+            emit_unmatched(d, old_middle, new_middle)?;
+            if suffix > 0 {
+                d.equal(old_range.end - suffix, new_range.end - suffix, suffix)?;
+            }
+            return d.finish();
+        };
         let mut no_finish_d = NoFinishHook::new(&mut *d);
         diff_deadline_int(
             &mut no_finish_d,
@@ -227,12 +278,14 @@ where
         return Ok(());
     }
 
-    let common_prefix_len = common_prefix_len(old, old_range.clone(), new, new_range.clone());
-    let common_suffix_len = common_suffix_len(
+    let common_prefix_len = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
+    let common_suffix_len = common_edge_len(
         old,
         old_range.start + common_prefix_len..old_range.end,
         new,
         new_range.start + common_prefix_len..new_range.end,
+        deadline,
+        true,
     );
 
     if common_prefix_len == old_range.len() && (old_range.len() == new_range.len()) {
@@ -281,6 +334,7 @@ where
                 new_mid_range.start,
                 new_mid_range.end,
                 &anchors,
+                deadline,
             )?;
         } else {
             let mut no_finish_d = NoFinishHook::new(&mut *d);
@@ -294,7 +348,7 @@ where
                     deadline,
                 )?;
             } else {
-                myers::diff_deadline(
+                myers::diff_deadline_same(
                     &mut no_finish_d,
                     old,
                     old_mid_range,
@@ -316,7 +370,7 @@ where
                 deadline,
             )?;
         } else {
-            myers::diff_deadline(
+            myers::diff_deadline_same(
                 &mut no_finish_d,
                 old,
                 old_mid_range,
@@ -433,7 +487,10 @@ where
         }
 
         if let Some(new_indexes) = match_list.get(&old[old_index]) {
-            for &new_index in new_indexes.iter().rev() {
+            for (step, &new_index) in new_indexes.iter().rev().enumerate() {
+                if check_deadline(deadline, step) {
+                    return None;
+                }
                 let guess = last_k.wrapping_add(1);
                 let k = if guess <= thresh.len()
                     && (guess == 0 || thresh[guess - 1] < new_index)
@@ -474,6 +531,9 @@ where
     };
 
     loop {
+        if check_deadline(deadline, anchors.len()) {
+            return None;
+        }
         let c = candidates[ptr];
         anchors.push((c.old_index, c.new_index));
         if c.prev == usize::MAX {
@@ -493,6 +553,7 @@ fn emit_anchored_script<D>(
     new_start: usize,
     new_end: usize,
     anchors: &[(usize, usize)],
+    deadline: Option<Instant>,
 ) -> Result<(), D::Error>
 where
     D: DiffHook,
@@ -501,7 +562,7 @@ where
     let mut new_index = new_start;
     let mut anchor_ptr = 0;
 
-    while anchor_ptr < anchors.len() {
+    while anchor_ptr < anchors.len() && !deadline_exceeded(deadline) {
         let run_old_start = anchors[anchor_ptr].0;
         let run_new_start = anchors[anchor_ptr].1;
 
@@ -517,6 +578,7 @@ where
         let mut run_len = 1;
         anchor_ptr += 1;
         while anchor_ptr < anchors.len()
+            && !check_deadline(deadline, run_len)
             && anchors[anchor_ptr].0 == run_old_start + run_len
             && anchors[anchor_ptr].1 == run_new_start + run_len
         {

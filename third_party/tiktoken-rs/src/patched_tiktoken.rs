@@ -1,7 +1,6 @@
 use super::vendor_tiktoken::*;
 use anyhow::Result;
 use anyhow::anyhow;
-use fancy_regex::Regex;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::HashSet;
 
@@ -67,44 +66,7 @@ impl CoreBPE {
         special_tokens_encoder: HashMap<String, Rank>,
         pattern: &str,
     ) -> Result<Self> {
-        let regex = Regex::new(pattern)?;
-
-        let special_regex = {
-            let parts = special_tokens_encoder
-                .keys()
-                .map(|s| fancy_regex::escape(s))
-                .collect::<Vec<_>>();
-            Regex::new(&parts.join("|"))?
-        };
-
-        let decoder: HashMap<Rank, Vec<u8>> =
-            encoder.iter().map(|(k, v)| (*v, k.clone())).collect();
-
-        assert!(
-            encoder.len() == decoder.len(),
-            "Encoder and decoder must be of equal length; maybe you had duplicate token indices in your encoder?"
-        );
-
-        let special_tokens_decoder: HashMap<Rank, Vec<u8>> = special_tokens_encoder
-            .iter()
-            .map(|(k, v)| (*v, k.as_bytes().to_vec()))
-            .collect();
-
-        // Clone because I don't know how to tell Rust I'm not going to change the map
-        let mut sorted_token_bytes: Vec<Vec<u8>> = encoder.keys().cloned().collect();
-        sorted_token_bytes.sort();
-
-        Ok(Self {
-            encoder,
-            special_tokens_encoder,
-            decoder,
-            special_tokens_decoder,
-            regex_tls: (0..MAX_NUM_THREADS).map(|_| regex.clone()).collect(),
-            special_regex_tls: (0..MAX_NUM_THREADS)
-                .map(|_| special_regex.clone())
-                .collect(),
-            sorted_token_bytes,
-        })
+        Self::build(encoder, special_tokens_encoder, pattern)
     }
 
     // ====================
@@ -125,11 +87,15 @@ impl CoreBPE {
     /// let bpe = cl100k_base().unwrap();
     /// let tokens: Vec<usize> = bpe.encode_ordinary_as("hello world");
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics on tokenization failure. Use `try_encode_ordinary` for a checked alternative.
     pub fn encode_ordinary_as<T: FromRank>(&self, text: &str) -> Vec<T> {
-        self.encode_ordinary(text)
-            .into_iter()
-            .map(T::from_rank)
-            .collect()
+        let mut tokens = Vec::new();
+        self.visit_ordinary(text, |rank| tokens.push(T::from_rank(rank)))
+            .expect("ordinary tokenization failed");
+        tokens
     }
 
     /// Like [`encode_with_special_tokens`](CoreBPE::encode_with_special_tokens),
@@ -143,11 +109,15 @@ impl CoreBPE {
     /// let bpe = cl100k_base().unwrap();
     /// let tokens: Vec<u64> = bpe.encode_with_special_tokens_as("hello <|endoftext|>");
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics on tokenization failure. Use `try_encode_with_special_tokens` for a checked alternative.
     pub fn encode_with_special_tokens_as<T: FromRank>(&self, text: &str) -> Vec<T> {
-        self.encode_with_special_tokens(text)
-            .into_iter()
-            .map(T::from_rank)
-            .collect()
+        let mut tokens = Vec::new();
+        self.visit_encoded(text, None, |rank| tokens.push(T::from_rank(rank)))
+            .expect("special-token encoding failed");
+        tokens
     }
 
     /// Like [`encode`](CoreBPE::encode), but converts each token from
@@ -160,11 +130,11 @@ impl CoreBPE {
         text: &str,
         allowed_special: &HashSet<&str>,
     ) -> Result<(Vec<T>, usize)> {
-        let (tokens, last_piece_token_len) = self.encode(text, allowed_special)?;
-        Ok((
-            tokens.into_iter().map(T::from_rank).collect(),
-            last_piece_token_len,
-        ))
+        let mut tokens = Vec::new();
+        let last_piece_token_len = self.visit_encoded(text, Some(allowed_special), |rank| {
+            tokens.push(T::from_rank(rank))
+        })?;
+        Ok((tokens, last_piece_token_len))
     }
 
     // ====================
@@ -175,8 +145,20 @@ impl CoreBPE {
     /// without returning the token list itself.
     ///
     /// Equivalent to `self.encode_ordinary(text).len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on tokenization failure. Use [`Self::try_count_ordinary`] to return the error.
     pub fn count_ordinary(&self, text: &str) -> usize {
-        self.encode_ordinary(text).len()
+        self.try_count_ordinary(text)
+            .expect("ordinary tokenization failed")
+    }
+
+    /// Count ordinary tokens without allocating a token list.
+    pub fn try_count_ordinary(&self, text: &str) -> Result<usize, EncodeError> {
+        let mut count = 0;
+        self.visit_ordinary(text, |_| count += 1)?;
+        Ok(count)
     }
 
     /// Returns the number of tokens that `encode` would produce for the given
@@ -184,15 +166,29 @@ impl CoreBPE {
     ///
     /// Equivalent to `self.encode(text, allowed_special)?.0.len()`.
     pub fn count(&self, text: &str, allowed_special: &HashSet<&str>) -> Result<usize> {
-        Ok(self.encode(text, allowed_special)?.0.len())
+        let mut count = 0;
+        self.visit_encoded(text, Some(allowed_special), |_| count += 1)?;
+        Ok(count)
     }
 
     /// Returns the number of tokens that `encode_with_special_tokens` would
     /// produce, without returning the token list itself.
     ///
     /// Equivalent to `self.encode_with_special_tokens(text).len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on tokenization failure. Use [`Self::try_count_with_special_tokens`] to return the error.
     pub fn count_with_special_tokens(&self, text: &str) -> usize {
-        self.encode_with_special_tokens(text).len()
+        self.try_count_with_special_tokens(text)
+            .expect("special-token encoding failed")
+    }
+
+    /// Count tokens with all registered specials allowed, without allocating a token list.
+    pub fn try_count_with_special_tokens(&self, text: &str) -> Result<usize, EncodeError> {
+        let mut count = 0;
+        self.visit_encoded(text, None, |_| count += 1)?;
+        Ok(count)
     }
 
     // ====================
@@ -209,24 +205,73 @@ impl CoreBPE {
         }
     }
 
+    /// Return the borrowed bytes of a single token. Special aliases decode to the canonical
+    /// spelling, as with [`Self::decode_bytes`].
+    pub fn decode_token_bytes(&self, token: Rank) -> Result<&[u8], DecodeKeyError> {
+        self.decoder
+            .get(&token)
+            .or_else(|| self.special_tokens_decoder.get(&token))
+            .map(|bytes| bytes.as_ref())
+            .ok_or(DecodeKeyError { token })
+    }
+
+    /// Decode each token independently into an owned byte vector.
+    ///
+    /// # Panics
+    ///
+    /// The iterator panics on an unknown rank. Use [`Self::decode_token_bytes`] for checked,
+    /// borrowed decoding.
     pub fn _decode_native_and_split(
         &self,
         tokens: Vec<Rank>,
     ) -> impl Iterator<Item = Vec<u8>> + '_ {
         tokens.into_iter().map(|token| {
-            let token_bytes = self
-                .decoder
-                .get(&token)
-                .unwrap_or_else(|| &self.special_tokens_decoder[&token]);
-            token_bytes.clone()
+            self.decode_token_bytes(token)
+                .expect("unknown token rank")
+                .to_vec()
         })
     }
 
-    /// Tokenize a string and return the decoded tokens using the correct BPE model.
+    /// Split text into the original borrowed bytes of each BPE token.
     ///
-    /// This method takes a string, encodes it using the BPE model, and decodes the encoded tokens into
-    /// a vector of strings. It can be used to tokenize a string and return the decoded tokens using the
-    /// correct BPE model.
+    /// Token boundaries may split a UTF-8 character. Concatenating these bytes reproduces the
+    /// original input, including the original spelling of any special-token aliases. Tokenization
+    /// and collection of boundary offsets are eager; yielded slices don't copy any text.
+    pub fn split_by_token_bytes<'a>(
+        &self,
+        text: &'a str,
+        use_special_tokens: bool,
+    ) -> Result<impl Iterator<Item = &'a [u8]> + use<'a>> {
+        let ordinary = HashSet::new();
+        let allowed_special = if use_special_tokens {
+            None
+        } else {
+            Some(&ordinary)
+        };
+        let mut ends = Vec::new();
+        let mut end = 0;
+        let mut contiguous = true;
+        self.visit_encoded_pieces(text, allowed_special, |_, start, width| {
+            contiguous &= start == end;
+            end = start + width;
+            ends.push(end);
+        })?;
+        if !contiguous || end != text.len() {
+            return Err(anyhow!("tokenizer did not cover the input text"));
+        }
+        let mut start = 0;
+        Ok(ends.into_iter().map(move |end| {
+            let bytes = &text.as_bytes()[start..end];
+            start = end;
+            bytes
+        }))
+    }
+
+    /// Split text at BPE token boundaries that are also UTF-8 character boundaries.
+    ///
+    /// Adjacent tokens are grouped whenever a token boundary falls inside a UTF-8 character. The
+    /// returned strings concatenate to the input, but their count may be less than the token count.
+    /// Use [`Self::split_by_token_bytes`] to retrieve every token's original bytes.
     ///
     /// # Examples
     ///
@@ -249,14 +294,7 @@ impl CoreBPE {
     ///
     /// # Returns
     ///
-    /// * `Result<Vec<String>>`: A Result containing a vector of decoded tokens as strings, or an error
-    ///   if the string cannot be converted into a valid UTF-8 string.
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error if:
-    ///
-    /// * The input text cannot be converted into a valid UTF-8 string during the decoding process.
+    /// Returns an error if tokenization fails or the regex does not cover the entire input.
     ///
     pub fn split_by_token<'a>(
         &'a self,
@@ -266,22 +304,34 @@ impl CoreBPE {
         self.split_by_token_iter(text, use_special_tokens).collect()
     }
 
-    /// Iterator for decoding and splitting a String.
-    /// See `split_by_token` for more details.
+    /// Iterate the same UTF-8 groups as [`Self::split_by_token`].
+    ///
+    /// The entire input is tokenized before iteration. On a tokenization or coverage failure,
+    /// the iterator yields one error and then terminates.
     pub fn split_by_token_iter<'a>(
         &'a self,
         text: &'a str,
         use_special_tokens: bool,
     ) -> impl Iterator<Item = Result<String>> + 'a {
-        // First, encode the text using the BPE model
-        let encoded = match use_special_tokens {
-            true => self.encode_with_special_tokens(text),
-            false => self.encode_ordinary(text),
+        let (mut bytes, mut error) = match self.split_by_token_bytes(text, use_special_tokens) {
+            Ok(bytes) => (Some(bytes), None),
+            Err(error) => (None, Some(error)),
         };
-
-        self._decode_native_and_split(encoded).map(|token| {
-            // Map each token to a Result<String>
-            Ok(String::from_utf8_lossy(token.as_slice()).to_string())
+        let mut start = 0;
+        let mut end = 0;
+        std::iter::from_fn(move || {
+            if let Some(error) = error.take() {
+                return Some(Err(error));
+            }
+            for token in bytes.as_mut()? {
+                end += token.len();
+                if text.is_char_boundary(end) {
+                    let result = text[start..end].to_owned();
+                    start = end;
+                    return Some(Ok(result));
+                }
+            }
+            None
         })
     }
 
@@ -298,5 +348,71 @@ impl CoreBPE {
         text: &'a str,
     ) -> impl Iterator<Item = Result<String>> + 'a {
         self.split_by_token_iter(text, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_groups_and_token_bytes_preserve_unicode() {
+        for bpe in [
+            crate::r50k_base_singleton(),
+            crate::p50k_base_singleton(),
+            crate::cl100k_base_singleton(),
+            crate::o200k_base_singleton(),
+        ] {
+            for text in ["", "🙂", "😎", "Crème 雪 العربية देवनागरी 🫠"]
+            {
+                let strings = bpe.split_by_token(text, false).unwrap();
+                assert_eq!(strings.concat(), text);
+                let bytes: Vec<_> = bpe.split_by_token_bytes(text, false).unwrap().collect();
+                assert_eq!(bytes.concat(), text.as_bytes());
+                assert_eq!(bytes.len(), bpe.count_ordinary(text));
+            }
+        }
+
+        let cl100k = crate::cl100k_base_singleton();
+        let split: Vec<_> = cl100k.split_by_token_bytes("🙂", false).unwrap().collect();
+        assert_eq!(split, [&[0xf0, 0x9f][..], &[0x99, 0x82]]);
+        assert_eq!(cl100k.split_by_token("🙂", false).unwrap(), ["🙂"]);
+        let o200k = crate::o200k_base_singleton();
+        assert_eq!(o200k.count_ordinary("😎"), 2);
+        assert_eq!(o200k.split_by_token_ordinary("😎").unwrap(), ["😎"]);
+    }
+
+    #[test]
+    fn byte_splits_preserve_original_special_alias_spelling() {
+        let bpe = crate::o200k_harmony_singleton();
+        for alias in ["<|endofprompt|>", "<|reserved_200018|>"] {
+            let text = format!("🙂{alias}😎");
+            let split: Vec<_> = bpe.split_by_token_bytes(&text, true).unwrap().collect();
+            assert!(split.contains(&alias.as_bytes()));
+            assert_eq!(split.concat(), text.as_bytes());
+            assert_eq!(bpe.split_by_token(&text, true).unwrap().concat(), text);
+        }
+    }
+
+    #[test]
+    fn checked_token_decode_and_generic_count_preserve_valid_results() {
+        let bpe = crate::cl100k_base_singleton();
+        let text = "hello <|endoftext|> 🙂";
+        let allowed = bpe.special_tokens();
+        let (tokens, last) = bpe.encode(text, &allowed).unwrap();
+        let expected: Vec<_> = tokens.iter().copied().map(u64::from).collect();
+        assert_eq!(
+            bpe.encode_as::<u64>(text, &allowed).unwrap(),
+            (expected.clone(), last)
+        );
+        assert_eq!(bpe.encode_with_special_tokens_as::<u64>(text), expected);
+        assert_eq!(bpe.count(text, &allowed).unwrap(), tokens.len());
+        assert_eq!(bpe.count_with_special_tokens(text), tokens.len());
+        assert_eq!(bpe.decode_token_bytes(15339).unwrap(), b"hello");
+        assert_eq!(bpe.decode_token_bytes(100257).unwrap(), b"<|endoftext|>");
+        assert_eq!(
+            bpe.decode_token_bytes(Rank::MAX).unwrap_err().token,
+            Rank::MAX
+        );
     }
 }

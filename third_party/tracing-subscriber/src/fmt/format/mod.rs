@@ -36,6 +36,8 @@ use crate::{
     registry::LookupSpan,
 };
 
+#[cfg(not(feature = "smallvec"))]
+use alloc::vec::Vec;
 use std::fmt::{self, Debug, Display, Write};
 use tracing_core::{
     field::{self, Field, Visit},
@@ -227,8 +229,10 @@ where
 /// A type that can format a [set of fields] to a [`Writer`].
 ///
 /// [`FormatFields`] is primarily used in the context of [`FmtSubscriber`]. Each
-/// time a span or event with fields is recorded, the subscriber will format
-/// those fields with its associated [`FormatFields`] implementation.
+/// time a span or event with fields is recorded, the built-in event formats
+/// use the subscriber's associated field formatter. Custom event formatters
+/// may use [`FmtContext::field_format`] to do the same. The JSON event format
+/// requires custom field formatters to emit a valid JSON object.
 ///
 /// [set of fields]: crate::field::RecordFields
 /// [`FmtSubscriber`]: super::Subscriber
@@ -308,9 +312,10 @@ where
 /// [fields]: tracing_core::field
 pub struct Writer<'writer> {
     writer: &'writer mut dyn fmt::Write,
-    // TODO(eliza): add ANSI support
     is_ansi: bool,
     ansi_sanitization: bool,
+    #[cfg(feature = "ansi")]
+    pretty_style: Style,
 }
 
 /// A [`FormatFields`] implementation that formats fields by calling a function
@@ -329,7 +334,7 @@ pub struct FieldFnVisitor<'a, F> {
 }
 /// Marker for [`Format`] that indicates that the compact log format should be used.
 ///
-/// The compact format includes fields from all currently entered spans, after
+/// The compact format includes fields from the event's parent spans, after
 /// the event's fields. Span fields are ordered (but not grouped) by
 /// span, and span names are not shown. A more compact representation of the
 /// event's [`Level`] is used, and additional information—such as the event's
@@ -443,6 +448,8 @@ impl<'writer> Writer<'writer> {
             writer: writer as &mut dyn fmt::Write,
             is_ansi: false,
             ansi_sanitization: true,
+            #[cfg(feature = "ansi")]
+            pretty_style: Style::new(),
         }
     }
 
@@ -466,10 +473,14 @@ impl<'writer> Writer<'writer> {
     pub fn by_ref(&mut self) -> Writer<'_> {
         let is_ansi = self.is_ansi;
         let ansi_sanitization = self.ansi_sanitization;
+        #[cfg(feature = "ansi")]
+        let pretty_style = self.pretty_style;
         Writer {
             writer: self as &mut dyn fmt::Write,
             is_ansi,
             ansi_sanitization,
+            #[cfg(feature = "ansi")]
+            pretty_style,
         }
     }
 
@@ -687,7 +698,7 @@ impl<F, T> Format<F, T> {
 
     /// Use the full JSON format.
     ///
-    /// The full format includes fields from all entered spans.
+    /// The full format includes fields from the event's parent spans.
     ///
     /// # Example Output
     ///
@@ -908,7 +919,7 @@ impl<T> Format<Json, T> {
     }
 
     /// Sets whether or not the formatter will include a list (from root to
-    /// leaf) of all currently entered spans in formatted events.
+    /// leaf) of the event's parent spans in formatted events.
     ///
     /// See [`format::Json`][Json]
     #[cfg(feature = "json")]
@@ -991,12 +1002,12 @@ where
                 write!(writer, "{}", bold.paint(span.metadata().name()))?;
                 seen = true;
 
-                let ext = span.extensions();
-                if let Some(fields) = &ext.get::<FormattedFields<N>>() {
-                    if !fields.is_empty() {
+                ctx.with_span_fields(&span, |fields| {
+                    if let Some(fields) = fields.filter(|fields| !fields.is_empty()) {
                         write!(writer, "{}{}{}", bold.paint("{"), fields, bold.paint("}"))?;
                     }
-                }
+                    Ok(())
+                })?;
                 write!(writer, "{}", dimmed.paint(":"))?;
             }
 
@@ -1108,17 +1119,19 @@ where
             write!(writer, "{:0>2?} ", std::thread::current().id())?;
         }
 
-        let fmt_ctx = {
-            #[cfg(feature = "ansi")]
-            {
-                FmtCtx::new(ctx, event.parent(), writer.has_ansi_escapes())
+        // The scope runs from leaf to root. Compact needs the same spans in
+        // reverse order both before and after the event fields.
+        #[cfg(feature = "smallvec")]
+        let scope: smallvec::SmallVec<[_; 16]> = ctx.event_scope().into_iter().flatten().collect();
+        #[cfg(not(feature = "smallvec"))]
+        let scope: Vec<_> = ctx.event_scope().into_iter().flatten().collect();
+        if !scope.is_empty() {
+            let bold = writer.bold();
+            for span in scope.iter().rev() {
+                write!(writer, "{}:", bold.paint(span.name()))?;
             }
-            #[cfg(not(feature = "ansi"))]
-            {
-                FmtCtx::new(&ctx, event.parent())
-            }
-        };
-        write!(writer, "{}", fmt_ctx)?;
+            writer.write_char(' ')?;
+        }
 
         let dimmed = writer.dimmed();
 
@@ -1163,17 +1176,13 @@ where
 
         ctx.format_fields(writer.by_ref(), event)?;
 
-        for span in ctx
-            .event_scope()
-            .into_iter()
-            .flat_map(crate::registry::Scope::from_root)
-        {
-            let exts = span.extensions();
-            if let Some(fields) = exts.get::<FormattedFields<N>>() {
-                if !fields.is_empty() {
+        for span in scope.iter().rev() {
+            ctx.with_span_fields(span, |fields| {
+                if let Some(fields) = fields.filter(|fields| !fields.is_empty()) {
                     write!(writer, " {}", dimmed.paint(&fields.fields))?;
                 }
-            }
+                Ok(())
+            })?;
         }
         writeln!(writer)
     }
@@ -1251,11 +1260,32 @@ impl<'a> DefaultVisitor<'a> {
         }
     }
 
-    fn maybe_pad(&mut self) {
+    fn format_debug(&mut self, field: &Field, value: &dyn fmt::Debug) -> fmt::Result {
+        let name = field.name();
+
+        // Skip fields that are actually log metadata that have already been handled.
+        #[cfg(feature = "tracing-log")]
+        if name.starts_with("log.") {
+            return Ok(());
+        }
+
         if self.is_empty {
             self.is_empty = false;
         } else {
-            self.result = write!(self.writer, " ");
+            self.writer.write_char(' ')?;
+        }
+
+        if name == "message" {
+            write!(self.writer, "{value:?}")
+        } else {
+            write!(
+                self.writer,
+                "{}{}{value:?}",
+                self.writer
+                    .italic()
+                    .paint(name.strip_prefix("r#").unwrap_or(name)),
+                self.writer.dimmed().paint("="),
+            )
         }
     }
 }
@@ -1274,69 +1304,38 @@ impl field::Visit for DefaultVisitor<'_> {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        if self.result.is_err() {
+            return;
+        }
         let sanitize = self.writer.sanitizes_ansi_escapes();
-        if let Some(source) = value.source() {
+        let source = value.source();
+        self.result = if let Some(source) = source {
             let italic = self.writer.italic();
-            self.record_debug(
+            let dimmed = self.writer.dimmed();
+            self.format_debug(
                 field,
                 &format_args!(
                     "{} {}{}{}{}",
-                    EscapeGuard::new(format_args!("{}", value), sanitize),
+                    EscapeGuard::new(format_args!("{value}"), sanitize),
                     italic.paint(field.name()),
                     italic.paint(".sources"),
-                    self.writer.dimmed().paint("="),
+                    dimmed.paint("="),
                     ErrorSourceList::new(source, sanitize)
                 ),
             )
         } else {
-            self.record_debug(
+            self.format_debug(
                 field,
-                &format_args!("{}", EscapeGuard::new(format_args!("{}", value), sanitize)),
+                &format_args!("{}", EscapeGuard::new(format_args!("{value}"), sanitize)),
             )
-        }
+        };
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if self.result.is_err() {
-            return;
+        if self.result.is_ok() {
+            let value = EscapeGuard::new(value, self.writer.sanitizes_ansi_escapes());
+            self.result = self.format_debug(field, &value);
         }
-
-        let name = field.name();
-
-        // Skip fields that are actually log metadata that have already been handled
-        #[cfg(feature = "tracing-log")]
-        if name.starts_with("log.") {
-            debug_assert_eq!(self.result, Ok(())); // no need to update self.result
-            return;
-        }
-
-        // emit separating spaces if needed
-        self.maybe_pad();
-
-        self.result = match name {
-            "message" => {
-                // Escape ANSI characters to prevent malicious patterns (e.g., terminal injection attacks)
-                write!(
-                    self.writer,
-                    "{:?}",
-                    EscapeGuard::new(value, self.writer.sanitizes_ansi_escapes())
-                )
-            }
-            name if name.starts_with("r#") => write!(
-                self.writer,
-                "{}{}{:?}",
-                self.writer.italic().paint(&name[2..]),
-                self.writer.dimmed().paint("="),
-                value
-            ),
-            name => write!(
-                self.writer,
-                "{}{}{:?}",
-                self.writer.italic().paint(name),
-                self.writer.dimmed().paint("="),
-                value
-            ),
-        };
     }
 }
 
@@ -1382,72 +1381,6 @@ impl Display for ErrorSourceList<'_> {
     }
 }
 
-struct FmtCtx<'a, S, N> {
-    ctx: &'a FmtContext<'a, S, N>,
-    span: Option<&'a span::Id>,
-    #[cfg(feature = "ansi")]
-    ansi: bool,
-}
-
-impl<'a, S, N: 'a> FmtCtx<'a, S, N>
-where
-    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
-    N: for<'writer> FormatFields<'writer> + 'static,
-{
-    #[cfg(feature = "ansi")]
-    pub(crate) fn new(
-        ctx: &'a FmtContext<'_, S, N>,
-        span: Option<&'a span::Id>,
-        ansi: bool,
-    ) -> Self {
-        Self { ctx, span, ansi }
-    }
-
-    #[cfg(not(feature = "ansi"))]
-    pub(crate) fn new(ctx: &'a FmtContext<'_, S, N>, span: Option<&'a span::Id>) -> Self {
-        Self { ctx, span }
-    }
-
-    fn bold(&self) -> Style {
-        #[cfg(feature = "ansi")]
-        {
-            if self.ansi {
-                return Style::new().bold();
-            }
-        }
-
-        Style::new()
-    }
-}
-
-impl<'a, S, N: 'a> fmt::Display for FmtCtx<'a, S, N>
-where
-    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
-    N: for<'writer> FormatFields<'writer> + 'static,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bold = self.bold();
-        let mut seen = false;
-
-        let span = self
-            .span
-            .and_then(|id| self.ctx.ctx.span(id))
-            .or_else(|| self.ctx.ctx.lookup_current());
-
-        let scope = span.into_iter().flat_map(|span| span.scope().from_root());
-
-        for span in scope {
-            seen = true;
-            write!(f, "{}:", bold.paint(span.metadata().name()))?;
-        }
-
-        if seen {
-            f.write_char(' ')?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(not(feature = "ansi"))]
 struct Style;
 
@@ -1486,34 +1419,25 @@ impl<'a> FmtThreadName<'a> {
 
 impl fmt::Display for FmtThreadName<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use std::sync::atomic::{
-            AtomicUsize,
-            Ordering::{AcqRel, Acquire, Relaxed},
-        };
+        use std::sync::atomic::AtomicUsize;
 
-        // Track the longest thread name length we've seen so far in an atomic,
-        // so that it can be updated by any thread.
         static MAX_LEN: AtomicUsize = AtomicUsize::new(0);
-        let len = self.name.len();
-        // Snapshot the current max thread name length.
-        let mut max_len = MAX_LEN.load(Relaxed);
+        let width = thread_name_width(self.name, &MAX_LEN);
+        write!(f, "{:>width$}", self.name)
+    }
+}
 
-        while len > max_len {
-            // Try to set a new max length, if it is still the value we took a
-            // snapshot of.
-            match MAX_LEN.compare_exchange(max_len, len, AcqRel, Acquire) {
-                // We successfully set the new max value
-                Ok(_) => break,
-                // Another thread set a new max value since we last observed
-                // it! It's possible that the new length is actually longer than
-                // ours, so we'll loop again and check whether our length is
-                // still the longest. If not, we'll just use the newer value.
-                Err(actual) => max_len = actual,
-            }
-        }
+fn thread_name_width(name: &str, maximum: &std::sync::atomic::AtomicUsize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
 
-        // pad thread name using `max_len`
-        write!(f, "{:>width$}", self.name, width = max_len)
+    // Rust's formatting width measures Unicode scalar values, not bytes or
+    // terminal display cells.
+    let len = name.chars().count();
+    let prior = maximum.load(Relaxed);
+    if len > prior {
+        maximum.fetch_max(len, Relaxed).max(len)
+    } else {
+        prior
     }
 }
 
@@ -1795,7 +1719,6 @@ impl Display for TimingDisplay {
 pub(super) mod test {
     use crate::fmt::{test::MockMakeWriter, time::FormatTime};
     use alloc::{
-        borrow::ToOwned,
         format,
         string::{String, ToString},
     };
@@ -1808,7 +1731,7 @@ pub(super) mod test {
     use super::*;
 
     use regex::Regex;
-    use std::{fmt, path::Path};
+    use std::fmt;
 
     pub(crate) struct MockTime;
     impl FormatTime for MockTime {
@@ -1833,6 +1756,7 @@ pub(super) mod test {
         assert_info_hello(subscriber, make_writer, "hello\n")
     }
 
+    #[cfg(feature = "ansi")]
     fn test_ansi<T>(
         is_ansi: bool,
         expected: &str,
@@ -1855,10 +1779,12 @@ pub(super) mod test {
         builder: crate::fmt::SubscriberBuilder<DefaultFields, Format<T>>,
     ) where
         Format<T, MockTime>: FormatEvent<crate::Registry, DefaultFields>,
-        T: Send + Sync,
+        T: Send + Sync + 'static,
     {
         let make_writer = MockMakeWriter::default();
-        let subscriber = builder.with_writer(make_writer).with_timer(MockTime);
+        let subscriber = builder
+            .with_writer(make_writer.clone())
+            .with_timer(MockTime);
         run_test(subscriber, make_writer, expected)
     }
 
@@ -1891,10 +1817,7 @@ pub(super) mod test {
 
         let expected = Regex::new(&format!(
             "^fake time tracing_subscriber::fmt::format::test: {}:[0-9]+: hello\n$",
-            current_path()
-                // if we're on Windows, the path might contain backslashes, which
-                // have to be escaped before compiling the regex.
-                .replace('\\', "\\\\")
+            regex::escape(file!())
         ))
         .unwrap();
         let _default = set_default(&subscriber.into());
@@ -1933,7 +1856,7 @@ pub(super) mod test {
             .with_timer(MockTime);
         let expected = &format!(
             "fake time tracing_subscriber::fmt::format::test: {}: hello\n",
-            current_path(),
+            file!(),
         );
         assert_info_hello(subscriber, make_writer, expected);
     }
@@ -1952,6 +1875,7 @@ pub(super) mod test {
         assert_info_hello_ignore_numeric(subscriber, make_writer, expected);
     }
 
+    #[cfg(feature = "ansi")]
     #[test]
     fn pretty_default() {
         let make_writer = MockMakeWriter::default();
@@ -2161,6 +2085,7 @@ pub(super) mod test {
         }
     }
 
+    #[cfg(feature = "ansi")]
     mod pretty {
         use super::*;
 
@@ -2179,6 +2104,115 @@ pub(super) mod test {
 
             assert_info_hello_ignore_numeric(subscriber, make_writer, &expected)
         }
+    }
+
+    fn assert_named_values_sanitized<N, E>(fmt: E)
+    where
+        N: for<'writer> FormatFields<'writer> + Default + Send + Sync + 'static,
+        E: FormatEvent<crate::Registry, N> + Clone + Send + Sync + 'static,
+    {
+        use crate::layer::Layer as _;
+
+        struct Control;
+        impl fmt::Display for Control {
+            fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+                writer.write_str("left\u{1b}middle\u{85}right")
+            }
+        }
+        impl fmt::Debug for Control {
+            fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self, writer)
+            }
+        }
+
+        for sanitize in [true, false] {
+            let output = MockMakeWriter::default();
+            let subscriber = crate::fmt::layer()
+                .fmt_fields(N::default())
+                .event_format(fmt.clone())
+                .with_ansi(false)
+                .with_ansi_sanitization(sanitize)
+                .with_writer(output.clone())
+                .with_subscriber(crate::Registry::default());
+            tracing::subscriber::with_default(subscriber, || {
+                let span =
+                    tracing::info_span!("sanitized", initial = %Control, updated = field::Empty);
+                let _entered = span.enter();
+                span.record("updated", field::debug(Control));
+                tracing::info!(display_payload = %Control, debug_payload = ?Control);
+            });
+            let output = output.get_string();
+            let expected = if sanitize {
+                r"left\x1bmiddle\u{85}right"
+            } else {
+                "left\u{1b}middle\u{85}right"
+            };
+            assert_eq!(output.matches(expected).count(), 4, "{output:?}");
+            assert_eq!(output.contains('\u{1b}'), !sanitize, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn fmt_audit_sanitizes_named_display_and_debug_values() {
+        assert_named_values_sanitized::<DefaultFields, _>(format().without_time());
+        assert_named_values_sanitized::<DefaultFields, _>(format().compact().without_time());
+        #[cfg(feature = "ansi")]
+        assert_named_values_sanitized::<Pretty, _>(format().pretty().without_time());
+    }
+
+    #[test]
+    fn fmt_audit_separator_failure_is_sticky() {
+        struct RejectSeparator {
+            rejected: bool,
+            rest: String,
+        }
+        impl fmt::Write for RejectSeparator {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if text == " " && !self.rejected {
+                    self.rejected = true;
+                    Err(fmt::Error)
+                } else {
+                    self.rest.push_str(text);
+                    Ok(())
+                }
+            }
+        }
+        struct Check;
+        impl FormatEvent<crate::Registry, DefaultFields> for Check {
+            fn format_event(
+                &self,
+                _: &FmtContext<'_, crate::Registry, DefaultFields>,
+                _: Writer<'_>,
+                event: &Event<'_>,
+            ) -> fmt::Result {
+                let mut writer = RejectSeparator {
+                    rejected: false,
+                    rest: String::new(),
+                };
+                let mut visitor = DefaultVisitor::new(Writer::new(&mut writer), false);
+                event.record(&mut visitor);
+                assert!(visitor.finish().is_err());
+                assert!(writer.rejected);
+                assert!(writer.rest.is_empty());
+                Ok(())
+            }
+        }
+        let writer = MockMakeWriter::default();
+        let sub = crate::fmt::Subscriber::builder()
+            .event_format(Check)
+            .with_writer(writer)
+            .finish();
+        tracing::subscriber::with_default(sub, || tracing::info!(a = 1, b = 2));
+    }
+
+    #[test]
+    fn fmt_audit_unicode_thread_width_uses_scalars() {
+        use std::sync::atomic::AtomicUsize;
+        let max = AtomicUsize::new(0);
+        assert_eq!(thread_name_width("é", &max), 1);
+        assert_eq!(thread_name_width("é", &max), 1);
+        assert_eq!(thread_name_width("abc", &max), 3);
+        assert_eq!(thread_name_width("λ", &max), 3);
     }
 
     #[test]
@@ -2229,15 +2263,4 @@ pub(super) mod test {
         assert!(f.contains(FmtSpan::CLOSE));
     }
 
-    /// Returns the test's module path.
-    fn current_path() -> String {
-        Path::new("tracing-subscriber")
-            .join("src")
-            .join("fmt")
-            .join("format")
-            .join("mod.rs")
-            .to_str()
-            .expect("path must not contain invalid unicode")
-            .to_owned()
-    }
 }

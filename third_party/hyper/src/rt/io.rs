@@ -276,25 +276,25 @@ impl<'data> ReadBuf<'data> {
     }
 
     #[inline]
-    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    #[cfg(any(test, all(any(feature = "client", feature = "server"), feature = "http2")))]
     pub(crate) unsafe fn set_init(&mut self, n: usize) {
         self.init = self.init.max(n);
     }
 
     #[inline]
-    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    #[cfg(any(test, all(any(feature = "client", feature = "server"), feature = "http2")))]
     pub(crate) unsafe fn set_filled(&mut self, n: usize) {
         self.filled = self.filled.max(n);
     }
 
     #[inline]
-    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    #[cfg(any(test, all(any(feature = "client", feature = "server"), feature = "http2")))]
     pub(crate) fn len(&self) -> usize {
         self.filled
     }
 
     #[inline]
-    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    #[cfg(any(test, all(any(feature = "client", feature = "server"), feature = "http2")))]
     pub(crate) fn init_len(&self) -> usize {
         self.init
     }
@@ -321,6 +321,20 @@ impl fmt::Debug for ReadBuf<'_> {
 }
 
 impl ReadBufCursor<'_> {
+    /// Create a shorter-lived cursor over the same buffer, retaining its
+    /// filled and initialized lengths.
+    #[inline]
+    pub fn reborrow(&mut self) -> ReadBufCursor<'_> {
+        self.buf.unfilled()
+    }
+
+    /// Return all bytes that have been filled, including bytes filled before
+    /// this cursor was created.
+    #[inline]
+    pub fn filled(&self) -> &[u8] {
+        self.buf.filled()
+    }
+
     /// Access the unfilled part of the buffer.
     ///
     /// # Safety

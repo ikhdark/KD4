@@ -325,6 +325,54 @@ impl<F: Json> Validate<F> for IfThenElseValidator<F> {
     }
 }
 
+struct IfOnlyValidator<F: Json> {
+    schema: SchemaNode<F>,
+}
+
+impl<F: Json> Validate<F> for IfOnlyValidator<F> {
+    fn is_valid(&self, _: &F::Node<'_>, _: &mut ValidationContext) -> bool {
+        true
+    }
+
+    fn validate<'i>(
+        &self,
+        _: &F::Node<'i>,
+        _: &LazyLocation,
+        _: Option<&RefTracker>,
+        _: &mut ValidationContext,
+    ) -> Result<(), ValidationError<'i>> {
+        Ok(())
+    }
+
+    fn evaluate(
+        &self,
+        instance: &F::Node<'_>,
+        location: &LazyLocation,
+        tracker: Option<&RefTracker>,
+        ctx: &mut ValidationContext,
+    ) -> EvaluationResult {
+        self.evaluate_with_location(instance, location, &location.into(), tracker, ctx)
+    }
+
+    fn evaluate_with_location(
+        &self,
+        instance: &F::Node<'_>,
+        location: &LazyLocation,
+        instance_location: &Location,
+        tracker: Option<&RefTracker>,
+        ctx: &mut ValidationContext,
+    ) -> EvaluationResult {
+        let condition =
+            self.schema
+                .evaluate_instance_at(instance, location, instance_location, tracker, ctx);
+        if condition.valid {
+            EvaluationResult::from_node(&mut ctx.arena, condition)
+        } else {
+            EvaluationResult::valid_empty()
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn compile<'a, F: Json>(
     ctx: &compiler::Context<F>,
@@ -342,7 +390,13 @@ pub(crate) fn compile<'a, F: Json>(
         )),
         (None, Some(else_schema)) => Some(IfElseValidator::compile(ctx, schema, else_schema)),
         (Some(then_schema), None) => Some(IfThenValidator::compile(ctx, schema, then_schema)),
-        (None, None) => None,
+        (None, None) => {
+            let ctx = ctx.new_at_location("if");
+            Some(
+                compiler::compile(&ctx, ctx.as_resource_ref(schema))
+                    .map(|schema| Box::new(IfOnlyValidator { schema }) as Box<dyn Validate<F>>),
+            )
+        }
     }
 }
 
@@ -367,5 +421,33 @@ mod tests {
             "5 is not of types \"boolean\", \"object\"",
             "/if",
         );
+    }
+
+    #[test]
+    fn lone_if_preserves_only_successful_annotations() {
+        let schema = serde_json::json!({
+            "if": {"type": "string", "title": "inside", "default": "fallback"}
+        });
+        let validator = crate::draft202012::new(&schema).expect("schema builds");
+
+        let passing = serde_json::json!("value");
+        let evaluation = validator.evaluate(&passing);
+        assert!(evaluation.is_valid());
+        let annotations: Vec<_> = evaluation.iter_annotations().collect();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].schema_location, "/if");
+        assert_eq!(
+            annotations[0].annotations.value(),
+            &serde_json::json!({"title": "inside", "default": "fallback"})
+        );
+
+        let failing = serde_json::json!(0);
+        assert!(validator.is_valid(&failing));
+        assert!(validator.validate(&failing).is_ok());
+        assert!(validator.iter_errors(&failing).next().is_none());
+        let evaluation = validator.evaluate(&failing);
+        assert!(evaluation.is_valid());
+        assert!(evaluation.iter_annotations().next().is_none());
+        assert!(evaluation.iter_errors().next().is_none());
     }
 }

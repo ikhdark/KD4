@@ -100,7 +100,8 @@ pub fn lstat<P: path::Arg>(path: P) -> io::Result<Stat> {
 
 /// `readlink(path)`—Reads the contents of a symlink.
 ///
-/// If `reuse` is non-empty, reuse its buffer to store the result if possible.
+/// If `reuse` has enough capacity, use it to read the symlink target. The
+/// returned `CString` does not preserve spare capacity for the next call.
 ///
 /// # References
 ///  - [POSIX]
@@ -116,25 +117,26 @@ pub fn readlink<P: path::Arg, B: Into<Vec<u8>>>(path: P, reuse: B) -> io::Result
 }
 
 #[cfg(feature = "alloc")]
+#[allow(unsafe_code)]
 fn _readlink(path: &CStr, mut buffer: Vec<u8>) -> io::Result<CString> {
-    // This code would benefit from having a better way to read into
-    // uninitialized memory, but that requires `unsafe`.
     buffer.clear();
     buffer.reserve(SMALL_PATH_BUFFER_SIZE);
-    buffer.resize(buffer.capacity(), 0_u8);
 
     loop {
-        let nread = backend::fs::syscalls::readlink(path, &mut buffer)?;
+        let nread = backend::fs::syscalls::readlink(path, buffer.spare_capacity_mut())?;
 
-        let nread = nread as usize;
-        assert!(nread <= buffer.len());
-        if nread < buffer.len() {
-            buffer.resize(nread, 0_u8);
+        assert!(nread <= buffer.capacity());
+        if nread < buffer.capacity() {
+            // SAFETY: On success, `readlink` returns the number of bytes it
+            // initialized in the supplied buffer.
+            unsafe {
+                buffer.set_len(nread);
+            }
             return Ok(CString::new(buffer).unwrap());
         }
-        // Use `Vec` reallocation strategy to grow capacity exponentially.
-        buffer.reserve(1);
-        buffer.resize(buffer.capacity(), 0_u8);
+
+        // An exact fit may be truncated. Grow the buffer and try again.
+        buffer.reserve(buffer.capacity() + 1);
     }
 }
 

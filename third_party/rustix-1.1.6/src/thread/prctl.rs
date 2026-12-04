@@ -89,7 +89,7 @@ const PR_SET_NAME: c_int = 15;
 /// Set the name of the calling thread.
 ///
 /// Unlike `pthread_setname_np`, this function silently truncates the name to
-/// 16 bytes, as the Linux syscall does.
+/// fifteen bytes, leaving one byte for the terminating NUL.
 ///
 /// # References
 ///  - [`prctl(PR_SET_NAME,…)`]
@@ -138,12 +138,12 @@ impl TryFrom<i32> for SecureComputingMode {
 /// Get the secure computing mode of the calling thread.
 ///
 /// If the caller is not in secure computing mode, this returns
-/// [`SecureComputingMode::Disabled`]. If the caller is in strict secure
-/// computing mode, then this call will cause a [`Signal::KILL`] signal to be
-/// sent to the process. If the caller is in filter mode, and this system call
-/// is allowed by the seccomp filters, it returns
-/// [`SecureComputingMode::Filter`]; otherwise, the process is killed with a
-/// [`Signal::KILL`] signal.
+/// [`SecureComputingMode::Disabled`]. In strict mode, this syscall is not
+/// allowed and the calling thread is killed (the process exits if it has no
+/// other threads). In filter mode, this returns [`SecureComputingMode::Filter`]
+/// if the installed filter allows the call. Otherwise, the filter's action
+/// determines what happens, such as returning an errno, trapping, or killing
+/// the thread or process.
 ///
 /// Since Linux 3.8, the Seccomp field of the `/proc/[pid]/status` file
 /// provides a method of obtaining the same information, without the risk that
@@ -152,7 +152,6 @@ impl TryFrom<i32> for SecureComputingMode {
 /// # References
 ///  - [`prctl(PR_GET_SECCOMP,…)`]
 ///
-/// [`Signal::KILL`]: crate::signal::Signal::KILL
 /// [`prctl(PR_GET_SECCOMP,…)`]: https://man7.org/linux/man-pages/man2/prctl.2.html
 /// [the `proc` manual page]: https://man7.org/linux/man-pages/man5/proc.5.html
 #[inline]
@@ -165,12 +164,20 @@ const PR_SET_SECCOMP: c_int = 22;
 /// Set the secure computing mode for the calling thread, to limit the
 /// available system calls.
 ///
+/// This setter supports only [`SecureComputingMode::Strict`]. Installing a
+/// filter requires a filter program, which this function does not accept.
+/// [`SecureComputingMode::Disabled`] reports the absence of seccomp; it cannot
+/// be used to turn seccomp off. Both non-strict modes return `EINVAL`.
+///
 /// # References
 ///  - [`prctl(PR_SET_SECCOMP,…)`]
 ///
 /// [`prctl(PR_SET_SECCOMP,…)`]: https://man7.org/linux/man-pages/man2/prctl.2.html
 #[inline]
 pub fn set_secure_computing_mode(mode: SecureComputingMode) -> io::Result<()> {
+    if mode != SecureComputingMode::Strict {
+        return Err(io::Errno::INVAL);
+    }
     unsafe { prctl_2args(PR_SET_SECCOMP, mode as usize as *mut _) }.map(|_r| ())
 }
 
@@ -217,8 +224,8 @@ pub enum Capability {
     /// Allows `setgid` manipulation. Allows `setgroups`. Allows forged gids on
     /// socket credentials passing.
     SetGroupID = linux_raw_sys::general::CAP_SETGID,
-    /// Allows `set*uid` manipulation (including fsuid). Allows forged pids on
-    /// socket credentials passing.
+    /// Allows `set*uid` manipulation (including fsuid) and specifying a
+    /// different UID when passing socket credentials.
     SetUserID = linux_raw_sys::general::CAP_SETUID,
     /// Without VFS support for capabilities:
     ///  - Transfer any capability in your permitted set to any pid.
@@ -234,7 +241,7 @@ pub enum Capability {
     /// Allows binding to TCP/UDP sockets below 1024. Allows binding to ATM
     /// VCIs below 32.
     NetBindService = linux_raw_sys::general::CAP_NET_BIND_SERVICE,
-    /// Allow broadcasting, listen to multicast.
+    /// Unused by Linux.
     NetBroadcast = linux_raw_sys::general::CAP_NET_BROADCAST,
     /// Allow interface configuration. Allow administration of IP firewall,
     /// masquerading and accounting. Allow setting debug option on sockets.
@@ -512,7 +519,8 @@ bitflags! {
         /// when a `set-user-ID-root` program is executed, or when a process
         /// with an effective or real UID of [`Uid::ROOT`] calls `execve`.
         const NO_ROOT = 1_u32 << 0;
-        /// Set [`NO_ROOT`] irreversibly.
+        /// Prevent further changes to [`NO_ROOT`], whether it is set or clear.
+        /// Set both bits to enable the flag and lock it enabled.
         ///
         /// [`NO_ROOT`]: Self::NO_ROOT
         const NO_ROOT_LOCKED = 1_u32 << 1;
@@ -521,7 +529,8 @@ bitflags! {
         /// effective and filesystem UIDs are switched between zero and nonzero
         /// values.
         const NO_SETUID_FIXUP = 1_u32 << 2;
-        /// Set [`NO_SETUID_FIXUP`] irreversibly.
+        /// Prevent further changes to [`NO_SETUID_FIXUP`], whether it is set or clear.
+        /// Set both bits to enable the flag and lock it enabled.
         ///
         /// [`NO_SETUID_FIXUP`]: Self::NO_SETUID_FIXUP
         const NO_SETUID_FIXUP_LOCKED = 1_u32 << 3;
@@ -529,14 +538,17 @@ bitflags! {
         /// retain capabilities in its permitted set when it switches all of
         /// its UIDs to nonzero values.
         const KEEP_CAPS = 1_u32 << 4;
-        /// Set [`KEEP_CAPS`] irreversibly.
+        /// Prevent further changes to [`KEEP_CAPS`], whether it is set or clear.
+        /// Set both bits to enable the flag and lock it enabled. `execve`
+        /// clears `KEEP_CAPS` even when it is locked.
         ///
         /// [`KEEP_CAPS`]: Self::KEEP_CAPS
         const KEEP_CAPS_LOCKED = 1_u32 << 5;
         /// Setting this flag disallows raising ambient capabilities via the
         /// `prctl`'s `PR_CAP_AMBIENT_RAISE` operation.
         const NO_CAP_AMBIENT_RAISE = 1_u32 << 6;
-        /// Set [`NO_CAP_AMBIENT_RAISE`] irreversibly.
+        /// Prevent further changes to [`NO_CAP_AMBIENT_RAISE`], whether it is set or clear.
+        /// Set both bits to enable the flag and lock it enabled.
         ///
         /// [`NO_CAP_AMBIENT_RAISE`]: Self::NO_CAP_AMBIENT_RAISE
         const NO_CAP_AMBIENT_RAISE_LOCKED = 1_u32 << 7;
@@ -575,8 +587,6 @@ pub fn set_capabilities_secure_bits(bits: CapabilitiesSecureBits) -> io::Result<
 // PR_GET_TIMERSLACK/PR_SET_TIMERSLACK
 //
 
-const PR_GET_TIMERSLACK: c_int = 30;
-
 /// Get the `current` timer slack value of the calling thread.
 ///
 /// # References
@@ -585,7 +595,7 @@ const PR_GET_TIMERSLACK: c_int = 30;
 /// [`prctl(PR_GET_TIMERSLACK,…)`]: https://man7.org/linux/man-pages/man2/prctl.2.html
 #[inline]
 pub fn current_timer_slack() -> io::Result<u64> {
-    unsafe { prctl_1arg(PR_GET_TIMERSLACK) }.map(|r| r as u64)
+    syscalls::prctl_get_timerslack()
 }
 
 const PR_SET_TIMERSLACK: c_int = 29;
@@ -621,7 +631,10 @@ pub fn no_new_privs() -> io::Result<bool> {
 
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
 
-/// Set the calling thread's `no_new_privs` attribute.
+/// Enable the calling thread's `no_new_privs` attribute.
+///
+/// The attribute cannot be cleared once set. Passing `false` returns
+/// `EINVAL`, even if the attribute is currently clear.
 ///
 /// # References
 ///  - [`prctl(PR_SET_NO_NEW_PRIVS,…)`]
@@ -656,7 +669,10 @@ pub fn get_clear_child_tid_address() -> io::Result<Option<NonNull<c_void>>> {
 
 const PR_GET_THP_DISABLE: c_int = 42;
 
-/// Get the current setting of the `THP disable` flag for the calling thread.
+/// Report whether the process's shared address space has a THP-disable mode.
+///
+/// This returns `true` for both full disablement and disablement except when
+/// advised. It does not distinguish those modes.
 ///
 /// # References
 ///  - [`prctl(PR_GET_THP_DISABLE,…)`]
@@ -669,7 +685,9 @@ pub fn transparent_huge_pages_are_disabled() -> io::Result<bool> {
 
 const PR_SET_THP_DISABLE: c_int = 41;
 
-/// Set the state of the `THP disable` flag for the calling thread.
+/// Set full THP disablement for the process's shared address space.
+///
+/// `true` disables THP even when advised; `false` clears the disable mode.
 ///
 /// # References
 ///  - [`prctl(PR_SET_THP_DISABLE,…)`]
@@ -801,6 +819,11 @@ const PR_SVE_SET_VL_ONEXEC: u32 = 1_u32 << 18;
 
 /// Configure the thread's vector length of Scalable Vector Extension.
 ///
+/// Byte lengths outside the kernel's 16-bit field return [`io::Errno::RANGE`].
+/// The kernel may select a lower supported length. This setter does not report
+/// the selection, and the getter reports only the current configuration, not
+/// a change deferred until `execve`.
+///
 /// # References
 ///  - [`prctl(PR_SVE_SET_VL,…)`]
 ///
@@ -819,7 +842,10 @@ pub unsafe fn set_sve_vector_length_configuration(
     let vector_length_in_bytes =
         u32::try_from(vector_length_in_bytes).map_err(|_r| io::Errno::RANGE)?;
 
-    let mut bits = vector_length_in_bytes & PR_SVE_VL_LEN_MASK;
+    if vector_length_in_bytes > PR_SVE_VL_LEN_MASK {
+        return Err(io::Errno::RANGE);
+    }
+    let mut bits = vector_length_in_bytes;
 
     if vector_length_inherited_across_execve {
         bits |= PR_SVE_VL_INHERIT;
@@ -889,6 +915,9 @@ bitflags! {
 
 /// Get the current tagged address mode for the calling thread.
 ///
+/// The second return value is the MTE inclusion bitmap, separate from the
+/// mode flags.
+///
 /// # References
 ///  - [`prctl(PR_GET_TAGGED_ADDR_CTRL,…)`]
 ///
@@ -896,7 +925,7 @@ bitflags! {
 #[inline]
 pub fn current_tagged_address_mode() -> io::Result<(Option<TaggedAddressMode>, u32)> {
     let r = unsafe { prctl_1arg(PR_GET_TAGGED_ADDR_CTRL)? } as c_uint;
-    let mode = r & 0b111_u32;
+    let mode = r & !PR_MTE_TAG_MASK;
     let mte_tag = (r & PR_MTE_TAG_MASK) >> PR_MTE_TAG_SHIFT;
     Ok((TaggedAddressMode::from_bits(mode), mte_tag))
 }
@@ -904,6 +933,9 @@ pub fn current_tagged_address_mode() -> io::Result<(Option<TaggedAddressMode>, u
 const PR_SET_TAGGED_ADDR_CTRL: c_int = 55;
 
 /// Controls support for passing tagged user-space addresses to the kernel.
+///
+/// `mte_tag` is a 16-bit bitmap of the allowed MTE tags, not a tag number.
+/// Values larger than `0xffff` return [`io::Errno::RANGE`].
 ///
 /// # References
 ///  - [`prctl(PR_SET_TAGGED_ADDR_CTRL,…)`]
@@ -919,8 +951,11 @@ pub unsafe fn set_current_tagged_address_mode(
     mode: Option<TaggedAddressMode>,
     mte_tag: u32,
 ) -> io::Result<()> {
-    let config = mode.as_ref().map_or(0_u32, TaggedAddressMode::bits)
-        | ((mte_tag << PR_MTE_TAG_SHIFT) & PR_MTE_TAG_MASK);
+    if mte_tag > (PR_MTE_TAG_MASK >> PR_MTE_TAG_SHIFT) {
+        return Err(io::Errno::RANGE);
+    }
+    let config =
+        mode.as_ref().map_or(0_u32, TaggedAddressMode::bits) | (mte_tag << PR_MTE_TAG_SHIFT);
     prctl_2args(PR_SET_TAGGED_ADDR_CTRL, config as usize as *mut _).map(|_r| ())
 }
 
@@ -1042,7 +1077,10 @@ impl TryFrom<u32> for CoreSchedulingScope {
     }
 }
 
-/// Get core scheduling cookie of a process.
+/// Get the core scheduling cookie of a thread.
+///
+/// Only [`CoreSchedulingScope::Thread`] is accepted. Other scopes return
+/// `EINVAL`.
 ///
 /// # References
 ///  - [`prctl(PR_SCHED_CORE,PR_SCHED_CORE_GET,…)`]
@@ -1050,16 +1088,20 @@ impl TryFrom<u32> for CoreSchedulingScope {
 /// [`prctl(PR_SCHED_CORE,PR_SCHED_CORE_GET,…)`]: https://www.kernel.org/doc/html/v6.13/admin-guide/hw-vuln/core-scheduling.html
 #[inline]
 pub fn core_scheduling_cookie(pid: Pid, scope: CoreSchedulingScope) -> io::Result<u64> {
-    let mut value: MaybeUninit<u64> = MaybeUninit::uninit();
+    // PR_SCHED_CORE_GET requires eight-byte alignment on every architecture.
+    #[repr(C, align(8))]
+    struct AlignedCookie(MaybeUninit<u64>);
+
+    let mut value = AlignedCookie(MaybeUninit::uninit());
     unsafe {
         syscalls::prctl(
             PR_SCHED_CORE,
             PR_SCHED_CORE_GET as *mut _,
             pid.as_raw_nonzero().get() as usize as *mut _,
             scope as usize as *mut _,
-            value.as_mut_ptr().cast(),
+            value.0.as_mut_ptr().cast(),
         )?;
-        Ok(value.assume_init())
+        Ok(value.0.assume_init())
     }
 }
 
@@ -1109,7 +1151,10 @@ pub fn push_core_scheduling_cookie(pid: Pid, scope: CoreSchedulingScope) -> io::
 
 const PR_SCHED_CORE_SHARE_FROM: usize = 3;
 
-/// Pull core scheduling cookie from a process.
+/// Pull the core scheduling cookie from a thread.
+///
+/// Only [`CoreSchedulingScope::Thread`] is accepted. Other scopes return
+/// `EINVAL`.
 ///
 /// # References
 ///  - [`prctl(PR_SCHED_CORE,PR_SCHED_CORE_SHARE_FROM,…)`]

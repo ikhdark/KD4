@@ -44,8 +44,6 @@ impl<DB: Database> Default for QueryBuilder<DB> {
     }
 }
 
-const ERROR: &str = "BUG: query must not be shared at this point in time";
-
 impl<DB: Database> QueryBuilder<DB>
 where
     DB: Database,
@@ -121,7 +119,7 @@ where
     /// e.g. check that strings aren't too long, numbers are within expected ranges, etc.
     pub fn push(&mut self, sql: impl Display) -> &mut Self {
         self.sanity_check();
-        let query: &mut String = Arc::get_mut(&mut self.query).expect(ERROR);
+        let query: &mut String = Arc::make_mut(&mut self.query);
 
         write!(query, "{sql}").expect("error formatting `sql`");
 
@@ -129,6 +127,9 @@ where
     }
 
     /// Push a bind argument placeholder (`?` or `$N` for Postgres) and bind a value to it.
+    ///
+    /// # Panics
+    /// Panics if encoding the value fails or the builder must be reset after `.build()`.
     ///
     /// ### Note: Database-specific Limits
     /// Note that every database has a practical limit on the number of bind parameters
@@ -158,13 +159,12 @@ where
     {
         self.sanity_check();
 
+        let query = Arc::make_mut(&mut self.query);
         let arguments = self
             .arguments
             .as_mut()
             .expect("BUG: Arguments taken already");
         arguments.add(value).expect("Failed to add argument");
-
-        let query: &mut String = Arc::get_mut(&mut self.query).expect(ERROR);
         arguments
             .format_placeholder(query)
             .expect("error in format_placeholder");
@@ -194,9 +194,9 @@ where
     /// }
     /// separated.push_unseparated(") ");
     ///
-    /// let mut query = query_builder.build();
+    /// let query = query_builder.build();
     /// let sql = query.sql();
-    /// assert!(sql.ends_with("in (?, ?) "));
+    /// assert!(sql.as_str().ends_with("in (?, ?) "));
     /// # }
     /// ```
     pub fn separated<Sep>(&mut self, separator: Sep) -> Separated<'_, DB, Sep>
@@ -233,23 +233,15 @@ where
     /// [`.persistent(false)`][Query::persistent] after [`.build()`][Self::build] to avoid
     /// filling up the connection's prepared statement cache.
     ///
-    /// Because the `Arguments` API has a lifetime that must live longer than `Self`, you cannot
-    /// bind by-reference from an iterator unless that iterator yields references that live
-    /// longer than `Self`, even if the specific `Arguments` implementation doesn't actually
-    /// borrow the values (like `MySqlArguments` and `PgArguments` immediately encode the arguments
-    /// and don't borrow them past the `.add()` call).
-    ///
-    /// So basically, if you want to bind by-reference you need an iterator that yields references,
-    /// e.g. if you have values in a `Vec` you can do `.iter()` instead of `.into_iter()`. The
-    /// example below uses an iterator that creates values on the fly
-    /// and so cannot bind by-reference.
+    /// The lifetime of a borrowed bind value is independent of the builder's lifetime.
+    /// For values produced by the iterator, you may bind a reference to a field within the closure.
     ///
     /// ### Example (MySQL)
     ///
     /// ```rust
     /// # #[cfg(feature = "mysql")]
     /// # {
-    /// use sqlx::{Execute, MySql, QueryBuilder};
+    /// use sqlx::{Arguments, Execute, MySql, QueryBuilder};
     ///
     /// struct User {
     ///     id: i32,
@@ -278,9 +270,6 @@ where
     ///
     /// // Note that `.into_iter()` wasn't needed here since `users` is already an iterator.
     /// query_builder.push_values(users.take(BIND_LIMIT / 4), |mut b, user| {
-    ///     // If you wanted to bind these by-reference instead of by-value,
-    ///     // you'd need an iterator that yields references that live as long as `query_builder`,
-    ///     // e.g. collect it to a `Vec` first.
     ///     b.push_bind(user.id)
     ///         .push_bind(user.username)
     ///         .push_bind(user.email)
@@ -294,14 +283,14 @@ where
     /// // of the query.
     ///
     /// // These are methods of the `Execute` trait, not normally meant to be called in user code.
+    /// let arguments = query.take_arguments().unwrap().unwrap();
     /// let sql = query.sql();
-    /// let arguments = query.take_arguments().unwrap();
     ///
-    /// assert!(sql.starts_with(
+    /// assert!(sql.as_str().starts_with(
     ///     "INSERT INTO users(id, username, email, password) VALUES (?, ?, ?, ?), (?, ?, ?, ?)"
     /// ));
     ///
-    /// assert!(sql.ends_with("(?, ?, ?, ?)"));
+    /// assert!(sql.as_str().ends_with("(?, ?, ?, ?)"));
     ///
     /// // Not a normally exposed function, only used for this doctest.
     /// // 65535 / 4 = 16383 (rounded down)
@@ -361,7 +350,7 @@ where
     /// ```rust
     /// # #[cfg(feature = "mysql")]
     /// # {
-    /// use sqlx::{Execute, MySql, QueryBuilder};
+    /// use sqlx::{Arguments, Execute, MySql, QueryBuilder};
     ///
     /// struct User {
     ///     id: i32,
@@ -390,9 +379,6 @@ where
     ///
     /// // Note that `.into_iter()` wasn't needed here since `users` is already an iterator.
     /// query_builder.push_tuples(users.take(BIND_LIMIT / 4), |mut b, user| {
-    ///     // If you wanted to bind these by-reference instead of by-value,
-    ///     // you'd need an iterator that yields references that live as long as `query_builder`,
-    ///     // e.g. collect it to a `Vec` first.
     ///     b.push_bind(user.id)
     ///         .push_bind(user.username)
     ///         .push_bind(user.email)
@@ -406,14 +392,14 @@ where
     /// // of the query.
     ///
     /// // These are methods of the `Execute` trait, not normally meant to be called in user code.
+    /// let arguments = query.take_arguments().unwrap().unwrap();
     /// let sql = query.sql();
-    /// let arguments = query.take_arguments().unwrap();
     ///
-    /// assert!(sql.starts_with(
+    /// assert!(sql.as_str().starts_with(
     ///     "SELECT * FROM users WHERE (id, username, email, password) in ((?, ?, ?, ?), (?, ?, ?, ?), "
     /// ));
     ///
-    /// assert!(sql.ends_with("(?, ?, ?, ?)) "));
+    /// assert!(sql.as_str().ends_with("(?, ?, ?, ?)) "));
     ///
     /// // Not a normally exposed function, only used for this doctest.
     /// // 65535 / 4 = 16383 (rounded down)
@@ -517,16 +503,19 @@ where
     /// The query is truncated to the initial fragment provided to [`new()`][Self::new] and
     /// the bind arguments are reset.
     pub fn reset(&mut self) -> &mut Self {
-        // Someone can hold onto a clone of `self.query`, to avoid panicking here we should just
-        // allocate a new `String`.
-        let query: &mut String = Arc::make_mut(&mut self.query);
-        query.truncate(self.init_len);
+        if let Some(query) = Arc::get_mut(&mut self.query) {
+            query.truncate(self.init_len);
+        } else {
+            // Existing queries or snapshots still own the old SQL. Copy only the prefix we keep.
+            self.query = Arc::new(self.query[..self.init_len].to_owned());
+        }
         self.arguments = Some(Default::default());
 
         self
     }
 
-    /// Get the current build SQL; **note**: may not be syntactically correct.
+    /// Get an owned snapshot of the current SQL; it may not be syntactically correct.
+    /// The snapshot remains unchanged when the builder is modified.
     pub fn sql(&self) -> SqlStr {
         AssertSqlSafe(self.query.clone()).into_sql_str()
     }

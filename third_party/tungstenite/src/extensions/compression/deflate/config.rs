@@ -490,7 +490,7 @@ impl DeflateConfig {
             received
         };
 
-        let client_max_window_bits = match server.client_max_window_bits {
+        let client_max_window_bits = match server.client_max_window_bits.flatten() {
             None => {
                 // From RFC 7692 Section 7.1.2.2:
                 //
@@ -508,25 +508,7 @@ impl DeflateConfig {
                 //   32,768 bytes.
                 client_max_window_bits
             }
-            Some(None) => {
-                // From RFC 7692 Section 7.1.2.2:
-                //
-                //   If the "client_max_window_bits" extension parameter in a
-                //   received extension negotiation offer has a value, the
-                //   server may either ignore this value or use this value to
-                //   avoid allocating an unnecessarily big LZ77 sliding window
-                //   by including the "client_max_window_bits" extension
-                //   parameter in the corresponding extension negotiation
-                //   response to the offer with a value equal to or smaller than
-                //   the received value.
-                //
-                // It's not completely clear whether the RFC allows the server
-                // to send the parameter without a value, but in the spirit of
-                // Postel's law, interpret this as the server not constraining
-                // the client.
-                client_max_window_bits
-            }
-            Some(Some(received)) => {
+            Some(received) => {
                 // From RFC 7692 Section 7.1.2.2:
                 //
                 // By including this extension parameter in an extension
@@ -540,13 +522,7 @@ impl DeflateConfig {
                     ));
                 }
 
-                if received > client_max_window_bits {
-                    // The server sent us a larger value back than the one we sent.
-                    return Err(NegotiationError::UnsupportedClientMaxWindowBitsValue(
-                        received.get(),
-                    ));
-                }
-
+                // An offered client window is a local hint, not a bound on the response.
                 client_max_window_bits.min(received)
             }
         };
@@ -566,6 +542,16 @@ impl DeflateConfig {
 }
 
 impl PermessageDeflateConfig {
+    /// Whether the peer's response can accept this specific on-wire offer.
+    #[cfg(feature = "handshake")]
+    pub(crate) fn allows_response(self, response: Self) -> bool {
+        (!self.server_no_context_takeover || response.server_no_context_takeover)
+            && self
+                .server_max_window_bits
+                .is_none_or(|cap| response.server_max_window_bits.is_some_and(|bits| bits <= cap))
+            && (response.client_max_window_bits.is_none() || self.client_max_window_bits.is_some())
+    }
+
     /// Generate the corresponding [`WebsocketProtocolExtension`] value.
     fn as_extension(&self) -> WebsocketProtocolExtension {
         let Self {
@@ -599,6 +585,21 @@ impl PermessageDeflateConfig {
         )
     }
 
+    /// Parses the response parameters, where a client window must have a value.
+    #[cfg(feature = "handshake")]
+    pub(crate) fn parse_response_params<'p>(
+        params: impl IntoIterator<Item = &'p WebsocketExtensionParam>,
+    ) -> Result<Self, ParameterError> {
+        let config = Self::parse_params(params)?;
+        if config.client_max_window_bits == Some(None) {
+            return Err(ParameterError::InvalidParameterValue {
+                name: CLIENT_MAX_WINDOW_BITS,
+                value: String::new(),
+            });
+        }
+        Ok(config)
+    }
+
     /// Parses the extension parameter list for a `Sec-WebSocket-Extensions` header.
     pub(crate) fn parse_params<'p>(
         params: impl IntoIterator<Item = &'p WebsocketExtensionParam>,
@@ -630,12 +631,9 @@ impl PermessageDeflateConfig {
                 ParamName::MaxWindowBits(role) => {
                     let bits = value
                         .map(|bits| {
-                            // This is more lenient than the RFC allows in that
-                            // it will successfully parse an input with leading
-                            // zeros. This is in line with Postel's Law ("be
-                            // conservative in what you send, be liberal in what
-                            // you accept") and won't affect handling for an
-                            // RFC-compliant peer.
+                            if bits.starts_with('0') || !bits.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(value);
+                            }
                             bits.parse()
                                 .ok()
                                 .filter(|bits| ALLOWED_WINDOW_BITS.contains(bits))

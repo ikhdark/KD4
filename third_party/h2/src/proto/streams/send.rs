@@ -77,7 +77,7 @@ impl Send {
         Ok(stream_id)
     }
 
-    fn check_headers(fields: &http::HeaderMap) -> Result<(), UserError> {
+    fn check_headers(fields: &http::HeaderMap, request: bool) -> Result<(), UserError> {
         // 8.1.2.2. Connection-Specific Header Fields
         if fields.contains_key(http::header::CONNECTION)
             || fields.contains_key(http::header::TRANSFER_ENCODING)
@@ -87,8 +87,9 @@ impl Send {
         {
             tracing::debug!("illegal connection-specific headers found");
             return Err(UserError::MalformedHeaders);
-        } else if let Some(te) = fields.get(http::header::TE) {
-            if te != "trailers" {
+        }
+        for te in fields.get_all(http::header::TE) {
+            if !request || !te.as_bytes().eq_ignore_ascii_case(b"trailers") {
                 tracing::debug!("illegal connection-specific headers found");
                 return Err(UserError::MalformedHeaders);
             }
@@ -113,11 +114,8 @@ impl Send {
             self.init_window_sz
         );
 
-        Self::check_headers(frame.fields())?;
-
-        // Queue the frame for sending
-        self.prioritize
-            .queue_frame(frame.into(), buffer, stream, task);
+        Self::check_headers(frame.fields(), true)?;
+        self.prioritize.queue_push_promise(frame, buffer, stream, task);
 
         Ok(())
     }
@@ -136,7 +134,7 @@ impl Send {
             self.init_window_sz
         );
 
-        Self::check_headers(frame.fields())?;
+        Self::check_headers(frame.fields(), frame.pseudo().method.is_some())?;
 
         let end_stream = frame.is_end_stream();
 
@@ -144,7 +142,7 @@ impl Send {
         stream.state.send_open(end_stream)?;
 
         let mut pending_open = false;
-        if counts.peer().is_local_init(frame.stream_id()) && !stream.is_pending_push {
+        if counts.peer().is_local_init(frame.stream_id()) && !stream.is_pending_push && !stream.is_counted {
             self.prioritize.queue_open(stream);
             pending_open = true;
         }
@@ -167,14 +165,13 @@ impl Send {
         Ok(())
     }
 
-    /// Send interim informational headers (1xx responses) without changing stream state.
-    /// This allows multiple interim informational responses to be sent before the final response.
+    /// Send informational headers (1xx) without committing final response headers.
     pub fn send_interim_informational_headers<B>(
         &mut self,
         frame: frame::Headers,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        _counts: &mut Counts,
+        counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), UserError> {
         tracing::trace!(
@@ -184,17 +181,21 @@ impl Send {
         );
 
         // Validate headers
-        Self::check_headers(frame.fields())?;
+        Self::check_headers(frame.fields(), false)?;
 
         debug_assert!(frame.is_informational(),
             "Frame must be informational (1xx status code) at this point. Validation should happen at the public API boundary.");
         debug_assert!(!frame.is_end_stream(),
             "Informational frames must not have end_stream flag set. Validation should happen at the internal send informational header streams.");
 
-        // Queue the frame for sending WITHOUT changing stream state
-        // This is the key difference from send_headers - we don't call stream.state.send_open()
-        self.prioritize
-            .queue_frame(frame.into(), buffer, stream, task);
+        stream.state.send_interim()?;
+        if counts.peer().is_local_init(frame.stream_id()) && !stream.is_pending_push && !stream.is_counted {
+            self.prioritize.queue_open(stream);
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
+        self.prioritize.queue_frame(frame.into(), buffer, stream, task);
 
         Ok(())
     }
@@ -211,7 +212,7 @@ impl Send {
     ) {
         let is_reset = stream.state.is_reset();
         let is_closed = stream.state.is_closed();
-        let is_empty = stream.pending_send.is_empty();
+        let is_empty = stream.pending_send.is_empty() && stream.buffered_send_data == 0;
         let stream_id = stream.id;
 
         tracing::trace!(
@@ -251,20 +252,15 @@ impl Send {
             return;
         }
 
-        // If the stream hasn't been opened yet (its initial HEADERS are still
-        // sitting in `pending_open`/`pending_send`), clearing the queue would
-        // drop those HEADERS and let a RST_STREAM become the first frame on an
-        // idle stream. HTTP/2 forbids that: §5.1 allows only HEADERS/PRIORITY
-        // on idle streams and §6.4 says RST_STREAM on idle is a PROTOCOL_ERROR.
-        // Keep the queued HEADERS so the stream opens, then send the reset
-        // immediately after.
-        if !stream.is_pending_open {
-            // Otherwise, drop any buffered DATA/HEADERS and only send the
-            // reset.
-            //
-            // Note that we don't call `self.recv_err` because we want to enqueue
-            // the reset frame before transitioning the stream inside
-            // `reclaim_all_capacity`.
+        if stream.is_pending_open && !counts.peer().is_server() {
+            // A client request still needs its initial HEADERS before RST_STREAM.
+            self.prioritize.clear_except_opening_headers(buffer, stream);
+        } else {
+            // A promised stream was already reserved, so a reset does not
+            // require opening it or claiming a concurrency slot.
+            if stream.is_pending_open {
+                self.prioritize.cancel_pending_open(stream);
+            }
             self.prioritize.clear_queue(buffer, stream);
         }
 
@@ -289,6 +285,9 @@ impl Send {
         }
 
         stream.state.set_scheduled_reset(reason);
+        if counts.peer().is_server() && stream.is_pending_open {
+            self.prioritize.cancel_pending_open(stream);
+        }
 
         self.prioritize.reclaim_reserved_capacity(stream, counts);
         self.prioritize.schedule_send(stream, task);
@@ -325,7 +324,7 @@ impl Send {
         // caller cannot make this crate *generate* a message §8.2.2 forbids.
         // Checked before the state transition so a rejected call leaves the stream
         // untouched and still able to send valid trailers.
-        Self::check_headers(frame.fields())?;
+        Self::check_headers(frame.fields(), false)?;
 
         // TODO: Should this logic be moved into state.rs?
         if !stream.state.is_send_streaming() {
@@ -526,6 +525,20 @@ impl Send {
         // cause the flow-control window to become positive.
         if let Some(val) = settings.initial_window_size() {
             let old_val = self.init_window_sz;
+            // No DATA is sent between setting entries. The extreme deltas
+            // detect all intermediate window errors without applying every
+            // value to every stream (the final delta is applied below).
+            if let Some((min, max)) = settings.initial_window_bounds() {
+                store.try_for_each(|stream| {
+                    if !stream.state.is_send_closed() || stream.buffered_send_data != 0 {
+                        stream
+                            .send_flow
+                            .check_initial_window_bounds(old_val, min, max)
+                            .map_err(Error::library_go_away)?;
+                    }
+                    Ok::<_, Error>(())
+                })?;
+            }
             self.init_window_sz = val;
 
             match val.cmp(&old_val) {

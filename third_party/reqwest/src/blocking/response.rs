@@ -2,13 +2,13 @@ use std::fmt;
 use std::io::{self, Read};
 use std::mem;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{stream, StreamExt};
 use http;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, BodyStream, StreamBody};
+use hyper::body::Frame;
 use hyper::header::HeaderMap;
 #[cfg(feature = "json")]
 use serde::de::DeserializeOwned;
@@ -22,7 +22,7 @@ use crate::{async_impl, StatusCode, Url, Version};
 /// A Response to a submitted `Request`.
 pub struct Response {
     inner: async_impl::Response,
-    body: Option<Pin<Box<dyn futures_util::io::AsyncRead + Send + Sync>>>,
+    chunk: Bytes,
     timeout: Option<Duration>,
     _thread_handle: KeepCoreThreadAlive,
 }
@@ -41,7 +41,7 @@ impl Response {
     ) -> Response {
         Response {
             inner: res,
-            body: None,
+            chunk: Bytes::new(),
             timeout,
             _thread_handle: thread,
         }
@@ -190,7 +190,7 @@ impl Response {
         self.inner.extensions_mut()
     }
 
-    /// Get the content length of the response, if it is known.
+    /// Get the remaining length of the response body, if it is known.
     ///
     ///
     /// This value does not directly represents the value of the `Content-Length`
@@ -204,10 +204,12 @@ impl Response {
     /// - The response is gzipped and automatically decoded (thus changing the
     ///   actual decoded length).
     pub fn content_length(&self) -> Option<u64> {
-        self.inner.content_length()
+        self.inner
+            .content_length()?
+            .checked_add(self.chunk.len() as u64)
     }
 
-    /// Try and deserialize the response body as JSON using `serde`.
+    /// Try and deserialize the remaining response body as JSON using `serde`.
     ///
     /// # Optional
     ///
@@ -245,14 +247,15 @@ impl Response {
     /// [`serde_json::from_reader`]: https://docs.serde.rs/serde_json/fn.from_reader.html
     #[cfg(feature = "json")]
     #[cfg_attr(docsrs, doc(cfg(feature = "json")))]
-    pub fn json<T: DeserializeOwned>(self) -> crate::Result<T> {
+    pub fn json<T: DeserializeOwned>(mut self) -> crate::Result<T> {
+        self.restore_unread_chunk();
         wait::timeout(self.inner.json(), self.timeout).map_err(|e| match e {
             wait::Waited::TimedOut(e) => crate::error::decode(e),
             wait::Waited::Inner(e) => e,
         })
     }
 
-    /// Get the full response body as `Bytes`.
+    /// Get the remaining response body as `Bytes`.
     ///
     /// # Example
     ///
@@ -264,14 +267,15 @@ impl Response {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn bytes(self) -> crate::Result<Bytes> {
+    pub fn bytes(mut self) -> crate::Result<Bytes> {
+        self.restore_unread_chunk();
         wait::timeout(self.inner.bytes(), self.timeout).map_err(|e| match e {
             wait::Waited::TimedOut(e) => crate::error::decode(e),
             wait::Waited::Inner(e) => e,
         })
     }
 
-    /// Get the response text.
+    /// Get the remaining response body as text.
     ///
     /// This method decodes the response body with BOM sniffing
     /// and with malformed sequences replaced with the [`char::REPLACEMENT_CHARACTER`].
@@ -292,14 +296,15 @@ impl Response {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn text(self) -> crate::Result<String> {
+    pub fn text(mut self) -> crate::Result<String> {
+        self.restore_unread_chunk();
         wait::timeout(self.inner.text(), self.timeout).map_err(|e| match e {
             wait::Waited::TimedOut(e) => crate::error::decode(e),
             wait::Waited::Inner(e) => e,
         })
     }
 
-    /// Get the response text given a specific encoding.
+    /// Get the remaining response body as text given a specific encoding.
     ///
     /// This method decodes the response body with BOM sniffing
     /// and with malformed sequences replaced with the [`char::REPLACEMENT_CHARACTER`].
@@ -325,7 +330,8 @@ impl Response {
     /// ```
     #[cfg(feature = "charset")]
     #[cfg_attr(docsrs, doc(cfg(feature = "charset")))]
-    pub fn text_with_charset(self, default_encoding: &str) -> crate::Result<String> {
+    pub fn text_with_charset(mut self, default_encoding: &str) -> crate::Result<String> {
+        self.restore_unread_chunk();
         wait::timeout(self.inner.text_with_charset(default_encoding), self.timeout).map_err(|e| {
             match e {
                 wait::Waited::TimedOut(e) => crate::error::decode(e),
@@ -379,14 +385,14 @@ impl Response {
     /// ```
     pub fn error_for_status(self) -> crate::Result<Self> {
         let Response {
-            body,
+            chunk,
             inner,
             timeout,
             _thread_handle,
         } = self;
         inner.error_for_status().map(move |inner| Response {
             inner,
-            body,
+            chunk,
             timeout,
             _thread_handle,
         })
@@ -414,30 +420,45 @@ impl Response {
 
     // private
 
-    fn body_mut(&mut self) -> Pin<&mut dyn futures_util::io::AsyncRead> {
-        if self.body.is_none() {
-            let body = mem::replace(
-                self.inner.body_mut(),
-                async_impl::body::boxed(http_body_util::Empty::new()),
-            );
-
-            self.body = Some(Box::pin(
-                async_impl::body::Body::wrap(body)
-                    .into_data_stream()
-                    .map_err(crate::error::Error::into_io)
-                    .into_async_read(),
-            ));
+    // Hand an unread partial frame back to the inner body so the consuming
+    // helpers still use its original decoding, errors, and timeout wrappers.
+    fn restore_unread_chunk(&mut self) {
+        if !self.chunk.is_empty() {
+            let chunk = mem::take(&mut self.chunk);
+            let body = self.inner.body_mut();
+            let tail = mem::replace(body, async_impl::body::boxed(http_body_util::Empty::new()));
+            let prefix = stream::iter([Ok(Frame::data(chunk))]);
+            *body = async_impl::body::boxed(StreamBody::new(prefix.chain(BodyStream::new(tail))));
         }
-        self.body.as_mut().expect("body was init").as_mut()
     }
 }
 
 impl Read for Response {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use futures_util::io::AsyncReadExt;
+        if buf.is_empty() {
+            return Ok(0);
+        }
 
-        let timeout = self.timeout;
-        wait::timeout(self.body_mut().read(buf), timeout).map_err(|e| match e {
+        let chunk = &mut self.chunk;
+        let body = self.inner.body_mut();
+        let read = async {
+            while chunk.is_empty() {
+                let Some(frame) = body.frame().await else {
+                    return Ok(0);
+                };
+                if let Ok(data) = frame
+                    .map_err(|e| crate::error::body(e).into_io())?
+                    .into_data()
+                {
+                    *chunk = data;
+                }
+            }
+            let n = buf.len().min(chunk.len());
+            buf[..n].copy_from_slice(&chunk.split_to(n));
+            Ok(n)
+        };
+
+        wait::timeout(read, self.timeout).map_err(|e| match e {
             wait::Waited::TimedOut(e) => crate::error::decode(e).into_io(),
             wait::Waited::Inner(e) => e,
         })
@@ -448,5 +469,63 @@ impl<T: Into<async_impl::body::Body>> From<http::Response<T>> for Response {
     fn from(r: http::Response<T>) -> Response {
         let response = async_impl::Response::from(r);
         Response::new(response, None, KeepCoreThreadAlive::empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audited_blocking_consumes_unread_response_bytes_and_text() {
+        let mut response: Response = http::Response::new("abcdef").into();
+        assert_eq!(response.read(&mut []).unwrap(), 0);
+        assert_eq!(response.content_length(), Some(6));
+        assert_eq!(response.text().unwrap(), "abcdef");
+
+        let mut response: Response = http::Response::new("abcdef").into();
+        let mut first = [0];
+        response.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"a");
+        assert_eq!(response.content_length(), Some(5));
+        assert_eq!(
+            response.error_for_status().unwrap().bytes().unwrap(),
+            &b"bcdef"[..]
+        );
+
+        let mut response: Response = http::Response::new("abcdef").into();
+        let mut copied = Vec::new();
+        assert_eq!(response.copy_to(&mut copied).unwrap(), 6);
+        assert_eq!(copied, b"abcdef");
+        assert!(response.bytes().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn audited_blocking_json_after_partial_read() {
+        let mut response: Response = http::Response::new("!123").into();
+        response.read_exact(&mut [0]).unwrap();
+        assert_eq!(response.json::<u32>().unwrap(), 123);
+    }
+
+    #[cfg(feature = "charset")]
+    #[test]
+    fn audited_blocking_charset_after_partial_read() {
+        let mut response: Response = http::Response::builder()
+            .header(
+                crate::header::CONTENT_TYPE,
+                "text/plain; charset=windows-1252",
+            )
+            .body(Bytes::from_static(b"!caf\xe9"))
+            .unwrap()
+            .into();
+        response.read_exact(&mut [0]).unwrap();
+        assert_eq!(response.text_with_charset("utf-8").unwrap(), "café");
+    }
+
+    #[test]
+    fn audited_blocking_text_strips_only_initial_utf8_bom() {
+        let response = Response::from(http::Response::new("\u{feff}hello\u{feff}"));
+        assert_eq!(response.text().unwrap(), "hello\u{feff}");
     }
 }

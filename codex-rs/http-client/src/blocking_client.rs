@@ -2,6 +2,7 @@
 
 use std::io;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -10,6 +11,9 @@ use http::StatusCode;
 
 use crate::BuildCustomCaTransportError;
 use crate::HttpError;
+use crate::client_builder::CONNECT_BUDGET;
+use crate::client_builder::MAX_IDLE_CONNECTIONS_PER_ORIGIN;
+use crate::client_builder::MAX_IDLE_ORIGINS_PER_CLIENT;
 use crate::custom_ca::CustomCaPolicy;
 use crate::custom_ca::build_blocking_reqwest_client_with_custom_ca_policy;
 
@@ -88,7 +92,11 @@ impl BlockingHttpClientBuilder {
     }
 
     fn build_inner(self, direct: bool) -> Result<BlockingHttpClient, BuildCustomCaTransportError> {
-        let mut builder = reqwest::blocking::Client::builder();
+        let mut builder = reqwest::blocking::Client::builder()
+            .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_ORIGIN)
+            .pool_max_idle_origins(MAX_IDLE_ORIGINS_PER_CLIENT)
+            .connect_budget(Arc::clone(&CONNECT_BUDGET))
+            .dns_resolver(Arc::clone(&crate::system_dns::SYSTEM_RESOLVER));
         let custom_ca_policy = if self.tls_certs_only.is_some() {
             CustomCaPolicy::ExplicitRootSet
         } else {

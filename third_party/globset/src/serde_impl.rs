@@ -3,7 +3,47 @@ use serde::{
     {Deserialize, Deserializer, Serialize, Serializer},
 };
 
-use crate::{Glob, GlobSet, GlobSetBuilder};
+use crate::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+
+/// A Serde wrapper that preserves a glob's matcher options, including the
+/// platform-dependent backslash setting.
+///
+/// Its representation is a versioned tuple of the version, pattern and
+/// options. Plain [`Glob`] retains its original string representation for
+/// compatibility.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfiguredGlob(pub Glob);
+
+impl AsRef<Glob> for ConfiguredGlob {
+    fn as_ref(&self) -> &Glob {
+        &self.0
+    }
+}
+
+impl Serialize for ConfiguredGlob {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (1u8, self.0.glob(), self.0.serde_options()).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfiguredGlob {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (version, pattern, [case, separator, backslash, empty, unclosed]) =
+            <(u8, String, [bool; 5])>::deserialize(deserializer)?;
+        if version != 1 {
+            return Err(Error::custom("unsupported configured glob version"));
+        }
+        GlobBuilder::new(&pattern)
+            .case_insensitive(case)
+            .literal_separator(separator)
+            .backslash_escape(backslash)
+            .empty_alternates(empty)
+            .allow_unclosed_class(unclosed)
+            .build()
+            .map(ConfiguredGlob)
+            .map_err(Error::custom)
+    }
+}
 
 impl Serialize for Glob {
     fn serialize<S: Serializer>(
@@ -78,7 +118,7 @@ impl<'de> Deserialize<'de> for GlobSet {
 mod tests {
     use std::collections::HashMap;
 
-    use crate::{Glob, GlobSet};
+    use crate::{ConfiguredGlob, Glob, GlobBuilder, GlobSet};
 
     #[test]
     fn glob_deserialize_borrowed() {
@@ -116,6 +156,28 @@ mod tests {
 
         let de: Glob = serde_json::from_str(&ser).unwrap();
         assert_eq!(test_glob, de);
+    }
+
+    #[test]
+    fn configured_glob_preserves_options() {
+        let pat = GlobBuilder::new(r"[Ab{\*x,}")
+            .case_insensitive(true)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .empty_alternates(true)
+            .allow_unclosed_class(true)
+            .build()
+            .unwrap();
+        let matcher = pat.compile_matcher();
+        assert!(matcher.is_match("[ab"));
+        assert!(matcher.is_match("[ab*x"));
+        assert!(!matcher.is_match("dir/[ab"));
+        let glob = ConfiguredGlob(pat);
+        let ser = serde_json::to_string(&glob).unwrap();
+        let de: ConfiguredGlob = serde_json::from_str(&ser).unwrap();
+        assert_eq!(glob, de);
+        assert!(de.0.compile_matcher().is_match("[ab*x"));
+        assert!(serde_json::from_str::<ConfiguredGlob>(&ser.replacen("[1,", "[2,", 1)).is_err());
     }
 
     #[test]

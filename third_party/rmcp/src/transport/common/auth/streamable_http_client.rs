@@ -536,6 +536,78 @@ mod tests {
         manager
     }
 
+    #[tokio::test]
+    async fn reqwest_delete_refreshes_the_rejected_bearer_once() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, extract::State, routing::delete};
+        use http::{
+            HeaderMap, StatusCode,
+            header::{AUTHORIZATION, WWW_AUTHENTICATE},
+        };
+
+        struct CountingRefresh(Arc<AtomicUsize>);
+        impl OAuthHttpClient for CountingRefresh {
+            fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                RefreshClient.execute(request)
+            }
+        }
+
+        async fn teardown(
+            State(attempts): State<Arc<Mutex<Vec<String>>>>,
+            headers: HeaderMap,
+        ) -> (StatusCode, HeaderMap) {
+            let token = headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let mut response_headers = HeaderMap::new();
+            let status = if token == "Bearer fresh-token" {
+                StatusCode::NO_CONTENT
+            } else {
+                response_headers.insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer error=\"invalid_token\""),
+                );
+                StatusCode::UNAUTHORIZED
+            };
+            attempts.lock().unwrap().push(token);
+            (status, response_headers)
+        }
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let manager =
+            manager_with_stored_refresh_token(Arc::new(CountingRefresh(refreshes.clone()))).await;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let router = Router::new()
+            .route("/mcp", delete(teardown))
+            .with_state(attempts.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = AuthClient::new(reqwest::Client::new(), manager);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.delete_session(
+                format!("http://{address}/mcp").into(),
+                "session".into(),
+                None,
+                HashMap::new(),
+            ),
+        )
+        .await;
+        server.abort();
+        result??;
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            ["Bearer old-token", "Bearer fresh-token"]
+        );
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
     /// Drive one call whose server answer is a 401 challenge.
     async fn challenge_once(manager: AuthorizationManager) -> StreamableHttpError<reqwest::Error> {
         AuthClient::new(reqwest::Client::new(), manager)

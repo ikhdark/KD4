@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug};
@@ -82,6 +82,7 @@ struct PoolInner<T, K: Eq + Hash> {
     // state, waiting to receive a new Request to send on the socket.
     idle: HashMap<K, Vec<Idle<T>>>,
     max_idle_per_host: usize,
+    max_idle_origins: usize,
     // These are outstanding Checkouts that are waiting for a socket to be
     // able to send a Request one. This is used when "racing" for a new
     // connection.
@@ -91,7 +92,11 @@ struct PoolInner<T, K: Eq + Hash> {
     // this list is checked for any parked Checkouts, and tries to notify
     // them that the Conn could be used instead of waiting for a brand new
     // connection.
-    waiters: HashMap<K, VecDeque<oneshot::Sender<T>>>,
+    // Increasing IDs keep FIFO order and allow removing a single canceled checkout.
+    waiters: HashMap<K, BTreeMap<WaiterId, WaiterSender<T>>>,
+    // Unique for the lifetime of this pool, including across queues removed/recreated
+    // for a key while checkouts from the previous queue still exist.
+    next_waiter_id: WaiterId,
     // A oneshot channel is used to allow the interval to be notified when
     // the Pool completely drops. That way, the interval can cancel immediately.
     idle_interval_ref: Option<oneshot::Sender<Infallible>>,
@@ -99,6 +104,10 @@ struct PoolInner<T, K: Eq + Hash> {
     timer: Option<Timer>,
     timeout: Option<Duration>,
 }
+
+type WaiterId = u64;
+type WaiterSender<T> = oneshot::Sender<Result<T, Error>>;
+type WaiterReceiver<T> = oneshot::Receiver<Result<T, Error>>;
 
 // This is because `Weak::new()` *allocates* space for `T`, even if it
 // doesn't need it!
@@ -108,6 +117,8 @@ struct WeakOpt<T>(Option<Weak<T>>);
 pub struct Config {
     pub idle_timeout: Option<Duration>,
     pub max_idle_per_host: usize,
+    /// Retained idle origin buckets; zero still allows direct handoff.
+    pub max_idle_origins: usize,
 }
 
 impl Config {
@@ -130,7 +141,9 @@ impl<T, K: Key> Pool<T, K> {
                 idle: HashMap::new(),
                 idle_interval_ref: None,
                 max_idle_per_host: config.max_idle_per_host,
+                max_idle_origins: config.max_idle_origins,
                 waiters: HashMap::new(),
+                next_waiter_id: 0,
                 exec,
                 timer,
                 timeout: config.idle_timeout,
@@ -179,6 +192,7 @@ impl<T: Poolable, K: Key> Pool<T, K> {
                     let connecting = Connecting {
                         key: key.clone(),
                         pool: WeakOpt::downgrade(enabled),
+                        failed: false,
                     };
                     Some(connecting)
                 } else {
@@ -194,6 +208,7 @@ impl<T: Poolable, K: Key> Pool<T, K> {
             // in HTTP/1's case, there is never a lock, so we don't
             // need to do anything in Drop.
             pool: WeakOpt::none(),
+            failed: false,
         })
     }
 
@@ -228,16 +243,21 @@ impl<T: Poolable, K: Key> Pool<T, K> {
             match value.reserve() {
                 #[cfg(feature = "http2")]
                 Reservation::Shared(to_insert, to_return) => {
-                    let mut inner = enabled.lock().unwrap();
-                    inner.put(connecting.key.clone(), to_insert, enabled);
-                    // Do this here instead of Drop for Connecting because we
-                    // already have a lock, no need to lock the mutex twice.
-                    inner.connected(&connecting.key);
-                    // prevent the Drop of Connecting from repeating inner.connected()
+                    let idle_interval = {
+                        let mut inner = enabled.lock().unwrap();
+                        let idle_interval = inner.put(connecting.key.clone(), to_insert, enabled);
+                        // Release the connecting slot under the same lock as the handoff.
+                        inner.connected(&connecting.key, false);
+                        idle_interval
+                    };
+                    // Prevent Connecting from releasing the slot a second time.
                     connecting.pool = WeakOpt::none();
+                    if let Some((executor, interval)) = idle_interval {
+                        executor.execute(interval.run());
+                    }
 
-                    // Shared reservations don't need a reference to the pool,
-                    // since the pool always keeps a copy.
+                    // Any shared copy to retain is handled by put above;
+                    // the returned reservation doesn't need to be reinserted.
                     (to_return, WeakOpt::none())
                 }
                 Reservation::Unique(value) => {
@@ -344,16 +364,31 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
             .map_or_else(|| Instant::now(), |t| t.now())
     }
 
-    fn put(&mut self, key: K, value: T, __pool_ref: &Arc<Mutex<PoolInner<T, K>>>) {
-        if value.can_share() && self.idle.contains_key(&key) {
-            trace!("put; existing idle HTTP/2 connection for {:?}", key);
-            return;
+    fn put(
+        &mut self,
+        key: K,
+        value: T,
+        pool_ref: &Arc<Mutex<PoolInner<T, K>>>,
+    ) -> Option<(Exec, IdleTask<T, K>)> {
+        let shared = value.can_share();
+        let now = self.now();
+        let expiration = Expiration::new(self.timeout);
+        let mut duplicate_shared = false;
+        if let Some(list) = self.idle.get_mut(&key) {
+            // Inspect liveness before either deduplication or a capacity rejection.
+            if shared || list.len() >= self.max_idle_per_host {
+                list.retain(|entry| entry.value.is_open() && !expiration.expires(entry.idle_at, now));
+            }
+            duplicate_shared = shared && list.iter().any(|entry| entry.value.can_share());
+            if list.is_empty() {
+                self.idle.remove(&key);
+            }
         }
         trace!("put; add idle connection for {:?}", key);
         let mut remove_waiters = false;
         let mut value = Some(value);
         if let Some(waiters) = self.waiters.get_mut(&key) {
-            while let Some(tx) = waiters.pop_front() {
+            while let Some((_, tx)) = waiters.pop_first() {
                 if !tx.is_canceled() {
                     let reserved = value.take().expect("value already sent");
                     let reserved = match reserved.reserve() {
@@ -364,7 +399,7 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
                         }
                         Reservation::Unique(uniq) => uniq,
                     };
-                    match tx.send(reserved) {
+                    match tx.send(Ok(reserved)) {
                         Ok(()) => {
                             if value.is_none() {
                                 break;
@@ -372,9 +407,12 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
                                 continue;
                             }
                         }
-                        Err(e) => {
-                            value = Some(e);
+                        Err(Ok(returned)) => {
+                            if value.is_none() {
+                                value = Some(returned);
+                            }
                         }
+                        Err(Err(_)) => unreachable!("only connections are sent here"),
                     }
                 }
 
@@ -387,14 +425,26 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
         }
 
         match value {
+            Some(_) if duplicate_shared => trace!("put; existing idle HTTP/2 connection for {:?}", key),
+            Some(_) if self.max_idle_origins == 0 || self.timeout == Some(Duration::ZERO) => {
+                trace!("put; idle retention disabled for {:?}", key);
+            }
             Some(value) => {
+                if self.idle.len() >= self.max_idle_origins && !self.idle.contains_key(&key) {
+                    // Reclaim stale buckets even without an idle timer. Do not
+                    // evict any live entry just to admit another origin.
+                    self.prune_idle(&expiration, now);
+                    if self.idle.len() >= self.max_idle_origins {
+                        trace!("max idle origins for {:?}, dropping connection", key);
+                        return None;
+                    }
+                }
                 // borrow-check scope...
                 {
-                    let now = self.now();
                     let idle_list = self.idle.entry(key.clone()).or_default();
                     if self.max_idle_per_host <= idle_list.len() {
                         trace!("max idle per host for {:?}, dropping connection", key);
-                        return;
+                        return None;
                     }
 
                     debug!("pooling idle connection for {:?}", key);
@@ -404,40 +454,41 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
                     });
                 }
 
-                self.spawn_idle_interval(__pool_ref);
+                return self.prepare_idle_interval(pool_ref);
             }
             None => trace!("put; found waiter for {:?}", key),
         }
+        None
     }
 
     /// A `Connecting` task is complete. Not necessarily successfully,
     /// but the lock is going away, so clean up.
-    fn connected(&mut self, key: &K) {
+    fn connected(&mut self, key: &K, abandoned: bool) {
         let existed = self.connecting.remove(key);
         debug_assert!(existed, "Connecting dropped, key not in pool.connecting");
-        // cancel any waiters. if there are any, it's because
-        // this Connecting task didn't complete successfully.
-        // those waiters would never receive a connection.
-        self.waiters.remove(key);
+        if let Some(waiters) = self.waiters.remove(key) {
+            if abandoned {
+                // The owner was canceled, not failed. Independent callers
+                // can race to acquire the just-released connecting slot.
+                for waiter in waiters.into_values() {
+                    let _ = waiter.send(Err(Error::ConnectingAbandoned));
+                }
+            }
+        }
     }
 
-    fn spawn_idle_interval(&mut self, pool_ref: &Arc<Mutex<PoolInner<T, K>>>) {
+    fn prepare_idle_interval(
+        &mut self,
+        pool_ref: &Arc<Mutex<PoolInner<T, K>>>,
+    ) -> Option<(Exec, IdleTask<T, K>)> {
         if self.idle_interval_ref.is_some() {
-            return;
+            return None;
         }
-        let dur = if let Some(dur) = self.timeout {
-            dur
-        } else {
-            return;
-        };
+        let dur = self.timeout?;
         if dur == Duration::ZERO {
-            return;
+            return None;
         }
-        let timer = if let Some(timer) = self.timer.clone() {
-            timer
-        } else {
-            return;
-        };
+        let timer = self.timer.clone()?;
 
         // While someone might want a shorter duration, and it will be respected
         // at checkout time, there's no need to wake up and proactively evict
@@ -456,23 +507,26 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
             pool_drop_notifier: rx,
         };
 
-        self.exec.execute(interval.run());
+        // The supplied executor may poll the task inline, and the task takes
+        // this mutex when its timer fires. The caller starts it after unlocking.
+        Some((self.exec.clone(), interval))
     }
 }
 
 impl<T, K: Eq + Hash> PoolInner<T, K> {
-    /// Any `FutureResponse`s that were created will have made a `Checkout`,
-    /// and possibly inserted into the pool that it is waiting for an idle
-    /// connection. If a user ever dropped that future, we need to clean out
-    /// those parked senders.
-    fn clean_waiters(&mut self, key: &K) {
-        let mut remove_waiters = false;
+    fn register_waiter(&mut self, key: K, tx: WaiterSender<T>) -> WaiterId {
+        let id = self.next_waiter_id;
+        self.next_waiter_id = id.checked_add(1).expect("pool waiter IDs exhausted");
+        self.waiters.entry(key).or_default().insert(id, tx);
+        id
+    }
+
+    fn remove_waiter(&mut self, key: &K, id: WaiterId) {
         if let Some(waiters) = self.waiters.get_mut(key) {
-            waiters.retain(|tx| !tx.is_canceled());
-            remove_waiters = waiters.is_empty();
-        }
-        if remove_waiters {
-            self.waiters.remove(key);
+            waiters.remove(&id);
+            if waiters.is_empty() {
+                self.waiters.remove(key);
+            }
         }
     }
 }
@@ -481,20 +535,19 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
     /// This should *only* be called by the IdleTask
     fn clear_expired(&mut self) {
         let dur = self.timeout.expect("interval assumes timeout");
+        self.prune_idle(&Expiration::new(Some(dur)), self.now());
+    }
 
-        let now = self.now();
-        //self.last_idle_check_at = now;
-
+    fn prune_idle(&mut self, expiration: &Expiration, now: Instant) {
         self.idle.retain(|key, values| {
             values.retain(|entry| {
                 if !entry.value.is_open() {
-                    trace!("idle interval evicting closed for {:?}", key);
+                    trace!("evicting closed idle connection for {:?}", key);
                     return false;
                 }
 
-                // Avoid `Instant::sub` to avoid issues like rust-lang/rust#86470.
-                if now.saturating_duration_since(entry.idle_at) > dur {
-                    trace!("idle interval evicting expired for {:?}", key);
+                if expiration.expires(entry.idle_at, now) {
+                    trace!("evicting expired idle connection for {:?}", key);
                     return false;
                 }
 
@@ -566,14 +619,15 @@ impl<T: Poolable, K: Key> Drop for Pooled<T, K> {
             }
 
             if let Some(pool) = self.pool.upgrade() {
-                if let Ok(mut inner) = pool.lock() {
-                    inner.put(self.key.clone(), value, &pool);
+                let idle_interval = pool.lock().ok()
+                    .and_then(|mut inner| inner.put(self.key.clone(), value, &pool));
+                if let Some((executor, interval)) = idle_interval {
+                    executor.execute(interval.run());
                 }
             } else if !value.can_share() {
                 trace!("pool dropped, dropping pooled ({:?})", self.key);
             }
-            // Ver::Http2 is already in the Pool (or dead), so we wouldn't
-            // have an actual reference to the Pool.
+            // Shared reservation retention is decided at handoff, not at drop.
         }
     }
 }
@@ -591,10 +645,10 @@ struct Idle<T> {
 
 // FIXME: allow() required due to `impl Trait` leaking types to this lint
 #[allow(missing_debug_implementations)]
-pub struct Checkout<T, K: Key> {
+pub struct Checkout<T: Poolable, K: Key> {
     key: K,
     pool: Pool<T, K>,
-    waiter: Option<oneshot::Receiver<T>>,
+    waiter: Option<(WaiterId, WaiterReceiver<T>)>,
 }
 
 #[derive(Debug)]
@@ -603,6 +657,7 @@ pub enum Error {
     PoolDisabled,
     CheckoutNoLongerWanted,
     CheckedOutClosedValue,
+    ConnectingAbandoned,
 }
 
 impl Error {
@@ -617,6 +672,7 @@ impl fmt::Display for Error {
             Error::PoolDisabled => "pool is disabled",
             Error::CheckedOutClosedValue => "checked out connection was closed",
             Error::CheckoutNoLongerWanted => "request was canceled",
+            Error::ConnectingAbandoned => "shared connection attempt was abandoned",
         })
     }
 }
@@ -628,9 +684,9 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Option<Result<Pooled<T, K>, Error>>> {
-        if let Some(mut rx) = self.waiter.take() {
+        if let Some((id, mut rx)) = self.waiter.take() {
             match Pin::new(&mut rx).poll(cx) {
-                Poll::Ready(Ok(value)) => {
+                Poll::Ready(Ok(Ok(value))) => {
                     if value.is_open() {
                         Poll::Ready(Some(Ok(self.pool.reuse(&self.key, value))))
                     } else {
@@ -638,9 +694,10 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
                     }
                 }
                 Poll::Pending => {
-                    self.waiter = Some(rx);
+                    self.waiter = Some((id, rx));
                     Poll::Pending
                 }
+                Poll::Ready(Ok(Err(err))) => Poll::Ready(Some(Err(err))),
                 Poll::Ready(Err(_canceled)) => {
                     Poll::Ready(Some(Err(Error::CheckoutNoLongerWanted)))
                 }
@@ -683,15 +740,11 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
             if entry.is_none() && self.waiter.is_none() {
                 let (tx, mut rx) = oneshot::channel();
                 trace!("checkout waiting for idle connection: {:?}", self.key);
-                inner
-                    .waiters
-                    .entry(self.key.clone())
-                    .or_insert_with(VecDeque::new)
-                    .push_back(tx);
+                let id = inner.register_waiter(self.key.clone(), tx);
 
                 // register the waker with this oneshot
                 assert!(Pin::new(&mut rx).poll(cx).is_pending());
-                self.waiter = Some(rx);
+                self.waiter = Some((id, rx));
             }
 
             entry
@@ -721,13 +774,26 @@ impl<T: Poolable, K: Key> Future for Checkout<T, K> {
     }
 }
 
-impl<T, K: Key> Drop for Checkout<T, K> {
+impl<T: Poolable, K: Key> Drop for Checkout<T, K> {
     fn drop(&mut self) {
-        if self.waiter.take().is_some() {
-            trace!("checkout dropped for {:?}", self.key);
-            if let Some(Ok(mut inner)) = self.pool.inner.as_ref().map(|i| i.lock()) {
-                inner.clean_waiters(&self.key);
-            }
+        let Some((id, mut rx)) = self.waiter.take() else {
+            return;
+        };
+        trace!("checkout dropped for {:?}", self.key);
+        let received = if let Some(Ok(mut inner)) = self.pool.inner.as_ref().map(|i| i.lock()) {
+            // Closing and inspecting while holding the pool lock serializes this
+            // with put(): either the handoff already happened or it cannot happen.
+            rx.close();
+            let received = rx.try_recv().ok().flatten();
+            inner.remove_waiter(&self.key, id);
+            received
+        } else {
+            None
+        };
+        // A unique, still-open value returns to the pool after unlocking. A
+        // shared value was already considered for retention, so reuse() won't reinsert it.
+        if let Some(Ok(value)) = received {
+            drop(self.pool.reuse(&self.key, value));
         }
     }
 }
@@ -737,9 +803,14 @@ impl<T, K: Key> Drop for Checkout<T, K> {
 pub struct Connecting<T: Poolable, K: Key> {
     key: K,
     pool: WeakOpt<Mutex<PoolInner<T, K>>>,
+    failed: bool,
 }
 
 impl<T: Poolable, K: Key> Connecting<T, K> {
+    pub fn failed(mut self) {
+        self.failed = true;
+    }
+
     pub fn alpn_h2(self, pool: &Pool<T, K>) -> Option<Self> {
         debug_assert!(
             self.pool.0.is_none(),
@@ -755,7 +826,7 @@ impl<T: Poolable, K: Key> Drop for Connecting<T, K> {
         if let Some(pool) = self.pool.upgrade() {
             // No need to panic on drop, that could abort!
             if let Ok(mut inner) = pool.lock() {
-                inner.connected(&self.key);
+                inner.connected(&self.key, !self.failed);
             }
         }
     }
@@ -837,4 +908,413 @@ impl<T> WeakOpt<T> {
     }
 }
 
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
 
+    #[derive(Clone)]
+    struct NoExecutor;
+
+    impl hyper::rt::Executor<exec::BoxSendFuture> for NoExecutor {
+        fn execute(&self, _: exec::BoxSendFuture) {}
+    }
+
+    #[derive(Clone)]
+    struct TestConnection {
+        id: usize,
+        closed: Arc<AtomicBool>,
+        shared: bool,
+    }
+
+    impl TestConnection {
+        fn new(id: usize, shared: bool) -> Self {
+            Self { id, closed: Arc::default(), shared }
+        }
+    }
+
+    impl Poolable for TestConnection {
+        fn is_open(&self) -> bool {
+            !self.closed.load(Ordering::SeqCst)
+        }
+
+        fn reserve(self) -> Reservation<Self> {
+            #[cfg(feature = "http2")]
+            if self.shared {
+                return Reservation::Shared(self.clone(), self);
+            }
+            Reservation::Unique(self)
+        }
+
+        fn can_share(&self) -> bool {
+            self.shared
+        }
+    }
+
+    fn pool(timeout: Option<Duration>) -> Pool<TestConnection, &'static str> {
+        pool_with_origin_limit(timeout, usize::MAX)
+    }
+
+    fn pool_with_origin_limit(
+        timeout: Option<Duration>,
+        max_idle_origins: usize,
+    ) -> Pool<TestConnection, &'static str> {
+        Pool::new(
+            Config {
+                idle_timeout: timeout,
+                max_idle_per_host: 1,
+                max_idle_origins,
+            },
+            NoExecutor,
+            None::<Timer>,
+        )
+    }
+
+    fn check(pool: &Pool<TestConnection, &'static str>, key: &'static str, id: usize) {
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut next = pool.checkout(key);
+        match Pin::new(&mut next).poll(cx) {
+            Poll::Ready(Ok(conn)) => assert_eq!(conn.id, id),
+            _ => panic!("expected a reusable connection"),
+        }
+    }
+
+    #[test]
+    fn canceled_checkout_returns_delivered_unique_connection() {
+        let pool = pool(None);
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut stale = pool.checkout("origin");
+        assert!(Pin::new(&mut stale).poll(cx).is_pending());
+        drop(pool.pooled(pool.connecting(&"origin", Ver::Auto).unwrap(), TestConnection::new(1, false)));
+        assert!(pool.locked().idle.is_empty());
+        drop(stale);
+        check(&pool, "origin", 1);
+    }
+
+    #[test]
+    fn canceled_middle_and_stale_checkouts_preserve_fifo_handoff() {
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pool = pool(None);
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut stale = pool.checkout("origin");
+        assert!(Pin::new(&mut stale).poll(cx).is_pending());
+        pool.connecting(&"origin", Ver::Http2).unwrap().failed();
+
+        let first_wakes = Arc::new(Wakes::default());
+        let first_waker = Waker::from(first_wakes.clone());
+        let first_cx = &mut task::Context::from_waker(&first_waker);
+        let last_wakes = Arc::new(Wakes::default());
+        let last_waker = Waker::from(last_wakes.clone());
+        let last_cx = &mut task::Context::from_waker(&last_waker);
+        let mut first = pool.checkout("origin");
+        let mut middle = pool.checkout("origin");
+        let mut last = pool.checkout("origin");
+        let mut other = pool.checkout("other");
+        assert!(Pin::new(&mut first).poll(first_cx).is_pending());
+        assert!(Pin::new(&mut middle).poll(cx).is_pending());
+        assert!(Pin::new(&mut last).poll(last_cx).is_pending());
+        assert!(Pin::new(&mut other).poll(cx).is_pending());
+        drop(stale);
+        drop(middle);
+        drop(other);
+        assert!(!pool.locked().waiters.contains_key("other"));
+
+        drop(pool.pooled(
+            pool.connecting(&"origin", Ver::Auto).unwrap(),
+            TestConnection::new(1, false),
+        ));
+        assert_eq!(first_wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(last_wakes.0.load(Ordering::SeqCst), 0);
+        let Poll::Ready(Ok(conn)) = Pin::new(&mut first).poll(first_cx) else {
+            panic!("expected the first checkout to receive the returned connection");
+        };
+        assert_eq!(conn.id, 1);
+        assert!(conn.is_reused());
+        drop(conn);
+        assert_eq!(last_wakes.0.load(Ordering::SeqCst), 1);
+        let Poll::Ready(Ok(conn)) = Pin::new(&mut last).poll(last_cx) else {
+            panic!("expected the last checkout to receive the reused connection");
+        };
+        assert_eq!(conn.id, 1);
+        assert!(pool.locked().waiters.is_empty());
+        drop(conn);
+        check(&pool, "origin", 1);
+    }
+
+    #[test]
+    fn idle_origin_limit_keeps_admitted_origins_and_hands_off_overflow() {
+        let pool = pool_with_origin_limit(None, 1);
+        drop(pool.pooled(
+            pool.connecting(&"kept", Ver::Auto).unwrap(),
+            TestConnection::new(1, false),
+        ));
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut waiting = pool.checkout("overflow");
+        assert!(Pin::new(&mut waiting).poll(cx).is_pending());
+        let active = pool.pooled(
+            pool.connecting(&"overflow", Ver::Auto).unwrap(),
+            TestConnection::new(2, false),
+        );
+        assert!(active.is_open());
+        drop(active);
+        let Poll::Ready(Ok(handed_off)) = Pin::new(&mut waiting).poll(cx) else {
+            panic!("expected handoff at capacity");
+        };
+        assert_eq!(handed_off.id, 2);
+        let overflow = Arc::downgrade(&handed_off.closed);
+        drop(handed_off);
+        assert!(overflow.upgrade().is_none());
+
+        let mut next = pool.checkout("kept");
+        let Poll::Ready(Ok(active)) = Pin::new(&mut next).poll(cx) else {
+            panic!("expected the retained origin to stay reusable");
+        };
+        assert_eq!(active.id, 1);
+        assert!(pool.locked().idle.is_empty(), "checkout freed the origin slot");
+
+        drop(pool.pooled(
+            pool.connecting(&"overflow", Ver::Auto).unwrap(),
+            TestConnection::new(3, false),
+        ));
+        drop(active);
+        assert_eq!(pool.locked().idle.len(), 1);
+        check(&pool, "overflow", 3);
+    }
+
+    #[test]
+    fn idle_origin_limit_does_not_reduce_the_per_host_limit() {
+        let pool = Pool::new(
+            Config {
+                idle_timeout: None,
+                max_idle_per_host: 2,
+                max_idle_origins: 1,
+            },
+            NoExecutor,
+            None::<Timer>,
+        );
+        for id in 1..=3 {
+            drop(pool.pooled(
+                pool.connecting(&"origin", Ver::Auto).unwrap(),
+                TestConnection::new(id, false),
+            ));
+        }
+        let inner = pool.locked();
+        let ids: Vec<_> = inner.idle["origin"].iter().map(|entry| entry.value.id).collect();
+        assert_eq!(ids, [1, 2]);
+    }
+
+    #[test]
+    fn idle_origin_limit_reclaims_closed_and_expired_origins_without_a_timer() {
+        let pool = pool_with_origin_limit(Some(Duration::from_secs(5)), 1);
+        let first = TestConnection::new(1, false);
+        let closed = first.closed.clone();
+        drop(pool.pooled(pool.connecting(&"closed", Ver::Auto).unwrap(), first));
+        closed.store(true, Ordering::SeqCst);
+        drop(pool.pooled(
+            pool.connecting(&"old", Ver::Auto).unwrap(),
+            TestConnection::new(2, false),
+        ));
+        {
+            let mut inner = pool.locked();
+            assert_eq!(inner.idle.len(), 1);
+            assert!(!inner.idle.contains_key("closed"));
+            inner.idle.get_mut("old").unwrap()[0].idle_at -= Duration::from_secs(6);
+        }
+
+        drop(pool.pooled(
+            pool.connecting(&"fresh", Ver::Auto).unwrap(),
+            TestConnection::new(3, false),
+        ));
+        {
+            let inner = pool.locked();
+            assert_eq!(inner.idle.len(), 1);
+            assert!(!inner.idle.contains_key("old"));
+        }
+        check(&pool, "fresh", 3);
+    }
+
+    #[test]
+    fn zero_idle_origins_preserves_unique_handoff_without_retention() {
+        let pool = pool_with_origin_limit(None, 0);
+        assert!(pool.is_enabled());
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut waiting = pool.checkout("origin");
+        assert!(Pin::new(&mut waiting).poll(cx).is_pending());
+        let value = TestConnection::new(1, false);
+        let handle = Arc::downgrade(&value.closed);
+        drop(pool.pooled(pool.connecting(&"origin", Ver::Auto).unwrap(), value));
+        let Poll::Ready(Ok(handed_off)) = Pin::new(&mut waiting).poll(cx) else {
+            panic!("expected handoff with retention disabled");
+        };
+        assert_eq!(handed_off.id, 1);
+        drop(handed_off);
+        assert!(handle.upgrade().is_none());
+        assert!(pool.locked().idle.is_empty());
+    }
+
+    #[cfg(feature = "http2")]
+    #[test]
+    fn zero_idle_origins_preserves_shared_completion_and_handoff() {
+        let pool = pool_with_origin_limit(None, 0);
+        let owner = pool.connecting(&"origin", Ver::Http2).unwrap();
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut waiting = pool.checkout("origin");
+        assert!(Pin::new(&mut waiting).poll(cx).is_pending());
+        assert!(pool.connecting(&"origin", Ver::Http2).is_none());
+
+        let value = TestConnection::new(1, true);
+        let handle = Arc::downgrade(&value.closed);
+        let active = pool.pooled(owner, value);
+        let Poll::Ready(Ok(handed_off)) = Pin::new(&mut waiting).poll(cx) else {
+            panic!("expected shared handoff with retention disabled");
+        };
+        assert_eq!(handed_off.id, active.id);
+        assert!(active.is_open());
+        {
+            let inner = pool.locked();
+            assert!(inner.idle.is_empty());
+            assert!(inner.connecting.is_empty());
+            assert!(inner.waiters.is_empty());
+        }
+        drop(handed_off);
+        drop(active);
+        assert!(handle.upgrade().is_none());
+    }
+
+    #[test]
+    fn unlimited_idle_origins_preserve_reuse_across_origins() {
+        let pool = pool(None);
+        for (key, id) in [("first", 1), ("second", 2), ("third", 3)] {
+            drop(pool.pooled(
+                pool.connecting(&key, Ver::Auto).unwrap(),
+                TestConnection::new(id, false),
+            ));
+        }
+        assert_eq!(pool.locked().idle.len(), 3);
+        check(&pool, "first", 1);
+        check(&pool, "second", 2);
+        check(&pool, "third", 3);
+    }
+
+    #[test]
+    fn closed_or_expired_entry_cannot_block_return_and_zero_does_not_retain() {
+        let pool = pool(Some(Duration::from_secs(5)));
+        let expired = TestConnection::new(1, false);
+        drop(pool.pooled(pool.connecting(&"expired", Ver::Auto).unwrap(), expired));
+        pool.locked().idle.get_mut("expired").unwrap()[0].idle_at -= Duration::from_secs(6);
+        drop(pool.pooled(pool.connecting(&"expired", Ver::Auto).unwrap(), TestConnection::new(2, false)));
+        check(&pool, "expired", 2);
+
+        let stale = TestConnection::new(3, false);
+        let closed = stale.closed.clone();
+        drop(pool.pooled(pool.connecting(&"closed", Ver::Auto).unwrap(), stale));
+        closed.store(true, Ordering::SeqCst);
+        drop(pool.pooled(pool.connecting(&"closed", Ver::Auto).unwrap(), TestConnection::new(4, false)));
+        check(&pool, "closed", 4);
+
+        let zero = self::pool(Some(Duration::ZERO));
+        let value = TestConnection::new(5, false);
+        let handle = Arc::downgrade(&value.closed);
+        drop(zero.pooled(zero.connecting(&"origin", Ver::Auto).unwrap(), value));
+        assert!(handle.upgrade().is_none());
+        assert!(zero.locked().idle.is_empty());
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let mut waiting = zero.checkout("origin");
+        assert!(Pin::new(&mut waiting).poll(cx).is_pending());
+        drop(zero.pooled(zero.connecting(&"origin", Ver::Auto).unwrap(), TestConnection::new(6, false)));
+        assert!(matches!(Pin::new(&mut waiting).poll(cx), Poll::Ready(Ok(conn)) if conn.id == 6));
+        assert!(zero.locked().idle.is_empty());
+    }
+
+    #[cfg(feature = "http2")]
+    #[test]
+    fn shared_closed_slot_is_replaced_and_abandonment_is_distinct_from_failure() {
+        let pool = pool(None);
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        let first = TestConnection::new(1, true);
+        let closed = first.closed.clone();
+        drop(pool.pooled(pool.connecting(&"origin", Ver::Http2).unwrap(), first));
+        closed.store(true, Ordering::SeqCst);
+        drop(pool.pooled(pool.connecting(&"origin", Ver::Http2).unwrap(), TestConnection::new(2, true)));
+        check(&pool, "origin", 2);
+
+        let owner = pool.connecting(&"other", Ver::Http2).unwrap();
+        let mut waiter = pool.checkout("other");
+        assert!(Pin::new(&mut waiter).poll(cx).is_pending());
+        assert!(pool.connecting(&"other", Ver::Http2).is_none());
+        drop(owner);
+        assert!(matches!(Pin::new(&mut waiter).poll(cx), Poll::Ready(Err(Error::ConnectingAbandoned))));
+
+        let next = pool.connecting(&"other", Ver::Http2).unwrap();
+        let mut waiter = pool.checkout("other");
+        assert!(Pin::new(&mut waiter).poll(cx).is_pending());
+        next.failed();
+        assert!(matches!(Pin::new(&mut waiter).poll(cx), Poll::Ready(Err(Error::CheckoutNoLongerWanted))));
+    }
+
+    #[test]
+    fn idle_timer_executor_is_called_outside_pool_lock() {
+        #[derive(Clone)]
+        struct CheckExecutor {
+            pool: Arc<Mutex<Option<Weak<Mutex<PoolInner<TestConnection, &'static str>>>>>>,
+            executed: Arc<AtomicBool>,
+        }
+
+        impl hyper::rt::Executor<exec::BoxSendFuture> for CheckExecutor {
+            fn execute(&self, _: exec::BoxSendFuture) {
+                let pool = self.pool.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+                assert!(pool.try_lock().is_ok(), "idle task was submitted under the pool mutex");
+                self.executed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Clone)]
+        struct NeverTimer;
+
+        struct NeverSleep;
+
+        impl Future for NeverSleep {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<()> {
+                Poll::Pending
+            }
+        }
+
+        impl hyper::rt::Sleep for NeverSleep {}
+
+        impl hyper::rt::Timer for NeverTimer {
+            fn sleep(&self, _: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+                Box::pin(NeverSleep)
+            }
+
+            fn sleep_until(&self, _: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+                Box::pin(NeverSleep)
+            }
+        }
+
+        let executor = CheckExecutor { pool: Arc::default(), executed: Arc::default() };
+        let pool = Pool::new(
+            Config {
+                idle_timeout: Some(Duration::from_secs(5)),
+                max_idle_per_host: 1,
+                max_idle_origins: usize::MAX,
+            },
+            executor.clone(),
+            Some(NeverTimer),
+        );
+        *executor.pool.lock().unwrap() = Some(Arc::downgrade(pool.inner.as_ref().unwrap()));
+        drop(pool.pooled(pool.connecting(&"origin", Ver::Auto).unwrap(), TestConnection::new(1, false)));
+        assert!(executor.executed.load(Ordering::SeqCst));
+        check(&pool, "origin", 1);
+    }
+}

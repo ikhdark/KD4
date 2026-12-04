@@ -11,7 +11,9 @@ pub struct WindowUpdate {
 }
 
 impl WindowUpdate {
+    /// Create a WINDOW_UPDATE with a nonzero, 31-bit increment.
     pub fn new(stream_id: StreamId, size_increment: u32) -> WindowUpdate {
+        assert!((1..SIZE_INCREMENT_MASK).contains(&size_increment));
         WindowUpdate {
             stream_id,
             size_increment,

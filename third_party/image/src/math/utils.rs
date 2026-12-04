@@ -60,6 +60,12 @@ pub(crate) fn resize_dimensions(
     nheight: u32,
     fill: bool,
 ) -> (u32, u32) {
+    // There is no aspect ratio to preserve for an empty source. For fill, the
+    // requested bounds are enough; resize fills them without sampling the source.
+    if fill && (width == 0 || height == 0) {
+        return (nwidth, nheight);
+    }
+
     let wratio = f64::from(nwidth) / f64::from(width);
     let hratio = f64::from(nheight) / f64::from(height);
 

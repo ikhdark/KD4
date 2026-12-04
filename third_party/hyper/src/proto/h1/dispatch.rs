@@ -28,6 +28,18 @@ pub(crate) struct Dispatcher<D, Bs: Body, I, T> {
     pending_result: Option<crate::Result<Dispatched>>,
 }
 
+// Count even empty frames, and bound bytes across write rechecks and flushes.
+struct WriteBudget {
+    frames: usize,
+    bytes: usize,
+}
+
+impl WriteBudget {
+    fn exhausted(&self) -> bool {
+        self.frames == 0 || self.bytes == 0
+    }
+}
+
 pub(crate) trait Dispatch {
     type PollItem;
     type PollBody;
@@ -188,10 +200,29 @@ where
         //
         // 16 was chosen arbitrarily, as that is number of pipelined requests
         // benchmarks often use. Perhaps it should be a config option instead.
+        let mut budget = WriteBudget {
+            frames: 64,
+            bytes: 256 * 1024,
+        };
         for _ in 0..16 {
             let _ = self.poll_read(cx)?;
-            let write_ready = self.poll_write(cx)?.is_ready();
+            let write_ready = self.poll_write(cx, &mut budget)?.is_ready();
+            if budget.exhausted() {
+                break;
+            }
+            if self.conn.try_pipeline(cx) {
+                continue;
+            }
             let flush_ready = self.poll_flush(cx)?.is_ready();
+            if self.is_done() {
+                // In particular, an upgrade must not consume the transport
+                // while any part of its HTTP response is still being written.
+                return if flush_ready {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                };
+            }
 
             // If we can write more body and the connection is ready, we should
             // write again. If we return `Ready(Ok(())` here, we will yield
@@ -223,20 +254,32 @@ where
                 // Write was previously pending, but may have become ready since polling flush, so
                 // we need to check it again. If it is still pending, it is safe to yield and rely
                 // on wake-up from the connection futures.
-                if self.poll_write(cx)?.is_pending() {
-                    // That write can have buffered bytes before going pending: a body that
-                    // reached end-of-stream between the two write polls buffers the end of the
-                    // message here, and then the write goes pending on the *next* message.
-                    // Yielding without flushing would strand those bytes in the write buffer
-                    // until the peer gives up, since the wake-ups we then rely on are for
-                    // reads. Flush what was just buffered before yielding.
+                if self.poll_write(cx, &mut budget)?.is_pending() {
+                    if budget.exhausted() {
+                        break;
+                    }
                     if self.conn.has_buffered_write() {
-                        let _ = self.poll_flush(cx)?;
+                        let flush_ready = self.poll_flush(cx)?.is_ready();
+                        if !flush_ready && self.is_done() {
+                            return Poll::Pending;
+                        }
+                    } else {
+                        // Close-delimited EOF can change state without adding bytes.
+                        self.conn.try_keep_alive(cx);
+                        if !flush_ready && self.is_done() {
+                            return Poll::Pending;
+                        }
+                    }
+                    if self.conn.wants_read_again() {
+                        continue;
                     }
                     return Poll::Ready(Ok(()));
                 }
             }
         }
+        // The budget also bounds batching: never yield with intentionally
+        // deferred output without first offering it to the transport.
+        let _ = self.poll_flush(cx)?;
         trace!("poll_loop yielding (self = {:p})", self);
         task::yield_now(cx).map(|never| match never {})
     }
@@ -372,8 +415,15 @@ where
         }
     }
 
-    fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
+    fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        budget: &mut WriteBudget,
+    ) -> Poll<crate::Result<()>> {
         loop {
+            if budget.exhausted() {
+                return Poll::Pending;
+            }
             if self.is_closing {
                 return Poll::Ready(Ok(()));
             } else if self.body_rx.is_none()
@@ -418,6 +468,7 @@ where
                     }
 
                     let item = ready!(body.as_mut().poll_frame(cx));
+                    budget.frames -= 1;
                     if let Some(item) = item {
                         let frame = item.map_err(|e| {
                             *clear_body = true;
@@ -426,6 +477,7 @@ where
 
                         if frame.is_data() {
                             let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
+                            budget.bytes = budget.bytes.saturating_sub(chunk.remaining());
                             let eos = body.is_end_stream();
                             if eos {
                                 *clear_body = true;
@@ -790,7 +842,297 @@ cfg_client! {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
+mod audit_tests {
+    use super::*;
+    use crate::proto::h1::ServerTransaction;
+    use crate::rt::ReadBufCursor;
+    use std::{
+        cell::{Cell, RefCell},
+        convert::Infallible,
+        io,
+        rc::Rc,
+        task::Waker,
+    };
+
+    #[derive(Default)]
+    struct State {
+        flushed: Cell<bool>,
+        body_waker: RefCell<Option<Waker>>,
+        shutdown: Cell<bool>,
+        output: RefCell<Vec<u8>>,
+        served: Cell<usize>,
+        frames: Cell<usize>,
+        max_write: Cell<Option<usize>>,
+        stall_write: Cell<bool>,
+    }
+
+    struct MemoryIo(Bytes, Rc<State>);
+
+    impl Read for MemoryIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.0.is_empty() {
+                return Poll::Pending;
+            }
+            let n = self.0.len().min(buf.remaining());
+            buf.put_slice(&self.0.split_to(n));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Write for MemoryIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let len = if let Some(limit) = self.1.max_write.get() {
+                if self.1.stall_write.replace(!self.1.stall_write.get()) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                limit.min(buf.len())
+            } else {
+                buf.len()
+            };
+            self.1.output.borrow_mut().extend_from_slice(&buf[..len]);
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            // Record body readiness now; any producer notification is after
+            // the dispatcher's second write recheck.
+            self.1.flushed.set(true);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.1.shutdown.set(true);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct BodyOnFlush(Rc<State>);
+
+    impl Body for BodyOnFlush {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            let left = self.0.frames.get();
+            if left > 0 {
+                self.0.frames.set(left - 1);
+                return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::new()))));
+            }
+            if self.0.flushed.get() {
+                self.0.body_waker.borrow_mut().take();
+                Poll::Ready(None)
+            } else {
+                self.0.body_waker.borrow_mut().replace(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    #[test]
+    fn audit_http1_second_write_keeps_progress() {
+        let cases: &[(&[u8], http::Version, usize, bool)] = &[
+            (
+                b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                http::Version::HTTP_11,
+                2,
+                false,
+            ),
+            (b"GET / HTTP/1.0\r\n\r\n", http::Version::HTTP_10, 1, false),
+            (
+                b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                http::Version::HTTP_11,
+                2,
+                true,
+            ),
+        ];
+        for &(input, version, expected, pipeline) in cases {
+            let state = Rc::new(State::default());
+            let io = MemoryIo(Bytes::from_static(input), state.clone());
+            let service = crate::service::service_fn({
+                let state = state.clone();
+                move |_: Request<IncomingBody>| {
+                    state.served.set(state.served.get() + 1);
+                    let mut res = http::Response::new(BodyOnFlush(state.clone()));
+                    *res.version_mut() = version;
+                    std::future::ready(Ok::<_, Infallible>(res))
+                }
+            });
+            let mut conn = Conn::<_, Bytes, ServerTransaction>::new(io);
+            conn.set_flush_pipeline(pipeline);
+            let mut task = tokio_test::task::spawn(Dispatcher::new(Server::new(service), conn));
+            assert!(matches!(task.poll(), Poll::Ready(Ok(Dispatched::Shutdown))));
+            assert_eq!(state.served.get(), expected);
+            assert!(state.shutdown.get());
+            assert_eq!(
+                std::str::from_utf8(&state.output.borrow())
+                    .unwrap()
+                    .matches("200 OK\r\n")
+                    .count(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn audit_oversized_scalar_response_keeps_the_next_exchange_in_order() {
+        use http_body_util::BodyExt;
+
+        struct Reply {
+            bytes: Option<Bytes>,
+            sized: bool,
+        }
+
+        impl Body for Reply {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+                Poll::Ready(self.bytes.take().map(|bytes| Ok(http_body::Frame::data(bytes))))
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.bytes.is_none()
+            }
+
+            fn size_hint(&self) -> http_body::SizeHint {
+                if self.sized {
+                    http_body::SizeHint::with_exact(self.bytes.as_ref().map_or(0, Bytes::len) as u64)
+                } else {
+                    http_body::SizeHint::default()
+                }
+            }
+        }
+
+        let payload = Bytes::from(vec![b'x'; 512 * 1024]);
+        for (sized, pipeline) in [(true, false), (false, true)] {
+            let state = Rc::new(State::default());
+            state.max_write.set(Some(64 * 1024));
+            let requests = Bytes::from_static(concat!(
+                "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "POST /next HTTP/1.1\r\nHost: localhost\r\n",
+                "Content-Length: 1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nz",
+            ).as_bytes());
+            let io = MemoryIo(requests, state.clone());
+            let service = crate::service::service_fn({
+                let state = state.clone();
+                let payload = payload.clone();
+                move |req: Request<IncomingBody>| {
+                    let payload = payload.clone();
+                    let state = state.clone();
+                    async move {
+                        state.served.set(state.served.get() + 1);
+                        let reply = if req.uri().path() == "/large" {
+                            Reply { bytes: Some(payload), sized }
+                        } else {
+                            assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), "z");
+                            Reply { bytes: Some(Bytes::from_static(b"next")), sized: true }
+                        };
+                        Ok::<_, Infallible>(http::Response::new(reply))
+                    }
+                }
+            });
+            let mut conn = Conn::<_, Bytes, ServerTransaction>::new(io);
+            conn.set_flush_pipeline(pipeline);
+            let mut task = tokio_test::task::spawn(Dispatcher::new(Server::new(service), conn));
+            assert!(task.poll().is_pending());
+            assert_eq!(state.served.get(), 1);
+            let done = (0..32).any(|_| match task.poll() {
+                Poll::Pending => false,
+                Poll::Ready(Ok(Dispatched::Shutdown)) => true,
+                Poll::Ready(result) => panic!("unexpected dispatch completion: {:?}", result.err()),
+            });
+            assert!(done && state.shutdown.get());
+            assert_eq!(state.served.get(), 2);
+
+            let output = state.output.borrow();
+            let end = output.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+            let body = &output[end..];
+            let rest = if sized {
+                body.strip_prefix(payload.as_ref()).unwrap()
+            } else {
+                body.strip_prefix(b"80000\r\n").unwrap()
+                    .strip_prefix(payload.as_ref()).unwrap()
+                    .strip_prefix(b"\r\n0\r\n\r\n").unwrap()
+            };
+            let following = rest.strip_prefix(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            assert!(following.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert!(following.ends_with(b"\r\n\r\nnext"));
+        }
+    }
+
+    #[test]
+    fn audit_http1_pipeline_frame_budget() {
+        let state = Rc::new(State::default());
+        state.frames.set(256);
+        let io = MemoryIo(
+            Bytes::from_static(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            state.clone(),
+        );
+        let service = crate::service::service_fn({
+            let state = state.clone();
+            move |_: Request<IncomingBody>| {
+                std::future::ready(Ok::<_, Infallible>(http::Response::new(BodyOnFlush(
+                    state.clone(),
+                ))))
+            }
+        });
+        let mut conn = Conn::<_, Bytes, ServerTransaction>::new(io);
+        conn.set_flush_pipeline(true);
+        let mut task = tokio_test::task::spawn(Dispatcher::new(Server::new(service), conn));
+        assert!(task.poll().is_pending());
+        assert!(task.is_woken());
+        assert_eq!(state.frames.get(), 192);
+        assert!(state.output.borrow().starts_with(b"HTTP/1.1 200 OK\r\n"));
+    }
+
+    #[test]
+    fn audit_http1_rejected_upgrade_shuts_down() {
+        let state = Rc::new(State::default());
+        let io = MemoryIo(
+            Bytes::from_static(
+                b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            ),
+            state.clone(),
+        );
+        let candidate = Rc::new(RefCell::new(None));
+        let service = crate::service::service_fn({
+            let candidate = candidate.clone();
+            move |mut req: Request<IncomingBody>| {
+                let mut response = http::Response::new(http_body_util::Empty::<Bytes>::new());
+                if req.method() == http::Method::CONNECT {
+                    *candidate.borrow_mut() = Some(crate::upgrade::on(&mut req));
+                    *response.status_mut() = http::StatusCode::FORBIDDEN;
+                }
+                std::future::ready(Ok::<_, Infallible>(response))
+            }
+        });
+        let mut conn = Conn::<_, Bytes, ServerTransaction>::new(io);
+        conn.set_flush_pipeline(true);
+        let mut task = tokio_test::task::spawn(Dispatcher::new(Server::new(service), conn));
+        assert!(matches!(task.poll(), Poll::Ready(Ok(Dispatched::Shutdown))));
+        assert!(state.shutdown.get());
+        let mut candidate = tokio_test::task::spawn(candidate.borrow_mut().take().unwrap());
+        assert!(matches!(candidate.poll(), Poll::Ready(Err(_))));
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
 mod tests {
     use super::*;
     use crate::common::io::Compat;
@@ -979,7 +1321,7 @@ mod tests {
         let _ = pretty_env_logger::try_init();
 
         let (io, _handle) = tokio_test::io::Builder::new()
-            .write(b"POST / HTTP/1.1\r\ncontent-length: 4\r\n\r\n")
+            .write(b"POST / HTTP/1.1\r\nHost: example.test\r\ncontent-length: 4\r\n\r\n")
             .read(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
             .wait(std::time::Duration::from_secs(2))
             .build_with_handle();
@@ -1010,7 +1352,7 @@ mod tests {
         let _ = pretty_env_logger::try_init();
 
         let (io, _handle) = tokio_test::io::Builder::new()
-            .write(b"POST / HTTP/1.1\r\ncontent-length: 10\r\n\r\nhello")
+            .write(b"POST / HTTP/1.1\r\nHost: example.test\r\ncontent-length: 10\r\n\r\nhello")
             .wait(std::time::Duration::from_secs(2))
             .build_with_handle();
 

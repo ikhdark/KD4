@@ -18,6 +18,15 @@ pub enum MigrateError {
     #[error("migration {0} was previously applied but has been modified")]
     VersionMismatch(i64),
 
+    #[error("more than one {direction} migration has version {version}")]
+    DuplicateVersion {
+        version: i64,
+        direction: &'static str,
+    },
+
+    #[error("applied migration {0} has no down migration")]
+    NoDownMigration(i64),
+
     #[error("migration {0} is not present in the migration source")]
     VersionNotPresent(i64),
 

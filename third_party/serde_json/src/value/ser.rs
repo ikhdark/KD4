@@ -1,6 +1,6 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::map::Map;
-use crate::value::{to_value, Value};
+use crate::value::{to_value, Value, VALUE_CONVERSION_DEPTH};
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -14,18 +14,46 @@ impl Serialize for Value {
     where
         S: ::serde::Serializer,
     {
-        match self {
+        ValueWithDepth(self, VALUE_CONVERSION_DEPTH).serialize(serializer)
+    }
+}
+
+struct ValueWithDepth<'a>(&'a Value, u8);
+
+impl ValueWithDepth<'_> {
+    fn child_depth<E: serde::ser::Error>(&self) -> result::Result<u8, E> {
+        self.1
+            .checked_sub(1)
+            .ok_or_else(|| E::custom("recursion limit exceeded"))
+    }
+}
+
+impl Serialize for ValueWithDepth<'_> {
+    fn serialize<S>(&self, serializer: S) -> result::Result<S::Ok, S::Error>
+    where
+        S: ::serde::Serializer,
+    {
+        match self.0 {
             Value::Null => serializer.serialize_unit(),
             Value::Bool(b) => serializer.serialize_bool(*b),
             Value::Number(n) => n.serialize(serializer),
             Value::String(s) => serializer.serialize_str(s),
-            Value::Array(v) => v.serialize(serializer),
+            Value::Array(values) => {
+                use serde::ser::SerializeSeq;
+                let depth = tri!(self.child_depth());
+                let mut seq = tri!(serializer.serialize_seq(Some(values.len())));
+                for value in values {
+                    tri!(seq.serialize_element(&ValueWithDepth(value, depth)));
+                }
+                seq.end()
+            }
             #[cfg(any(feature = "std", feature = "alloc"))]
-            Value::Object(m) => {
+            Value::Object(values) => {
                 use serde::ser::SerializeMap;
-                let mut map = tri!(serializer.serialize_map(Some(m.len())));
-                for (k, v) in m {
-                    tri!(map.serialize_entry(k, v));
+                let depth = tri!(self.child_depth());
+                let mut map = tri!(serializer.serialize_map(Some(values.len())));
+                for (key, value) in values {
+                    tri!(map.serialize_entry(key, &ValueWithDepth(value, depth)));
                 }
                 map.end()
             }
@@ -269,11 +297,12 @@ impl serde::Serializer for Serializer {
     }
 
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct> {
-        match name {
+        // The private Number and RawValue representations have exactly one field.
+        match (name, len) {
             #[cfg(feature = "arbitrary_precision")]
-            crate::number::TOKEN => Ok(SerializeMap::Number { out_value: None }),
+            (crate::number::TOKEN, 1) => Ok(SerializeMap::Number { out_value: None }),
             #[cfg(feature = "raw_value")]
-            crate::raw::TOKEN => Ok(SerializeMap::RawValue { out_value: None }),
+            (crate::raw::TOKEN, 1) => Ok(SerializeMap::RawValue { out_value: None }),
             _ => self.serialize_map(Some(len)),
         }
     }
@@ -283,11 +312,11 @@ impl serde::Serializer for Serializer {
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
-        _len: usize,
+        len: usize,
     ) -> Result<Self::SerializeStructVariant> {
         Ok(SerializeStructVariant {
             name: String::from(variant),
-            map: Map::new(),
+            map: Map::with_capacity(len),
         })
     }
 
@@ -588,11 +617,11 @@ impl serde::Serializer for MapKeySerializer {
         Err(key_must_be_a_string())
     }
 
-    fn serialize_some<T>(self, _value: &T) -> Result<String>
+    fn serialize_some<T>(self, value: &T) -> Result<String>
     where
         T: ?Sized + Serialize,
     {
-        Err(key_must_be_a_string())
+        value.serialize(self)
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
@@ -659,7 +688,7 @@ impl serde::ser::SerializeStruct for SerializeMap {
             SerializeMap::Map { .. } => serde::ser::SerializeMap::serialize_entry(self, key, value),
             #[cfg(feature = "arbitrary_precision")]
             SerializeMap::Number { out_value } => {
-                if key == crate::number::TOKEN {
+                if key == crate::number::TOKEN && out_value.is_none() {
                     *out_value = Some(tri!(value.serialize(NumberValueEmitter)));
                     Ok(())
                 } else {
@@ -668,7 +697,7 @@ impl serde::ser::SerializeStruct for SerializeMap {
             }
             #[cfg(feature = "raw_value")]
             SerializeMap::RawValue { out_value } => {
-                if key == crate::raw::TOKEN {
+                if key == crate::raw::TOKEN && out_value.is_none() {
                     *out_value = Some(tri!(value.serialize(RawValueEmitter)));
                     Ok(())
                 } else {
@@ -682,13 +711,9 @@ impl serde::ser::SerializeStruct for SerializeMap {
         match self {
             SerializeMap::Map { .. } => serde::ser::SerializeMap::end(self),
             #[cfg(feature = "arbitrary_precision")]
-            SerializeMap::Number { out_value, .. } => {
-                Ok(out_value.expect("number value was not emitted"))
-            }
+            SerializeMap::Number { out_value } => out_value.ok_or_else(invalid_number),
             #[cfg(feature = "raw_value")]
-            SerializeMap::RawValue { out_value, .. } => {
-                Ok(out_value.expect("raw value was not emitted"))
-            }
+            SerializeMap::RawValue { out_value } => out_value.ok_or_else(invalid_raw_value),
         }
     }
 }
@@ -784,7 +809,7 @@ impl serde::ser::Serializer for NumberValueEmitter {
     }
 
     fn serialize_str(self, value: &str) -> Result<Value> {
-        let n = tri!(value.to_owned().parse());
+        let n = tri!(value.parse());
         Ok(Value::Number(n))
     }
 
@@ -1059,5 +1084,75 @@ impl serde::ser::Serializer for RawValueEmitter {
         T: ?Sized + Display,
     {
         self.serialize_str(&value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use serde::Deserialize;
+
+    #[test]
+    fn some_map_keys_match_text_serializer() {
+        fn check<K>(keys: BTreeMap<K, u32>, expected: &str)
+        where
+            K: Serialize + for<'de> Deserialize<'de> + Ord + core::fmt::Debug,
+        {
+            let value = to_value(&keys).unwrap();
+            assert_eq!(crate::to_string(&keys).unwrap(), expected);
+            assert_eq!(crate::to_string(&value).unwrap(), expected);
+            assert_eq!(BTreeMap::<K, u32>::deserialize(value).unwrap(), keys);
+        }
+        check(
+            BTreeMap::from([(Some(String::from("key")), 1)]),
+            r#"{"key":1}"#,
+        );
+        check(BTreeMap::from([(Some(Some(-7)), 2)]), r#"{"-7":2}"#);
+        check(BTreeMap::from([(Some(true), 3)]), r#"{"true":3}"#);
+        assert!(to_value(BTreeMap::from([(None::<String>, 1)])).is_err());
+        assert!(to_value(BTreeMap::from([(Some([1, 2]), 1)])).is_err());
+    }
+
+    #[cfg(any(feature = "arbitrary_precision", feature = "raw_value"))]
+    #[test]
+    fn private_struct_name_does_not_require_private_shape() {
+        use serde::ser::SerializeStruct;
+
+        struct NamedStruct(&'static str, usize);
+
+        impl Serialize for NamedStruct {
+            fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                let mut state = serializer.serialize_struct(self.0, self.1)?;
+                if self.1 == 2 {
+                    state.serialize_field("one", &1)?;
+                    state.serialize_field("two", &2)?;
+                }
+                state.end()
+            }
+        }
+
+        for name in [
+            #[cfg(feature = "arbitrary_precision")]
+            crate::number::TOKEN,
+            #[cfg(feature = "raw_value")]
+            crate::raw::TOKEN,
+        ] {
+            assert_eq!(to_value(NamedStruct(name, 0)).unwrap(), crate::json!({}));
+            assert_eq!(crate::to_string(&NamedStruct(name, 0)).unwrap(), "{}");
+            assert_eq!(
+                to_value(NamedStruct(name, 2)).unwrap(),
+                crate::json!({"one": 1, "two": 2})
+            );
+            assert_eq!(
+                crate::to_string(&NamedStruct(name, 2)).unwrap(),
+                r#"{"one":1,"two":2}"#
+            );
+            assert!(to_value(NamedStruct(name, 1)).is_err());
+            assert!(crate::to_string(&NamedStruct(name, 1)).is_err());
+        }
     }
 }

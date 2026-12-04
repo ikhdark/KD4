@@ -173,8 +173,9 @@ impl<R: Read> DeflateDecoder<R> {
 
     /// Same as `new`, but the intermediate buffer for data is specified.
     ///
-    /// Note that the capacity of the intermediate buffer is never increased,
-    /// and it is recommended for it to be large.
+    /// `buf` must have nonzero length (for example, `vec![0; 32768]`).
+    /// Reserved capacity without initialized bytes is not usable. The buffer
+    /// will be used at its current length and will not grow.
     pub fn new_with_buf(r: R, buf: Vec<u8>) -> DeflateDecoder<R> {
         DeflateDecoder {
             inner: bufread::DeflateDecoder::new(BufReader::with_buf(buf, r)),

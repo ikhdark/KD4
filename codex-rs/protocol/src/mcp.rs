@@ -17,6 +17,8 @@ use serde::de::Error as _;
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::schema_validation::check_input_schema;
+
 const TOOL_CALL_THREAD_ID_META_KEY: &str = "threadId";
 const TOOL_CALL_PROGRESS_TOKEN_META_KEY: &str = "progressToken";
 const TOOL_CALL_PROGRESS_TOKEN_PREFIX: &str = "codex-mcp-progress:";
@@ -475,6 +477,8 @@ fn validate_tool_schema(
     schema: &Value,
     normalize_input_properties: bool,
 ) -> Result<(), serde_json::Error> {
+    check_input_schema(schema)
+        .map_err(|error| serde_json::Error::custom(format!("{field}: {error}")))?;
     if jsonschema::Draft::default().detect(schema) == jsonschema::Draft::Unknown {
         // Only bundled meta-schemas are supported. Never retrieve an advertised $schema.
         return Err(serde_json::Error::custom(format!(
@@ -499,6 +503,17 @@ fn validate_tool_schema(
             error.instance_path().as_str(),
         ))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_discovery_input_schema_budget() {
+    let schema = serde_json::json!({"type": "object", "properties": null});
+    assert!(validate_tool_schema("inputSchema", &schema, true).is_ok());
+    let oversized = serde_json::json!({"type": "object", "description": "a".repeat(4 * 1024 * 1024)});
+    let error = validate_tool_schema("inputSchema", &oversized, true).unwrap_err();
+    assert!(error.to_string().contains("inputSchema"));
+    assert!(error.to_string().contains("byte limit"));
 }
 
 fn identifier_validator(format: &str) -> jsonschema::Validator {

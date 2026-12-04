@@ -21,6 +21,11 @@ pub struct IoSlice<'a> {
     _p: PhantomData<&'a [u8]>,
 }
 
+// Safety: the pointer is only used through the shared byte slice borrowed
+// for 'a. Changing the view's metadata requires exclusive access to the view.
+unsafe impl Send for IoSlice<'_> {}
+unsafe impl Sync for IoSlice<'_> {}
+
 impl<'a> IoSlice<'a> {
     /// <https://doc.rust-lang.org/stable/std/io/struct.IoSlice.html#method.new>
     #[inline]
@@ -61,6 +66,19 @@ impl<'a> IoSlice<'a> {
 pub struct IoSliceMut<'a> {
     vec: c::iovec,
     _p: PhantomData<&'a mut [u8]>,
+}
+
+// Safety: this transfers the exclusive byte-slice borrow when sent. A shared
+// borrow exposes only shared bytes; mutation requires exclusive access.
+unsafe impl Send for IoSliceMut<'_> {}
+unsafe impl Sync for IoSliceMut<'_> {}
+
+#[cfg(test)]
+#[test]
+fn io_slices_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<IoSlice<'static>>();
+    assert_send_sync::<IoSliceMut<'static>>();
 }
 
 impl<'a> IoSliceMut<'a> {

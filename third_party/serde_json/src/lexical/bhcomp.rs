@@ -29,12 +29,13 @@ where
     let max_digits = F::MAX_DIGITS - 1;
     let mut counter = 0;
     let mut value: Limb = 0;
-    let mut i: usize = 0;
     let mut result = Bigint::default();
 
-    // Iteratively process all the data in the mantissa.
-    for &digit in integer.iter().chain(fraction) {
-        // We've parsed the max digits using small values, add to bignum
+    // Consume at most MAX_DIGITS - 1 digits, reserving the last position
+    // for a sticky digit that records whether the discarded suffix is nonzero.
+    let mut remaining = integer.iter().chain(fraction);
+    for &digit in remaining.by_ref().take(max_digits) {
+        // Accumulate several digits before updating the bignum.
         if counter == step {
             result.imul_small(small_powers[counter]);
             result.iadd_small(value);
@@ -44,12 +45,7 @@ where
 
         value *= 10;
         value += as_limb(to_digit(digit).unwrap());
-
-        i += 1;
         counter += 1;
-        if i == max_digits {
-            break;
-        }
     }
 
     // We will always have a remainder, as long as we entered the loop
@@ -59,15 +55,14 @@ where
         result.iadd_small(value);
     }
 
-    // If we have any remaining digits after the last value, we need
-    // to add a 1 after the rest of the array, it doesn't matter where,
-    // just move it up. This is good for the worst-possible float
-    // representation. We also need to return an index.
-    // Since we already trimmed trailing zeros, we know there has
-    // to be a non-zero digit if there are any left.
-    if i < integer.len() + fraction.len() {
+    // Keep the extra decimal position that bhcomp counts in scaled_exponent
+    // even if its sticky digit is zero. The parser trims trailing fractional
+    // zeros, but a discarded integer suffix may still be all zeros.
+    if let Some(&first) = remaining.next() {
         result.imul_small(10);
-        result.iadd_small(1);
+        if first != b'0' || remaining.any(|&digit| digit != b'0') {
+            result.iadd_small(1);
+        }
     }
 
     result
@@ -214,5 +209,68 @@ where
         large_atof(mantissa, scaled_exponent)
     } else {
         small_atof(mantissa, scaled_exponent, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
+    fn long_spellings(prefix: &str, zeros: usize, exponent: i32) -> [String; 2] {
+        [
+            format!("{}{}e{}", prefix, "0".repeat(zeros), exponent),
+            format!("{}{}1e{}", prefix, "0".repeat(zeros - 1), exponent),
+        ]
+    }
+
+    #[test]
+    fn long_decimal_midpoints() {
+        let midpoint64 = "100000000000000011102230246251565404236316680908203125";
+        for (input, expected) in long_spellings(midpoint64, 715, -768)
+            .iter()
+            .zip([1.0f64.to_bits(), 1.0f64.to_bits() + 1])
+        {
+            assert_eq!(crate::from_str::<f64>(input).unwrap().to_bits(), expected);
+        }
+
+        let midpoint32 = "1000000059604644775390625";
+        for (input, expected) in long_spellings(midpoint32, 89, -113)
+            .iter()
+            .zip([1.0f32.to_bits(), 1.0f32.to_bits() + 1])
+        {
+            assert_eq!(crate::from_str::<f32>(input).unwrap().to_bits(), expected);
+        }
+    }
+
+    #[test]
+    fn long_decimal_underflow_midpoint() {
+        // Build 5^1075 in decimal. Scaling by 10^-1075 yields exactly 2^-1075.
+        let mut digits = alloc::vec![1];
+        for _ in 0..1075 {
+            let mut carry = 0;
+            for digit in &mut digits {
+                let product = *digit * 5 + carry;
+                *digit = product % 10;
+                carry = product / 10;
+            }
+            if carry != 0 {
+                digits.push(carry);
+            }
+        }
+        let midpoint: String = digits
+            .into_iter()
+            .rev()
+            .map(|digit| char::from(b'0' + digit))
+            .collect();
+        for (input, expected) in long_spellings(&midpoint, 17, -1092).iter().zip([0, 1]) {
+            assert_eq!(crate::from_str::<f64>(input).unwrap().to_bits(), expected);
+            assert_eq!(
+                crate::from_str::<f64>(&format!("-{}", input))
+                    .unwrap()
+                    .to_bits(),
+                expected | (1 << 63),
+            );
+        }
     }
 }

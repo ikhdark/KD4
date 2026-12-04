@@ -84,17 +84,15 @@ pub(crate) mod bigint_validators {
         ValidationError, Value,
     };
     use crate::numeric::bignum::{
-        f64_ge_bigfrac, f64_ge_bigint, f64_gt_bigfrac, f64_gt_bigint, f64_le_bigfrac,
-        f64_le_bigint, f64_lt_bigfrac, f64_lt_bigint, i64_ge_bigfrac, i64_ge_bigint,
-        i64_gt_bigfrac, i64_gt_bigint, i64_le_bigfrac, i64_le_bigint, i64_lt_bigfrac,
-        i64_lt_bigint, past_digit_budget, try_parse_bigfraction, u64_ge_bigfrac, u64_ge_bigint,
-        u64_gt_bigfrac, u64_gt_bigint, u64_le_bigfrac, u64_le_bigint, u64_lt_bigfrac,
-        u64_lt_bigint, Decimal,
+        i64_ge_bigfrac, i64_ge_bigint, i64_gt_bigfrac, i64_gt_bigint, i64_le_bigfrac,
+        i64_le_bigint, i64_lt_bigfrac, i64_lt_bigint, past_digit_budget, try_parse_bigfraction,
+        u64_ge_bigfrac, u64_ge_bigint, u64_gt_bigfrac, u64_gt_bigint, u64_le_bigfrac,
+        u64_le_bigint, u64_lt_bigfrac, u64_lt_bigint, Decimal,
     };
     use num_bigint::BigInt;
 
     macro_rules! define_bigint_validator {
-        ($struct_name:ident, $u64_cmp:path, $i64_cmp:path, $f64_cmp:path, $bigint_op:tt, $error_fn:ident, $infinity_fn:expr) => {
+        ($struct_name:ident, $u64_cmp:path, $i64_cmp:path, $bigint_op:tt, $error_fn:ident) => {
             #[derive(Debug, Clone, PartialEq)]
             pub(crate) struct $struct_name {
                 pub(super) limit: BigInt,
@@ -142,23 +140,10 @@ pub(crate) mod bigint_validators {
                             $u64_cmp(v, &self.limit)
                         } else if let Some(v) = item.as_i64() {
                             $i64_cmp(v, &self.limit)
-                        } else if let Some(v) = item.as_f64() {
-                            $f64_cmp(v, &self.limit)
                         } else {
-                            // Number doesn't fit in f64 (e.g., 1e1000)
-                            // Since limit is BigInt, we need to compare with BigFraction
-                            if let Some(instance_bigfrac) = numeric::bignum::try_parse_bigfraction(&item.to_number()) {
-                                // Convert BigInt limit to BigFraction for comparison
-                                // Use clone to avoid truncation through i128
-                                let limit_frac = numeric::bignum::whole(self.limit.clone());
-                                instance_bigfrac $bigint_op limit_frac
-                            } else {
-                                // Can't parse as BigFraction - extremely large scientific notation
-                                // (e.g., "1e10000" which exceeds BigFraction's parsing capability)
-                                // These behave like positive/negative infinity for comparison purposes
-                                let is_negative = item.as_str().starts_with('-');
-                                $infinity_fn(is_negative)
-                            }
+                            // A finite f64 can already have rounded onto the integer limit.
+                            // Compare the adapter's decimal text instead.
+                            Decimal::parse(&item.as_str()) $bigint_op Decimal::of_integer(&self.limit)
                         }
                     } else {
                         true
@@ -172,44 +157,36 @@ pub(crate) mod bigint_validators {
         BigIntMinimum,
         u64_ge_bigint,
         i64_ge_bigint,
-        f64_ge_bigint,
         >=,
-        minimum,
-        |is_negative: bool| !is_negative  // For >= and >, positive infinity passes
+        minimum
     );
     define_bigint_validator!(
         BigIntMaximum,
         u64_le_bigint,
         i64_le_bigint,
-        f64_le_bigint,
         <=,
-        maximum,
-        |is_negative: bool| is_negative  // For <= and <, negative infinity passes
+        maximum
     );
     define_bigint_validator!(
         BigIntExclusiveMinimum,
         u64_gt_bigint,
         i64_gt_bigint,
-        f64_gt_bigint,
         >,
-        exclusive_minimum,
-        |is_negative: bool| !is_negative  // For >= and >, positive infinity passes
+        exclusive_minimum
     );
     define_bigint_validator!(
         BigIntExclusiveMaximum,
         u64_lt_bigint,
         i64_lt_bigint,
-        f64_lt_bigint,
         <,
-        exclusive_maximum,
-        |is_negative: bool| is_negative  // For <= and <, negative infinity passes
+        exclusive_maximum
     );
 
     // BigFraction validators for arbitrary precision floats
     use fraction::BigFraction;
 
     macro_rules! define_bigfrac_validator {
-        ($struct_name:ident, $u64_cmp:path, $i64_cmp:path, $f64_cmp:path, $bigfrac_op:tt, $error_fn:ident) => {
+        ($struct_name:ident, $u64_cmp:path, $i64_cmp:path, $bigfrac_op:tt, $error_fn:ident) => {
             #[derive(Debug, Clone, PartialEq)]
             pub(crate) struct $struct_name {
                 pub(super) limit: BigFraction,
@@ -247,9 +224,7 @@ pub(crate) mod bigint_validators {
                 fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut  ValidationContext) -> bool {
                     if let Some(item) = instance.as_number() {
                         if let Some(instance) = past_digit_budget(&item.as_str()) {
-                            if let Some(limit) = Decimal::of_fraction(&self.limit) {
-                                return instance $bigfrac_op limit;
-                            }
+                            return instance $bigfrac_op Decimal::parse(self.limit_val.as_number().expect("numeric limit").as_str());
                         }
                         // Try to parse instance as BigFraction for exact precision
                         if let Some(instance_bigfrac) = try_parse_bigfraction(&item.to_number()) {
@@ -263,14 +238,9 @@ pub(crate) mod bigint_validators {
                             // An integer past i64 is exact as a BigInt, while f64 rounds it onto
                             // limits only a fractional digit separates it from.
                             numeric::bignum::whole(instance_bigint) $bigfrac_op self.limit
-                        } else if let Some(v) = item.as_f64() {
-                            // Scientific notation or other f64-representable numbers
-                            $f64_cmp(v, &self.limit)
                         } else {
-                            // Extreme scientific notation beyond f64 range (e.g., 1e2000000)
-                            // These are not supported for comparison - treat as always valid
-                            // since we can't reliably compare them
-                            true
+                            let limit = self.limit_val.as_number().expect("numeric limit");
+                            Decimal::parse(&item.as_str()) $bigfrac_op Decimal::parse(limit.as_str())
                         }
                     } else {
                         true
@@ -284,7 +254,6 @@ pub(crate) mod bigint_validators {
         BigFracMinimum,
         u64_ge_bigfrac,
         i64_ge_bigfrac,
-        f64_ge_bigfrac,
         >=,
         minimum
     );
@@ -292,7 +261,6 @@ pub(crate) mod bigint_validators {
         BigFracMaximum,
         u64_le_bigfrac,
         i64_le_bigfrac,
-        f64_le_bigfrac,
         <=,
         maximum
     );
@@ -300,7 +268,6 @@ pub(crate) mod bigint_validators {
         BigFracExclusiveMinimum,
         u64_gt_bigfrac,
         i64_gt_bigfrac,
-        f64_gt_bigfrac,
         >,
         exclusive_minimum
     );
@@ -308,7 +275,6 @@ pub(crate) mod bigint_validators {
         BigFracExclusiveMaximum,
         u64_lt_bigfrac,
         i64_lt_bigfrac,
-        f64_lt_bigfrac,
         <,
         exclusive_maximum
     );
@@ -394,8 +360,33 @@ fn number_type_error<'a, F: Json>(
     ))
 }
 
+/// Convert a bound only when its magnitude has a finite, non-underflowed representation.
+pub(super) fn checked_float_bound(number: &serde_json::Number) -> Option<f64> {
+    let value = number.as_f64()?;
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        let text = jsonschema_value::JsonNumber::as_str(number);
+        let significand = text.split(['e', 'E']).next().unwrap_or(&text);
+        if significand.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+pub(super) fn number_range_error<'a, F: Json>(
+    ctx: &compiler::Context<F>,
+    keyword: &str,
+    schema: &'a Value,
+) -> CompilationResult<'a, F> {
+    Err(ValidationError::schema("numeric constraint is outside the supported range")
+        .with_schema_context(schema, ctx.location().join(keyword), keyword))
+}
+
 macro_rules! create_numeric_validator {
-    ($validator_type:ident, $ctx:expr, $keyword:expr, $limit:expr, $schema:expr) => {
+    ($validator_type:ident, $ctx:expr, $keyword:expr, $schema_keyword:expr, $limit:expr, $schema:expr) => {
         if let Some(limit) = $limit.as_u64() {
             Some(create_validator::<_, $validator_type<u64>, _>(
                 $ctx, $keyword, limit, $schema,
@@ -411,28 +402,12 @@ macro_rules! create_numeric_validator {
                     return Some(result);
                 }
             }
-            // Handle numbers that don't fit in f64 (e.g., 1e10000)
-            // These are extremely large scientific notation numbers
-            if let Some(limit_f64) = $limit.as_f64() {
+            if let Some(limit_f64) = checked_float_bound($limit) {
                 Some(create_validator::<_, $validator_type<f64>, _>(
                     $ctx, $keyword, limit_f64, $schema,
                 ))
             } else {
-                // Past `f64` and not placed exactly (e.g. `1e10000`), so the limit becomes the
-                // infinity of its sign. Reachable without `arbitrary-precision` too: another crate
-                // in the build can enable `serde_json/arbitrary_precision`.
-                let is_negative = jsonschema_value::JsonNumber::as_str($limit).starts_with('-');
-                let infinity_limit = if is_negative {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                };
-                Some(create_validator::<_, $validator_type<f64>, _>(
-                    $ctx,
-                    $keyword,
-                    infinity_limit,
-                    $schema,
-                ))
+                Some(number_range_error($ctx, $schema_keyword, $schema))
             }
         }
     };
@@ -523,7 +498,7 @@ pub(crate) fn compile_minimum<'a, F: Json>(
     schema: &'a Value,
 ) -> Option<CompilationResult<'a, F>> {
     match schema {
-        Value::Number(limit) => create_numeric_validator!(Minimum, ctx, "minimum", limit, schema),
+        Value::Number(limit) => create_numeric_validator!(Minimum, ctx, "minimum", "minimum", limit, schema),
         _ => Some(number_type_error(ctx, "minimum", schema)),
     }
 }
@@ -535,7 +510,7 @@ pub(crate) fn compile_maximum<'a, F: Json>(
     schema: &'a Value,
 ) -> Option<CompilationResult<'a, F>> {
     match schema {
-        Value::Number(limit) => create_numeric_validator!(Maximum, ctx, "maximum", limit, schema),
+        Value::Number(limit) => create_numeric_validator!(Maximum, ctx, "maximum", "maximum", limit, schema),
         _ => Some(number_type_error(ctx, "maximum", schema)),
     }
 }
@@ -543,12 +518,17 @@ pub(crate) fn compile_maximum<'a, F: Json>(
 #[inline]
 pub(crate) fn compile_exclusive_minimum<'a, F: Json>(
     ctx: &compiler::Context<F>,
-    _: &'a Map<String, Value>,
+    parent: &'a Map<String, Value>,
     schema: &'a Value,
 ) -> Option<CompilationResult<'a, F>> {
+    let schema_keyword = if parent.get("exclusiveMinimum") == Some(&Value::Bool(true)) {
+        "minimum" // Draft 4 stores the bound under this keyword.
+    } else {
+        "exclusiveMinimum"
+    };
     match schema {
         Value::Number(limit) => {
-            create_numeric_validator!(ExclusiveMinimum, ctx, "exclusiveMinimum", limit, schema)
+            create_numeric_validator!(ExclusiveMinimum, ctx, "exclusiveMinimum", schema_keyword, limit, schema)
         }
         _ => Some(number_type_error(ctx, "exclusiveMinimum", schema)),
     }
@@ -557,12 +537,17 @@ pub(crate) fn compile_exclusive_minimum<'a, F: Json>(
 #[inline]
 pub(crate) fn compile_exclusive_maximum<'a, F: Json>(
     ctx: &compiler::Context<F>,
-    _: &'a Map<String, Value>,
+    parent: &'a Map<String, Value>,
     schema: &'a Value,
 ) -> Option<CompilationResult<'a, F>> {
+    let schema_keyword = if parent.get("exclusiveMaximum") == Some(&Value::Bool(true)) {
+        "maximum" // Draft 4 stores the bound under this keyword.
+    } else {
+        "exclusiveMaximum"
+    };
     match schema {
         Value::Number(limit) => {
-            create_numeric_validator!(ExclusiveMaximum, ctx, "exclusiveMaximum", limit, schema)
+            create_numeric_validator!(ExclusiveMaximum, ctx, "exclusiveMaximum", schema_keyword, limit, schema)
         }
         _ => Some(number_type_error(ctx, "exclusiveMaximum", schema)),
     }
@@ -691,30 +676,61 @@ mod tests {
         tests_util::is_not_valid(&schema, &instance);
     }
 
-    // Regression test for BigInt limits exceeding i128 range with fractional instances
     #[cfg(feature = "arbitrary-precision")]
     #[test]
-    fn bigint_limit_exceeds_i128_with_fraction() {
-        // 10^50 is way beyond i128::MAX (~1.7e38)
-        let limit = "1".to_string() + &"0".repeat(50);
-        let schema_min = parse_json(&format!(r#"{{"minimum": {limit}}}"#));
+    fn bigint_limits_distinguish_fractional_neighbors() {
+        for (limit, below, above) in [
+            (
+                "18446744073709551616".to_owned(),
+                "18446744073709551615.9".to_owned(),
+                "18446744073709551616.1".to_owned(),
+            ),
+            (
+                format!("1{}", "0".repeat(50)),
+                format!("{}.9", "9".repeat(50)),
+                format!("1{}.1", "0".repeat(50)),
+            ),
+        ] {
+            let below = parse_json(&below);
+            let above = parse_json(&above);
+            let equal = parse_json(&limit);
+            for (keyword, expected) in [
+                ("minimum", [false, true, true]),
+                ("maximum", [true, true, false]),
+                ("exclusiveMinimum", [false, false, true]),
+                ("exclusiveMaximum", [true, false, false]),
+            ] {
+                let schema = json!({keyword: equal.clone()});
+                let validator = crate::validator_for(&schema).unwrap();
+                for (instance, valid) in [&below, &equal, &above].into_iter().zip(expected) {
+                    if valid {
+                        tests_util::is_valid_with(&validator, instance);
+                    } else {
+                        tests_util::is_not_valid_with(&validator, instance);
+                    }
+                }
+            }
+        }
+    }
 
-        // Instance slightly below limit (10^50 - 1), should be INVALID
-        let instance_below = "9".to_string() + &"9".repeat(49);
-        let instance = parse_json(&instance_below);
-        tests_util::is_not_valid(&schema_min, &instance);
-
-        // Instance equal to limit, should be VALID
-        let instance = parse_json(&limit);
-        tests_util::is_valid(&schema_min, &instance);
-
-        // Test maximum as well
-        let schema_max = parse_json(&format!(r#"{{"maximum": {limit}}}"#));
-
-        // Instance slightly above limit (10^50 + 1), should be INVALID
-        let instance_above = "1".to_string() + &"0".repeat(50) + "1";
-        let instance = parse_json(&instance_above);
-        tests_util::is_not_valid(&schema_max, &instance);
+    #[cfg(not(feature = "arbitrary-precision"))]
+    #[test]
+    fn out_of_range_bounds_are_not_compiled_as_infinity_or_zero() {
+        for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+            for literal in ["1e400", "2e400", "-1e400", "1e-400", "-1e-400"] {
+                let schema = serde_json::from_str::<Value>(&format!(r#"{{"{keyword}":{literal}}}"#));
+                match schema {
+                    Ok(schema) if schema[keyword].to_string() == literal
+                        || schema[keyword].to_string() == literal.replace("e4", "e+4") => {
+                        let error = crate::validator_for(&schema).unwrap_err();
+                        assert_eq!(error.schema_path().as_str(), format!("/{keyword}"));
+                        assert_eq!(error.to_string(), "numeric constraint is outside the supported range");
+                    }
+                    Ok(schema) => assert_eq!(schema[keyword].as_f64(), Some(0.0)),
+                    Err(error) => assert!(error.is_data() || error.is_syntax(), "{error}"),
+                }
+            }
+        }
     }
 
     // Test that schema compilation doesn't panic with extremely large scientific notation limits

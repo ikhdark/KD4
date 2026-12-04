@@ -185,11 +185,11 @@ pub enum Message {
     Binary(Bytes),
     /// A ping message with the specified payload
     ///
-    /// The payload here must have a length less than 125 bytes
+    /// The payload may be at most 125 bytes.
     Ping(Bytes),
     /// A pong message with the specified payload
     ///
-    /// The payload here must have a length less than 125 bytes
+    /// The payload may be at most 125 bytes.
     Pong(Bytes),
     /// A close message with the optional close frame.
     Close(Option<CloseFrame>),

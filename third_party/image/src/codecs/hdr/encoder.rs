@@ -1,12 +1,20 @@
 use std::cmp::Ordering;
 use std::io::{Result, Write};
 
-use crate::codecs::hdr::{rgbe8, Rgbe8Pixel, SIGNATURE};
+use crate::codecs::hdr::{rgbe8, Rgbe8Pixel, RLE_WIDTHS, SIGNATURE};
 use crate::color::Rgb;
-use crate::error::{ImageResult, UnsupportedError, UnsupportedErrorKind};
+use crate::error::{
+    ImageResult, ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
+};
+use crate::utils::vec_try_with_capacity;
 use crate::{ExtendedColorType, ImageEncoder, ImageError, ImageFormat};
 
-/// Radiance HDR encoder
+/// Radiance HDR encoder.
+///
+/// Negative samples and NaNs are written as zero. Pixels whose brightest
+/// channel is below the normalized RGBE range are written as black. Samples
+/// above RGBE's range, including positive infinity, saturate.
+///
 pub struct HdrEncoder<W: Write> {
     w: W,
 }
@@ -22,11 +30,13 @@ impl<W: Write> ImageEncoder for HdrEncoder<W> {
         match color_type {
             ExtendedColorType::Rgb32F => {
                 let bytes_per_pixel = color_type.bits_per_pixel() as usize / 8;
+                if unaligned_bytes.len() % bytes_per_pixel != 0 {
+                    return Err(dimension_mismatch());
+                }
                 let rgbe_pixels = unaligned_bytes
                     .chunks_exact(bytes_per_pixel)
                     .map(|bytes| to_rgbe8(Rgb::<f32>(bytemuck::pod_read_unaligned(bytes))));
 
-                // the length will be checked inside encode_pixels
                 self.encode_pixels(rgbe_pixels, width as usize, height as usize)
             }
             _ => Err(ImageError::Unsupported(
@@ -46,7 +56,10 @@ impl<W: Write> HdrEncoder<W> {
     }
 
     /// Encodes the image ```rgb```
-    /// that has dimensions ```width``` and ```height```
+    /// that has dimensions ```width``` and ```height```.
+    ///
+    /// The dimensions must fit in `u32`, and the slice must contain exactly
+    /// `width * height` pixels.
     pub fn encode(self, rgb: &[Rgb<f32>], width: usize, height: usize) -> ImageResult<()> {
         self.encode_pixels(rgb.iter().map(|&rgb| to_rgbe8(rgb)), width, height)
     }
@@ -60,10 +73,12 @@ impl<W: Write> HdrEncoder<W> {
         width: usize,
         height: usize,
     ) -> ImageResult<()> {
-        assert!(
-            flattened_rgbe_pixels.len() >= width * height,
-            "not enough pixels provided"
-        ); // bonus: this might elide some bounds checks
+        if u32::try_from(width).is_err()
+            || u32::try_from(height).is_err()
+            || width.checked_mul(height) != Some(flattened_rgbe_pixels.len())
+        {
+            return Err(dimension_mismatch());
+        }
 
         let w = &mut self.w;
         w.write_all(SIGNATURE)?;
@@ -72,9 +87,15 @@ impl<W: Write> HdrEncoder<W> {
         w.write_all(b"FORMAT=32-bit_rle_rgbe\n\n")?;
         w.write_all(format!("-Y {height} +X {width}\n").as_bytes())?;
 
-        if !(8..=32_768).contains(&width) {
-            for pixel in flattened_rgbe_pixels {
-                write_rgbe8(w, pixel)?;
+        if !RLE_WIDTHS.contains(&width) {
+            let mut bytes = [0; 4096];
+            while flattened_rgbe_pixels.len() != 0 {
+                let n = flattened_rgbe_pixels.len().min(bytes.len() / 4);
+                let block = &mut bytes[..4 * n];
+                for (dst, pixel) in block.chunks_exact_mut(4).zip(&mut flattened_rgbe_pixels) {
+                    dst.copy_from_slice(&[pixel.c[0], pixel.c[1], pixel.c[2], pixel.e]);
+                }
+                w.write_all(block)?;
             }
         } else {
             // new RLE marker contains scanline width
@@ -84,10 +105,11 @@ impl<W: Write> HdrEncoder<W> {
             let mut bufg = vec![0; width];
             let mut bufb = vec![0; width];
             let mut bufe = vec![0; width];
-            let mut rle_buf = vec![0; width];
+            // Each literal packet costs one byte in addition to its samples.
+            // Each repeat (length >= 3) saves enough to pay for any literal
+            // packet it splits off. RLE_WIDTHS bounds this addition.
+            let mut rle_buf = vec_try_with_capacity(width + width.div_ceil(NORUN_MAX_LEN))?;
             for _scanline_index in 0..height {
-                assert!(flattened_rgbe_pixels.len() >= width); // may reduce the bound checks
-
                 for ((((r, g), b), e), pixel) in bufr
                     .iter_mut()
                     .zip(bufg.iter_mut())
@@ -102,16 +124,12 @@ impl<W: Write> HdrEncoder<W> {
                 }
 
                 write_rgbe8(w, marker)?; // New RLE encoding marker
-                rle_buf.clear();
                 rle_compress(&bufr[..], &mut rle_buf);
                 w.write_all(&rle_buf[..])?;
-                rle_buf.clear();
                 rle_compress(&bufg[..], &mut rle_buf);
                 w.write_all(&rle_buf[..])?;
-                rle_buf.clear();
                 rle_compress(&bufb[..], &mut rle_buf);
                 w.write_all(&rle_buf[..])?;
-                rle_buf.clear();
                 rle_compress(&bufe[..], &mut rle_buf);
                 w.write_all(&rle_buf[..])?;
             }
@@ -276,24 +294,29 @@ fn write_rgbe8<W: Write>(w: &mut W, v: Rgbe8Pixel) -> Result<()> {
     w.write_all(&[v.c[0], v.c[1], v.c[2], v.e])
 }
 
+fn dimension_mismatch() -> ImageError {
+    ImageError::Parameter(ParameterError::from_kind(ParameterErrorKind::DimensionMismatch))
+}
+
 /// Converts ```Rgb<f32>``` into ```Rgbe8Pixel```
 pub(crate) fn to_rgbe8(pix: Rgb<f32>) -> Rgbe8Pixel {
     let pix = pix.0;
-    let mx = f32::max(pix[0], f32::max(pix[1], pix[2]));
-    if mx <= 0.0 {
-        Rgbe8Pixel { c: [0, 0, 0], e: 0 }
-    } else {
-        // let (frac, exp) = mx.frexp(); // unstable yet
-        let exp = mx.log2().floor() as i32 + 1;
-        let mul = f32::powi(2.0, exp);
-        let mut conv = [0u8; 3];
-        for (cv, &sv) in conv.iter_mut().zip(pix.iter()) {
-            *cv = f32::trunc(sv / mul * 256.0) as u8;
-        }
-        Rgbe8Pixel {
-            c: conv,
-            e: (exp + 128) as u8,
-        }
+    let mx = f32::max(0.0, f32::max(pix[0], f32::max(pix[1], pix[2])));
+    let bits = mx.to_bits();
+    // RGBE reserves exponent 0 for black. 2^-128 is the smallest normalized
+    // sample encodable with exponent 1 and a mantissa of 128.
+    let e = match bits {
+        0..=0x001f_ffff => return rgbe8(0, 0, 0, 0),
+        0x0020_0000..=0x003f_ffff => 1,
+        0x0040_0000..=0x007f_ffff => 2,
+        _ => ((bits >> 23) + 2).min(255) as u8,
+    };
+    // The mantissa scale is exactly 2^(136-e). Use f64 so it remains
+    // representable at both ends of the RGBE exponent range.
+    let scale = f64::from_bits((1159 - u64::from(e)) << 52);
+    Rgbe8Pixel {
+        c: pix.map(|sample| (f64::from(sample) * scale) as u8),
+        e,
     }
 }
 

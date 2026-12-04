@@ -9,7 +9,7 @@ use serde::Serialize;
 #[cfg(feature = "json")]
 use serde_json;
 use url::Url;
-use web_sys::{RequestCache, RequestCredentials};
+use web_sys::{ReferrerPolicy, RequestCache, RequestCredentials};
 
 use super::{Body, Client, Response};
 #[cfg(any(feature = "form", feature = "json"))]
@@ -17,6 +17,9 @@ use crate::header::CONTENT_TYPE;
 use crate::header::{HeaderMap, HeaderName, HeaderValue};
 
 /// A request which can be executed with `Client::execute()`.
+///
+/// Conversion to or from `http::Request` does not preserve the timeout,
+/// browser-specific Fetch options, or HTTP extensions.
 pub struct Request {
     method: Method,
     url: Url,
@@ -27,7 +30,7 @@ pub struct Request {
     pub(super) credentials: Option<RequestCredentials>,
     pub(super) cache: Option<RequestCache>,
     pub(super) referrer: Option<String>,
-    pub(super) referrer_policy: Option<String>,
+    pub(super) referrer_policy: Option<ReferrerPolicy>,
 }
 
 /// A builder to construct the properties of a `Request`.
@@ -133,7 +136,7 @@ impl Request {
             credentials: self.credentials,
             cache: self.cache,
             referrer: self.referrer.clone(),
-            referrer_policy: self.referrer_policy.clone(),
+            referrer_policy: self.referrer_policy,
         })
     }
 }
@@ -200,8 +203,7 @@ impl RequestBuilder {
     /// Send a form body.
     ///
     /// Sets the body to the url encoded serialization of the passed value,
-    /// and also sets the `Content-Type: application/x-www-form-urlencoded`
-    /// header.
+    /// replacing any existing `Content-Type` with `application/x-www-form-urlencoded`.
     ///
     /// # Optional
     ///
@@ -271,7 +273,7 @@ impl RequestBuilder {
         T: fmt::Display,
     {
         let header_value = format!("Bearer {token}");
-        self.header(crate::header::AUTHORIZATION, header_value)
+        self.header_sensitive(crate::header::AUTHORIZATION, header_value, true)
     }
 
     /// Set the request body.
@@ -283,6 +285,9 @@ impl RequestBuilder {
     }
 
     /// Enables a request timeout.
+    ///
+    /// The request will fail with a builder error if the timeout's whole
+    /// milliseconds exceed `i32::MAX`, the browser timer's maximum delay.
     pub fn timeout(mut self, timeout: Duration) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             *req.timeout_mut() = Some(timeout);
@@ -290,7 +295,9 @@ impl RequestBuilder {
         self
     }
 
-    /// TODO
+    /// Set the request body to a browser-encoded multipart form.
+    ///
+    /// Leave `Content-Type` unset so Fetch can provide the multipart boundary.
     #[cfg(feature = "multipart")]
     #[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
     pub fn multipart(mut self, multipart: super::multipart::Form) -> RequestBuilder {
@@ -301,7 +308,17 @@ impl RequestBuilder {
     }
 
     /// Add a `Header` to this Request.
-    pub fn header<K, V>(mut self, key: K, value: V) -> RequestBuilder
+    pub fn header<K, V>(self, key: K, value: V) -> RequestBuilder
+    where
+        HeaderName: TryFrom<K>,
+        <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
+        HeaderValue: TryFrom<V>,
+        <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
+    {
+        self.header_sensitive(key, value, false)
+    }
+
+    fn header_sensitive<K, V>(mut self, key: K, value: V, sensitive: bool) -> RequestBuilder
     where
         HeaderName: TryFrom<K>,
         <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
@@ -312,7 +329,10 @@ impl RequestBuilder {
         if let Ok(ref mut req) = self.request {
             match <HeaderName as TryFrom<K>>::try_from(key) {
                 Ok(key) => match <HeaderValue as TryFrom<V>>::try_from(value) {
-                    Ok(value) => {
+                    Ok(mut value) => {
+                        if sensitive {
+                            value.set_sensitive(true);
+                        }
                         req.headers_mut().append(key, value);
                     }
                     Err(e) => error = Some(crate::error::builder(e.into())),
@@ -342,7 +362,9 @@ impl RequestBuilder {
     ///
     /// This option is only effective with WebAssembly target.
     ///
-    /// The [request mode][mdn] will be set to 'no-cors'.
+    /// The [request mode][mdn] will be set to 'no-cors'. If Fetch returns an
+    /// opaque response, sending the request returns an error because its status
+    /// and body are not accessible.
     ///
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Request/mode
     pub fn fetch_mode_no_cors(mut self) -> RequestBuilder {
@@ -486,7 +508,9 @@ impl RequestBuilder {
     ///
     /// This option is only effective with WebAssembly target.
     ///
-    /// The [request cache][mdn] will be set to 'only-if-cached'.
+    /// The [request cache][mdn] will be set to 'only-if-cached'. Fetch requires
+    /// 'same-origin' mode for this cache policy. Combining it with
+    /// [`fetch_mode_no_cors`](Self::fetch_mode_no_cors) is an error.
     ///
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/API/Request/cache
     pub fn fetch_cache_only_if_cached(mut self) -> RequestBuilder {
@@ -512,10 +536,25 @@ impl RequestBuilder {
     ///
     /// # WASM
     ///
-    /// This maps to the browser `RequestInit.referrerPolicy` field.
+    /// This maps to the browser `RequestInit.referrerPolicy` field. The empty
+    /// string selects the browser default; an unrecognized policy is an error.
     pub fn fetch_referrer_policy(mut self, policy: &str) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            req.referrer_policy = Some(policy.to_string());
+            req.referrer_policy = Some(match policy {
+                "" => ReferrerPolicy::None,
+                "no-referrer" => ReferrerPolicy::NoReferrer,
+                "no-referrer-when-downgrade" => ReferrerPolicy::NoReferrerWhenDowngrade,
+                "origin" => ReferrerPolicy::Origin,
+                "origin-when-cross-origin" => ReferrerPolicy::OriginWhenCrossOrigin,
+                "same-origin" => ReferrerPolicy::SameOrigin,
+                "strict-origin" => ReferrerPolicy::StrictOrigin,
+                "strict-origin-when-cross-origin" => ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                "unsafe-url" => ReferrerPolicy::UnsafeUrl,
+                _ => {
+                    self.request = Err(crate::error::builder("invalid Fetch referrer policy"));
+                    return self;
+                }
+            });
         }
         self
     }

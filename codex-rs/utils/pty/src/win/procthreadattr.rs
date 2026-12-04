@@ -25,13 +25,15 @@ use std::ptr;
 use winapi::ctypes::c_void;
 use winapi::shared::minwindef::DWORD;
 use winapi::um::processthreadsapi::*;
+use winapi::um::winbase::LocalAlloc;
+use winapi::um::winbase::LocalFree;
 use winapi::um::winnt::HANDLE;
 
 const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000D;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
 
 pub struct ProcThreadAttributeList {
-    data: Vec<u8>,
+    data: LPPROC_THREAD_ATTRIBUTE_LIST,
     job_list: Vec<HANDLE>,
 }
 
@@ -48,27 +50,35 @@ impl ProcThreadAttributeList {
                 &mut bytes_required,
             )
         };
-        let mut data = vec![0; bytes_required];
+        if bytes_required == 0 {
+            return Err(IoError::last_os_error().into());
+        }
 
-        let attr_ptr = data.as_mut_slice().as_mut_ptr() as *mut _;
-        // SAFETY: data contains initialized bytes covering the API-reported size and remains
-        // allocated while the list is initialized.
+        // SAFETY: LocalAlloc supplies Windows-native alignment for this opaque
+        // object. No Rust reference or slice is formed over that storage.
+        let data = unsafe { LocalAlloc(0 /* LMEM_FIXED */, bytes_required) };
+        if data.is_null() {
+            return Err(IoError::last_os_error().into());
+        }
+        let attr_ptr = data.cast();
+        // SAFETY: attr_ptr is aligned and covers the reported byte count.
         let res = unsafe {
             InitializeProcThreadAttributeList(attr_ptr, num_attributes, 0, &mut bytes_required)
         };
-        ensure!(
-            res != 0,
-            "InitializeProcThreadAttributeList failed: {}",
-            IoError::last_os_error()
-        );
+        if res == 0 {
+            let error = IoError::last_os_error();
+            // SAFETY: initialization failed; only the allocator owns cleanup.
+            unsafe { LocalFree(data) };
+            return Err(error.into());
+        }
         Ok(Self {
-            data,
+            data: attr_ptr,
             job_list: Vec::new(),
         })
     }
 
     pub fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.data.as_mut_slice().as_mut_ptr() as *mut _
+        self.data
     }
 
     pub fn set_pty(&mut self, con: HPCON) -> Result<(), Error> {
@@ -131,7 +141,10 @@ impl Drop for ProcThreadAttributeList {
     fn drop(&mut self) {
         // SAFETY: Self is constructed only after successful initialization, and its backing
         // storage and job-list values remain alive during deletion.
-        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
+        unsafe {
+            DeleteProcThreadAttributeList(self.as_mut_ptr());
+            LocalFree(self.data.cast());
+        }
     }
 }
 

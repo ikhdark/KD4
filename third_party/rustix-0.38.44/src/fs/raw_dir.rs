@@ -12,11 +12,15 @@ use crate::io;
 
 /// A directory iterator implemented with getdents.
 ///
-/// Note: This implementation does not handle growing the buffer. If this
-/// functionality is necessary, you'll need to drop the current iterator,
-/// resize the buffer, and then re-create the iterator. The iterator is
-/// guaranteed to continue where it left off provided the file descriptor isn't
-/// changed. See the example in [`RawDir::new`].
+/// To grow the buffer, drop the iterator, resize the buffer, and create a
+/// new iterator. See the example in [`RawDir::new`].
+///
+/// With the same directory descriptor and no intervening change to its
+/// position, a new iterator continues where the old one left off only if
+/// [`RawDir::is_buffer_empty`] was true. Otherwise, dropping the iterator
+/// discards unread entries that the descriptor has already advanced past.
+/// To resume after the last yielded entry in that case, seek to its
+/// [`RawDirEntry::next_entry_cookie`] before creating the new iterator.
 pub struct RawDir<'buf, Fd: AsFd> {
     fd: Fd,
     buf: &'buf mut [MaybeUninit<u8>],

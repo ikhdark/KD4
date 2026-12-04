@@ -75,6 +75,10 @@ impl MatchStrategy {
 ///
 /// It cannot be used directly to match file paths, but it can be converted
 /// to a regular expression string or a matcher.
+///
+/// With the `serde1` feature, the legacy Serde representation is the pattern
+/// string alone. It is read using the destination platform's default options.
+/// Use [`crate::ConfiguredGlob`] (also provided by `serde1`) to persist options.
 #[derive(Clone, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Glob {
@@ -182,10 +186,10 @@ impl GlobStrategic {
         match self.strategy {
             MatchStrategy::Literal(ref lit) => lit.as_bytes() == byte_path,
             MatchStrategy::BasenameLiteral(ref lit) => {
-                lit.as_bytes() == &*candidate.basename
+                lit.as_bytes() == candidate.basename()
             }
             MatchStrategy::Extension(ref ext) => {
-                ext.as_bytes() == &*candidate.ext
+                ext.as_bytes() == candidate.ext()
             }
             MatchStrategy::Prefix(ref pre) => {
                 starts_with(pre.as_bytes(), byte_path)
@@ -198,10 +202,10 @@ impl GlobStrategic {
             }
             MatchStrategy::RequiredExtension(ref ext) => {
                 let ext = ext.as_bytes();
-                &*candidate.ext == ext && self.re.is_match(byte_path)
+                candidate.ext() == ext && self.re.is_match(byte_path)
             }
             MatchStrategy::BasenameRegex(_) => {
-                self.re.is_match(candidate.basename_for_regex())
+                self.re.is_match(candidate.basename())
             }
             MatchStrategy::Regex => self.re.is_match(byte_path),
         }
@@ -279,6 +283,7 @@ enum Token {
     Any,
     ZeroOrMore,
     RecursivePrefix,
+    RecursiveBranchEnd,
     RecursiveSuffix,
     RecursiveZeroOrMore,
     Class { negated: bool, ranges: Vec<(char, char)> },
@@ -292,10 +297,30 @@ impl Glob {
     }
 
     /// Returns a matcher for this pattern.
+    ///
+    /// # Panics
+    ///
+    /// Panics if regex compilation fails, for example if the compiled
+    /// pattern exceeds the regex engine's size limit. Use
+    /// [`Glob::try_compile_matcher`] to handle such errors.
     pub fn compile_matcher(&self) -> GlobMatcher {
-        let re =
-            new_regex(&self.re).expect("regex compilation shouldn't fail");
-        GlobMatcher { pat: self.clone(), re }
+        self.try_compile_matcher().expect("failed to compile glob matcher")
+    }
+
+    /// Compiles a matcher, returning an error if the regex cannot be built.
+    pub fn try_compile_matcher(&self) -> Result<GlobMatcher, Error> {
+        self.try_compile_with(new_regex)
+    }
+
+    fn try_compile_with(
+        &self,
+        compile: impl FnOnce(&str) -> Result<Regex, Error>,
+    ) -> Result<GlobMatcher, Error> {
+        let re = compile(&self.re).map_err(|mut err| {
+            err.glob = Some(self.glob.clone());
+            err
+        })?;
+        Ok(GlobMatcher { pat: self.clone(), re })
     }
 
     /// Returns a strategic matcher.
@@ -312,6 +337,17 @@ impl Glob {
         };
         let re = new_regex(pattern).expect("regex compilation shouldn't fail");
         GlobStrategic { strategy, re }
+    }
+
+    #[cfg(feature = "serde1")]
+    pub(crate) fn serde_options(&self) -> [bool; 5] {
+        [
+            self.opts.case_insensitive,
+            self.opts.literal_separator,
+            self.opts.backslash_escape,
+            self.opts.empty_alternates,
+            self.opts.allow_unclosed_class,
+        ]
     }
 
     /// Returns the original glob pattern used to build this pattern.
@@ -543,6 +579,7 @@ impl Glob {
                     }
                 }
                 Token::RecursivePrefix
+                | Token::RecursiveBranchEnd
                 | Token::RecursiveSuffix
                 | Token::RecursiveZeroOrMore => {
                     return None;
@@ -601,6 +638,7 @@ impl<'a> GlobBuilder<'a> {
         let mut p = Parser {
             glob: &self.glob,
             alternates_stack: Vec::new(),
+            alternate_left: Vec::new(),
             branches: vec![Tokens::default()],
             chars: self.glob.chars().peekable(),
             prev: None,
@@ -693,19 +731,12 @@ impl Tokens {
     /// glob pattern and the options given.
     fn to_regex_with(options: &GlobOptions, tokens: &[Token]) -> String {
         let mut re = String::new();
-        re.push_str("(?-u)");
+        re.push_str("(?s-u)");
         if options.case_insensitive {
             re.push_str("(?i)");
         }
         re.push('^');
-        // Special case. If the entire glob is just `**`, then it should match
-        // everything.
-        if tokens.len() == 1 && tokens[0] == Token::RecursivePrefix {
-            re.push_str(".*");
-            re.push('$');
-            return re;
-        }
-        Self::tokens_to_regex(options, tokens, &mut re);
+        Self::tokens_to_regex(options, tokens, &mut re, true);
         re.push('$');
         re
     }
@@ -714,11 +745,18 @@ impl Tokens {
         options: &GlobOptions,
         tokens: &[Token],
         re: &mut String,
+        whole_pattern: bool,
     ) {
+        if whole_pattern
+            && matches!(tokens, [Token::RecursivePrefix | Token::RecursiveBranchEnd])
+        {
+            re.push_str(".*");
+            return;
+        }
         for tok in tokens.iter() {
             match *tok {
                 Token::Literal(c) => {
-                    re.push_str(&char_to_escaped_literal(c));
+                    push_escaped_literal(c, re);
                 }
                 Token::Any => {
                     if options.literal_separator {
@@ -736,6 +774,9 @@ impl Tokens {
                 }
                 Token::RecursivePrefix => {
                     re.push_str("(?:/?|.*/)");
+                }
+                Token::RecursiveBranchEnd => {
+                    re.push_str(if options.literal_separator { "[^/]*[^/]*" } else { ".*.*" });
                 }
                 Token::RecursiveSuffix => {
                     re.push_str("/.*");
@@ -771,6 +812,12 @@ impl Tokens {
                         // when literal_separator is enabled.
                         re.push_str("[^\\s\\S]");
                     } else {
+                        // Scope Unicode mode to classes with non-ASCII
+                        // members. The surrounding glob still matches bytes.
+                        let unicode = ranges_to_use.iter().any(|&(_, end)| !end.is_ascii());
+                        if unicode {
+                            re.push_str("(?u-i:");
+                        }
                         re.push('[');
                         if negated {
                             re.push('^');
@@ -778,24 +825,34 @@ impl Tokens {
                                 re.push('/');
                             }
                         }
-                        for r in ranges_to_use {
-                            if r.0 == r.1 {
-                                // Not strictly necessary, but nicer to look at.
-                                re.push_str(&char_to_escaped_literal(r.0));
-                            } else {
-                                re.push_str(&char_to_escaped_literal(r.0));
-                                re.push('-');
-                                re.push_str(&char_to_escaped_literal(r.1));
+                        for &(start, end) in ranges_to_use {
+                            push_class_range(start, end, unicode, re);
+                            // Preserve ASCII folding without relying on the
+                            // regex engine's optional Unicode folding tables.
+                            if unicode && options.case_insensitive {
+                                let lo = start.max('a');
+                                let hi = end.min('z');
+                                if lo <= hi {
+                                    push_class_range(lo.to_ascii_uppercase(), hi.to_ascii_uppercase(), true, re);
+                                }
+                                let lo = start.max('A');
+                                let hi = end.min('Z');
+                                if lo <= hi {
+                                    push_class_range(lo.to_ascii_lowercase(), hi.to_ascii_lowercase(), true, re);
+                                }
                             }
                         }
                         re.push(']');
+                        if unicode {
+                            re.push(')');
+                        }
                     }
                 }
                 Token::Alternates(ref patterns) => {
                     let mut parts = vec![];
                     for pat in patterns {
                         let mut altre = String::new();
-                        Self::tokens_to_regex(options, &pat, &mut altre);
+                        Self::tokens_to_regex(options, &pat, &mut altre, whole_pattern && tokens.len() == 1);
                         if !altre.is_empty() || options.empty_alternates {
                             parts.push(altre);
                         }
@@ -814,29 +871,38 @@ impl Tokens {
     }
 }
 
-/// Convert a Unicode scalar value to an escaped string suitable for use as
-/// a literal in a non-Unicode regex.
-fn char_to_escaped_literal(c: char) -> String {
-    let mut buf = [0; 4];
-    let bytes = c.encode_utf8(&mut buf).as_bytes();
-    bytes_to_escaped_literal(bytes)
-}
-
-/// Converts an arbitrary sequence of bytes to a UTF-8 string. All non-ASCII
-/// code units are converted to their escaped form.
-fn bytes_to_escaped_literal(bs: &[u8]) -> String {
-    let mut s = String::with_capacity(bs.len());
-    for &b in bs {
-        if b <= 0x7F {
-            regex_syntax::escape_into(
-                char::from(b).encode_utf8(&mut [0; 4]),
-                &mut s,
-            );
-        } else {
-            write!(&mut s, "\\x{:02x}", b).unwrap();
+/// Append an escaped literal to a non-Unicode regex.
+fn push_escaped_literal(c: char, re: &mut String) {
+    if c.is_ascii() {
+        regex_syntax::escape_into(c.encode_utf8(&mut [0; 4]), re);
+    } else {
+        for b in c.encode_utf8(&mut [0; 4]).bytes() {
+            write!(re, "\\x{b:02x}").unwrap();
         }
     }
-    s
+}
+
+fn push_class_range(start: char, end: char, unicode: bool, re: &mut String) {
+    fn push(c: char, unicode: bool, re: &mut String) {
+        if unicode {
+            regex_syntax::escape_into(c.encode_utf8(&mut [0; 4]), re);
+        } else {
+            push_escaped_literal(c, re);
+        }
+    }
+
+    push(start, unicode, re);
+    if start != end {
+        re.push('-');
+        push(end, unicode, re);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LeftContext {
+    Start,
+    Separator,
+    Component,
 }
 
 struct Parser<'a> {
@@ -844,6 +910,8 @@ struct Parser<'a> {
     glob: &'a str,
     /// Marks the index in `stack` where the alternation started.
     alternates_stack: Vec<usize>,
+    /// The left context shared by each branch of the enclosing alternation.
+    alternate_left: Vec<LeftContext>,
     /// The set of active alternation branches being parsed.
     /// Tokens are added to the end of the last one.
     branches: Vec<Tokens>,
@@ -895,6 +963,11 @@ impl<'a> Parser<'a> {
         if self.alternates_stack.len() >= MAX_ALTERNATES_DEPTH {
             return Err(self.error(ErrorKind::TooManyNestedAlternates));
         }
+        self.alternate_left.push(match self.branches.last().and_then(|b| b.last()) {
+            Some(Token::Literal('/') | Token::RecursivePrefix | Token::RecursiveZeroOrMore) => LeftContext::Separator,
+            Some(_) => LeftContext::Component,
+            None => self.alternate_left.last().copied().unwrap_or(LeftContext::Start),
+        });
         self.alternates_stack.push(self.branches.len());
         self.branches.push(Tokens::default());
         Ok(())
@@ -904,6 +977,7 @@ impl<'a> Parser<'a> {
         let Some(start) = self.alternates_stack.pop() else {
             return Err(self.error(ErrorKind::UnopenedAlternates));
         };
+        self.alternate_left.pop();
         assert!(start <= self.branches.len());
         let alts = Token::Alternates(self.branches.drain(start..).collect());
         self.push_token(alts)?;
@@ -956,6 +1030,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn is_pattern_separator(&self, c: char) -> bool {
+        is_separator(c) && (c != '\\' || !self.opts.backslash_escape)
+    }
+
     fn parse_star(&mut self) -> Result<(), Error> {
         let prev = self.prev;
         if self.peek() != Some('*') {
@@ -964,17 +1042,33 @@ impl<'a> Parser<'a> {
         }
         assert!(self.bump() == Some('*'));
         if !self.have_tokens()? {
-            if !self.peek().map_or(true, is_separator) {
-                self.push_token(Token::ZeroOrMore)?;
-                self.push_token(Token::ZeroOrMore)?;
-            } else {
-                self.push_token(Token::RecursivePrefix)?;
-                assert!(self.bump().map_or(true, is_separator));
+            let left = self.alternate_left.last().copied().unwrap_or(LeftContext::Start);
+            match (left, self.peek()) {
+                (LeftContext::Component, _) => {
+                    self.push_token(Token::ZeroOrMore)?;
+                    self.push_token(Token::ZeroOrMore)?;
+                }
+                (_, Some(c)) if self.is_pattern_separator(c) => {
+                    self.bump();
+                    self.push_token(Token::RecursivePrefix)?;
+                }
+                (LeftContext::Start, None) => {
+                    self.push_token(Token::RecursivePrefix)?;
+                }
+                (LeftContext::Start | LeftContext::Separator, Some(',' | '}'))
+                    if !self.alternates_stack.is_empty() =>
+                {
+                    self.push_token(Token::RecursiveBranchEnd)?;
+                }
+                _ => {
+                    self.push_token(Token::ZeroOrMore)?;
+                    self.push_token(Token::ZeroOrMore)?;
+                }
             }
             return Ok(());
         }
 
-        if !prev.map(is_separator).unwrap_or(false) {
+        if !prev.is_some_and(|c| self.is_pattern_separator(c)) {
             if self.branches.len() <= 1
                 || (prev != Some(',') && prev != Some('{'))
             {
@@ -989,8 +1083,8 @@ impl<'a> Parser<'a> {
                 true
             }
             Some(',') | Some('}') if self.branches.len() >= 2 => true,
-            Some(c) if is_separator(c) => {
-                assert!(self.bump().map(is_separator).unwrap_or(false));
+            Some(c) if self.is_pattern_separator(c) => {
+                self.bump();
                 false
             }
             _ => {
@@ -1023,21 +1117,7 @@ impl<'a> Parser<'a> {
         let saved_prev = self.prev;
         let saved_cur = self.cur;
 
-        fn add_to_last_range(
-            glob: &str,
-            r: &mut (char, char),
-            add: char,
-        ) -> Result<(), Error> {
-            r.1 = add;
-            if r.1 < r.0 {
-                Err(Error {
-                    glob: Some(glob.to_string()),
-                    kind: ErrorKind::InvalidRange(r.0, r.1),
-                })
-            } else {
-                Ok(())
-            }
-        }
+        let mut invalid_range = None;
         let mut ranges = vec![];
         let negated = match self.chars.peek() {
             Some(&'!') | Some(&'^') => {
@@ -1062,22 +1142,32 @@ impl<'a> Parser<'a> {
                     Err(self.error(ErrorKind::UnclosedClass))
                 };
             };
+            let (c, escaped) = if c == '\\' && self.opts.backslash_escape {
+                // At EOF, take the normal unclosed-class/fallback path.
+                let Some(literal) = self.bump() else { continue };
+                (literal, true)
+            } else {
+                (c, false)
+            };
             match c {
-                ']' => {
+                ']' if !escaped => {
                     if first {
                         ranges.push((']', ']'));
                     } else {
                         break;
                     }
                 }
-                '-' => {
+                '-' if !escaped => {
                     if first {
                         ranges.push(('-', '-'));
                     } else if in_range {
                         // invariant: in_range is only set when there is
                         // already at least one character seen.
                         let r = ranges.last_mut().unwrap();
-                        add_to_last_range(&self.glob, r, '-')?;
+                        r.1 = '-';
+                        if r.1 < r.0 {
+                            invalid_range.get_or_insert((r.0, r.1));
+                        }
                         in_range = false;
                     } else {
                         assert!(!ranges.is_empty());
@@ -1087,7 +1177,7 @@ impl<'a> Parser<'a> {
                 // Check for POSIX character class syntax: [[:name:]]
                 // We expand these directly into char ranges at parse
                 // time so that Token::Class remains unchanged.
-                '[' if !in_range && self.peek() == Some(':') => {
+                '[' if !escaped && !in_range && self.peek() == Some(':') => {
                     if let Some(class_ranges) = self.try_parse_posix_class() {
                         ranges.extend(class_ranges);
                         in_range = false;
@@ -1101,18 +1191,26 @@ impl<'a> Parser<'a> {
                     if in_range {
                         // invariant: in_range is only set when there is
                         // already at least one character seen.
-                        add_to_last_range(
-                            &self.glob,
-                            ranges.last_mut().unwrap(),
-                            c,
-                        )?;
+                        let r = ranges.last_mut().unwrap();
+                        r.1 = c;
+                        if r.1 < r.0 {
+                            invalid_range.get_or_insert((r.0, r.1));
+                        }
                     } else {
                         ranges.push((c, c));
                     }
                     in_range = false;
                 }
             }
+            if !self.opts.allow_unclosed_class
+                && let Some((start, end)) = invalid_range
+            {
+                return Err(self.error(ErrorKind::InvalidRange(start, end)));
+            }
             first = false;
+        }
+        if let Some((start, end)) = invalid_range {
+            return Err(self.error(ErrorKind::InvalidRange(start, end)));
         }
         if in_range {
             // Means that the last character in the class was a '-', so add
@@ -1125,8 +1223,9 @@ impl<'a> Parser<'a> {
     /// Try to parse a POSIX character class like `[:space:]` inside a
     /// bracket expression. Called when we've just consumed `[` and peeked
     /// `:`. Returns the equivalent ASCII char ranges on success, or `None`
-    /// if this isn't a valid POSIX class (in which case the parser state
-    /// is restored).
+    /// for unknown names or malformed syntax. Malformed syntax restores the
+    /// parser state. An unknown, syntactically valid name is still consumed
+    /// for compatibility and the caller treats its opening `[` as literal.
     fn try_parse_posix_class(&mut self) -> Option<&'static [(char, char)]> {
         let saved_chars = self.chars.clone();
         let saved_prev = self.prev;
@@ -1212,6 +1311,16 @@ mod tests {
     use super::{Glob, GlobBuilder, Token};
     use crate::{ErrorKind, GlobSetBuilder};
 
+    #[test]
+    fn fallible_compile_propagates_regex_size_rejection() {
+        let pat = Glob::new("docs/[a-z][a-z][a-z].txt").unwrap();
+        assert!(pat.try_compile_matcher().unwrap().is_match("docs/foo.txt"));
+        let result = pat.try_compile_with(|re| crate::new_regex_with_limit(re, 1));
+        let err = result.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Regex(_)));
+        assert_eq!(Some(pat.glob()), err.glob());
+    }
+
     #[derive(Clone, Copy, Debug, Default)]
     struct Options {
         casei: Option<bool>,
@@ -1266,7 +1375,7 @@ mod tests {
                 }
 
                 let pat = builder.build().unwrap();
-                assert_eq!(format!("(?-u){}", $re), pat.regex());
+                assert_eq!(format!("(?s-u){}", $re), pat.regex());
             }
         };
     }

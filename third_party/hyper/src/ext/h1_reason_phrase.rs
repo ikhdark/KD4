@@ -20,7 +20,7 @@ use bytes::Bytes;
 ///
 /// // Print out the non-canonical reason phrase, if it has one...
 /// if let Some(reason) = res.extensions().get::<ReasonPhrase>() {
-///     println!("non-canonical reason: {}", std::str::from_utf8(reason.as_bytes()).unwrap());
+///     println!("non-canonical reason: {}", String::from_utf8_lossy(reason.as_bytes()));
 /// }
 /// # Ok(())
 /// # }

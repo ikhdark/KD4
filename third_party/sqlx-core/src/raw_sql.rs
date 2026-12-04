@@ -72,7 +72,7 @@ pub struct RawSql(SqlStr);
 /// * [SQLite](https://www.sqlite.org/lang_select.html#compound_select_statements)
 ///
 /// ### Note: query parameters are not supported.
-/// Query parameters require the use of prepared statements which this API does support.
+/// Query parameters require the use of prepared statements which this API does not support.
 ///
 /// If you require dynamic input data in your SQL, you can use `format!()` but **be very careful
 /// doing this with user input**. SQLx does **not** provide escaping or sanitization for inserting
@@ -80,34 +80,32 @@ pub struct RawSql(SqlStr);
 ///
 /// See [`query()`][crate::query::query] for details.
 ///
-/// ### Note: multiple statements and autocommit.
-/// By default, when you use this API to execute a SQL string containing multiple statements
-/// separated by semicolons (`;`), the database server will treat those statements as all executing
-/// within the same transaction block, i.e. wrapped in `BEGIN` and `COMMIT`:
+/// ### Note: multiple statements and autocommit
+/// This API does not open a transaction. The database and protocol determine implicit
+/// transaction boundaries. For example, PostgreSQL normally executes a simple-query message
+/// in one implicit transaction, whereas SQLite and MySQL may commit successful statements
+/// individually in autocommit mode, even if a later statement fails.
+///
+/// To execute a DML script atomically on a transactional database, start an explicit transaction,
+/// execute the script on it, and commit only after success. On error, roll back (or let the
+/// transaction guard roll back on drop). An explicit transaction cannot make nontransactional
+/// operations atomic, including DDL that implicitly commits on some databases.
 ///
 /// ```rust,no_run
 /// # async fn example() -> sqlx::Result<()> {
+/// use sqlx::Connection as _;
 /// let mut conn: sqlx::PgConnection = todo!("e.g. PgConnection::connect(<DATABASE URL>)");
-///
+/// let mut tx = conn.begin().await?;
 /// sqlx::raw_sql(
-///     // Imagine we're moving data from one table to another:
-///     // Implicit `BEGIN;`
 ///     "UPDATE foo SET bar = foobar.bar FROM foobar WHERE foobar.foo_id = foo.id;\
 ///      DELETE FROM foobar;"
-///     // Implicit `COMMIT;`
 /// )
-///    .execute(&mut conn)
-///    .await?;
-///
+///     .execute(&mut *tx)
+///     .await?;
+/// tx.commit().await?;
 /// # Ok(())
 /// # }
 /// ```
-///
-/// If one statement triggers an error, the whole script aborts and rolls back.
-/// You can include explicit `BEGIN` and `COMMIT` statements in the SQL string
-/// to designate units that can be committed or rolled back piecemeal.
-///
-/// This also allows for a rudimentary form of pipelining as the whole SQL string is sent in one go.
 ///
 /// ##### MySQL and MariaDB: DDL implicitly commits!
 /// MySQL and MariaDB do not support DDL in transactions. Instead, any active transaction is

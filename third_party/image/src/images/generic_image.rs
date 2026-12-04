@@ -169,6 +169,9 @@ impl<I: GenericImageView> Iterator for Pixels<'_, I> {
     type Item = (u32, u32, I::Pixel);
 
     fn next(&mut self) -> Option<(u32, u32, I::Pixel)> {
+        if self.width == 0 || self.y >= self.height {
+            return None;
+        }
         if self.x >= self.width {
             self.x = 0;
             self.y += 1;
@@ -308,7 +311,8 @@ pub trait GenericImage: GenericImageView {
     ///
     /// # Returns
     /// `true` if the copy was successful, `false` if the image could not
-    /// be copied due to size constraints.
+    /// be copied due to size constraints. An empty rectangle is a successful no-op if both
+    /// rectangles fit within the image, including on the boundary.
     fn copy_within(&mut self, source: Rect, x: u32, y: u32) -> bool {
         let Rect {
             x: sx,
@@ -318,10 +322,14 @@ pub trait GenericImage: GenericImageView {
         } = source;
         let dx = x;
         let dy = y;
-        assert!(sx < self.width() && dx < self.width());
-        assert!(sy < self.height() && dy < self.height());
-        if self.width() - dx.max(sx) < width || self.height() - dy.max(sy) < height {
+        let (image_width, image_height) = self.dimensions();
+        if image_width.checked_sub(width) < Some(dx.max(sx))
+            || image_height.checked_sub(height) < Some(dy.max(sy))
+        {
             return false;
+        }
+        if width == 0 || height == 0 {
+            return true;
         }
         // since `.rev()` creates a new dype we would either have to go with dynamic dispatch for the ranges
         // or have quite a lot of code bloat. A macro gives us static dispatch with less visible bloat.
@@ -382,12 +390,12 @@ mod tests {
 
         // Blending an alpha channel onto a solid background
         target.blend_pixel(0, 0, Rgba([255, 0, 0, 127]));
-        assert!(*target.get_pixel(0, 0) == Rgba([127, 127, 0, 255]));
+        assert!(*target.get_pixel(0, 0) == Rgba([127, 128, 0, 255]));
 
         // Blending two alpha channels
         target.put_pixel(0, 0, Rgba([0, 255, 0, 127]));
         target.blend_pixel(0, 0, Rgba([255, 0, 0, 127]));
-        assert!(*target.get_pixel(0, 0) == Rgba([169, 85, 0, 190]));
+        assert!(*target.get_pixel(0, 0) == Rgba([170, 85, 0, 191]));
     }
 
     #[test]

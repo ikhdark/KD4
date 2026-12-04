@@ -98,6 +98,8 @@ impl<W: Write> ZlibEncoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
+    /// This does not call [`Write::flush`] on the underlying writer.
+    ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. Once this function returns `Ok(())`, further
     /// calls to `write` return `Ok(0)` or an error. Call [`reset`](Self::reset) to
@@ -111,10 +113,10 @@ impl<W: Write> ZlibEncoder<W> {
         self.inner.finish()
     }
 
-    /// Consumes this encoder, flushing the output stream.
+    /// Finishes the compressed stream, writes pending output, and returns the writer.
     ///
-    /// This will flush the underlying data stream, close off the compressed
-    /// stream and, if successful, return the contained writer.
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
     ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream
@@ -135,9 +137,10 @@ impl<W: Write> ZlibEncoder<W> {
     ///
     /// This will flush the underlying data stream and then return the contained
     /// writer if the flush succeeded.
-    /// The compressed stream will not be closed but only flushed. This
-    /// means that obtained byte array can be extended by another deflated
-    /// stream. To close the stream add the two bytes 0x3 and 0x0.
+    /// Unless already finished, the output is an incomplete zlib stream. Use
+    /// [`finish`](Self::finish) to write the final DEFLATE block and Adler-32
+    /// trailer. Appending a separate zlib stream does not complete the current
+    /// one, and appending a final raw DEFLATE block alone omits the checksum.
     ///
     /// # Errors
     ///
@@ -220,6 +223,11 @@ impl<W: Read + Write> Read for ZlibEncoder<W> {
 ///    Ok(return_string)
 /// }
 /// ```
+///
+/// Always call [`finish`](Self::finish) or [`try_finish`](Self::try_finish) to
+/// check stream completion. If a write accepts input before a late checksum error,
+/// it reports the accepted byte count and surfaces the codec error on the next
+/// write, flush, or finish. Output from earlier writes is not rolled back.
 #[derive(Debug)]
 pub struct ZlibDecoder<W: Write> {
     inner: zio::Writer<W, Decompress>,
@@ -275,7 +283,12 @@ impl<W: Write> ZlibDecoder<W> {
     /// This will reset the internal state of this decoder and replace the
     /// output stream with the one provided, returning the previous output
     /// stream. Future data written to this decoder will be decompressed into
-    /// the output stream `w`.
+    /// the output stream `w`. The decoding format and window configuration
+    /// are retained. A preset dictionary is not carried over.
+    ///
+    /// This is not an abort operation. If the codec has failed on corrupt input,
+    /// construct a new decoder. If writing pending output fails, the current
+    /// writer is not replaced.
     ///
     /// # Errors
     ///
@@ -283,11 +296,13 @@ impl<W: Write> ZlibDecoder<W> {
     /// errors which occur will be returned from this function.
     pub fn reset(&mut self, w: W) -> io::Result<W> {
         self.inner.drain()?;
-        self.inner.data = Decompress::new(true);
+        self.inner.data.reset_configured();
         Ok(self.inner.replace(w))
     }
 
     /// Attempt to finish this output stream, writing out final chunks of data.
+    ///
+    /// This does not call [`Write::flush`] on the underlying writer.
     ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. After this function is called then further
@@ -306,10 +321,10 @@ impl<W: Write> ZlibDecoder<W> {
         self.inner.finish()
     }
 
-    /// Consumes this encoder, flushing the output stream.
+    /// Finishes decoding, writes pending output, and returns the writer.
     ///
-    /// This will flush the underlying data stream and then return the contained
-    /// writer if the flush succeeded.
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
     ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream

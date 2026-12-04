@@ -1,9 +1,11 @@
 use crate::{
-    paths::{LazyLocation, Location, RefTracker},
+    error::ErrorInstance,
+    paths::{capture_evaluation_path, LazyLocation, Location, RefTracker},
     validator::{Validate, ValidationContext},
     Json, Node, SerdeJson, ValidationError,
 };
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 pub(crate) struct CustomKeyword<F: Json> {
     inner: Box<dyn for<'i> Keyword<'i, F>>,
@@ -30,13 +32,17 @@ impl<F: Json> Validate<F> for CustomKeyword<F> {
         &self,
         instance: &F::Node<'i>,
         instance_path: &LazyLocation,
-        _tracker: Option<&RefTracker>,
+        tracker: Option<&RefTracker>,
         _ctx: &mut ValidationContext,
     ) -> Result<(), ValidationError<'i>> {
         self.inner.validate(instance.clone()).map_err(|err| {
-            let value = instance.to_value();
-            err.with_context(&value, instance_path, &self.location, &self.keyword)
-                .to_owned()
+            err.with_context(
+                ErrorInstance::Single(instance.lazy_value()),
+                instance_path,
+                &self.location,
+                capture_evaluation_path(tracker, &self.location),
+                &self.keyword,
+            )
         })
     }
 
@@ -48,19 +54,32 @@ impl<F: Json> Validate<F> for CustomKeyword<F> {
         &self,
         instance: &F::Node<'i>,
         instance_path: &LazyLocation,
-        _tracker: Option<&RefTracker>,
+        tracker: Option<&RefTracker>,
         _ctx: &mut ValidationContext,
         errors: &mut Vec<ValidationError<'i>>,
     ) {
         let mut inner_errors = self.inner.iter_errors(instance.clone()).peekable();
-        if inner_errors.peek().is_none() {
+        let Some(first) = inner_errors.next() else {
             return;
+        };
+        let adapt = |err: ValidationError<'i>, value| {
+            err.with_context(
+                value,
+                instance_path,
+                &self.location,
+                capture_evaluation_path(tracker, &self.location),
+                &self.keyword,
+            )
+        };
+        let value = instance.lazy_value();
+        if inner_errors.peek().is_none() {
+            errors.push(adapt(first, ErrorInstance::Single(value)));
+        } else {
+            let value = Arc::new(value);
+            errors.extend(std::iter::once(first).chain(inner_errors).map(|err| {
+                adapt(err, ErrorInstance::Shared(Arc::clone(&value)))
+            }));
         }
-        let value = instance.to_value();
-        errors.extend(inner_errors.map(|err| {
-            err.with_context(&value, instance_path, &self.location, &self.keyword)
-                .to_owned()
-        }));
     }
 }
 
@@ -148,6 +167,64 @@ pub trait Keyword<'i, F: Json = SerdeJson>: Send + Sync {
         instance: F::Node<'i>,
     ) -> Box<dyn Iterator<Item = ValidationError<'i>> + 'i> {
         Box::new(self.validate(instance).err().into_iter())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct FailTwice;
+
+    impl<'i> Keyword<'i> for FailTwice {
+        fn validate(&self, _: &'i Value) -> Result<(), ValidationError<'i>> {
+            Err(ValidationError::custom("first"))
+        }
+
+        fn is_valid(&self, _: &'i Value) -> bool {
+            false
+        }
+
+        fn iter_errors(
+            &self,
+            _: &'i Value,
+        ) -> Box<dyn Iterator<Item = ValidationError<'i>> + 'i> {
+            let errors: [ValidationError<'i>; 2] = [
+                ValidationError::custom("first"),
+                ValidationError::custom("second"),
+            ];
+            Box::new(errors.into_iter())
+        }
+    }
+
+    #[test]
+    fn custom_errors_share_instance_and_keep_reference_routes() {
+        let schema = json!({
+            "$defs": {"target": {"auditKeyword": true}},
+            "properties": {
+                "left": {"$ref": "#/$defs/target"},
+                "right": {"$ref": "#/$defs/target"},
+            },
+        });
+        let validator = crate::options()
+            .with_keyword("auditKeyword", |_, _, _| Ok(Box::new(FailTwice)))
+            .build(&schema)
+            .unwrap();
+        let input = json!({"left": {"nested": [1]}, "right": {"nested": [2]}});
+        let single = validator.validate(&input).unwrap_err();
+        assert_eq!(single.evaluation_path().as_str(), "/properties/left/$ref/auditKeyword");
+
+        let errors: Vec<_> = validator.iter_errors(&input).collect();
+        assert_eq!(errors.len(), 4);
+        for (pair, route) in errors.chunks_exact(2).zip(["left", "right"]) {
+            let expected = format!("/properties/{route}/$ref/auditKeyword");
+            assert_eq!(pair[0].schema_path().as_str(), "/$defs/target/auditKeyword");
+            assert_eq!(pair[0].evaluation_path().as_str(), expected);
+            assert_eq!(pair[1].evaluation_path().as_str(), expected);
+            assert!(std::ptr::eq(pair[0].instance(), pair[1].instance()));
+            assert_eq!(&**pair[0].instance(), &input[route]);
+        }
     }
 }
 

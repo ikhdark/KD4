@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::hash::Hash;
 use core::ops::{Index, Range};
 
-use crate::algorithms::utils::{common_prefix_len, common_suffix_len, is_empty_range};
+use crate::algorithms::utils::{check_deadline, common_edge_len, is_empty_range};
 use crate::algorithms::{DiffHook, preflight};
 use crate::deadline_support::{Instant, deadline_exceeded};
 
@@ -64,14 +64,52 @@ where
     Old::Output: Hash + Eq,
     New::Output: PartialEq<Old::Output> + Hash + Eq,
 {
-    if preflight::maybe_emit_replace_fast_path(
-        d,
-        old,
-        old_range.clone(),
-        new,
-        new_range.clone(),
-        deadline,
-    )? {
+    diff_deadline_with_hash(d, old, old_range, new, new_range, deadline, false)
+}
+
+pub(crate) fn diff_deadline_same<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+{
+    diff_deadline_with_hash(d, old, old_range, new, new_range, deadline, true)
+}
+
+fn diff_deadline_with_hash<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+    shared_hash: bool,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+    New::Output: PartialEq<Old::Output> + Hash + Eq,
+{
+    if shared_hash
+        && preflight::maybe_emit_replace_fast_path(
+            d,
+            old,
+            old_range.clone(),
+            new,
+            new_range.clone(),
+            deadline,
+        )?
+    {
         return Ok(());
     }
 
@@ -124,12 +162,14 @@ where
         return Ok(());
     }
 
-    let common_prefix_len = common_prefix_len(old, old_range.clone(), new, new_range.clone());
-    let common_suffix_len = common_suffix_len(
+    let common_prefix_len = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
+    let common_suffix_len = common_edge_len(
         old,
         old_range.start + common_prefix_len..old_range.end,
         new,
         new_range.start + common_prefix_len..new_range.end,
+        deadline,
+        true,
     );
 
     // If the sequences are not different then we're done
@@ -157,6 +197,9 @@ where
 
     if let Some(table) = maybe_table {
         while new_idx < new_len && old_idx < old_len {
+            if check_deadline(deadline, old_idx + new_idx) {
+                break;
+            }
             let old_orig_idx = old_range.start + common_prefix_len + old_idx;
             let new_orig_idx = new_range.start + common_prefix_len + new_idx;
 

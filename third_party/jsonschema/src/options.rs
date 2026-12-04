@@ -74,7 +74,7 @@ impl<F: Json> Default for ValidationOptions<'_, Arc<dyn Retrieve>, F> {
             content_media_type_checks: AHashMap::default(),
             content_encoding_checks_and_converters: AHashMap::default(),
             base_uri: None,
-            retriever: Arc::new(DefaultRetriever),
+            retriever: Arc::new(DefaultRetriever::default()),
             registry: None,
             formats: AHashMap::default(),
             validate_formats: None,
@@ -97,7 +97,7 @@ impl<F: Json> Default for ValidationOptions<'_, Arc<dyn referencing::AsyncRetrie
             content_media_type_checks: AHashMap::default(),
             content_encoding_checks_and_converters: AHashMap::default(),
             base_uri: None,
-            retriever: Arc::new(DefaultRetriever),
+            retriever: Arc::new(DefaultRetriever::default()),
             registry: None,
             formats: AHashMap::default(),
             validate_formats: None,
@@ -125,14 +125,7 @@ impl<'i, R, F: Json> ValidationOptions<'i, R, F> {
         uri: &str,
         registry: &referencing::Registry<'_>,
     ) -> Result<Draft, referencing::Error> {
-        let uri = uri.trim_end_matches('#');
-        // Walk the meta-schema chain to find the underlying draft.
-        crate::meta::walk_meta_schema_chain(uri, |current_uri| {
-            let uri = referencing::uri::from_str(current_uri)?;
-            let resolver = registry.resolver(uri);
-            let resolved = resolver.lookup("")?;
-            Ok(resolved.contents().clone())
-        })
+        crate::meta::resolve_custom_meta_schema(uri, registry).map(|(_, draft)| draft)
     }
 
     /// Sets the JSON Schema draft version.
@@ -531,8 +524,8 @@ impl<F: Json> ValidationOptions<'_, Arc<dyn referencing::Retrieve>, F> {
     /// Build a [`ValidatorMap`](crate::ValidatorMap) — a map of compiled validators keyed by
     /// URI-fragment JSON pointer — from a schema document.
     ///
-    /// Every reachable subschema is compiled eagerly. The root schema is always
-    /// present under the key `"#"`.
+    /// Every schema-valued position recognized by the draft is compiled eagerly. The root schema
+    /// is always present under the key `"#"`. Literal data and containers are not entries.
     ///
     /// # Errors
     ///
@@ -556,8 +549,9 @@ impl<F: Json> ValidationOptions<'_, Arc<dyn referencing::Retrieve>, F> {
     ///
     /// All externally-referenced schemas reachable via `$ref` are embedded in a
     /// draft-appropriate container (`definitions` for Draft 4/6/7, `$defs` for
-    /// Draft 2019-09/2020-12). Original `$ref` values are preserved, and the bundled
-    /// document validates identically.
+    /// Draft 2019-09/2020-12). Bundling follows static `$ref` edges, not dynamic or
+    /// recursive reference edges. It may rewrite references inside relocated alias
+    /// copies to absolute URIs to preserve their targets.
     ///
     /// For mixed-draft bundles, embedded resources may include both `id` and `$id`
     /// to maximize interoperability with downstream validators that differ in draft
@@ -581,7 +575,9 @@ impl<F: Json> ValidationOptions<'_, Arc<dyn referencing::Retrieve>, F> {
     /// Dereference a JSON Schema by recursively replacing all `$ref` values
     /// with the schemas they point to.
     ///
-    /// Circular references are left in place as `$ref` strings.
+    /// Circular and cross-dialect references are retained. Scope changes that
+    /// cannot be represented safely, and traversal or materialization limits,
+    /// are reported as errors.
     ///
     /// # Errors
     ///
@@ -781,8 +777,7 @@ impl<'i, F: Json> ValidationOptions<'i, Arc<dyn referencing::AsyncRetrieve>, F> 
     ///
     /// # Errors
     ///
-    /// Returns an error if any `$ref` cannot be resolved, or if the schema draft is older
-    /// than 2019-09.
+    /// Returns an error under the same conditions as [`ValidationOptions::bundle`].
     pub async fn bundle(&self, schema: &Value) -> Result<Value, referencing::Error> {
         crate::bundler::bundle_with_options_async(self, schema).await
     }
@@ -808,7 +803,7 @@ impl<'i, F: Json> ValidationOptions<'i, Arc<dyn referencing::AsyncRetrieve>, F> 
             retriever: Arc::new(retriever),
             content_media_type_checks: self.content_media_type_checks,
             content_encoding_checks_and_converters: self.content_encoding_checks_and_converters,
-            base_uri: None,
+            base_uri: self.base_uri,
             registry: self.registry,
             formats: self.formats,
             validate_formats: self.validate_formats,

@@ -245,6 +245,7 @@ impl ElicitationRequest {
 /// cannot express. Callers still decode the schema's types and omit absent
 /// optional keywords; this does not validate arbitrary `openai/form` schemas.
 pub fn validate_mcp_elicitation_form_schema(schema: &JsonValue) -> Result<(), String> {
+    crate::schema_validation::check_input_schema(schema).map_err(|error| error.to_string())?;
     let properties = schema
         .get("properties")
         .and_then(JsonValue::as_object)

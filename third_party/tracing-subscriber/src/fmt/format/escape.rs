@@ -15,30 +15,38 @@ impl<T> EscapeGuard<T> {
 }
 
 /// Helper struct that escapes ANSI sequences as characters are written
-struct EscapingWriter<'a, 'b> {
-    inner: &'a mut fmt::Formatter<'b>,
+struct EscapingWriter<W> {
+    inner: W,
 }
 
-impl<'a, 'b> fmt::Write for EscapingWriter<'a, 'b> {
+impl<W: fmt::Write> fmt::Write for EscapingWriter<W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // Stream the string character by character, escaping ANSI and C1 control sequences
-        for ch in s.chars() {
-            match ch {
-                // C0 control characters that can be used in terminal escape sequences
-                '\x1b' => self.inner.write_str("\\x1b")?, // ESC
-                '\x07' => self.inner.write_str("\\x07")?, // BEL
-                '\x08' => self.inner.write_str("\\x08")?, // BS
-                '\x0c' => self.inner.write_str("\\x0c")?, // FF
-                '\x7f' => self.inner.write_str("\\x7f")?, // DEL
+        // Forward whole safe runs. Scan characters, not UTF-8 continuation
+        // bytes, to distinguish C1 controls from ordinary Unicode text.
+        let mut start = 0;
+        for (offset, ch) in s.char_indices() {
+            let escaped = match ch {
+                '\x1b' => "\\x1b", // ESC
+                '\x07' => "\\x07", // BEL
+                '\x08' => "\\x08", // BS
+                '\x0c' => "\\x0c", // FF
+                '\x7f' => "\\x7f", // DEL
+                '\u{80}'..='\u{9f}' => "",
+                _ => continue,
+            };
 
-                // C1 control characters (\x80-\x9f) - 8-bit control codes
-                // These can be used as alternative escape sequences in some terminals
-                ch if ch as u32 >= 0x80 && ch as u32 <= 0x9f => {
-                    write!(self.inner, "\\u{{{:x}}}", ch as u32)?
-                }
-
-                _ => self.inner.write_char(ch)?,
+            if start < offset {
+                self.inner.write_str(&s[start..offset])?;
             }
+            if escaped.is_empty() {
+                write!(self.inner, "\\u{{{:x}}}", ch as u32)?;
+            } else {
+                self.inner.write_str(escaped)?;
+            }
+            start = offset + ch.len_utf8();
+        }
+        if start < s.len() {
+            self.inner.write_str(&s[start..])?;
         }
         Ok(())
     }
@@ -63,5 +71,44 @@ impl<T: fmt::Display> fmt::Display for EscapeGuard<T> {
         } else {
             write!(f, "{}", self.value)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+
+    #[derive(Default)]
+    struct CountWrites {
+        calls: usize,
+        output: String,
+    }
+
+    impl fmt::Write for CountWrites {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.calls += 1;
+            self.output.push_str(text);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fmt_audit_sanitizer_bulk_forwards_safe_unicode_runs() {
+        let mut writer = EscapingWriter {
+            inner: CountWrites::default(),
+        };
+        for fragment in ["a".repeat(4096), "éþ∞".repeat(4096)] {
+            let before = writer.inner.calls;
+            writer.write_str(&fragment).unwrap();
+            assert_eq!(writer.inner.calls - before, 1);
+            assert!(writer.inner.output.ends_with(&fragment));
+        }
+
+        writer.inner.output.clear();
+        writer
+            .write_str("é\x1b\x07\x08\x0c\x7f\u{80}\u{9f}ß")
+            .unwrap();
+        assert_eq!(writer.inner.output, r"é\x1b\x07\x08\x0c\x7f\u{80}\u{9f}ß");
     }
 }

@@ -297,80 +297,107 @@ impl<'base, 'ours, 'theirs, T: DiffableStr + ?Sized> TextMerge<'base, 'ours, 'th
         self.theirs.get(index)
     }
 
+    fn clean_region<'out>(
+        &'out self,
+        region: &MergeRegion,
+    ) -> (&'out TextDiffSide<'out, T>, Range<usize>, Option<&'static str>) {
+        let (side, range, other, other_range) = if region.resolution == MergeResolution::Theirs {
+            (&self.theirs, &region.theirs_range, &self.ours, &region.ours_range)
+        } else {
+            (&self.ours, &region.ours_range, &self.theirs, &region.theirs_range)
+        };
+
+        // Whitespace equivalent lines can disagree about a trailing line
+        // break. Preserve that decision while the line remains last; if
+        // more merged content follows, use the other side's separator.
+        let separator = if !range.is_empty()
+            && side.get(range.end - 1).is_some_and(|line| !line.ends_with_newline())
+        {
+            let bytes = (!other_range.is_empty())
+                .then(|| other.get(other_range.end - 1).unwrap().as_bytes())
+                .unwrap_or_default();
+            Some(if bytes.ends_with(b"\r\n") {
+                "\r\n"
+            } else if bytes.ends_with(b"\r") {
+                "\r"
+            } else {
+                "\n"
+            })
+        } else {
+            None
+        };
+        (side, range.clone(), separator)
+    }
+
     /// Writes the merged result as bytes.
     #[cfg(feature = "std")]
     pub fn to_writer<W: io::Write>(&self, mut writer: W) -> Result<(), io::Error> {
         let mut at_line_start = true;
+        let mut pending_separator: Option<&str> = None;
         for region in &self.regions {
-            match region.resolution {
-                MergeResolution::Unchanged | MergeResolution::Ours | MergeResolution::Both => {
-                    write_range_bytes(
-                        &mut writer,
-                        &self.ours,
-                        region.ours_range.clone(),
-                        &mut at_line_start,
-                    )?;
+            if region.resolution != MergeResolution::Conflict {
+                let (side, range, separator) = self.clean_region(region);
+                if range.is_empty() {
+                    continue;
                 }
-                MergeResolution::Theirs => {
-                    write_range_bytes(
-                        &mut writer,
-                        &self.theirs,
-                        region.theirs_range.clone(),
-                        &mut at_line_start,
-                    )?;
+                if let Some(separator) = pending_separator {
+                    writer.write_all(separator.as_bytes())?;
                 }
-                MergeResolution::Conflict => {
-                    if !at_line_start {
-                        writer.write_all(b"\n")?;
-                    }
-                    write_marker_bytes(
-                        &mut writer,
-                        b'<',
-                        self.marker_size,
-                        Some(&self.ours_label),
-                    )?;
-                    at_line_start = true;
-                    write_range_bytes(
-                        &mut writer,
-                        &self.ours,
-                        region.ours_range.clone(),
-                        &mut at_line_start,
-                    )?;
-                    terminate_bytes(&mut writer, &mut at_line_start)?;
-
-                    if self.conflict_style == ConflictStyle::Diff3 {
-                        write_marker_bytes(
-                            &mut writer,
-                            b'|',
-                            self.marker_size,
-                            Some(&self.ancestor_label),
-                        )?;
-                        write_range_bytes(
-                            &mut writer,
-                            &self.base,
-                            region.base_range.clone(),
-                            &mut at_line_start,
-                        )?;
-                        terminate_bytes(&mut writer, &mut at_line_start)?;
-                    }
-
-                    write_marker_bytes(&mut writer, b'=', self.marker_size, None)?;
-                    write_range_bytes(
-                        &mut writer,
-                        &self.theirs,
-                        region.theirs_range.clone(),
-                        &mut at_line_start,
-                    )?;
-                    terminate_bytes(&mut writer, &mut at_line_start)?;
-                    write_marker_bytes(
-                        &mut writer,
-                        b'>',
-                        self.marker_size,
-                        Some(&self.theirs_label),
-                    )?;
-                    at_line_start = true;
-                }
+                write_range_bytes(&mut writer, side, range, &mut at_line_start)?;
+                pending_separator = separator;
+                continue;
             }
+
+            pending_separator = None;
+            if !at_line_start {
+                writer.write_all(b"\n")?;
+            }
+            write_marker_bytes(
+                &mut writer,
+                b'<',
+                self.marker_size,
+                Some(&self.ours_label),
+            )?;
+            at_line_start = true;
+            write_range_bytes(
+                &mut writer,
+                &self.ours,
+                region.ours_range.clone(),
+                &mut at_line_start,
+            )?;
+            terminate_bytes(&mut writer, &mut at_line_start)?;
+
+            if self.conflict_style == ConflictStyle::Diff3 {
+                write_marker_bytes(
+                    &mut writer,
+                    b'|',
+                    self.marker_size,
+                    Some(&self.ancestor_label),
+                )?;
+                write_range_bytes(
+                    &mut writer,
+                    &self.base,
+                    region.base_range.clone(),
+                    &mut at_line_start,
+                )?;
+                terminate_bytes(&mut writer, &mut at_line_start)?;
+            }
+
+            write_marker_bytes(&mut writer, b'=', self.marker_size, None)?;
+            write_range_bytes(
+                &mut writer,
+                &self.theirs,
+                region.theirs_range.clone(),
+                &mut at_line_start,
+            )?;
+            terminate_bytes(&mut writer, &mut at_line_start)?;
+            write_marker_bytes(
+                &mut writer,
+                b'>',
+                self.marker_size,
+                Some(&self.theirs_label),
+            )?;
+            at_line_start = true;
         }
         Ok(())
     }
@@ -379,46 +406,46 @@ impl<'base, 'ours, 'theirs, T: DiffableStr + ?Sized> TextMerge<'base, 'ours, 'th
 impl<T: DiffableStr + ?Sized> fmt::Display for TextMerge<'_, '_, '_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut at_line_start = true;
+        let mut pending_separator: Option<&str> = None;
         for region in &self.regions {
-            match region.resolution {
-                MergeResolution::Unchanged | MergeResolution::Ours | MergeResolution::Both => {
-                    fmt_range(f, &self.ours, region.ours_range.clone(), &mut at_line_start)?;
+            if region.resolution != MergeResolution::Conflict {
+                let (side, range, separator) = self.clean_region(region);
+                if range.is_empty() {
+                    continue;
                 }
-                MergeResolution::Theirs => {
-                    fmt_range(
-                        f,
-                        &self.theirs,
-                        region.theirs_range.clone(),
-                        &mut at_line_start,
-                    )?;
+                if let Some(separator) = pending_separator {
+                    f.write_str(separator)?;
                 }
-                MergeResolution::Conflict => {
-                    if !at_line_start {
-                        writeln!(f)?;
-                    }
-                    fmt_marker(f, '<', self.marker_size, Some(&self.ours_label))?;
-                    at_line_start = true;
-                    fmt_range(f, &self.ours, region.ours_range.clone(), &mut at_line_start)?;
-                    terminate_fmt(f, &mut at_line_start)?;
-
-                    if self.conflict_style == ConflictStyle::Diff3 {
-                        fmt_marker(f, '|', self.marker_size, Some(&self.ancestor_label))?;
-                        fmt_range(f, &self.base, region.base_range.clone(), &mut at_line_start)?;
-                        terminate_fmt(f, &mut at_line_start)?;
-                    }
-
-                    fmt_marker(f, '=', self.marker_size, None)?;
-                    fmt_range(
-                        f,
-                        &self.theirs,
-                        region.theirs_range.clone(),
-                        &mut at_line_start,
-                    )?;
-                    terminate_fmt(f, &mut at_line_start)?;
-                    fmt_marker(f, '>', self.marker_size, Some(&self.theirs_label))?;
-                    at_line_start = true;
-                }
+                fmt_range(f, side, range, &mut at_line_start)?;
+                pending_separator = separator;
+                continue;
             }
+
+            pending_separator = None;
+            if !at_line_start {
+                writeln!(f)?;
+            }
+            fmt_marker(f, '<', self.marker_size, Some(&self.ours_label))?;
+            at_line_start = true;
+            fmt_range(f, &self.ours, region.ours_range.clone(), &mut at_line_start)?;
+            terminate_fmt(f, &mut at_line_start)?;
+
+            if self.conflict_style == ConflictStyle::Diff3 {
+                fmt_marker(f, '|', self.marker_size, Some(&self.ancestor_label))?;
+                fmt_range(f, &self.base, region.base_range.clone(), &mut at_line_start)?;
+                terminate_fmt(f, &mut at_line_start)?;
+            }
+
+            fmt_marker(f, '=', self.marker_size, None)?;
+            fmt_range(
+                f,
+                &self.theirs,
+                region.theirs_range.clone(),
+                &mut at_line_start,
+            )?;
+            terminate_fmt(f, &mut at_line_start)?;
+            fmt_marker(f, '>', self.marker_size, Some(&self.theirs_label))?;
+            at_line_start = true;
         }
         Ok(())
     }
@@ -706,37 +733,59 @@ fn edit_is_before(a: &SideEdit, b: &SideEdit) -> bool {
     }
 }
 
+// Edits are in base order and nonoverlapping. An insertion at the queried
+// position is not part of the prefix; an edit ending there is.
+
+#[cfg(test)]
+std::thread_local! {
+    static PROJECTION_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[test]
+fn audit_projection_uses_logarithmic_boundary_searches() {
+    for count in [100, 400, 1600] {
+        let edits = (0..count)
+            .map(|i| SideEdit { base: (4 * i + 1)..(4 * i + 2), side: (6 * i + 1)..(6 * i + 4) })
+            .collect::<Vec<_>>();
+        PROJECTION_PROBES.set(0);
+        for i in 0..count {
+            assert_eq!(project_range(&edits, (4 * i)..(4 * i + 1)), (6 * i)..(6 * i + 1));
+        }
+        let probes = PROJECTION_PROBES.get();
+        assert!(probes <= count * (count.ilog2() as usize + 2) * 4);
+        std::println!("P01 edits={count} prefix_probes={probes}");
+    }
+}
+
+fn boundary_prefix_len(edits: &[SideEdit], position: usize) -> usize {
+    edits.partition_point(|edit| {
+        #[cfg(test)]
+        PROJECTION_PROBES.set(PROJECTION_PROBES.get() + 1);
+        edit.base.end < position || (edit.base.end == position && !edit.base.is_empty())
+    })
+}
+
 fn boundary_before(edits: &[SideEdit], position: usize) -> usize {
-    let mut base_cursor = 0;
-    let mut side_cursor = 0;
-    for edit in edits {
-        if position < edit.base.start {
-            return side_cursor + position - base_cursor;
-        }
-        let side_at_start = side_cursor + edit.base.start - base_cursor;
-        if position == edit.base.start {
-            return side_at_start;
-        }
-        if position < edit.base.end {
+    let prefix = boundary_prefix_len(edits, position);
+    if let Some(edit) = edits.get(prefix) {
+        if edit.base.start <= position {
             return edit.side.start;
         }
-        base_cursor = edit.base.end;
-        side_cursor = edit.side.end;
     }
-    side_cursor + position - base_cursor
+    edits[..prefix].last().map_or(position, |edit| {
+        edit.side.end + (position - edit.base.end)
+    })
 }
 
 fn boundary_after_insertions(edits: &[SideEdit], position: usize) -> usize {
-    let mut mapped = boundary_before(edits, position);
-    for edit in edits {
-        if edit.base.start > position {
-            break;
-        }
-        if edit.base.is_empty() && edit.base.start == position {
-            mapped = mapped.max(edit.side.end);
-        }
+    let first = boundary_prefix_len(edits, position);
+    let count = edits[first..]
+        .partition_point(|edit| edit.base.start == position && edit.base.is_empty());
+    if count != 0 {
+        edits[first + count - 1].side.end
+    } else {
+        boundary_before(edits, position)
     }
-    mapped
 }
 
 fn project_range(edits: &[SideEdit], range: Range<usize>) -> Range<usize> {
@@ -808,7 +857,8 @@ fn fmt_range<T: DiffableStr + ?Sized>(
     for index in range {
         let line = side.get(index).expect("merge range out of bounds");
         f.write_str(&line.to_string_lossy())?;
-        *at_line_start = line.ends_with_newline();
+        // Conflict markers are LF-delimited, even for CR-only inputs.
+        *at_line_start = line.as_bytes().ends_with(b"\n");
     }
     Ok(())
 }
@@ -858,7 +908,8 @@ fn write_range_bytes<T: DiffableStr + ?Sized, W: io::Write>(
     for index in range {
         let line = side.get(index).expect("merge range out of bounds");
         writer.write_all(line.as_bytes())?;
-        *at_line_start = line.ends_with_newline();
+        // Conflict markers are LF-delimited, even for CR-only inputs.
+        *at_line_start = line.as_bytes().ends_with(b"\n");
     }
     Ok(())
 }

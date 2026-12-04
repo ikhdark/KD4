@@ -31,7 +31,9 @@ use super::{ChildWrapper, CommandWrap, CommandWrapper};
 /// Process groups direct signals to all members of the group, and also serve to control job
 /// placement in foreground or background, among other actions.
 ///
-/// This wrapper provides a child wrapper: [`ProcessGroupChild`].
+/// This wrapper provides a child wrapper: [`ProcessGroupChild`]. When using a custom spawner,
+/// it must return or wrap a native child and honor the process-group setup on the supplied
+/// command. Synthetic or already-reaped child IDs are not supported.
 ///
 /// # Example
 ///
@@ -62,7 +64,12 @@ impl ProcessGroup {
 	}
 }
 
-/// Wrapper for `Child` which ensures that all processes in the group are reaped.
+/// Wrapper for `Child` that can signal the process group and attempts to reap waitable children
+/// in it. A completed wait does not establish that non-waitable group members have exited.
+/// Group waits can also consume exit statuses belonging to other child handles in the group.
+///
+/// Group signaling accepts the platform's signal numbers represented by [`Signal`], which do not
+/// include Linux real-time signals.
 #[derive(Debug)]
 pub struct ProcessGroupChild {
 	inner: Box<dyn ChildWrapper>,
@@ -115,10 +122,8 @@ impl ProcessGroupChild {
 
 	#[cfg_attr(feature = "tracing", instrument(level = "debug"))]
 	fn wait_imp(pgid: Pid, flag: WaitPidFlag) -> Result<ControlFlow<Option<ExitStatus>>> {
-		// wait for processes in a loop until every process in this group has
-		// exited (this ensures that we reap any zombies that may have been
-		// created if the parent exited after spawning children, but didn't wait
-		// for those children to exit)
+		// Reap waitable children in the group. Group membership alone does not make a
+		// process waitable by this caller.
 		let mut parent_exit_status: Option<ExitStatus> = None;
 		loop {
 			// we can't use the safe wrapper directly because it doesn't return
@@ -185,7 +190,7 @@ impl ChildWrapper for ProcessGroupChild {
 		let status = self.inner.wait()?;
 		self.exit_status = ChildExitStatus::Exited(status);
 
-		// nevertheless, now wait and make sure we reap all children.
+		// Now reap any remaining waitable children in the group.
 		let _ = Self::wait_imp(self.pgid, WaitPidFlag::empty())?;
 		Ok(status)
 	}

@@ -444,42 +444,31 @@ impl TypesBuilder {
     /// Names may not include any characters that are not
     /// Unicode letters or numbers.
     pub fn add_def(&mut self, def: &str) -> Result<(), Error> {
-        let parts: Vec<&str> = def.split(':').collect();
-        match parts.len() {
-            2 => {
-                let name = parts[0];
-                let glob = parts[1];
-                if name.is_empty() || glob.is_empty() {
-                    return Err(Error::InvalidDefinition);
-                }
-                self.add(name, glob)
-            }
-            3 => {
-                let name = parts[0];
-                let types_string = parts[2];
-                if name.is_empty()
-                    || parts[1] != "include"
-                    || types_string.is_empty()
-                {
-                    return Err(Error::InvalidDefinition);
-                }
-                let types = types_string.split(',');
-                // Check ahead of time to ensure that all types specified are
-                // present and fail fast if not.
-                if types.clone().any(|t| !self.types.contains_key(t)) {
-                    return Err(Error::InvalidDefinition);
-                }
-                for type_name in types {
-                    let globs =
-                        self.types.get(type_name).unwrap().globs.clone();
-                    for glob in globs {
-                        self.add(name, &glob)?;
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(Error::InvalidDefinition),
+        let Some((name, body)) = def.split_once(':') else {
+            return Err(Error::InvalidDefinition);
+        };
+        if name.is_empty() || body.is_empty() {
+            return Err(Error::InvalidDefinition);
         }
+        let Some(includes) = body.strip_prefix("include:") else {
+            return self.add(name, body);
+        };
+        if name == "all" || !name.chars().all(char::is_alphanumeric) {
+            return Err(Error::InvalidDefinition);
+        }
+        // Read each definition from the original map. In particular, multiple
+        // references to an existing destination must not expand each other.
+        let mut globs = Vec::new();
+        for source in includes.split(',') {
+            let source = self.types.get(source).ok_or(Error::InvalidDefinition)?;
+            globs.extend(source.globs.iter().cloned());
+        }
+        self.types
+            .entry(name.to_owned())
+            .or_insert_with(|| FileTypeDef { name: name.to_owned(), globs: vec![] })
+            .globs
+            .extend(globs);
+        Ok(())
     }
 
     /// Add a set of default file type definitions.
@@ -564,6 +553,29 @@ mod tests {
     matched!(not, matchnot7, types(), vec!["py"], vec![], "index.html");
     matched!(not, matchnot8, types(), vec!["python"], vec![], "doc.md");
 
+
+    #[test]
+    fn type_include_uses_original_definitions() {
+        let mut btypes = TypesBuilder::new();
+        btypes.add_def("rust:*.rs").unwrap();
+        btypes.add_def("rust:include:rust,rust,rust").unwrap();
+        btypes.add_def("combo:include:rust,rust").unwrap();
+        let definitions = btypes.definitions();
+        assert_eq!(definitions.iter().find(|d| d.name() == "rust").unwrap().globs().len(), 4);
+        assert_eq!(definitions.iter().find(|d| d.name() == "combo").unwrap().globs().len(), 8);
+        assert!(btypes.select("combo").build().unwrap().matched("lib.rs", false).is_whitelist());
+    }
+
+    #[test]
+    fn type_glob_may_contain_colons() {
+        let mut btypes = TypesBuilder::new();
+        btypes.add_def("num:[[:digit:]].txt").unwrap();
+        btypes.add_def("text:prefix:suffix").unwrap();
+        assert!(btypes.definitions().iter().any(|d| d.globs() == ["prefix:suffix"]));
+        let matcher = btypes.select("num").build().unwrap();
+        assert!(matcher.matched("7.txt", false).is_whitelist());
+        assert!(matcher.matched("x.txt", false).is_ignore());
+    }
     #[test]
     fn test_invalid_defs() {
         let mut btypes = TypesBuilder::new();
@@ -576,7 +588,7 @@ mod tests {
             // Reference to type that does not exist
             "combo:include:html,qwerty",
             // Bad format
-            "combo:foobar:html,rust",
+            "combo:include:html:rust",
             "",
         ];
         for def in bad_defs {

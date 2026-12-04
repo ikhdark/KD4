@@ -6,9 +6,40 @@ use alloc::boxed::Box;
 use core::fmt;
 #[cfg(feature = "std")]
 use std::error::Error;
+#[cfg(all(feature = "tracing-log", feature = "std"))]
+use std::sync::Mutex;
 use tracing_core::dispatcher::{self, Dispatch};
 #[cfg(feature = "tracing-log")]
-use tracing_log::AsLog;
+use tracing_log::{log, AsLog};
+
+// Only manage the logger cap if we installed the bridge. Installation and
+// reload publication share this lock; neither invokes subscriber callbacks.
+#[cfg(all(feature = "tracing-log", feature = "std"))]
+static OWNS_LOG_BRIDGE: Mutex<bool> = Mutex::new(false);
+
+#[cfg(feature = "tracing-log")]
+fn init_log_bridge(
+    max_level: impl FnOnce() -> log::LevelFilter,
+) -> Result<(), log::SetLoggerError> {
+    #[cfg(feature = "std")]
+    let mut owns_log_bridge = OWNS_LOG_BRIDGE.lock().unwrap();
+
+    tracing_log::LogTracer::init_with_filter(max_level())?;
+
+    #[cfg(feature = "std")]
+    {
+        *owns_log_bridge = true;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "tracing-log", feature = "std"))]
+pub(crate) fn refresh_log_level() {
+    let owns_log_bridge = OWNS_LOG_BRIDGE.lock().unwrap();
+    if *owns_log_bridge {
+        log::set_max_level(tracing_core::LevelFilter::current().as_log());
+    }
+}
 
 /// Extension trait adding utility methods for subscriber initialization.
 ///
@@ -32,7 +63,8 @@ where
     ///
     /// If the "tracing-log" feature flag is enabled, this will also initialize
     /// a [`log`] compatibility layer. This allows the subscriber to consume
-    /// `log::Record`s as though they were `tracing` `Event`s.
+    /// `log::Record`s as though they were `tracing` `Event`s. An existing
+    /// global logger is left untouched.
     ///
     /// [default subscriber]: https://docs.rs/tracing/0.1.21/tracing/dispatcher/index.html#setting-the-default-subscriber
     /// [`log`]: https://crates.io/log
@@ -40,7 +72,7 @@ where
     #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     fn set_default(self) -> dispatcher::DefaultGuard {
         #[cfg(feature = "tracing-log")]
-        let _ = tracing_log::LogTracer::init();
+        let _ = init_log_bridge(|| log::LevelFilter::max());
 
         dispatcher::set_default(&self.into())
     }
@@ -54,24 +86,24 @@ where
     ///
     /// This method returns an error if a global default subscriber has already
     /// been set, or if a `log` logger has already been set (when the
-    /// "tracing-log" feature is enabled).
+    /// "tracing-log" feature is enabled). In the latter case, this call has
+    /// already installed the global tracing subscriber and cannot undo it.
+    /// [`TryInitError::subscriber_installed`] distinguishes this partial success.
     ///
     /// [global default subscriber]: https://docs.rs/tracing/0.1.21/tracing/dispatcher/index.html#setting-the-default-subscriber
     /// [`log`]: https://crates.io/log
     fn try_init(self) -> Result<(), TryInitError> {
         dispatcher::set_global_default(self.into()).map_err(TryInitError::new)?;
 
-        // Since we are setting the global default subscriber, we can
-        // opportunistically go ahead and set its global max level hint as
-        // the max level for the `log` crate as well. This should make
-        // skipping `log` diagnostics much faster.
+        // Initialize the bridge after installing the subscriber so we can use
+        // the tracing max level hint as the log cap.
         #[cfg(feature = "tracing-log")]
-        tracing_log::LogTracer::builder()
-            // Note that we must call this *after* setting the global default
-            // subscriber, so that we get its max level hint.
-            .with_max_level(tracing_core::LevelFilter::current().as_log())
-            .init()
-            .map_err(TryInitError::new)?;
+        init_log_bridge(|| tracing_core::LevelFilter::current().as_log()).map_err(|e| {
+            TryInitError {
+                subscriber_installed: true,
+                ..TryInitError::new(e)
+            }
+        })?;
 
         Ok(())
     }
@@ -85,7 +117,8 @@ where
     ///
     /// This method panics if a global default subscriber has already been set,
     /// or if a `log` logger has already been set (when the "tracing-log"
-    /// feature is enabled).
+    /// feature is enabled). If only the logger installation fails, the global
+    /// tracing subscriber remains installed.
     ///
     /// [global default subscriber]: https://docs.rs/tracing/0.1.21/tracing/dispatcher/index.html#setting-the-default-subscriber
     /// [`log`]: https://crates.io/log
@@ -97,8 +130,12 @@ where
 
 impl<T> SubscriberInitExt for T where T: Into<Dispatch> {}
 
-/// Error returned by [`try_init`](SubscriberInitExt::try_init) if a global default subscriber could not be initialized.
+/// Error returned by [`try_init`](SubscriberInitExt::try_init) when subscriber
+/// or log bridge installation fails.
 pub struct TryInitError {
+    #[cfg(feature = "tracing-log")]
+    subscriber_installed: bool,
+
     #[cfg(feature = "std")]
     inner: Box<dyn Error + Send + Sync + 'static>,
 
@@ -111,17 +148,45 @@ pub struct TryInitError {
 impl TryInitError {
     #[cfg(feature = "std")]
     fn new(e: impl Into<Box<dyn Error + Send + Sync + 'static>>) -> Self {
-        Self { inner: e.into() }
+        Self {
+            inner: e.into(),
+            #[cfg(feature = "tracing-log")]
+            subscriber_installed: false,
+        }
     }
 
     #[cfg(not(feature = "std"))]
     fn new<T>(_: T) -> Self {
-        Self { _p: () }
+        Self {
+            _p: (),
+            #[cfg(feature = "tracing-log")]
+            subscriber_installed: false,
+        }
+    }
+
+    /// Returns whether the failed initialization installed the global tracing
+    /// subscriber before failing to install the log bridge.
+    pub fn subscriber_installed(&self) -> bool {
+        #[cfg(feature = "tracing-log")]
+        {
+            self.subscriber_installed
+        }
+        #[cfg(not(feature = "tracing-log"))]
+        {
+            false
+        }
     }
 }
 
 impl fmt::Debug for TryInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.subscriber_installed() {
+            return f
+                .debug_struct("TryInitError")
+                .field("subscriber_installed", &true)
+                .field("error", &format_args!("{}", self))
+                .finish();
+        }
         #[cfg(feature = "std")]
         {
             fmt::Debug::fmt(&self.inner, f)
@@ -136,6 +201,12 @@ impl fmt::Debug for TryInitError {
 
 impl fmt::Display for TryInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.subscriber_installed() {
+            f.write_str("global default subscriber installed, but log bridge installation failed")?;
+            #[cfg(feature = "std")]
+            write!(f, ": {}", self.inner)?;
+            return Ok(());
+        }
         #[cfg(feature = "std")]
         {
             fmt::Display::fmt(&self.inner, f)
@@ -151,6 +222,6 @@ impl fmt::Display for TryInitError {
 #[cfg(feature = "std")]
 impl Error for TryInitError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.inner.source()
+        Some(self.inner.as_ref())
     }
 }

@@ -1,0 +1,226 @@
+//! Development-related functionality
+
+#![allow(clippy::missing_errors_doc, reason = "dev module")]
+#![allow(clippy::missing_panics_doc, reason = "dev module")]
+#![allow(clippy::unwrap_in_result, reason = "dev module")]
+
+use crate::{
+    Aead, AeadInOut, Payload, Tag, TagPosition, array::typenum::Unsigned, inout::InOutBuf,
+};
+pub use blobby;
+use common::KeyInit;
+
+/// AEAD test vector
+#[derive(Debug, Clone, Copy)]
+pub struct TestVector {
+    /// Initialization key
+    pub key: &'static [u8],
+    /// Nonce
+    pub nonce: &'static [u8],
+    /// Additional associated data
+    pub aad: &'static [u8],
+    /// Plaintext
+    pub plaintext: &'static [u8],
+    /// Ciphertext
+    pub ciphertext: &'static [u8],
+}
+
+/// Run AEAD test for the provided passing test vector
+pub fn pass_test<C: AeadInOut + KeyInit>(
+    &TestVector {
+        key,
+        nonce,
+        aad,
+        plaintext,
+        ciphertext,
+    }: &TestVector,
+) -> Result<(), &'static str> {
+    let nonce = nonce.try_into().expect("wrong nonce size");
+    let cipher = <C as KeyInit>::new_from_slice(key).expect("failed to initialize the cipher");
+
+    let res = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                aad,
+                msg: plaintext,
+            },
+        )
+        .map_err(|_| "encryption failure")?;
+    if res != ciphertext {
+        return Err("encrypted data is different from target ciphertext");
+    }
+
+    let res = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                aad,
+                msg: ciphertext,
+            },
+        )
+        .map_err(|_| "decryption failure")?;
+    if res != plaintext {
+        return Err("decrypted data is different from target plaintext");
+    }
+
+    let (ct, tag) = split_ciphertext::<C>(ciphertext).ok_or("ciphertext has no complete tag")?;
+    if ct.len() != plaintext.len() {
+        return Err("ciphertext body and plaintext lengths differ");
+    }
+
+    // Use two distinct initial values per byte, neither equal to the expected output.
+    let mut buf = alloc::vec![0; plaintext.len()];
+    for mask in [0xff, 0x55] {
+        for (out, expected) in buf.iter_mut().zip(ct) {
+            *out = expected ^ mask;
+        }
+        let inout_buf =
+            InOutBuf::new(plaintext, &mut buf).expect("pt and buf have the same length");
+
+        let calc_tag = cipher
+            .encrypt_inout_detached(nonce, aad, inout_buf)
+            .map_err(|_| "encrypt_inout_detached: encryption failure")?;
+        if tag != &calc_tag {
+            return Err("encrypt_inout_detached: tag mismatch");
+        }
+        if ct != buf {
+            return Err("encrypt_inout_detached: ciphertext mismatch");
+        }
+
+        for (out, expected) in buf.iter_mut().zip(plaintext) {
+            *out = expected ^ mask;
+        }
+        let inout_buf = InOutBuf::new(ct, &mut buf).expect("ct and buf have the same length");
+        cipher
+            .decrypt_inout_detached(nonce, aad, inout_buf, tag)
+            .map_err(|_| "decrypt_inout_detached: decryption failure")?;
+        if plaintext != buf {
+            return Err("decrypt_inout_detached: plaintext mismatch");
+        }
+    }
+
+    Ok(())
+}
+
+/// Run AEAD test for the provided failing test vector
+pub fn fail_test<C: AeadInOut + KeyInit>(
+    &TestVector {
+        key,
+        nonce,
+        aad,
+        ciphertext,
+        ..
+    }: &TestVector,
+) -> Result<(), &'static str> {
+    let nonce = nonce.try_into().expect("wrong nonce size");
+    let cipher = <C as KeyInit>::new_from_slice(key).expect("failed to initialize the cipher");
+
+    let res = cipher.decrypt(
+        nonce,
+        Payload {
+            aad,
+            msg: ciphertext,
+        },
+    );
+    if res.is_ok() {
+        return Err("decryption must return error");
+    }
+
+    // Short input cannot be represented with a typed detached tag.
+    if let Some((ct, tag)) = split_ciphertext::<C>(ciphertext) {
+        let mut buf = ct.to_vec();
+        if cipher
+            .decrypt_inout_detached(nonce, aad, buf.as_mut_slice().into(), tag)
+            .is_ok()
+        {
+            return Err("decrypt_inout_detached: in-place decryption must return error");
+        }
+
+        let inout_buf = InOutBuf::new(ct, &mut buf).expect("ct and buf have the same length");
+        if cipher
+            .decrypt_inout_detached(nonce, aad, inout_buf, tag)
+            .is_ok()
+        {
+            return Err("decrypt_inout_detached: separate-output decryption must return error");
+        }
+    }
+    Ok(())
+}
+
+fn split_ciphertext<C: AeadInOut>(ciphertext: &[u8]) -> Option<(&[u8], &Tag<C>)> {
+    let tag_size = C::TagSize::USIZE;
+    let body_len = ciphertext.len().checked_sub(tag_size)?;
+    let (ct, tag) = match C::TAG_POSITION {
+        TagPosition::Prefix => {
+            let (tag, ct) = ciphertext.split_at(tag_size);
+            (ct, tag)
+        }
+        TagPosition::Postfix => ciphertext.split_at(body_len),
+    };
+    Some((ct, tag.try_into().expect("tag has correct length")))
+}
+
+/// Define AEAD test for passing test vectors
+#[macro_export]
+macro_rules! new_pass_test {
+    ($name:ident, $test_name:expr, $cipher:ty $(,)?) => {
+        #[test]
+        fn $name() {
+            use $crate::dev::TestVector;
+
+            $crate::dev::blobby::parse_into_structs!(
+                include_bytes!(concat!("data/", $test_name, ".blb"));
+                static TEST_VECTORS: &[
+                    TestVector { key, nonce, aad, plaintext, ciphertext }
+                ];
+            );
+            assert!(!TEST_VECTORS.is_empty(), "AEAD test vector corpus is empty");
+
+            for (i, tv) in TEST_VECTORS.iter().enumerate() {
+                let res = $crate::dev::pass_test::<$cipher>(tv);
+
+                if let Err(reason) = res {
+                    panic!(
+                        "\n\
+                        Failed test #{i}\n\
+                        reason:\t{reason:?}\n\
+                        test vector:\t{tv:?}\n"
+                    );
+                }
+            }
+        }
+    };
+}
+
+/// Define AEAD test for failing test vectors
+#[macro_export]
+macro_rules! new_fail_test {
+    ($name:ident, $test_name:expr, $cipher:ty $(,)?) => {
+        #[test]
+        fn $name() {
+            use $crate::dev::TestVector;
+
+            $crate::dev::blobby::parse_into_structs!(
+                include_bytes!(concat!("data/", $test_name, ".blb"));
+                static TEST_VECTORS: &[
+                    TestVector { key, nonce, aad, plaintext, ciphertext }
+                ];
+            );
+            assert!(!TEST_VECTORS.is_empty(), "AEAD test vector corpus is empty");
+
+            for (i, tv) in TEST_VECTORS.iter().enumerate() {
+                let res = $crate::dev::fail_test::<$cipher>(tv);
+
+                if let Err(reason) = res {
+                    panic!(
+                        "\n\
+                        Failed test #{i}\n\
+                        reason:\t{reason:?}\n\
+                        test vector:\t{tv:?}\n"
+                    );
+                }
+            }
+        }
+    };
+}

@@ -1,4 +1,4 @@
-use super::{DecoderError, NeedMore};
+use super::DecoderError;
 use crate::ext::Protocol;
 
 use bytes::Bytes;
@@ -63,7 +63,7 @@ impl Header<Option<HeaderName>> {
 impl Header {
     pub fn new(name: Bytes, value: Bytes) -> Result<Header, DecoderError> {
         if name.is_empty() {
-            return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
+            return Err(DecoderError::InvalidRepresentation);
         }
         if name[0] == b':' {
             match &name[1..] {
@@ -175,6 +175,18 @@ impl Header {
                 Header::Status(ref b) => a == b,
                 _ => false,
             },
+        }
+    }
+
+    pub(crate) fn pseudo_mask(&self) -> u8 {
+        match self {
+            Header::Field { .. } => 0,
+            Header::Authority(_) => 1 << 0,
+            Header::Method(_) => 1 << 1,
+            Header::Scheme(_) => 1 << 2,
+            Header::Path(_) => 1 << 3,
+            Header::Protocol(_) => 1 << 4,
+            Header::Status(_) => 1 << 5,
         }
     }
 

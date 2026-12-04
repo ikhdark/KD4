@@ -1,7 +1,7 @@
 use crate::utils::vec_try_with_capacity;
 use std::cmp::{self, Ordering};
 use std::io::{self, BufRead, Seek, SeekFrom};
-use std::iter::{repeat, Rev};
+use std::iter::repeat;
 use std::slice::ChunksExactMut;
 use std::{error, fmt};
 
@@ -9,10 +9,9 @@ use byteorder_lite::{LittleEndian, ReadBytesExt};
 
 use crate::color::ColorType;
 use crate::error::{
-    DecodingError, ImageError, ImageResult, UnsupportedError, UnsupportedErrorKind,
+    DecodingError, ImageError, ImageResult, ParameterError, ParameterErrorKind, UnsupportedError,
+    UnsupportedErrorKind,
 };
-use crate::io::free_functions::load_rect;
-use crate::io::ReadExt;
 use crate::{ImageDecoder, ImageDecoderRect, ImageFormat};
 
 const BITMAPCOREHEADER_SIZE: u32 = 12;
@@ -95,27 +94,6 @@ enum FormatFullBytes {
     Format888,
 }
 
-enum Chunker<'a> {
-    FromTop(ChunksExactMut<'a, u8>),
-    FromBottom(Rev<ChunksExactMut<'a, u8>>),
-}
-
-pub(crate) struct RowIterator<'a> {
-    chunks: Chunker<'a>,
-}
-
-impl<'a> Iterator for RowIterator<'a> {
-    type Item = &'a mut [u8];
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<&'a mut [u8]> {
-        match self.chunks {
-            Chunker::FromTop(ref mut chunks) => chunks.next(),
-            Chunker::FromBottom(ref mut chunks) => chunks.next(),
-        }
-    }
-}
-
 /// All errors that can occur when attempting to parse a BMP
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 enum DecoderError {
@@ -154,6 +132,8 @@ enum DecoderError {
 
     /// Bitmap header smaller than the core header
     HeaderTooSmall(u32),
+    /// A metadata or pixel array offset cannot be represented.
+    OffsetOverflow,
 
     /// The palette is bigger than allowed by the bit count of the BMP
     PaletteSizeExceeded {
@@ -193,6 +173,7 @@ impl fmt::Display for DecoderError {
             DecoderError::HeaderTooSmall(s) => {
                 f.write_fmt(format_args!("Bitmap header too small ({s} bytes)"))
             }
+            DecoderError::OffsetOverflow => f.write_str("BMP data offset overflow"),
             DecoderError::PaletteSizeExceeded {
                 colors_used,
                 bit_count,
@@ -263,35 +244,137 @@ fn num_bytes(width: i32, length: i32, channels: usize) -> Option<usize> {
     }
 }
 
-/// Call the provided function on each row of the provided buffer, returning Err if the provided
-/// function returns an error, extends the buffer if it's not large enough.
+#[derive(Clone, Copy)]
+struct RasterRegion {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    row_pitch: usize,
+}
+
+// RLE uses bottom-up coordinates and may skip rows with delta packets. Keep just one
+// scratch row for preceding rows and partial-width reads; full-image output needs none.
+struct RleRows<'a> {
+    buffer: &'a mut [u8],
+    scratch: Vec<u8>,
+    source_height: usize,
+    region: RasterRegion,
+    region_start: usize,
+    region_end: usize,
+    channels: usize,
+    next_file_row: usize,
+    crop_pending: bool,
+}
+
+impl<'a> RleRows<'a> {
+    fn new(
+        buffer: &'a mut [u8],
+        source_width: usize,
+        source_height: usize,
+        channels: usize,
+        region: RasterRegion,
+    ) -> ImageResult<Self> {
+        let region_start = source_height - (region.y + region.height);
+        let mut scratch = Vec::new();
+        if region_start != 0 || region.width != source_width {
+            let row_len = source_width * channels;
+            scratch = vec_try_with_capacity(row_len)?;
+            scratch.resize(row_len, 0);
+        }
+        Ok(Self {
+            buffer,
+            scratch,
+            source_height,
+            region,
+            region_start,
+            region_end: source_height - region.y,
+            channels,
+            next_file_row: 0,
+            crop_pending: false,
+        })
+    }
+
+    fn next(&mut self) -> Option<&mut [u8]> {
+        let row_len = self.region.width * self.channels;
+        if self.crop_pending {
+            let start = (self.region_end - self.next_file_row) * self.region.row_pitch;
+            self.buffer[start..][..row_len]
+                .copy_from_slice(&self.scratch[self.region.x * self.channels..][..row_len]);
+            self.crop_pending = false;
+        }
+
+        let file_row = self.next_file_row;
+        if file_row >= self.region_end {
+            return None;
+        }
+        self.next_file_row += 1;
+
+        if file_row < self.region_start || row_len < self.scratch.len() {
+            // Cropped RGBA rows previously came from a zero-initialized temporary buffer.
+            if self.channels == 4 {
+                self.scratch.fill(0);
+            }
+            self.crop_pending = file_row >= self.region_start;
+            return Some(&mut self.scratch);
+        }
+
+        let start = (self.region_end - 1 - file_row) * self.region.row_pitch;
+        Some(&mut self.buffer[start..][..row_len])
+    }
+
+    fn zero_remaining(&mut self) {
+        while let Some(row) = self.next() {
+            row.fill(0);
+        }
+    }
+}
+
+// Decode complete encoded rows in file order. Partial-width regions reuse a single decoded row.
 fn with_rows<F>(
     buffer: &mut [u8],
-    width: i32,
-    height: i32,
+    source_width: usize,
     channels: usize,
     top_down: bool,
+    region: RasterRegion,
     mut func: F,
-) -> io::Result<()>
+) -> ImageResult<()>
 where
     F: FnMut(&mut [u8]) -> io::Result<()>,
 {
-    // An overflow should already have been checked for when this is called,
-    // though we check anyhow, as it somehow seems to increase performance slightly.
-    let row_width = channels.checked_mul(width as usize).unwrap();
-    let full_image_size = row_width.checked_mul(height as usize).unwrap();
-    assert_eq!(buffer.len(), full_image_size);
+    let row_len = region.width * channels;
+    let mut scratch = Vec::new();
+    if region.width != source_width {
+        let source_row_len = source_width * channels;
+        scratch = vec_try_with_capacity(source_row_len)?;
+        scratch.resize(source_row_len, 0);
+    }
 
-    if !top_down {
-        for row in buffer.chunks_mut(row_width).rev() {
+    for file_row in 0..region.height {
+        let output_row = if top_down {
+            file_row
+        } else {
+            region.height - 1 - file_row
+        };
+        let start = output_row * region.row_pitch;
+        let row = &mut buffer[start..][..row_len];
+        if scratch.is_empty() {
             func(row)?;
-        }
-    } else {
-        for row in buffer.chunks_mut(row_width) {
-            func(row)?;
+        } else {
+            func(&mut scratch)?;
+            row.copy_from_slice(&scratch[region.x * channels..][..row_len]);
         }
     }
     Ok(())
+}
+
+#[inline]
+fn set_palette_pixel(pixel: &mut [u8], palette: &[[u8; 3]], index: u8) {
+    if pixel.len() == 1 {
+        pixel[0] = index;
+    } else {
+        pixel[..3].copy_from_slice(&palette[usize::from(index)]);
+    }
 }
 
 fn set_8bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
@@ -302,10 +385,7 @@ fn set_8bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
 ) -> bool {
     for idx in indices.take(n_pixels) {
         if let Some(pixel) = pixel_iter.next() {
-            let rgb = palette[*idx as usize];
-            pixel[0] = rgb[0];
-            pixel[1] = rgb[1];
-            pixel[2] = rgb[2];
+            set_palette_pixel(pixel, palette, *idx);
         } else {
             return false;
         }
@@ -326,10 +406,7 @@ fn set_4bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
                     break;
                 }
                 if let Some(pixel) = pixel_iter.next() {
-                    let rgb = palette[$i as usize];
-                    pixel[0] = rgb[0];
-                    pixel[1] = rgb[1];
-                    pixel[2] = rgb[2];
+                    set_palette_pixel(pixel, palette, $i);
                 } else {
                     return false;
                 }
@@ -356,10 +433,7 @@ fn set_2bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
                     break;
                 }
                 if let Some(pixel) = pixel_iter.next() {
-                    let rgb = palette[$i as usize];
-                    pixel[0] = rgb[0];
-                    pixel[1] = rgb[1];
-                    pixel[2] = rgb[2];
+                    set_palette_pixel(pixel, palette, $i);
                 } else {
                     return false;
                 }
@@ -383,10 +457,7 @@ fn set_1bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
         let mut bit = 0x80;
         loop {
             if let Some(pixel) = pixel_iter.next() {
-                let rgb = palette[usize::from((idx & bit) != 0)];
-                pixel[0] = rgb[0];
-                pixel[1] = rgb[1];
-                pixel[2] = rgb[2];
+                set_palette_pixel(pixel, palette, u8::from((idx & bit) != 0));
             } else {
                 return;
             }
@@ -496,7 +567,7 @@ enum RLEInsn {
     EndOfFile,
     EndOfRow,
     Delta(u8, u8),
-    Absolute(u8, Vec<u8>),
+    Absolute(u8, usize),
     PixelRun(u8, u8),
 }
 
@@ -548,10 +619,30 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         Ok(decoder)
     }
 
-    /// If true, the palette in BMP does not apply to the image even if it is found.
-    /// In other words, the output image is the indexed color.
+    /// Output one byte per pixel with the original palette index instead of applying
+    /// the palette. Ignored for BMPs that do not use palette indices.
     pub fn set_indexed_color(&mut self, indexed_color: bool) {
-        self.indexed_color = indexed_color;
+        self.indexed_color = indexed_color
+            && matches!(
+                self.image_type,
+                ImageType::Palette | ImageType::RLE4 | ImageType::RLE8
+            );
+    }
+
+    #[cfg(feature = "ico")]
+    pub(crate) fn ico_is_top_down(&self) -> bool {
+        self.top_down
+    }
+
+    #[cfg(feature = "ico")]
+    pub(crate) fn ico_has_implicit_alpha(&self) -> bool {
+        self.image_type == ImageType::RGBA32
+    }
+
+    #[cfg(feature = "ico")]
+    pub(crate) fn ico_has_explicit_32_bit_alpha(&self) -> bool {
+        self.image_type == ImageType::Bitfields32
+            && self.bitfields.as_ref().is_some_and(|fields| fields.a.len != 0)
     }
 
     #[cfg(feature = "ico")]
@@ -623,10 +714,6 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         // Width can not be negative
         if self.width < 0 {
             return Err(DecoderError::NegativeWidth(self.width).into());
-        } else if self.width > MAX_WIDTH_HEIGHT || self.height > MAX_WIDTH_HEIGHT {
-            // Limit very large image sizes to avoid OOM issues. Images with these sizes are
-            // unlikely to be valid anyhow.
-            return Err(DecoderError::ImageTooLarge(self.width, self.height).into());
         }
 
         if self.height == i32::MIN {
@@ -635,8 +722,13 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
 
         // A negative height indicates a top-down DIB.
         if self.height < 0 {
-            self.height *= -1;
+            self.height = -self.height;
             self.top_down = true;
+        }
+
+        // Apply the same size limit in both orientations.
+        if self.width > MAX_WIDTH_HEIGHT || self.height > MAX_WIDTH_HEIGHT {
+            return Err(DecoderError::ImageTooLarge(self.width, self.height).into());
         }
 
         check_for_overflow(self.width, self.height, self.num_channels())?;
@@ -783,7 +875,9 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
             self.read_file_header()?;
             let bmp_header_offset = self.reader.stream_position()?;
             let bmp_header_size = self.reader.read_u32::<LittleEndian>()?;
-            let bmp_header_end = bmp_header_offset + u64::from(bmp_header_size);
+            let bmp_header_end = bmp_header_offset
+                .checked_add(u64::from(bmp_header_size))
+                .ok_or(DecoderError::OffsetOverflow)?;
 
             self.bmp_header_type = match bmp_header_size {
                 BITMAPCOREHEADER_SIZE => BMPHeaderType::Core,
@@ -821,38 +915,40 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                 }
             }
 
-            let mut bitmask_bytes_offset = 0;
-            if self.image_type == ImageType::Bitfields16
-                || self.image_type == ImageType::Bitfields32
-            {
+            let mut metadata_end = bmp_header_end;
+            if matches!(
+                self.image_type,
+                ImageType::Bitfields16 | ImageType::Bitfields32
+            ) {
                 self.read_bitmasks()?;
-
-                // Per https://learn.microsoft.com/en-us/windows/win32/gdi/bitmap-header-types, bitmaps
-                // using the `BITMAPINFOHEADER`, `BITMAPV4HEADER`, or `BITMAPV5HEADER` structures with
-                // an image type of `BI_BITFIELD` contain RGB bitfield masks immediately after the header.
-                //
-                // `read_bitmasks` correctly reads these from earlier in the header itself but we must
-                // ensure the reader starts on the image data itself, not these extra mask bytes.
-                if matches!(
-                    self.bmp_header_type,
-                    BMPHeaderType::Info | BMPHeaderType::V4 | BMPHeaderType::V5
-                ) {
-                    // This is `size_of::<u32>() * 3` (a red, green, and blue mask), but with less noise.
-                    bitmask_bytes_offset = 12;
+                // Only BITMAPINFOHEADER stores the masks after the declared header.
+                if self.bmp_header_type == BMPHeaderType::Info {
+                    metadata_end = metadata_end
+                        .checked_add(12)
+                        .ok_or(DecoderError::OffsetOverflow)?;
                 }
-            };
+            }
 
-            self.reader
-                .seek(SeekFrom::Start(bmp_header_end + bitmask_bytes_offset))?;
+            self.reader.seek(SeekFrom::Start(metadata_end))?;
 
-            match self.image_type {
-                ImageType::Palette | ImageType::RLE4 | ImageType::RLE8 => self.read_palette()?,
-                _ => {}
+            let indexed_image = matches!(
+                self.image_type,
+                ImageType::Palette | ImageType::RLE4 | ImageType::RLE8
+            );
+            if indexed_image {
+                self.read_palette()?;
             }
 
             if self.no_file_header {
-                // Use the offset of the end of metadata instead of reading a BMP file header.
-                self.data_offset = self.reader.stream_position()?;
+                // Packed true-color DIBs can still include an optimization color table.
+                // For an ordinary BMP the explicit file offset remains authoritative.
+                self.data_offset = if indexed_image {
+                    self.reader.stream_position()?
+                } else {
+                    metadata_end
+                        .checked_add(u64::from(self.colors_used) * 4)
+                        .ok_or(DecoderError::OffsetOverflow)?
+                };
             }
 
             self.has_loaded_metadata = true;
@@ -870,7 +966,7 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         // The height field in an ICO file is doubled to account for the AND mask
         // (whether or not an AND mask is actually present).
         self.height /= 2;
-        Ok(())
+        check_for_overflow(self.width, self.height, self.num_channels())
     }
 
     fn get_palette_size(&mut self) -> ImageResult<usize> {
@@ -952,20 +1048,11 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         }
     }
 
-    fn rows<'a>(&self, pixel_data: &'a mut [u8]) -> RowIterator<'a> {
-        let stride = self.width as usize * self.num_channels();
-        if self.top_down {
-            RowIterator {
-                chunks: Chunker::FromTop(pixel_data.chunks_exact_mut(stride)),
-            }
-        } else {
-            RowIterator {
-                chunks: Chunker::FromBottom(pixel_data.chunks_exact_mut(stride).rev()),
-            }
-        }
-    }
-
-    fn read_palettized_pixel_data(&mut self, buf: &mut [u8]) -> ImageResult<()> {
+    fn read_palettized_pixel_data(
+        &mut self,
+        buf: &mut [u8],
+        region: RasterRegion,
+    ) -> ImageResult<()> {
         let num_channels = self.num_channels();
         let row_byte_length = ((i32::from(self.bit_count) * self.width + 31) / 32 * 4) as usize;
         let mut indices = vec![0; row_byte_length];
@@ -973,24 +1060,20 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         let bit_count = self.bit_count;
         let reader = &mut self.reader;
         let width = self.width as usize;
-        let skip_palette = self.indexed_color;
-
-        reader.seek(SeekFrom::Start(self.data_offset))?;
-
-        if num_channels == 4 {
-            buf.chunks_exact_mut(4).for_each(|c| c[3] = 0xFF);
-        }
 
         with_rows(
             buf,
-            self.width,
-            self.height,
+            self.width as usize,
             num_channels,
             self.top_down,
+            region,
             |row| {
                 reader.read_exact(&mut indices)?;
-                if skip_palette {
-                    row.clone_from_slice(&indices[0..width]);
+                if num_channels == 4 {
+                    row.chunks_exact_mut(4).for_each(|p| p[3] = 0xff);
+                }
+                if num_channels == 1 && bit_count == 8 {
+                    row.copy_from_slice(&indices[..width]);
                 } else {
                     let mut pixel_iter = row.chunks_exact_mut(num_channels);
                     match bit_count {
@@ -1006,7 +1089,7 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                         8 => {
                             set_8bit_pixel_run(&mut pixel_iter, palette, indices.iter(), width);
                         }
-                        _ => panic!(),
+                        _ => unreachable!(),
                     }
                 }
                 Ok(())
@@ -1020,6 +1103,7 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         &mut self,
         buf: &mut [u8],
         bitfields: Option<&Bitfields>,
+        region: RasterRegion,
     ) -> ImageResult<()> {
         let num_channels = self.num_channels();
         let row_padding_len = self.width as usize % 2 * 2;
@@ -1030,14 +1114,12 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         };
         let reader = &mut self.reader;
 
-        reader.seek(SeekFrom::Start(self.data_offset))?;
-
         with_rows(
             buf,
-            self.width,
-            self.height,
+            self.width as usize,
             num_channels,
             self.top_down,
+            region,
             |row| {
                 for pixel in row.chunks_mut(num_channels) {
                     let data = u32::from(reader.read_u16::<LittleEndian>()?);
@@ -1061,20 +1143,18 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
     }
 
     /// Read image data from a reader in 32-bit formats that use bitfields.
-    fn read_32_bit_pixel_data(&mut self, buf: &mut [u8]) -> ImageResult<()> {
+    fn read_32_bit_pixel_data(&mut self, buf: &mut [u8], region: RasterRegion) -> ImageResult<()> {
         let num_channels = self.num_channels();
 
         let bitfields = self.bitfields.as_ref().unwrap();
 
         let reader = &mut self.reader;
-        reader.seek(SeekFrom::Start(self.data_offset))?;
-
         with_rows(
             buf,
-            self.width,
-            self.height,
+            self.width as usize,
             num_channels,
             self.top_down,
+            region,
             |row| {
                 for pixel in row.chunks_mut(num_channels) {
                     let data = reader.read_u32::<LittleEndian>()?;
@@ -1102,6 +1182,7 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         &mut self,
         buf: &mut [u8],
         format: &FormatFullBytes,
+        region: RasterRegion,
     ) -> ImageResult<()> {
         let num_channels = self.num_channels();
         let row_padding_len = match *format {
@@ -1110,16 +1191,14 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         };
         let row_padding = &mut [0; 4][..row_padding_len];
 
-        self.reader.seek(SeekFrom::Start(self.data_offset))?;
-
         let reader = &mut self.reader;
 
         with_rows(
             buf,
-            self.width,
-            self.height,
+            self.width as usize,
             num_channels,
             self.top_down,
+            region,
             |row| {
                 for pixel in row.chunks_mut(num_channels) {
                     if *format == FormatFullBytes::Format888 {
@@ -1150,18 +1229,31 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         Ok(())
     }
 
-    fn read_rle_data(&mut self, buf: &mut [u8], image_type: ImageType) -> ImageResult<()> {
+    fn read_rle_data(
+        &mut self,
+        buf: &mut [u8],
+        image_type: ImageType,
+        region: RasterRegion,
+    ) -> ImageResult<()> {
         // Seek to the start of the actual image data.
         self.reader.seek(SeekFrom::Start(self.data_offset))?;
 
         let num_channels = self.num_channels();
         let p = self.palette.as_ref().unwrap();
+        // RLE8 absolute payloads use at most 255 bytes plus one padding byte.
+        let mut absolute_bytes = [0; 256];
 
         // Handling deltas in the RLE scheme means that we need to manually
         // iterate through rows and pixels.  Even if we didn't have to handle
         // deltas, we have to ensure that a single runlength doesn't straddle
         // two rows.
-        let mut row_iter = self.rows(buf);
+        let mut row_iter = RleRows::new(
+            buf,
+            self.width as usize,
+            self.height as usize,
+            num_channels,
+            region,
+        )?;
 
         while let Some(row) = row_iter.next() {
             let mut pixel_iter = row.chunks_exact_mut(num_channels);
@@ -1188,9 +1280,8 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                                         length = length.div_ceil(2);
                                     }
                                     length += length & 1;
-                                    let mut buffer = Vec::new();
-                                    self.reader.read_exact_vec(&mut buffer, length)?;
-                                    RLEInsn::Absolute(op, buffer)
+                                    self.reader.read_exact(&mut absolute_bytes[..length])?;
+                                    RLEInsn::Absolute(op, length)
                                 }
                             }
                         }
@@ -1204,7 +1295,7 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                 match instruction {
                     RLEInsn::EndOfFile => {
                         pixel_iter.for_each(|p| p.fill(0));
-                        row_iter.for_each(|r| r.fill(0));
+                        row_iter.zero_remaining();
                         return Ok(());
                     }
                     RLEInsn::EndOfRow => {
@@ -1221,6 +1312,18 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                         if y_delta > 0 {
                             // Zero out the remainder of the current row.
                             pixel_iter.for_each(|p| p.fill(0));
+
+                            let target = row_iter.next_file_row - 1 + usize::from(y_delta);
+                            if target >= row_iter.source_height
+                                || x + usize::from(x_delta) > self.width as usize
+                            {
+                                return Err(DecoderError::CorruptRleData.into());
+                            }
+                            if target >= row_iter.region_end {
+                                // A valid vertical delta crosses the rest of this region.
+                                row_iter.zero_remaining();
+                                return Ok(());
+                            }
 
                             // If any full rows are skipped, zero them out.
                             for _ in 1..y_delta {
@@ -1249,7 +1352,8 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                         }
                         x += x_delta as usize;
                     }
-                    RLEInsn::Absolute(length, indices) => {
+                    RLEInsn::Absolute(length, byte_count) => {
+                        let indices = &absolute_bytes[..byte_count];
                         // Absolute mode cannot span rows, so if we run
                         // out of pixels to process, we should stop
                         // processing the image.
@@ -1287,12 +1391,13 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
                                 // https://github.com/image-rs/image/issues/2321
                                 //
                                 // This is like set_8bit_pixel_run() but doesn't fail when `n_pixels` is too large
-                                let repeat_pixel: [u8; 3] = p[palette_index as usize];
-                                (&mut pixel_iter).take(n_pixels as usize).for_each(|p| {
-                                    p[2] = repeat_pixel[2];
-                                    p[1] = repeat_pixel[1];
-                                    p[0] = repeat_pixel[0];
-                                });
+                                let run = (&mut pixel_iter).take(n_pixels as usize);
+                                if num_channels == 1 {
+                                    run.for_each(|pixel| pixel[0] = palette_index);
+                                } else {
+                                    let rgb = p[usize::from(palette_index)];
+                                    run.for_each(|pixel| pixel[..3].copy_from_slice(&rgb));
+                                }
                             }
                             ImageType::RLE4 => {
                                 if !set_4bit_pixel_run(
@@ -1315,31 +1420,71 @@ impl<R: BufRead + Seek> BmpDecoder<R> {
         Ok(())
     }
 
-    /// Read the actual data of the image. This function is deliberately not public because it
-    /// cannot be called multiple times without seeking back the underlying reader in between.
-    pub(crate) fn read_image_data(&mut self, buf: &mut [u8]) -> ImageResult<()> {
+    fn read_raster_region(&mut self, buf: &mut [u8], region: RasterRegion) -> ImageResult<()> {
+        let first_row = if self.top_down {
+            region.y
+        } else {
+            self.height as usize - (region.y + region.height)
+        };
+        let encoded_stride = (u64::from(self.bit_count) * self.width as u64).div_ceil(32) * 4;
+        let start = self
+            .data_offset
+            .checked_add(first_row as u64 * encoded_stride)
+            .ok_or(DecoderError::OffsetOverflow)?;
+        self.reader.seek(SeekFrom::Start(start))?;
+
         match self.image_type {
-            ImageType::Palette => self.read_palettized_pixel_data(buf),
-            ImageType::RGB16 => self.read_16_bit_pixel_data(buf, Some(&R5_G5_B5_COLOR_MASK)),
-            ImageType::RGB24 => self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGB24),
-            ImageType::RGB32 => self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGB32),
-            ImageType::RGBA32 => self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGBA32),
-            ImageType::RLE8 => self.read_rle_data(buf, ImageType::RLE8),
-            ImageType::RLE4 => self.read_rle_data(buf, ImageType::RLE4),
+            ImageType::Palette => self.read_palettized_pixel_data(buf, region),
+            ImageType::RGB16 => {
+                self.read_16_bit_pixel_data(buf, Some(&R5_G5_B5_COLOR_MASK), region)
+            }
+            ImageType::RGB24 => {
+                self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGB24, region)
+            }
+            ImageType::RGB32 => {
+                self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGB32, region)
+            }
+            ImageType::RGBA32 => {
+                self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGBA32, region)
+            }
             ImageType::Bitfields16 => match self.bitfields {
-                Some(_) => self.read_16_bit_pixel_data(buf, None),
+                Some(_) => self.read_16_bit_pixel_data(buf, None, region),
                 None => Err(DecoderError::BitfieldMasksMissing(16).into()),
             },
             ImageType::Bitfields32 => match self.bitfields {
                 Some(R8_G8_B8_COLOR_MASK) => {
-                    self.read_full_byte_pixel_data(buf, &FormatFullBytes::Format888)
+                    self.read_full_byte_pixel_data(buf, &FormatFullBytes::Format888, region)
                 }
                 Some(R8_G8_B8_A8_COLOR_MASK) => {
-                    self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGBA32)
+                    self.read_full_byte_pixel_data(buf, &FormatFullBytes::RGBA32, region)
                 }
-                Some(_) => self.read_32_bit_pixel_data(buf),
+                Some(_) => self.read_32_bit_pixel_data(buf, region),
                 None => Err(DecoderError::BitfieldMasksMissing(32).into()),
             },
+            ImageType::RLE4 | ImageType::RLE8 => {
+                unreachable!("compressed BMPs have no fixed stride")
+            }
+        }
+    }
+
+    /// Read the actual data of the image, leaving the reader after the decoded raster.
+    pub(crate) fn read_image_data(&mut self, buf: &mut [u8]) -> ImageResult<()> {
+        self.read_region(
+            buf,
+            RasterRegion {
+                x: 0,
+                y: 0,
+                width: self.width as usize,
+                height: self.height as usize,
+                row_pitch: self.width as usize * self.num_channels(),
+            },
+        )
+    }
+
+    fn read_region(&mut self, buf: &mut [u8], region: RasterRegion) -> ImageResult<()> {
+        match self.image_type {
+            ImageType::RLE4 | ImageType::RLE8 => self.read_rle_data(buf, self.image_type, region),
+            _ => self.read_raster_region(buf, region),
         }
     }
 }
@@ -1379,20 +1524,41 @@ impl<R: BufRead + Seek> ImageDecoderRect for BmpDecoder<R> {
         buf: &mut [u8],
         row_pitch: usize,
     ) -> ImageResult<()> {
+        let invalid_region = || {
+            ImageError::Parameter(ParameterError::from_kind(
+                ParameterErrorKind::DimensionMismatch,
+            ))
+        };
+        if width == 0
+            || height == 0
+            || u64::from(x) + u64::from(width) > self.width as u64
+            || u64::from(y) + u64::from(height) > self.height as u64
+        {
+            return Err(invalid_region());
+        }
+        let row_len = width as usize * self.num_channels();
+        let required = (height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|prefix| prefix.checked_add(row_len))
+            .ok_or_else(invalid_region)?;
+        if row_pitch < row_len || buf.len() < required {
+            return Err(invalid_region());
+        }
+
         let start = self.reader.stream_position()?;
-        load_rect(
-            x,
-            y,
-            width,
-            height,
+        let result = self.read_region(
             buf,
-            row_pitch,
-            self,
-            self.total_bytes() as usize,
-            |_, _| Ok(()),
-            |s, buf| s.read_image_data(buf),
-        )?;
-        self.reader.seek(SeekFrom::Start(start))?;
+            RasterRegion {
+                x: x as usize,
+                y: y as usize,
+                width: width as usize,
+                height: height as usize,
+                row_pitch,
+            },
+        );
+        let restore = self.reader.seek(SeekFrom::Start(start));
+        result?;
+        restore?;
         Ok(())
     }
 }
@@ -1402,6 +1568,410 @@ mod test {
     use std::io::{BufReader, Cursor};
 
     use super::*;
+
+    // Build small packed DIBs in memory; these tests do not require the upstream image corpus.
+    fn audit_info_header(
+        size: u32,
+        width: i32,
+        height: i32,
+        depth: u16,
+        compression: u32,
+        colors_used: u32,
+    ) -> Vec<u8> {
+        let mut header = vec![0; size as usize];
+        header[0..4].copy_from_slice(&size.to_le_bytes());
+        header[4..8].copy_from_slice(&width.to_le_bytes());
+        header[8..12].copy_from_slice(&height.to_le_bytes());
+        header[12..14].copy_from_slice(&1u16.to_le_bytes());
+        header[14..16].copy_from_slice(&depth.to_le_bytes());
+        header[16..20].copy_from_slice(&compression.to_le_bytes());
+        header[32..36].copy_from_slice(&colors_used.to_le_bytes());
+        header
+    }
+
+    fn audit_file_header(dib: &[u8], pixel_offset: u32) -> Vec<u8> {
+        let mut bmp = Vec::from(*b"BM");
+        bmp.extend_from_slice(&(14 + dib.len() as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&(14 + pixel_offset).to_le_bytes());
+        bmp.extend_from_slice(dib);
+        bmp
+    }
+
+    fn audit_palette(dib: &mut Vec<u8>, count: u8) {
+        for index in 0..count {
+            dib.extend_from_slice(&[8 + index, 7 + index, 6 + index, 0]);
+        }
+    }
+
+    #[test]
+    fn audit_bmp_packed_indices_and_palette() {
+        for (depth, packed, expected) in [
+            (1, [0xb0, 0], [1, 0, 1, 1, 0]),
+            (2, [0x1b, 0x80], [0, 1, 2, 3, 2]),
+            (4, [0x12, 0x34], [1, 2, 3, 4, 0]),
+        ] {
+            let mut dib = audit_info_header(40, 5, 1, depth, 0, 1 << depth);
+            audit_palette(&mut dib, 1 << depth);
+            dib.extend_from_slice(&[packed[0], packed[1], 0, 0]);
+
+            let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            decoder.set_indexed_color(true);
+            assert_eq!(decoder.color_type(), ColorType::L8);
+            let mut indices = [0; 5];
+            decoder.read_image(&mut indices).unwrap();
+            assert_eq!(indices, expected);
+
+            let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            decoder.set_indexed_color(true);
+            decoder.set_indexed_color(false);
+            assert_eq!(decoder.color_type(), ColorType::Rgb8);
+            let mut pixels = [0; 15];
+            decoder.read_image(&mut pixels).unwrap();
+            for (index, pixel) in expected.into_iter().zip(pixels.chunks_exact(3)) {
+                assert_eq!(pixel, [6 + index, 7 + index, 8 + index]);
+            }
+        }
+
+        let mut dib = audit_info_header(40, 5, -1, 8, 0, 3);
+        audit_palette(&mut dib, 3);
+        dib.extend_from_slice(&[0, 1, 2, 1, 0, 0, 0, 0]);
+        let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+        decoder.set_indexed_color(true);
+        let mut indices = [0; 5];
+        decoder.read_image(&mut indices).unwrap();
+        assert_eq!(indices, [0, 1, 2, 1, 0]);
+    }
+
+    #[test]
+    fn audit_bmp_rle_absolute_and_encoded_indices() {
+        for (depth, compression, payload, run, expected) in [
+            (
+                4,
+                2,
+                &[0x12, 0x34, 0x50, 0][..],
+                0x67,
+                [1, 2, 3, 4, 5, 6, 7],
+            ),
+            (8, 1, &[1, 2, 3, 4, 5, 0][..], 6, [1, 2, 3, 4, 5, 6, 6]),
+        ] {
+            let mut dib = audit_info_header(40, 7, 2, depth, compression, 8);
+            audit_palette(&mut dib, 8);
+            // Last row starts with a delta horizontally, then a two-pixel encoded run and EOL.
+            dib.extend_from_slice(&[0, 2, 1, 0, 2, run, 0, 0]);
+            dib.extend_from_slice(&[0, 5]);
+            dib.extend_from_slice(payload);
+            dib.extend_from_slice(&[2, run, 0, 1]);
+
+            // Both raw indices and the original RGB palette expansion use the same packets.
+            let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            decoder.set_indexed_color(true);
+            assert_eq!(decoder.color_type(), ColorType::L8);
+            let mut indices = [0xff; 14];
+            decoder.read_image(&mut indices).unwrap();
+            assert_eq!(indices[..7], expected);
+            assert_eq!(indices[7..], [0, 6, expected[6], 0, 0, 0, 0]);
+
+            let decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            let mut pixels = [0xff; 42];
+            decoder.read_image(&mut pixels).unwrap();
+            for (index, pixel) in expected.into_iter().zip(pixels.chunks_exact(3)) {
+                assert_eq!(pixel, [6 + index, 7 + index, 8 + index]);
+            }
+            assert_eq!(pixels[21..24], [0; 3]);
+            assert_eq!(pixels[24..27], [12, 13, 14]);
+            assert_eq!(pixels[30..], [0; 12]);
+        }
+    }
+
+    #[test]
+    fn audit_bmp_max_rle_absolute_packets() {
+        // Repeated maximum-sized odd payloads exercise scratch reuse and pad handling.
+        // The old decoder reserved a fresh Vec of 256 bytes for each of these 512 packets.
+        const ROWS: usize = 512;
+        let mut dib = audit_info_header(40, 255, ROWS as i32, 8, 1, 3);
+        audit_palette(&mut dib, 3);
+        for row in 0..ROWS {
+            dib.extend_from_slice(&[0, 255]);
+            dib.extend((0..255).map(|x| ((x + row) % 3) as u8));
+            dib.push(0);
+            dib.extend_from_slice(&[0, 0]);
+        }
+        dib.extend_from_slice(&[0, 1]);
+
+        let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+        decoder.set_indexed_color(true);
+        let start = decoder.reader.position();
+        let mut rect = [0xff; 7];
+        decoder.read_rect(1, 2, 2, 2, &mut rect, 5).unwrap();
+        assert_eq!(rect, [0, 1, 0xff, 0xff, 0xff, 2, 0]);
+        assert_eq!(decoder.reader.position(), start);
+
+        let mut bottom_right = [0xff; 2];
+        decoder
+            .read_region(
+                &mut bottom_right,
+                RasterRegion {
+                    x: 253,
+                    y: ROWS - 1,
+                    width: 2,
+                    height: 1,
+                    row_pitch: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(bottom_right, [1, 2]);
+        assert_eq!(decoder.reader.position(), start + 260);
+        // The old with-rect path consumed all 512 packets (260 bytes per encoded row).
+        assert!(decoder.reader.position() - start < 260 * ROWS as u64);
+
+        let mut output = vec![0; 255 * ROWS];
+        decoder.read_image(&mut output).unwrap();
+        for (row, pixels) in output.chunks_exact(255).enumerate() {
+            assert!(pixels
+                .iter()
+                .enumerate()
+                .all(|(x, &p)| p == ((x + ROWS - 1 - row) % 3) as u8));
+        }
+
+        // A short absolute packet still reports end of input.
+        dib.truncate(40 + 3 * 4 + 2 + 50);
+        let decoder = BmpDecoder::new_without_file_header(Cursor::new(dib)).unwrap();
+        let mut output = vec![0; 255 * ROWS * 3];
+        assert!(matches!(
+            decoder.read_image(&mut output),
+            Err(ImageError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn audit_bmp_rle_rect_crossing_vertical_delta() {
+        let mut dib = audit_info_header(40, 3, 4, 8, 1, 4);
+        audit_palette(&mut dib, 4);
+        dib.extend_from_slice(&[1, 1, 0, 2, 1, 2, 1, 2, 0, 0, 3, 3, 0, 0, 0, 1]);
+        let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(dib)).unwrap();
+        decoder.set_indexed_color(true);
+
+        let mut rect = [0xff; 4];
+        decoder.read_rect(0, 2, 2, 2, &mut rect, 2).unwrap();
+        assert_eq!(rect, [0, 0, 1, 0]);
+
+        let mut full = [0xff; 12];
+        decoder.read_image(&mut full).unwrap();
+        assert_eq!(full, [3, 3, 3, 0, 0, 2, 0, 0, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn audit_bmp_embedded_and_external_bitfields() {
+        for header_size in [40, 52, 56, 108, 124] {
+            let mut dib = audit_info_header(header_size, 1, 1, 32, 3, 1);
+            let masks = [0xff0000u32, 0xff00, 0xff, 0xff000000];
+            if header_size == 40 {
+                for mask in &masks[..3] {
+                    dib.extend_from_slice(&mask.to_le_bytes());
+                }
+            } else {
+                for (dst, mask) in dib[40..].chunks_exact_mut(4).zip(masks) {
+                    dst.copy_from_slice(&mask.to_le_bytes());
+                }
+            }
+            dib.extend_from_slice(&[9, 8, 7, 0]);
+            let offset = dib.len() as u32;
+            dib.extend_from_slice(&[3, 2, 1, 49]);
+
+            let bmp = audit_file_header(&dib, offset);
+            let packed = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            let mut file = BmpDecoder::new(Cursor::new(&bmp)).unwrap();
+            file.set_indexed_color(true); // true-color always keeps its original output type
+            let expected = if header_size < 56 {
+                &[1, 2, 3][..]
+            } else {
+                &[1, 2, 3, 49][..]
+            };
+            assert_eq!(packed.color_type(), file.color_type());
+            let mut packed_pixels = vec![0; expected.len()];
+            let mut file_pixels = packed_pixels.clone();
+            packed.read_image(&mut packed_pixels).unwrap();
+            file.read_image(&mut file_pixels).unwrap();
+            assert_eq!(packed_pixels, expected);
+            assert_eq!(file_pixels, expected);
+        }
+    }
+
+    #[test]
+    fn audit_bmp_truecolor_optional_table_and_signed_heights() {
+        for (depth, pixel, expected) in [
+            (16, [0x00, 0x7c, 0x00, 0x00], [255, 0, 0]),
+            (24, [3, 2, 1, 0], [1, 2, 3]),
+            (32, [3, 2, 1, 87], [1, 2, 3]),
+        ] {
+            let mut dib = audit_info_header(40, 1, -1, depth, 0, 1);
+            dib.extend_from_slice(&[9, 8, 7, 0]);
+            dib.extend_from_slice(&pixel);
+            let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            decoder.set_indexed_color(true);
+            assert_eq!(decoder.color_type(), ColorType::Rgb8);
+            let mut output = [0; 3];
+            decoder.read_image(&mut output).unwrap();
+            assert_eq!(output, expected);
+
+            // Explicit offsets can include gaps after the DIB metadata.
+            drop(dib.splice(44..44, [0; 5]));
+            let bmp = audit_file_header(&dib, 49);
+            let decoder = BmpDecoder::new(Cursor::new(bmp)).unwrap();
+            decoder.read_image(&mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+
+        for height in [MAX_WIDTH_HEIGHT, -MAX_WIDTH_HEIGHT] {
+            let dib = audit_info_header(40, 1, height, 24, 0, 0);
+            let decoder = BmpDecoder::new_without_file_header(Cursor::new(dib)).unwrap();
+            assert_eq!(decoder.dimensions(), (1, MAX_WIDTH_HEIGHT as u32));
+        }
+        for height in [MAX_WIDTH_HEIGHT + 1, -MAX_WIDTH_HEIGHT - 1, i32::MIN] {
+            let dib = audit_info_header(40, 1, height, 24, 0, 0);
+            assert!(BmpDecoder::new_without_file_header(Cursor::new(dib)).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ico")]
+    fn audit_bmp_ico_embedded_bitfields_and_mask() {
+        let mut dib = audit_info_header(108, 2, 2, 32, 3, 1);
+        for (dest, mask) in
+            dib[40..]
+                .chunks_exact_mut(4)
+                .zip([0xff0000u32, 0xff00, 0xff, 0xff000000])
+        {
+            dest.copy_from_slice(&mask.to_le_bytes());
+        }
+        dib.extend_from_slice(&[9, 8, 7, 0]); // optional true-color table
+        dib.extend_from_slice(&[3, 2, 1, 50, 6, 5, 4, 51]);
+        dib.extend_from_slice(&[0x80, 0, 0, 0]); // ignored: explicit 32-bit alpha
+
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 2, 1, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&dib);
+        let decoder = crate::codecs::ico::IcoDecoder::new(Cursor::new(&ico)).unwrap();
+        assert_eq!(decoder.dimensions(), (2, 1));
+        let mut image = [0; 8];
+        decoder.read_image(&mut image).unwrap();
+        assert_eq!(image, [1, 2, 3, 50, 4, 5, 6, 51]);
+    }
+
+    #[test]
+    fn audit_bmp_rect_reads_only_intersecting_rows() {
+        struct CountingCursor {
+            inner: Cursor<Vec<u8>>,
+            bytes_read: usize,
+        }
+
+        impl io::Read for CountingCursor {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = io::Read::read(&mut self.inner, dst)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        impl BufRead for CountingCursor {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.inner.fill_buf()
+            }
+            fn consume(&mut self, amount: usize) {
+                self.inner.consume(amount);
+                self.bytes_read += amount;
+            }
+        }
+
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let (width, height) = (643, 480);
+        let stride = (width as usize * 3).next_multiple_of(4);
+        for top_down in [false, true] {
+            let mut dib =
+                audit_info_header(40, width, if top_down { -height } else { height }, 24, 0, 0);
+            for file_y in 0..height {
+                let y = if top_down {
+                    file_y
+                } else {
+                    height - 1 - file_y
+                };
+                for x in 0..width {
+                    dib.extend_from_slice(&[(x + y) as u8, y as u8, x as u8]);
+                }
+                dib.resize(dib.len() + stride - width as usize * 3, 0);
+            }
+            let reader = CountingCursor {
+                inner: Cursor::new(dib),
+                bytes_read: 0,
+            };
+            let mut decoder = BmpDecoder::new_without_file_header(reader).unwrap();
+            let full_raster_bytes = height as usize * stride;
+            let start = decoder.reader.inner.position();
+            for (x, y) in [(4, 5), (639, 478)] {
+                let mut rect = [0xff; 15];
+                decoder.reader.bytes_read = 0;
+                decoder.read_rect(x, y, 2, 2, &mut rect, 9).unwrap();
+                for row in 0..2 {
+                    for col in 0..2 {
+                        let (px, py) = ((x + col) as u8, (y + row) as u8);
+                        let start = (row * 9 + col * 3) as usize;
+                        assert_eq!(rect[start..start + 3], [px, py, px.wrapping_add(py)]);
+                    }
+                }
+                assert_eq!(rect[6..9], [0xff; 3]);
+                assert_eq!(decoder.reader.bytes_read, stride * 2);
+                assert_eq!(decoder.reader.inner.position(), start);
+                eprintln!("top_down={top_down}: {} bytes read vs {full_raster_bytes} baseline raster bytes", decoder.reader.bytes_read);
+            }
+            assert!(decoder.read_rect(0, 0, 2, 2, &mut [0; 15], 5).is_err());
+            assert!(decoder.read_rect(0, 0, 2, 2, &mut [0; 14], 9).is_err());
+            assert!(decoder
+                .read_rect(0, height as u32, 1, 1, &mut [0; 3], 3)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn audit_bmp_rect_matches_full_packed_and_bitfield_decode() {
+        for depth in [1, 2, 4, 8, 32] {
+            let mut dib = if depth == 32 {
+                let mut dib = audit_info_header(108, 5, 3, depth, 3, 0);
+                for (dest, mask) in
+                    dib[40..]
+                        .chunks_exact_mut(4)
+                        .zip([0xff0000u32, 0xff00, 0xff, 0xff000000])
+                {
+                    dest.copy_from_slice(&mask.to_le_bytes());
+                }
+                dib
+            } else {
+                let mut dib = audit_info_header(40, 5, 3, depth, 0, 2);
+                audit_palette(&mut dib, 2);
+                dib
+            };
+            let stride = (usize::from(depth) * 5).div_ceil(32) * 4;
+            dib.extend((0..stride * 3).map(|i| (i * 14 + 129) as u8));
+
+            let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+            decoder.set_indexed_color(true);
+            let channels = decoder.num_channels();
+            let mut rect = vec![0; 2 * channels * 2];
+            decoder
+                .read_rect(1, 1, 2, 2, &mut rect, 2 * channels)
+                .unwrap();
+            let mut full = vec![0; 5 * 3 * channels];
+            decoder.read_image(&mut full).unwrap();
+            assert_eq!(&rect[..2 * channels], &full[6 * channels..8 * channels]);
+            assert_eq!(&rect[2 * channels..], &full[11 * channels..13 * channels]);
+        }
+    }
 
     #[test]
     fn test_bitfield_len() {

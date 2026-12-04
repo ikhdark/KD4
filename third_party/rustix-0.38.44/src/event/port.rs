@@ -7,7 +7,23 @@ use crate::io;
 
 use super::PollFlags;
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use core::time::Duration;
+
+fn port_timeout(timeout: Option<Duration>) -> io::Result<Option<c::timespec>> {
+    timeout
+        .map(|timeout| {
+            Ok(c::timespec {
+                tv_sec: timeout
+                    .as_secs()
+                    .try_into()
+                    .map_err(|_| io::Errno::OVERFLOW)?,
+                tv_nsec: timeout.subsec_nanos() as _,
+            })
+        })
+        .transpose()
+}
 
 /// The structure representing a port event.
 #[repr(transparent)]
@@ -19,7 +35,13 @@ impl Event {
         self.0.portev_events
     }
 
-    /// Get the event source associated with this event.
+    /// Get the native event-source discriminator, such as `PORT_SOURCE_FD`.
+    pub fn source(&self) -> u16 {
+        self.0.portev_source
+    }
+
+    /// Get the object associated with this event. Its interpretation depends
+    /// on [`Self::source`].
     pub fn object(&self) -> usize {
         self.0.portev_object
     }
@@ -92,6 +114,8 @@ pub unsafe fn port_dissociate_fd(port: impl AsFd, object: impl AsRawFd) -> io::R
 
 /// `port_get(port, timeout)`—Gets an event from a port.
 ///
+/// Returns [`io::Errno::OVERFLOW`] if the timeout cannot be represented.
+///
 /// # References
 ///  - [OpenSolaris]
 ///  - [illumos]
@@ -99,10 +123,7 @@ pub unsafe fn port_dissociate_fd(port: impl AsFd, object: impl AsRawFd) -> io::R
 /// [OpenSolaris]: https://www.unix.com/man-page/opensolaris/3C/port_get/
 /// [illumos]: https://illumos.org/man/3C/port_get
 pub fn port_get(port: impl AsFd, timeout: Option<Duration>) -> io::Result<Event> {
-    let mut timeout = timeout.map(|timeout| c::timespec {
-        tv_sec: timeout.as_secs().try_into().unwrap(),
-        tv_nsec: timeout.subsec_nanos() as _,
-    });
+    let mut timeout = port_timeout(timeout)?;
 
     syscalls::port_get(port.as_fd(), timeout.as_mut())
 }
@@ -113,6 +134,12 @@ pub fn port_get(port: impl AsFd, timeout: Option<Duration>) -> io::Result<Event>
 /// This requests up to a max of `events.capacity()` events, and then resizes
 /// `events` to the number of events retrieved. If `events.capacity()` is 0,
 /// this does nothing and returns immediately.
+///
+/// A timeout after receiving some events returns a partial batch. A timeout
+/// before receiving any events returns [`io::Errno::TIME`].
+///
+/// Returns [`io::Errno::OVERFLOW`] if either event count or the timeout
+/// cannot be represented.
 ///
 /// To query the number of events without retrieving any, use
 /// [`port_getn_query`].
@@ -130,18 +157,23 @@ pub fn port_getn(
     min_events: usize,
     timeout: Option<Duration>,
 ) -> io::Result<()> {
+    if events.capacity() == 0 {
+        return Ok(());
+    }
+
+    let min_events = min_events.try_into().map_err(|_| io::Errno::OVERFLOW)?;
+    let max_events = events
+        .capacity()
+        .try_into()
+        .map_err(|_| io::Errno::OVERFLOW)?;
+    let mut timeout = port_timeout(timeout)?;
     events.clear();
-
-    let mut timeout = timeout.map(|timeout| c::timespec {
-        tv_sec: timeout.as_secs().try_into().unwrap(),
-        tv_nsec: timeout.subsec_nanos() as _,
-    });
-
     syscalls::port_getn(
         port.as_fd(),
         timeout.as_mut(),
         events,
-        min_events.try_into().unwrap(),
+        max_events,
+        min_events,
     )
 }
 

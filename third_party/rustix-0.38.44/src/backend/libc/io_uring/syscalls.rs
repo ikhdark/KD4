@@ -4,17 +4,28 @@ use crate::backend::c;
 use crate::backend::conv::{borrowed_fd, ret_owned_fd, ret_u32};
 use crate::fd::{BorrowedFd, OwnedFd};
 use crate::io;
-use crate::io_uring::{io_uring_params, IoringEnterFlags, IoringRegisterFlags, IoringRegisterOp};
+use crate::io_uring::{
+    io_uring_params, IoringEnterFlags, IoringRegisterFlags, IoringRegisterOp, IoringSetupFlags,
+};
 
 #[inline]
-pub(crate) fn io_uring_setup(entries: u32, params: &mut io_uring_params) -> io::Result<OwnedFd> {
+pub(crate) unsafe fn io_uring_setup(
+    entries: u32,
+    params: &mut io_uring_params,
+) -> io::Result<OwnedFd> {
+    // A registered ring index is not a file descriptor and must not reach
+    // ret_owned_fd.
+    if params.flags.contains(IoringSetupFlags::REGISTERED_FD_ONLY) {
+        return Err(io::Errno::INVAL);
+    }
+
     syscall! {
         fn io_uring_setup(
             entries: u32,
             params: *mut io_uring_params
         ) via SYS_io_uring_setup -> c::c_int
     }
-    unsafe { ret_owned_fd(io_uring_setup(entries, params)) }
+    ret_owned_fd(io_uring_setup(entries, params))
 }
 
 #[inline]

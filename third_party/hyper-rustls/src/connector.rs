@@ -110,14 +110,11 @@ where
 
         let connecting_future = self.http.call(dst);
         Box::pin(async move {
-            let tcp = connecting_future
-                .await
-                .map_err(Into::into)?;
+            let tcp = connecting_future.await.map_err(Into::into)?;
             let observation = hyper_util::kd4_timing::Span::start("tls_handshake");
             let result = TlsConnector::from(cfg)
-                    .connect(hostname, TokioIo::new(tcp))
-                    .await
-                    .map_err(io::Error::other);
+                .connect(hostname, TokioIo::new(tcp))
+                .await;
             observation.finish(result.is_ok());
             Ok(MaybeHttpsStream::Https(TokioIo::new(result?)))
         })
@@ -212,4 +209,122 @@ pub trait ResolveServerName {
     ) -> Result<ServerName<'static>, Box<dyn std::error::Error + Sync + Send>>;
 }
 
+#[cfg(all(test, any(feature = "ring", feature = "aws-lc-rs")))]
+mod tests {
+    use super::*;
+    use hyper_util::client::legacy::connect::Connected;
+    use hyper_util::kd4_timing::{request, scope, Observer};
+    use std::future::{ready, Ready};
+    use std::sync::Mutex;
 
+    #[derive(Debug)]
+    struct TestTransport(Option<io::Error>);
+
+    impl Connection for TestTransport {
+        fn connected(&self) -> Connected {
+            Connected::new()
+        }
+    }
+
+    impl rt::Read for TestTransport {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(self.0.take().expect("unexpected second read")))
+        }
+    }
+
+    impl rt::Write for TestTransport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct TestConnector(Option<io::Error>);
+
+    impl Service<Uri> for TestConnector {
+        type Response = TestTransport;
+        type Error = io::Error;
+        type Future = Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _dst: Uri) -> Self::Future {
+            ready(Ok(TestTransport(self.0.take())))
+        }
+    }
+
+    fn tls_config() -> rustls::ClientConfig {
+        #[cfg(feature = "ring")]
+        let provider = rustls::crypto::ring::default_provider();
+        #[cfg(not(feature = "ring"))]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth()
+    }
+
+    #[tokio::test]
+    async fn preserves_tls_io_error_and_records_failed_handshake() {
+        let errors = [
+            io::Error::from(io::ErrorKind::TimedOut),
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+            #[cfg(windows)]
+            io::Error::from_raw_os_error(10054), // WSAECONNRESET
+        ];
+        let config = Arc::new(tls_config());
+
+        for original in errors {
+            let expected = (original.kind(), original.raw_os_error());
+            let mut connector =
+                HttpsConnector::from((TestConnector(Some(original)), config.clone()));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let observer: Observer = Arc::new({
+                let events = events.clone();
+                move |event| events.lock().unwrap().push((event.phase, event.outcome))
+            });
+
+            let error = scope(
+                Some(request(&observer)),
+                connector.call("https://example.test".parse().unwrap()),
+            )
+            .await
+            .expect_err("TLS handshake should fail")
+            .downcast::<io::Error>()
+            .expect("original I/O error");
+            assert_eq!((error.kind(), error.raw_os_error()), expected);
+            assert_eq!(*events.lock().unwrap(), [("tls_handshake", "failed")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_does_not_start_tls_and_https_only_rejects_http() {
+        let mut connector = HttpsConnector::from((TestConnector(None), tls_config()));
+        let uri: Uri = "http://example.test".parse().unwrap();
+        assert!(matches!(
+            connector.call(uri.clone()).await.unwrap(),
+            MaybeHttpsStream::Http(_)
+        ));
+
+        connector.enforce_https();
+        assert!(connector.call(uri).await.is_err());
+    }
+}

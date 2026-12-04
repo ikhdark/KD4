@@ -4,10 +4,12 @@ use std::{
 	os::windows::io::{AsRawHandle, BorrowedHandle},
 	pin::Pin,
 	process::ExitStatus,
-	time::Duration,
 };
 
-use tokio::{process::Command, task::spawn_blocking};
+use tokio::{
+	process::Command,
+	task::{JoinHandle, spawn_blocking},
+};
 #[cfg(feature = "tracing")]
 use tracing::{debug, instrument};
 use windows::Win32::{Foundation::HANDLE, System::Threading::PROCESS_CREATION_FLAGS};
@@ -15,8 +17,8 @@ use windows::Win32::{Foundation::HANDLE, System::Threading::PROCESS_CREATION_FLA
 use crate::{
 	ChildExitStatus,
 	windows::{
-		JobObjectHandle, JobPort, RECHECK_INTERVAL, job_creation_flags, make_job_object,
-		resume_threads, wait_on_job,
+		JobObjectHandle, RECHECK_INTERVAL, job_creation_flags, make_job_object,
+		resume_initial_thread,
 	},
 };
 
@@ -36,6 +38,8 @@ use super::{ChildWrapper, CommandWrap, CommandWrapper};
 ///
 /// [`CreationFlags`] may be registered before or after [`JobObject`]; process-wrap preserves its flags
 /// and distinguishes explicit suspension from the temporary suspension needed for assignment.
+/// Custom spawners that start additional threads before assignment must request explicit
+/// suspension and resume the primary thread themselves after `spawn` returns.
 ///
 /// This wrapper provides a child wrapper: [`JobObjectChild`].
 ///
@@ -118,8 +122,8 @@ impl CommandWrapper for JobObject {
 			}
 		};
 
-		let job_port = match make_job_object(handle, kill_on_drop) {
-			Ok(job_port) => job_port,
+		let job = match make_job_object(handle, kill_on_drop) {
+			Ok(job) => job,
 			Err(error) => {
 				terminate_child(&mut *inner);
 				return Err(error);
@@ -127,32 +131,50 @@ impl CommandWrapper for JobObject {
 		};
 
 		if policy.resume_after_assignment {
-			if let Err(error) = resume_threads(handle) {
-				let _ = job_port.job.terminate(1);
+			if let Err(error) = resume_initial_thread(handle) {
+				let _ = job.terminate(1);
 				terminate_child(&mut *inner);
 				return Err(error);
 			}
 		}
 
-		Ok(Box::new(JobObjectChild::new(inner, job_port)))
+		Ok(Box::new(JobObjectChild::new(inner, job)))
+	}
+}
+
+#[derive(Debug)]
+struct Recheck(JoinHandle<()>);
+
+impl Drop for Recheck {
+	fn drop(&mut self) {
+		// Cancel a queued task. A task that has already started is only a bounded sleep
+		// with no process or job handles.
+		self.0.abort();
 	}
 }
 
 /// Wrapper for `Child` which waits on all processes within the job.
+///
+/// [`ChildWrapper::into_inner`] returns the inner child wrapper without job-wide waiting or
+/// termination and drops this wrapper's job handle. Closing the last handle to a kill-on-close
+/// job can terminate its processes, including the returned child. Use
+/// [`Self::into_inner_with_job`] to keep ownership of the job when unwrapping.
 #[derive(Debug)]
 pub struct JobObjectChild {
 	inner: Box<dyn ChildWrapper>,
 	exit_status: ChildExitStatus,
-	job_port: JobPort,
+	job: JobObjectHandle,
+	recheck: Option<Recheck>,
 }
 
 impl JobObjectChild {
-	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(job_port)))]
-	pub(crate) fn new(inner: Box<dyn ChildWrapper>, job_port: JobPort) -> Self {
+	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(job)))]
+	pub(crate) fn new(inner: Box<dyn ChildWrapper>, job: JobObjectHandle) -> Self {
 		Self {
 			inner,
 			exit_status: ChildExitStatus::Running,
-			job_port,
+			job,
+			recheck: None,
 		}
 	}
 
@@ -162,7 +184,16 @@ impl JobObjectChild {
 	/// terminate the job while another thread waits on the child, and it keeps the job open after
 	/// the child is dropped. See [`JobObjectHandle`].
 	pub fn job_handle(&self) -> &JobObjectHandle {
-		&self.job_port.job
+		&self.job
+	}
+
+	/// Unwrap the inner child and transfer ownership of the job handle.
+	///
+	/// Unlike [`ChildWrapper::into_inner`], this method transfers the handle to the caller.
+	/// Holding it keeps the job open and defers kill-on-last-close. Other drop guards on the
+	/// child remain in effect.
+	pub fn into_inner_with_job(self) -> (Box<dyn ChildWrapper>, JobObjectHandle) {
+		(self.inner, self.job)
 	}
 }
 
@@ -174,16 +205,9 @@ impl ChildWrapper for JobObjectChild {
 		self.inner.as_mut()
 	}
 	fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
-		let JobPort {
-			job,
-			completion_port,
-		} = self.job_port;
-		drop(completion_port);
-		// Leak our handle to the job, so it stays open: closing the last one would kill the
-		// processes in it if `KillOnDrop` was used, and leave the unwrapped child useless.
-		std::mem::forget(job);
-
-		self.inner
+		let (inner, job) = self.into_inner_with_job();
+		drop(job);
+		inner
 	}
 	fn process_handle(&self) -> Option<BorrowedHandle<'_>> {
 		child_process_handle(self.inner.as_ref())
@@ -191,7 +215,7 @@ impl ChildWrapper for JobObjectChild {
 
 	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(self)))]
 	fn start_kill(&mut self) -> Result<()> {
-		self.job_port.job.terminate(1)
+		self.job.terminate(1)
 	}
 
 	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(self)))]
@@ -204,13 +228,17 @@ impl ChildWrapper for JobObjectChild {
 			// Wait for the leader first: by the time it exits, its descendants usually have too.
 			let status = self.inner.wait().await?;
 
-			// Block on the port in short turns, from a thread which holds only the port. If this
-			// future is dropped, that thread lets go of it shortly after, and it never keeps the
-			// job itself open.
-			while !self.job_port.job.is_empty()? {
-				let completion_port = self.job_port.completion_port.clone();
-				spawn_blocking(move || completion_port.wait(RECHECK_INTERVAL)).await??;
+			// Keep one pending recheck in the child so canceling and retrying this
+			// future cannot multiply blocking operations. No timer driver is required.
+			while !self.job.is_empty()? {
+				let recheck = self.recheck.get_or_insert_with(|| {
+					Recheck(spawn_blocking(|| std::thread::sleep(RECHECK_INTERVAL)))
+				});
+				let result = (&mut recheck.0).await;
+				self.recheck = None;
+				result?;
 			}
+			self.recheck = None;
 
 			self.exit_status = ChildExitStatus::Exited(status);
 			Ok(status)
@@ -223,11 +251,7 @@ impl ChildWrapper for JobObjectChild {
 			return Ok(Some(*status));
 		}
 
-		let job_is_empty = wait_on_job(
-			&self.job_port.job,
-			&self.job_port.completion_port,
-			Some(Duration::ZERO),
-		)?;
+		let job_is_empty = self.job.is_empty()?;
 		let Some(status) = self.inner.try_wait()? else {
 			return Ok(None);
 		};
@@ -235,7 +259,91 @@ impl ChildWrapper for JobObjectChild {
 			return Ok(None);
 		}
 
+		self.recheck = None;
 		self.exit_status = ChildExitStatus::Exited(status);
 		Ok(Some(status))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		any::Any,
+		sync::mpsc,
+		task::{Context, Waker},
+		time::{Duration, Instant},
+	};
+
+	use crate::windows::job_tests::tokio_command;
+
+	use super::*;
+
+	#[test]
+	fn canceling_a_job_wait_reuses_the_pending_recheck() {
+		// Exercise the runtime without a timer driver, as supported before this change.
+		tokio::runtime::Builder::new_current_thread()
+			.max_blocking_threads(1)
+			.build()
+			.unwrap()
+			.block_on(async {
+				let mut command = CommandWrap::from(tokio_command("leader"));
+				let child = command.wrap(JobObject).spawn().unwrap();
+				let mut child = (child as Box<dyn Any>)
+					.downcast::<JobObjectChild>()
+					.unwrap();
+
+				assert_eq!(child.inner_mut().wait().await.unwrap().code(), Some(23));
+				assert!(!child.job_handle().is_empty().unwrap());
+				assert!(child.try_wait().unwrap().is_none());
+
+				// Occupy the only blocking worker so the recheck cannot finish mid-loop.
+				let (ready, ready_rx) = mpsc::channel();
+				let (release, release_rx) = mpsc::channel::<()>();
+				let blocker = spawn_blocking(move || {
+					ready.send(()).unwrap();
+					let _ = release_rx.recv();
+				});
+				ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+				let mut cx = Context::from_waker(Waker::noop());
+				let mut id = None;
+				for _ in 0..10 {
+					let mut wait = child.wait();
+					assert!(wait.as_mut().poll(&mut cx).is_pending());
+					drop(wait);
+					let next_id = child.recheck.as_ref().unwrap().0.id();
+					assert_eq!(*id.get_or_insert(next_id), next_id);
+				}
+
+				drop(release);
+				blocker.await.unwrap();
+				child.start_kill().unwrap();
+				assert_eq!(child.wait().await.unwrap().code(), Some(23));
+				assert!(child.recheck.is_none());
+				assert!(child.job_handle().is_empty().unwrap());
+				assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(23));
+			});
+	}
+
+	#[test]
+	fn job_waits_for_descendant_after_leader_exits() {
+		tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap()
+			.block_on(async {
+				let mut command = CommandWrap::from(tokio_command("leader"));
+				let child = command.wrap(JobObject).spawn().unwrap();
+				let mut child = (child as Box<dyn Any>)
+					.downcast::<JobObjectChild>()
+					.unwrap();
+
+				assert_eq!(child.inner_mut().wait().await.unwrap().code(), Some(23));
+				assert!(!child.job_handle().is_empty().unwrap());
+
+				let start = Instant::now();
+				assert_eq!(child.wait().await.unwrap().code(), Some(23));
+				assert!(child.job_handle().is_empty().unwrap());
+				assert!(start.elapsed() < Duration::from_secs(10));
+			});
 	}
 }

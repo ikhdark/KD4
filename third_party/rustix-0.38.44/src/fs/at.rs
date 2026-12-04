@@ -72,7 +72,9 @@ pub fn openat<P: path::Arg, Fd: AsFd>(
 
 /// `readlinkat(fd, path)`—Reads the contents of a symlink.
 ///
-/// If `reuse` already has available capacity, reuse it if possible.
+/// If `reuse` has enough capacity, use it to read the symlink target. The
+/// returned `CString` does not preserve spare capacity for the next call.
+/// To retain reusable storage across calls, use [`readlinkat_raw`].
 ///
 /// # References
 ///  - [POSIX]
@@ -142,8 +144,8 @@ fn _readlinkat(dirfd: BorrowedFd<'_>, path: &CStr, mut buffer: Vec<u8>) -> io::R
 /// This version writes bytes into the buffer and returns two slices, one
 /// containing the written bytes, and one containing the remaining
 /// uninitialized space. If the number of written bytes is equal to the length
-/// of the buffer, it means the buffer wasn't big enough to hold the full
-/// string, and callers should try again with a bigger buffer.
+/// of the buffer, the result may be truncated; retry with a larger buffer to
+/// get a complete result.
 ///
 /// # References
 ///  - [POSIX]
@@ -385,9 +387,9 @@ pub fn utimensat<P: path::Arg, Fd: AsFd>(
 
 /// `fchmodat(dirfd, path, mode, flags)`—Sets file or directory permissions.
 ///
-/// Platform support for flags varies widely, for example on Linux
-/// [`AtFlags::SYMLINK_NOFOLLOW`] is not implemented and therefore
-/// [`io::Errno::OPNOTSUPP`] will be returned.
+/// Platform support for flags varies widely. On Linux with the libc backend,
+/// rustix returns [`io::Errno::OPNOTSUPP`] for [`AtFlags::SYMLINK_NOFOLLOW`]
+/// rather than emulating it.
 ///
 /// # References
 ///  - [POSIX]

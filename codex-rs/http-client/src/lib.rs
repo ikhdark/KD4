@@ -10,6 +10,7 @@ mod outbound_proxy;
 mod request;
 mod route_aware_client_pool;
 mod route_aware_redirect;
+mod system_dns;
 mod transport;
 
 pub use crate::blocking_client::BlockingHttpClient;

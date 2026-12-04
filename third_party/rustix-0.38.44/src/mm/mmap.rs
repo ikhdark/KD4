@@ -248,7 +248,9 @@ pub unsafe fn mremap_fixed(
 ///
 /// The range of memory starting at `ptr` and extending for `len` bytes,
 /// rounded up to the applicable page size, must be valid to read with `ptr`'s
-/// provenance.
+/// provenance. The new permissions must remain compatible with all accesses
+/// allowed through live references. The caller must also synchronize the
+/// protection change with concurrent reads, writes, and instruction execution.
 ///
 /// # References
 ///  - [POSIX]
@@ -282,9 +284,8 @@ pub unsafe fn mprotect(ptr: *mut c_void, len: usize, flags: MprotectFlags) -> io
 ///
 /// # Safety
 ///
-/// The range of memory starting at `ptr`, rounded down to the applicable page
-/// boundary, and extending for `len` bytes, rounded up to the applicable page
-/// size, must be valid to read with `ptr`'s provenance.
+/// Every page intersecting the byte range starting at `ptr` and extending
+/// for `len` bytes must be valid to read with `ptr`'s provenance.
 ///
 /// # References
 ///  - [POSIX]
@@ -321,9 +322,8 @@ pub unsafe fn mlock(ptr: *mut c_void, len: usize) -> io::Result<()> {
 ///
 /// # Safety
 ///
-/// The range of memory starting at `ptr`, rounded down to the applicable page
-/// boundary, and extending for `len` bytes, rounded up to the applicable page
-/// size, must be valid to read with `ptr`'s provenance.
+/// Every page intersecting the byte range starting at `ptr` and extending
+/// for `len` bytes must be valid to read with `ptr`'s provenance.
 ///
 /// # References
 ///  - [Linux]
@@ -346,9 +346,8 @@ pub unsafe fn mlock_with(ptr: *mut c_void, len: usize, flags: MlockFlags) -> io:
 ///
 /// # Safety
 ///
-/// The range of memory starting at `ptr`, rounded down to the applicable page
-/// boundary, and extending for `len` bytes, rounded up to the applicable page
-/// size, must be valid to read with `ptr`'s provenance.
+/// Every page intersecting the byte range starting at `ptr` and extending
+/// for `len` bytes must be valid to read with `ptr`'s provenance.
 ///
 /// # References
 ///  - [POSIX]
@@ -375,13 +374,14 @@ pub unsafe fn munlock(ptr: *mut c_void, len: usize) -> io::Result<()> {
     backend::mm::syscalls::munlock(ptr, len)
 }
 
-/// Locks all pages mapped into the address space of the calling process.
+/// Locks pages in the calling process's address space according to `flags`.
 ///
-/// This includes the pages of the code, data, and stack segment, as well as
-/// shared libraries, user space kernel data, shared memory, and memory-mapped
-/// files. All mapped pages are guaranteed to be resident in RAM when the call
-/// returns successfully; the pages are guaranteed to stay in RAM until later
-/// unlocked.
+/// `CURRENT` applies to existing mappings; `FUTURE` applies to subsequent
+/// mappings and does not by itself lock existing mappings. With `CURRENT`
+/// and without on-fault locking, existing pages are resident when the call
+/// succeeds. On systems supporting `ONFAULT`, nonresident pages selected for
+/// on-fault locking are not made resident by this call; they are locked when
+/// faulted in.
 ///
 /// # References
 ///  - [POSIX]

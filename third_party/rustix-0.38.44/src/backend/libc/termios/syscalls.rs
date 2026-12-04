@@ -169,16 +169,8 @@ fn tcgetattr_fallback(
 pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> io::Result<Pid> {
     unsafe {
         let pid = ret_pid_t(c::tcgetpgrp(borrowed_fd(fd)))?;
-
-        // This doesn't appear to be documented, but on Linux, it appears
-        // `tcsetpgrp` can succeed and set the pid to 0 if we pass it a
-        // pseudo-terminal device fd. For now, translate it into `OPNOTSUPP`.
-        #[cfg(linux_kernel)]
-        if pid == 0 {
-            return Err(io::Errno::OPNOTSUPP);
-        }
-
-        Ok(Pid::from_raw_unchecked(pid))
+        // A terminal without a visible foreground process group can return 0.
+        Pid::from_raw(pid).ok_or(io::Errno::OPNOTSUPP)
     }
 }
 
@@ -349,16 +341,17 @@ pub(crate) fn tcflow(fd: BorrowedFd<'_>, action: Action) -> io::Result<()> {
 pub(crate) fn tcgetsid(fd: BorrowedFd<'_>) -> io::Result<Pid> {
     unsafe {
         let pid = ret_pid_t(c::tcgetsid(borrowed_fd(fd)))?;
-        Ok(Pid::from_raw_unchecked(pid))
+        // The terminal's session can exist but not be visible in this namespace.
+        Pid::from_raw(pid).ok_or(io::Errno::OPNOTSUPP)
     }
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
+#[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "wasi")))]
 pub(crate) fn tcsetwinsize(fd: BorrowedFd<'_>, winsize: Winsize) -> io::Result<()> {
     unsafe { ret(c::ioctl(borrowed_fd(fd), c::TIOCSWINSZ, &winsize)) }
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
+#[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "wasi")))]
 pub(crate) fn tcgetwinsize(fd: BorrowedFd<'_>) -> io::Result<Winsize> {
     unsafe {
         let mut buf = MaybeUninit::<Winsize>::uninit();
@@ -416,10 +409,10 @@ pub(crate) fn set_speed(termios: &mut Termios, arbitrary_speed: u32) -> io::Resu
 #[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
 #[inline]
 pub(crate) fn set_output_speed(termios: &mut Termios, arbitrary_speed: u32) -> io::Result<()> {
-    #[cfg(bsd)]
+    #[cfg(any(bsd, target_os = "nto"))]
     let encoded_speed = arbitrary_speed;
 
-    #[cfg(not(bsd))]
+    #[cfg(not(any(bsd, target_os = "nto")))]
     let encoded_speed = match crate::termios::speed::encode(arbitrary_speed) {
         Some(encoded_speed) => encoded_speed,
         #[cfg(linux_kernel)]
@@ -456,10 +449,10 @@ pub(crate) fn set_output_speed(termios: &mut Termios, arbitrary_speed: u32) -> i
 #[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
 #[inline]
 pub(crate) fn set_input_speed(termios: &mut Termios, arbitrary_speed: u32) -> io::Result<()> {
-    #[cfg(bsd)]
+    #[cfg(any(bsd, target_os = "nto"))]
     let encoded_speed = arbitrary_speed;
 
-    #[cfg(not(bsd))]
+    #[cfg(not(any(bsd, target_os = "nto")))]
     let encoded_speed = match crate::termios::speed::encode(arbitrary_speed) {
         Some(encoded_speed) => encoded_speed,
         #[cfg(linux_kernel)]
@@ -496,7 +489,13 @@ pub(crate) fn set_input_speed(termios: &mut Termios, arbitrary_speed: u32) -> io
 #[cfg(not(any(target_os = "espidf", target_os = "nto", target_os = "wasi")))]
 #[inline]
 pub(crate) fn cfmakeraw(termios: &mut Termios) {
-    unsafe { c::cfmakeraw(as_mut_ptr(termios).cast()) }
+    unsafe {
+        // AIX returns an int, with failure only for a null termios pointer.
+        #[cfg(target_os = "aix")]
+        let _ = c::cfmakeraw(as_mut_ptr(termios).cast());
+        #[cfg(not(target_os = "aix"))]
+        c::cfmakeraw(as_mut_ptr(termios).cast());
+    }
 }
 
 pub(crate) fn isatty(fd: BorrowedFd<'_>) -> bool {

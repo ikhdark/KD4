@@ -266,11 +266,6 @@ fn compile_reference_validator<'a, F: Json>(
     reference: &str,
     keyword: &str,
 ) -> Option<CompilationResult<'a, F>> {
-    // An empty reference ("" per RFC 3986) targets the enclosing resource - skip to avoid
-    // infinite recursion.
-    if reference.is_empty() {
-        return None;
-    }
     let (alias, ref_target_base) = match ctx
         .ref_target(reference, extract_ref_target_base)
         .map_err(ValidationError::from)
@@ -532,8 +527,7 @@ mod tests {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$vocabulary": {
                 "https://json-schema.org/draft/2020-12/vocab/core": true,
-                "https://json-schema.org/draft/2020-12/vocab/applicator": true,
-                "https://json-schema.org/draft/2020-12/vocab/validation": false
+                "https://json-schema.org/draft/2020-12/vocab/applicator": true
             }
         })
     }
@@ -1422,6 +1416,32 @@ mod tests {
         // Should compile without error and validate without stack overflow
         let validator = crate::validator_for(&schema).expect("Should compile");
         assert!(validator.is_valid(&instance));
+    }
+
+    #[test]
+    fn schema_audit_productive_empty_references() {
+        for keyword in ["$ref", "$dynamicRef"] {
+            let schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.com/tree",
+                "type": "object",
+                "properties": {"child": {(keyword): ""}},
+            });
+            tests_util::is_valid(&schema, &json!({"child": {"child": {}}}));
+            tests_util::is_not_valid(&schema, &json!({"child": {"child": 7}}));
+            let schema = json!({"$id": "https://example.com/array", "type": "array",
+                "items": {(keyword): ""}});
+            tests_util::is_valid(&schema, &json!([[], [[]]]));
+            tests_util::is_not_valid(&schema, &json!([[1]]));
+            let schema = json!({
+                "$id": "https://example.com/outer",
+                "properties": {"node": {"$id": "node", "type": "object",
+                    "properties": {"child": {(keyword): ""}}}},
+            });
+            tests_util::is_valid(&schema, &json!({"node": {"child": {}}}));
+            tests_util::is_not_valid(&schema, &json!({"node": {"child": 7}}));
+            tests_util::is_valid(&json!({(keyword): ""}), &json!(7));
+        }
     }
 
     struct IndirectExternalRetrieve;

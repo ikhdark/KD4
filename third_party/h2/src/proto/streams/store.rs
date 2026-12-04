@@ -74,6 +74,10 @@ pub(super) struct VacantEntry<'a> {
 
 pub(super) trait Resolve {
     fn resolve(&mut self, key: Key) -> Ptr<'_>;
+
+    fn protected_key(&self) -> Option<Key> {
+        None
+    }
 }
 
 // ===== impl Store =====
@@ -211,7 +215,7 @@ impl Store {
         self.ids.len()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(any(test, feature = "unstable"))]
     pub fn num_wired_streams(&self) -> usize {
         self.slab.len()
     }
@@ -357,6 +361,37 @@ where
         None
     }
 
+    pub fn remove(&mut self, stream: &mut store::Ptr) {
+        if !N::is_queued(stream) {
+            return;
+        }
+        let indices = self.indices.as_mut().expect("queued stream");
+        let key = stream.key();
+        let next = N::take_next(stream);
+        if indices.head == key {
+            if let Some(next) = next {
+                indices.head = next;
+            } else {
+                self.indices = None;
+            }
+        } else {
+            let mut prev = indices.head;
+            loop {
+                let mut entry = stream.resolve(prev);
+                let successor = N::next(&entry).expect("stream must be in queue");
+                if successor == key {
+                    N::set_next(&mut entry, next);
+                    if next.is_none() {
+                        indices.tail = prev;
+                    }
+                    break;
+                }
+                prev = successor;
+            }
+        }
+        N::set_queued(stream, false);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.indices.is_none()
     }
@@ -409,6 +444,10 @@ impl<'a> Ptr<'a> {
         stream.id
     }
 
+    pub fn is_linked(&self) -> bool {
+        self.store.ids.contains_key(&self.key.stream_id)
+    }
+
     /// Remove the StreamId -> stream state association.
     ///
     /// This will effectively remove the stream as far as the H2 protocol is
@@ -420,6 +459,10 @@ impl<'a> Ptr<'a> {
 }
 
 impl<'a> Resolve for Ptr<'a> {
+    fn protected_key(&self) -> Option<Key> {
+        Some(self.key)
+    }
+
     fn resolve(&mut self, key: Key) -> Ptr<'_> {
         Ptr {
             key,

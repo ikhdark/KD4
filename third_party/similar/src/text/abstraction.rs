@@ -154,6 +154,13 @@ pub trait DiffableStr: Hash + PartialEq + PartialOrd + Ord + Eq + ToOwned {
     /// Returns the string as slice of raw bytes.
     fn as_bytes(&self) -> &[u8];
 
+    // Implemented by the built-in strings: return a view of the same backing
+    // bytes for a valid byte range, or None for an invalid range.
+    #[doc(hidden)]
+    fn source_slice(&self, _range: Range<usize>) -> Option<&Self> {
+        None
+    }
+
     /// Checks if the string is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -359,6 +366,10 @@ impl DiffableStr for str {
     fn as_bytes(&self) -> &[u8] {
         str::as_bytes(self)
     }
+
+    fn source_slice(&self, range: Range<usize>) -> Option<&Self> {
+        self.get(range)
+    }
 }
 
 #[cfg(feature = "bytes")]
@@ -446,12 +457,16 @@ mod bytes_support {
 
         #[cfg(feature = "unicode")]
         fn tokenize_unicode_words(&self) -> Vec<&Self> {
-            self.words_with_breaks().map(|x| x.as_bytes()).collect()
+            self.words_with_break_indices()
+                .map(|(start, end, _)| &self[start..end])
+                .collect()
         }
 
         #[cfg(feature = "unicode")]
         fn tokenize_graphemes(&self) -> Vec<&Self> {
-            self.graphemes().map(|x| x.as_bytes()).collect()
+            self.grapheme_indices()
+                .map(|(start, end, _)| &self[start..end])
+                .collect()
         }
 
         fn tokenize_chars(&self) -> Vec<&Self> {
@@ -482,6 +497,10 @@ mod bytes_support {
 
         fn as_bytes(&self) -> &[u8] {
             self
+        }
+
+        fn source_slice(&self, range: Range<usize>) -> Option<&Self> {
+            self.get(range)
         }
     }
 }

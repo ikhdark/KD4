@@ -93,21 +93,22 @@ impl BorrowedFd<'_> {
 
 impl OwnedFd {
     /// Creates a new `OwnedFd` instance that shares the same underlying file handle
-    /// as the existing `OwnedFd` instance.
+    /// as the existing `OwnedFd` instance. The new descriptor is at least 3,
+    /// so cloning does not fill a closed standard-stream slot.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_clone(&self) -> crate::io::Result<Self> {
         // We want to atomically duplicate this file descriptor and set the
         // CLOEXEC flag, and currently that's done via F_DUPFD_CLOEXEC. This
         // is a POSIX flag that was added to Linux in 2.6.24.
         #[cfg(not(target_os = "espidf"))]
-        let fd = crate::io::fcntl_dupfd_cloexec(self, 0)?;
+        let fd = crate::io::fcntl_dupfd_cloexec(self, 3)?;
 
         // For ESP-IDF, F_DUPFD is used instead, because the CLOEXEC semantics
         // will never be supported, as this is a bare metal framework with
         // no capabilities for multi-process execution. While F_DUPFD is also
         // not supported yet, it might be (currently it returns ENOSYS).
         #[cfg(target_os = "espidf")]
-        let fd = crate::io::fcntl_dupfd(self)?;
+        let fd = crate::io::fcntl_dupfd(self, 3)?;
 
         Ok(fd.into())
     }
@@ -240,26 +241,24 @@ pub trait AsFd {
     ///
     /// # Example
     ///
-    /// ```no_run
-    /// # #![feature(io_safety)]
-    /// use std::fs::File;
-    /// # use std::io;
-    /// # #[cfg(target_os = "wasi")]
-    /// # use std::os::wasi::io::{AsFd, BorrowedFd};
-    /// # #[cfg(unix)]
-    /// # use std::os::unix::io::{AsFd, BorrowedFd};
+    /// ```
+    /// use rustix::fd::{AsFd, BorrowedFd};
     ///
-    /// let mut f = File::open("foo.txt")?;
-    /// # #[cfg(any(unix, target_os = "wasi"))]
-    /// let borrowed_fd: BorrowedFd<'_> = f.as_fd();
-    /// # Ok::<(), io::Error>(())
+    /// fn borrow_fd<F: AsFd>(fd: F) {
+    ///     let _borrowed: BorrowedFd<'_> = fd.as_fd();
+    /// }
+    ///
+    /// fn borrow_both(shared: &dyn AsFd, exclusive: &mut dyn AsFd) {
+    ///     borrow_fd(shared);
+    ///     borrow_fd(exclusive);
+    /// }
     /// ```
     #[cfg_attr(staged_api, unstable(feature = "io_safety", issue = "87074"))]
     fn as_fd(&self) -> BorrowedFd<'_>;
 }
 
 #[cfg_attr(staged_api, unstable(feature = "io_safety", issue = "87074"))]
-impl<T: AsFd> AsFd for &T {
+impl<T: AsFd + ?Sized> AsFd for &T {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
         T::as_fd(self)
@@ -267,7 +266,7 @@ impl<T: AsFd> AsFd for &T {
 }
 
 #[cfg_attr(staged_api, unstable(feature = "io_safety", issue = "87074"))]
-impl<T: AsFd> AsFd for &mut T {
+impl<T: AsFd + ?Sized> AsFd for &mut T {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
         T::as_fd(self)

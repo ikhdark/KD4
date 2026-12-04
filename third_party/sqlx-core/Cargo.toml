@@ -223,7 +223,7 @@ version = "2.5.0"
 default-features = false
 
 [dependencies.native-tls]
-version = "0.2.10"
+version = "0.2.18"
 optional = true
 
 [dependencies.percent-encoding]

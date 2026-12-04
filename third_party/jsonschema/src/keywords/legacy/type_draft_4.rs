@@ -58,14 +58,9 @@ impl<F: Json> Validate<F> for MultipleTypesValidator {
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
         match instance.json_type() {
             JsonType::Number => {
-                let Some(n) = instance.as_number() else {
-                    return false;
-                };
-                if is_integer(&n) {
-                    self.types.contains(JsonType::Integer) || self.types.contains(JsonType::Number)
-                } else {
-                    self.types.contains(JsonType::Number)
-                }
+                self.types.contains(JsonType::Number)
+                    || (self.types.contains(JsonType::Integer)
+                        && instance.as_number().is_some_and(|n| is_integer(&n)))
             }
             other => self.types.contains(other),
         }

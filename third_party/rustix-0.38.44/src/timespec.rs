@@ -16,7 +16,10 @@ pub struct Timespec {
     /// Seconds.
     pub tv_sec: Secs,
 
-    /// Nanoseconds. Must be less than 1_000_000_000.
+    /// Nanoseconds. A normalized value is in `0..1_000_000_000`.
+    ///
+    /// For `rustix::fs::utimensat`, this field may instead contain
+    /// `UTIME_NOW` or `UTIME_OMIT`.
     pub tv_nsec: Nsecs,
 }
 
@@ -29,7 +32,7 @@ pub type Secs = c::time_t;
 #[cfg(fix_y2038)]
 pub type Secs = i64;
 
-/// A type for the `tv_sec` field of [`Timespec`].
+/// A type for the `tv_nsec` field of [`Timespec`].
 #[cfg(any(
     fix_y2038,
     linux_raw,
@@ -80,9 +83,40 @@ impl From<Timespec> for LibcTimespec {
     fn from(t: Timespec) -> Self {
         Self {
             tv_sec: t.tv_sec,
-            tv_nsec: t.tv_nsec as _,
+            // Keep unrepresentable values invalid for the receiving syscall.
+            // The ordinary nanosecond range and both UTIME_* sentinels fit in i32.
+            tv_nsec: i32::try_from(t.tv_nsec).unwrap_or(-1),
             padding: core::mem::MaybeUninit::uninit(),
         }
+    }
+}
+#[cfg(all(test, fix_y2038))]
+#[test]
+fn time64_narrowing_keeps_out_of_range_nanoseconds_invalid() {
+    for nsec in [0, 999_999_999, 1_073_741_822, 1_073_741_823] {
+        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, nsec as i32);
+    }
+    for nsec in [4_294_967_296, -4_294_967_296, 5_368_709_118, 5_368_709_119] {
+        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, -1);
+    }
+}
+
+
+// Round up without emitting a timeval with a non-normalized tv_usec.
+#[cfg(all(feature = "event", any(windows, bsd, linux_kernel, target_os = "wasi")))]
+pub(crate) fn select_timeout_parts(timeout: &Timespec) -> crate::io::Result<(Secs, u32)> {
+    if timeout.tv_sec < 0 || !(0..1_000_000_000).contains(&timeout.tv_nsec) {
+        return Err(crate::io::Errno::INVAL);
+    }
+    let micros = ((timeout.tv_nsec + 999) / 1000) as u32;
+    if micros == 1_000_000 {
+        #[cfg(windows)]
+        let overflow = crate::io::Errno::OPNOTSUPP;
+        #[cfg(not(windows))]
+        let overflow = crate::io::Errno::OVERFLOW;
+        Ok((timeout.tv_sec.checked_add(1).ok_or(overflow)?, 0))
+    } else {
+        Ok((timeout.tv_sec, micros))
     }
 }
 

@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use bytes::Bytes;
 use futures::{TryStreamExt, stream::BoxStream};
-use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header::WWW_AUTHENTICATE};
+use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -17,7 +17,7 @@ use crate::{
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
-                extract_scope_from_header, validate_custom_header,
+                validate_custom_header,
             },
         },
         streamable_http_client::*,
@@ -113,21 +113,8 @@ fn resolve_socket_path(raw: &str) -> String {
 }
 
 async fn connect_unix(socket_path: &str) -> Result<UnixStream, std::io::Error> {
-    #[cfg(target_os = "linux")]
-    if let Some(abstract_name) = socket_path.strip_prefix('\0') {
-        let abstract_name = abstract_name.to_string();
-        let std_stream = tokio::task::spawn_blocking(move || {
-            use std::os::linux::net::SocketAddrExt;
-            let addr = std::os::unix::net::SocketAddr::from_abstract_name(&abstract_name)?;
-            let stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
-            stream.set_nonblocking(true)?;
-            Ok::<_, std::io::Error>(stream)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-        return UnixStream::from_std(std_stream);
-    }
-
+    // Tokio recognizes Linux's NUL-prefixed abstract socket names and waits
+    // for connection readiness asynchronously, so dropping this future cancels it.
     UnixStream::connect(socket_path).await
 }
 
@@ -256,37 +243,8 @@ impl StreamableHttpClient for UnixSocketHttpClient {
 
         let status = response.status();
 
-        if status == StatusCode::UNAUTHORIZED
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let www_authenticate_header = header
-                .to_str()
-                .map_err(|_| {
-                    StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                        "invalid www-authenticate header value",
-                    ))
-                })?
-                .to_string();
-            return Err(StreamableHttpError::AuthRequired(AuthRequiredError {
-                www_authenticate_header,
-            }));
-        }
-
-        if status == StatusCode::FORBIDDEN
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let header_str = header.to_str().map_err(|_| {
-                StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                    "invalid www-authenticate header value",
-                ))
-            })?;
-            let scope = extract_scope_from_header(header_str);
-            return Err(StreamableHttpError::InsufficientScope(
-                InsufficientScopeError {
-                    www_authenticate_header: header_str.to_string(),
-                    required_scope: scope,
-                },
-            ));
+        if let Some(error) = classify_http_challenge(response.status(), response.headers()) {
+            return Err(error);
         }
 
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
@@ -297,6 +255,7 @@ impl StreamableHttpClient for UnixSocketHttpClient {
             return Err(StreamableHttpError::SessionExpired);
         }
 
+        let status_error = HttpStatusError::from_headers(status, response.headers());
         let content_length = response
             .headers()
             .get(http::header::CONTENT_LENGTH)
@@ -322,27 +281,28 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                 .into_body()
                 .into_data_stream()
                 .map_err(UnixSocketError::Hyper);
-            let body = if is_json && !is_auth_failure {
-                read_bounded_body(stream, content_length, limits.max_json_response_size).await
-            } else {
-                read_truncated_body(stream, limits.max_error_response_size).await
-            };
+            let body = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                if is_json && !is_auth_failure {
+                    read_bounded_body(stream, content_length, limits.max_json_response_size).await
+                } else {
+                    read_truncated_body(stream, limits.max_error_response_size).await
+                }
+            }).await;
             let body = match body {
-                Ok(body) => body,
-                Err(StreamableHttpError::Client(_)) => {
+                Ok(Ok(body)) => body,
+                Err(_) | Ok(Err(StreamableHttpError::Client(_))) => {
                     truncated_read_failure(limits.max_error_response_size)
                 }
-                Err(error) => return Err(error),
+                Ok(Err(error)) => return Err(error),
             };
-            if !is_auth_failure && is_json {
-                let full_body = String::from_utf8_lossy(&body);
-                match serde_json::from_str::<ServerJsonRpcMessage>(&full_body) {
+            if !is_auth_failure && is_json && let Ok(full_body) = std::str::from_utf8(&body) {
+                match serde_json::from_str::<ServerJsonRpcMessage>(full_body) {
                     Ok(error_message @ JsonRpcMessage::Error(_)) => {
                         if let Some(response) = legacy_discover_response(
                             &message,
                             session_was_attached,
                             status,
-                            &full_body,
+                            full_body,
                         ) {
                             return Ok(response);
                         }
@@ -359,6 +319,9 @@ impl StreamableHttpClient for UnixSocketHttpClient {
                 legacy_discover_response(&message, session_was_attached, status, &body)
             {
                 return Ok(response);
+            }
+            if let Some(error) = status_error {
+                return Err(StreamableHttpError::HttpStatus(error));
             }
             return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
                 format!("HTTP {status}: {body}"),
@@ -458,6 +421,12 @@ impl StreamableHttpClient for UnixSocketHttpClient {
             return Ok(());
         }
 
+        if let Some(error) = classify_http_challenge(response.status(), response.headers()) {
+            return Err(error);
+        }
+        if let Some(error) = HttpStatusError::from_headers(response.status(), response.headers()) {
+            return Err(StreamableHttpError::HttpStatus(error));
+        }
         if !response.status().is_success() {
             return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
                 format!("delete_session returned {}", response.status()),
@@ -537,39 +506,13 @@ impl StreamableHttpClient for UnixSocketHttpClient {
             return Err(StreamableHttpError::SessionExpired);
         }
 
-        if response.status() == StatusCode::UNAUTHORIZED
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let www_authenticate_header = header
-                .to_str()
-                .map_err(|_| {
-                    StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                        "invalid www-authenticate header value",
-                    ))
-                })?
-                .to_string();
-            return Err(StreamableHttpError::AuthRequired(AuthRequiredError {
-                www_authenticate_header,
-            }));
+        if let Some(error) = classify_http_challenge(response.status(), response.headers()) {
+            return Err(error);
         }
 
-        if response.status() == StatusCode::FORBIDDEN
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let header_str = header.to_str().map_err(|_| {
-                StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                    "invalid www-authenticate header value",
-                ))
-            })?;
-            let scope = extract_scope_from_header(header_str);
-            return Err(StreamableHttpError::InsufficientScope(
-                InsufficientScopeError {
-                    www_authenticate_header: header_str.to_string(),
-                    required_scope: scope,
-                },
-            ));
+        if let Some(error) = HttpStatusError::from_headers(response.status(), response.headers()) {
+            return Err(StreamableHttpError::HttpStatus(error));
         }
-
         if !response.status().is_success() {
             return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
                 format!("get_stream returned {}", response.status()),
@@ -578,9 +521,7 @@ impl StreamableHttpClient for UnixSocketHttpClient {
 
         match response.headers().get(http::header::CONTENT_TYPE) {
             Some(ct) => {
-                if !media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE)
-                    && !media_type_is(ct.as_bytes(), JSON_MIME_TYPE)
-                {
+                if !media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE) {
                     return Err(StreamableHttpError::UnexpectedContentType(Some(
                         String::from_utf8_lossy(ct.as_bytes()).to_string(),
                     )));

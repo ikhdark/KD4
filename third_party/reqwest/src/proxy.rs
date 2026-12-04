@@ -45,7 +45,8 @@ use crate::Url;
 /// `Proxy` added first with eager intercept rules, such as `Proxy::all`,
 /// would prevent a `Proxy` later in the list from ever working, so take care.
 ///
-/// By enabling the `"socks"` feature it is possible to use a socks proxy:
+/// Proxy endpoints can use HTTP, HTTPS (with a TLS backend), or a SOCKS scheme
+/// (with the `"socks"` feature). For example:
 /// ```rust
 /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// let proxy = reqwest::Proxy::http("socks5://192.168.1.1:9000")?;
@@ -68,6 +69,8 @@ pub struct NoProxy {
 #[derive(Clone)]
 struct Extra {
     auth: Option<HeaderValue>,
+    #[cfg(feature = "socks")]
+    raw_auth: Option<(String, String)>,
     misc: Option<HeaderMap>,
 }
 
@@ -75,14 +78,14 @@ struct Extra {
 
 pub(crate) struct Matcher {
     inner: Matcher_,
-    extra: Extra,
+    extra: Arc<Extra>,
     maybe_has_http_auth: bool,
     maybe_has_http_custom_headers: bool,
 }
 
 enum Matcher_ {
-    Util(matcher::Matcher),
-    Custom(Custom),
+    System(matcher::Matcher),
+    Explicit(Intercept, matcher::NoProxy),
 }
 
 /// Our own type, wrapping an `Intercept`, since we may have a few additional
@@ -91,7 +94,7 @@ pub(crate) struct Intercepted {
     inner: matcher::Intercept,
     /// This is because of `reqwest::Proxy`'s design which allows configuring
     /// an explicit auth, besides what might have been in the URL (or Custom).
-    extra: Extra,
+    extra: Arc<Extra>,
 }
 
 /*
@@ -123,16 +126,30 @@ pub trait IntoProxy {
 
 impl<S: IntoUrl> IntoProxy for S {
     fn into_proxy(self) -> crate::Result<Url> {
+        // Explicit targets never need the missing-scheme fallback. In
+        // particular, an owned Url can move through without being reparsed.
+        let explicit = self
+            .as_str()
+            .trim_start_matches(|c: char| c <= ' ')
+            .split_once("://")
+            .is_some_and(|(scheme, _)| {
+                scheme
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    && scheme
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+            });
+        if explicit {
+            return self
+                .into_url()
+                .map(default_proxy_port)
+                .map_err(crate::error::builder);
+        }
+
         match self.as_str().into_url() {
-            Ok(mut url) => {
-                // If the scheme is a SOCKS protocol and no port is specified, set the default
-                if url.port().is_none()
-                    && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h")
-                {
-                    let _ = url.set_port(Some(1080));
-                }
-                Ok(url)
-            }
+            Ok(url) => Ok(default_proxy_port(url)),
             Err(e) => {
                 let mut presumed_to_have_scheme = true;
                 let mut source = e.source();
@@ -153,13 +170,35 @@ impl<S: IntoUrl> IntoProxy for S {
                 }
                 // the issue could have been caused by a missing scheme, so we try adding http://
                 let try_this = format!("http://{}", self.as_str());
-                try_this.into_url().map_err(|_| {
+                try_this.into_url().map(default_proxy_port).map_err(|_| {
                     // return the original error
                     crate::error::builder(e)
                 })
             }
         }
     }
+}
+
+fn default_proxy_port(mut url: Url) -> Url {
+    if url.port().is_none() && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h") {
+        let _ = url.set_port(Some(1080));
+    }
+    url
+}
+
+fn prepare_proxy_target(url: Url) -> crate::Result<matcher::Intercept> {
+    match url.scheme() {
+        "http" => (),
+        #[cfg(feature = "__tls")]
+        "https" => (),
+        #[cfg(feature = "socks")]
+        "socks4" | "socks4a" | "socks5" | "socks5h" => (),
+        _ => return Err(crate::error::builder("unsupported proxy scheme")),
+    }
+    let uri = url[..url::Position::AfterPort]
+        .parse()
+        .map_err(|_| crate::error::builder("invalid proxy endpoint"))?;
+    matcher::Intercept::from_uri(uri).ok_or_else(|| crate::error::builder("invalid proxy endpoint"))
 }
 
 // These bounds are accidentally leaked by the blanket impl of IntoProxy
@@ -189,7 +228,8 @@ impl Proxy {
     /// # fn main() {}
     /// ```
     pub fn http<U: IntoProxy>(proxy_scheme: U) -> crate::Result<Proxy> {
-        Ok(Proxy::new(Intercept::Http(proxy_scheme.into_proxy()?)))
+        let target = prepare_proxy_target(proxy_scheme.into_proxy()?)?;
+        Ok(Proxy::new(Intercept::Static(Rule::Http, target)))
     }
 
     /// Proxy all HTTPS traffic to the passed URL.
@@ -207,7 +247,8 @@ impl Proxy {
     /// # fn main() {}
     /// ```
     pub fn https<U: IntoProxy>(proxy_scheme: U) -> crate::Result<Proxy> {
-        Ok(Proxy::new(Intercept::Https(proxy_scheme.into_proxy()?)))
+        let target = prepare_proxy_target(proxy_scheme.into_proxy()?)?;
+        Ok(Proxy::new(Intercept::Static(Rule::Https, target)))
     }
 
     /// Proxy **all** traffic to the passed URL.
@@ -228,10 +269,16 @@ impl Proxy {
     /// # fn main() {}
     /// ```
     pub fn all<U: IntoProxy>(proxy_scheme: U) -> crate::Result<Proxy> {
-        Ok(Proxy::new(Intercept::All(proxy_scheme.into_proxy()?)))
+        let target = prepare_proxy_target(proxy_scheme.into_proxy()?)?;
+        Ok(Proxy::new(Intercept::Static(Rule::All, target)))
     }
 
-    /// Provide a custom function to determine what traffic to proxy to where.
+    /// Provide a custom function to select the proxy for an origin.
+    ///
+    /// The callback receives only the scheme, host and port, never the request
+    /// path, query, or user information. It is not called for destinations
+    /// excluded by this proxy's [`NoProxy`]. Return `None` to let the client
+    /// try later proxy rules; returning an invalid proxy target fails the request.
     ///
     /// # Example
     ///
@@ -257,8 +304,14 @@ impl Proxy {
         F: Fn(&Url) -> Option<U> + Send + Sync + 'static,
     {
         Proxy::new(Intercept::Custom(Custom {
-            func: Arc::new(move |url| fun(url).map(IntoProxy::into_proxy)),
-            no_proxy: None,
+            func: Arc::new(move |url| {
+                fun(url).map(|target| {
+                    target
+                        .into_proxy()
+                        .map_err(|_| crate::error::builder("invalid custom proxy target"))
+                        .and_then(prepare_proxy_target)
+                })
+            }),
         }))
     }
 
@@ -266,6 +319,8 @@ impl Proxy {
         Proxy {
             extra: Extra {
                 auth: None,
+                #[cfg(feature = "socks")]
+                raw_auth: None,
                 misc: None,
             },
             intercept,
@@ -274,6 +329,10 @@ impl Proxy {
     }
 
     /// Set the `Proxy-Authorization` header using Basic auth.
+    ///
+    /// For HTTP(S) proxies this overrides credentials in the proxy URL or an
+    /// earlier call to [`Proxy::custom_http_auth`]. With the `socks` feature,
+    /// this also sets SOCKS5 handshake credentials for SOCKS5 targets.
     ///
     /// # Example
     ///
@@ -287,20 +346,20 @@ impl Proxy {
     /// # fn main() {}
     /// ```
     pub fn basic_auth(mut self, username: &str, password: &str) -> Proxy {
-        match self.intercept {
-            Intercept::All(ref mut s)
-            | Intercept::Http(ref mut s)
-            | Intercept::Https(ref mut s) => url_auth(s, username, password),
-            Intercept::Custom(_) => {
-                let header = encode_basic_auth(username, password);
-                self.extra.auth = Some(header);
-            }
+        if self.intercept.maybe_http() {
+            self.extra.auth = Some(encode_basic_auth(username, password));
         }
-
+        #[cfg(feature = "socks")]
+        if self.intercept.maybe_socks5() {
+            self.extra.raw_auth = Some((username.to_owned(), password.to_owned()));
+        }
         self
     }
 
     /// Set the `Proxy-Authorization` header to a specified value.
+    ///
+    /// This overrides earlier HTTP proxy authentication settings, but does not
+    /// change SOCKS5 handshake credentials.
     ///
     /// # Example
     ///
@@ -314,13 +373,13 @@ impl Proxy {
     /// # }
     /// # fn main() {}
     /// ```
-    pub fn custom_http_auth(mut self, header_value: HeaderValue) -> Proxy {
+    pub fn custom_http_auth(mut self, mut header_value: HeaderValue) -> Proxy {
+        header_value.set_sensitive(true);
         self.extra.auth = Some(header_value);
         self
     }
 
-    /// Adds a Custom Headers to Proxy
-    /// Adds custom headers to this Proxy
+    /// Set the custom headers for this proxy, replacing any previous map.
     ///
     /// # Example
     /// ```
@@ -336,11 +395,7 @@ impl Proxy {
     /// # fn main() {}
     /// ```
     pub fn headers(mut self, headers: HeaderMap) -> Proxy {
-        match self.intercept {
-            Intercept::All(_) | Intercept::Http(_) | Intercept::Https(_) | Intercept::Custom(_) => {
-                self.extra.misc = Some(headers);
-            }
-        }
+        self.extra.misc = Some(headers);
 
         self
     }
@@ -370,95 +425,27 @@ impl Proxy {
             no_proxy,
         } = self;
 
-        let maybe_has_http_auth;
-        let maybe_has_http_custom_headers;
-
-        let inner = match intercept {
-            Intercept::All(url) => {
-                maybe_has_http_auth = cache_maybe_has_http_auth(&url, &extra.auth);
-                maybe_has_http_custom_headers =
-                    cache_maybe_has_http_custom_headers(&url, &extra.misc);
-                Matcher_::Util(
-                    matcher::Matcher::builder()
-                        .all(String::from(url))
-                        .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
-                )
+        let maybe_has_http_auth = match &intercept {
+            Intercept::Static(_, target) => {
+                is_http(target.uri()) && (target.basic_auth().is_some() || extra.auth.is_some())
             }
-            Intercept::Http(url) => {
-                maybe_has_http_auth = cache_maybe_has_http_auth(&url, &extra.auth);
-                maybe_has_http_custom_headers =
-                    cache_maybe_has_http_custom_headers(&url, &extra.misc);
-                Matcher_::Util(
-                    matcher::Matcher::builder()
-                        .http(String::from(url))
-                        .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
-                )
-            }
-            Intercept::Https(url) => {
-                maybe_has_http_auth = cache_maybe_has_http_auth(&url, &extra.auth);
-                maybe_has_http_custom_headers =
-                    cache_maybe_has_http_custom_headers(&url, &extra.misc);
-                Matcher_::Util(
-                    matcher::Matcher::builder()
-                        .https(String::from(url))
-                        .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
-                )
-            }
-            Intercept::Custom(mut custom) => {
-                maybe_has_http_auth = true; // never know
-                maybe_has_http_custom_headers = true;
-                custom.no_proxy = no_proxy;
-                Matcher_::Custom(custom)
-            }
+            Intercept::Custom(_) => true, // The callback can supply URL credentials.
         };
-
+        let maybe_has_http_custom_headers = intercept.maybe_http() && extra.misc.is_some();
+        let no_proxy = no_proxy.map_or_else(matcher::NoProxy::default, |no| {
+            matcher::NoProxy::from_string(&no.inner)
+        });
         Matcher {
-            inner,
-            extra,
+            inner: Matcher_::Explicit(intercept, no_proxy),
+            extra: Arc::new(extra),
             maybe_has_http_auth,
             maybe_has_http_custom_headers,
         }
     }
-
-    /*
-    pub(crate) fn maybe_has_http_auth(&self) -> bool {
-        match &self.intercept {
-            Intercept::All(p) | Intercept::Http(p) => p.maybe_http_auth().is_some(),
-            // Custom *may* match 'http', so assume so.
-            Intercept::Custom(_) => true,
-            Intercept::System(system) => system
-                .get("http")
-                .and_then(|s| s.maybe_http_auth())
-                .is_some(),
-            Intercept::Https(_) => false,
-        }
-    }
-
-    pub(crate) fn http_basic_auth<D: Dst>(&self, uri: &D) -> Option<HeaderValue> {
-        match &self.intercept {
-            Intercept::All(p) | Intercept::Http(p) => p.maybe_http_auth().cloned(),
-            Intercept::System(system) => system
-                .get("http")
-                .and_then(|s| s.maybe_http_auth().cloned()),
-            Intercept::Custom(custom) => {
-                custom.call(uri).and_then(|s| s.maybe_http_auth().cloned())
-            }
-            Intercept::Https(_) => None,
-        }
-    }
-    */
 }
 
-fn cache_maybe_has_http_auth(url: &Url, extra: &Option<HeaderValue>) -> bool {
-    (url.scheme() == "http" || url.scheme() == "https")
-        && (url.username().len() > 0 || url.password().is_some() || extra.is_some())
-}
-
-fn cache_maybe_has_http_custom_headers(url: &Url, extra: &Option<HeaderMap>) -> bool {
-    (url.scheme() == "http" || url.scheme() == "https") && extra.is_some()
+fn is_http(uri: &Uri) -> bool {
+    matches!(uri.scheme_str(), Some("http" | "https"))
 }
 
 impl fmt::Debug for Proxy {
@@ -471,28 +458,27 @@ impl fmt::Debug for Proxy {
 }
 
 impl NoProxy {
-    /// Returns a new no-proxy configuration based on environment variables (or `None` if no variables are set)
-    /// see [self::NoProxy::from_string()] for the string format
+    /// Read `NO_PROXY`, falling back to `no_proxy` if it cannot be read.
+    ///
+    /// Returns `None` if neither variable can be read. See [`NoProxy::from_string`]
+    /// for the list format.
     pub fn from_env() -> Option<NoProxy> {
         let raw = std::env::var("NO_PROXY")
             .or_else(|_| std::env::var("no_proxy"))
             .ok()?;
 
-        // Per the docs, this returns `None` if no environment variable is set. We can only reach
-        // here if an env var is set, so we return `Some(NoProxy::default)` if `from_string`
-        // returns None, which occurs with an empty string.
-        Some(Self::from_string(&raw).unwrap_or_default())
+        Self::from_string(&raw)
     }
 
-    /// Returns a new no-proxy configuration based on a `no_proxy` string (or `None` if no variables
-    /// are set)
+    /// Parse a no-proxy configuration from a string, without reading the environment.
+    ///
+    /// This always returns `Some`. An empty list excludes no destinations.
+    ///
     /// The rules are as follows:
-    /// * The environment variable `NO_PROXY` is checked, if it is not set, `no_proxy` is checked
-    /// * If neither environment variable is set, `None` is returned
     /// * Entries are expected to be comma-separated (whitespace between entries is ignored)
     /// * IP addresses (both IPv4 and IPv6) are allowed, as are optional subnet masks (by adding /size,
     ///   for example "`192.168.1.0/24`").
-    /// * An entry "`*`" matches all hostnames (this is the only wildcard allowed)
+    /// * An entry "`*`" matches all hostnames and IP addresses (the only wildcard allowed)
     /// * Any other entry is considered a domain name (and may contain a leading dot, for example `google.com`
     ///   and `.google.com` are equivalent) and would match both that domain AND all subdomains.
     ///
@@ -504,7 +490,7 @@ impl NoProxy {
     ///
     /// The URL `http://notgoogle.com/` would not match.
     pub fn from_string(no_proxy_list: &str) -> Option<Self> {
-        // lazy parsed, to not make the type public in hyper-util
+        // Compile the list when the proxy is built.
         Some(NoProxy {
             inner: no_proxy_list.into(),
         })
@@ -514,27 +500,39 @@ impl NoProxy {
 impl Matcher {
     pub(crate) fn system() -> Self {
         Self {
-            inner: Matcher_::Util(matcher::Matcher::from_system()),
-            extra: Extra {
+            inner: Matcher_::System(matcher::Matcher::from_system()),
+            extra: Arc::new(Extra {
                 auth: None,
+                #[cfg(feature = "socks")]
+                raw_auth: None,
                 misc: None,
-            },
-            // maybe env vars have auth!
+            }),
+            // Environment variables can provide auth but not a header map.
             maybe_has_http_auth: true,
-            maybe_has_http_custom_headers: true,
+            maybe_has_http_custom_headers: false,
         }
     }
 
-    pub(crate) fn intercept(&self, dst: &Uri) -> Option<Intercepted> {
+    pub(crate) fn intercept(&self, dst: &Uri) -> crate::Result<Option<Intercepted>> {
         let inner = match self.inner {
-            Matcher_::Util(ref m) => m.intercept(dst),
-            Matcher_::Custom(ref c) => c.call(dst),
+            Matcher_::System(ref m) => m.intercept(dst),
+            Matcher_::Explicit(ref intercept, ref no_proxy) => {
+                let Some(host) = dst.host() else {
+                    return Ok(None);
+                };
+                if !intercept.applies_to(dst) || no_proxy.contains(host) {
+                    return Ok(None);
+                }
+                match intercept {
+                    Intercept::Static(_, target) => Some(target.clone()),
+                    Intercept::Custom(custom) => custom.call(dst, host)?,
+                }
+            }
         };
-
-        inner.map(|inner| Intercepted {
+        Ok(inner.map(|inner| Intercepted {
             inner,
             extra: self.extra.clone(),
-        })
+        }))
     }
 
     /// Return whether this matcher might provide HTTP (not s) auth.
@@ -558,29 +556,27 @@ impl Matcher {
 impl fmt::Debug for Matcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.inner {
-            Matcher_::Util(ref m) => m.fmt(f),
-            Matcher_::Custom(ref m) => m.fmt(f),
+            Matcher_::System(ref m) => m.fmt(f),
+            Matcher_::Explicit(ref intercept, _) => intercept.fmt(f),
         }
     }
 }
 
 impl Intercepted {
     pub(crate) fn http_non_tunnel_basic_auth(&self) -> Option<HeaderValue> {
-        let scheme = self.uri().scheme();
-        if scheme == Some(&Scheme::HTTP) || scheme == Some(&Scheme::HTTPS) {
-            return self.basic_auth().cloned();
+        if is_http(self.uri()) {
+            self.basic_auth().cloned()
+        } else {
+            None
         }
-
-        None
     }
 
-    pub(crate) fn http_non_tunnel_custom_headers(&self) -> Option<HeaderMap> {
-        let scheme = self.uri().scheme();
-        if scheme == Some(&Scheme::HTTP) || scheme == Some(&Scheme::HTTPS) {
-            return self.custom_headers().cloned();
+    pub(crate) fn http_non_tunnel_custom_headers(&self) -> Option<&HeaderMap> {
+        if is_http(self.uri()) {
+            self.custom_headers()
+        } else {
+            None
         }
-
-        None
     }
 
     pub(crate) fn uri(&self) -> &http::Uri {
@@ -595,15 +591,16 @@ impl Intercepted {
     }
 
     pub(crate) fn custom_headers(&self) -> Option<&HeaderMap> {
-        if let Some(ref val) = self.extra.misc {
-            return Some(val);
-        }
-        None
+        self.extra.misc.as_ref()
     }
 
     #[cfg(feature = "socks")]
     pub(crate) fn raw_auth(&self) -> Option<(&str, &str)> {
-        self.inner.raw_auth()
+        self.extra
+            .raw_auth
+            .as_ref()
+            .map(|(username, password)| (username.as_str(), password.as_str()))
+            .or_else(|| self.inner.raw_auth())
     }
 }
 
@@ -752,47 +749,64 @@ impl ProxyScheme {
 }
 */
 
+#[derive(Clone, Copy, Debug)]
+enum Rule {
+    All,
+    Http,
+    Https,
+}
+
 #[derive(Clone, Debug)]
 enum Intercept {
-    All(Url),
-    Http(Url),
-    Https(Url),
+    Static(Rule, matcher::Intercept),
     Custom(Custom),
 }
 
-fn url_auth(url: &mut Url, username: &str, password: &str) {
-    url.set_username(username).expect("is a base");
-    url.set_password(Some(password)).expect("is a base");
+impl Intercept {
+    fn applies_to(&self, dst: &Uri) -> bool {
+        match self {
+            Self::Static(Rule::Http, _) => dst.scheme() == Some(&Scheme::HTTP),
+            Self::Static(Rule::Https, _) => dst.scheme() == Some(&Scheme::HTTPS),
+            Self::Static(Rule::All, _) | Self::Custom(_) => is_http(dst),
+        }
+    }
+
+    fn maybe_http(&self) -> bool {
+        match self {
+            Self::Static(_, target) => is_http(target.uri()),
+            Self::Custom(_) => true,
+        }
+    }
+
+    #[cfg(feature = "socks")]
+    fn maybe_socks5(&self) -> bool {
+        match self {
+            Self::Static(_, target) => {
+                matches!(target.uri().scheme_str(), Some("socks5" | "socks5h"))
+            }
+            Self::Custom(_) => true,
+        }
+    }
 }
+
+type CustomFn = dyn Fn(&Url) -> Option<crate::Result<matcher::Intercept>> + Send + Sync + 'static;
 
 #[derive(Clone)]
 struct Custom {
-    func: Arc<dyn Fn(&Url) -> Option<crate::Result<Url>> + Send + Sync + 'static>,
-    no_proxy: Option<NoProxy>,
+    func: Arc<CustomFn>,
 }
 
 impl Custom {
-    fn call(&self, uri: &http::Uri) -> Option<matcher::Intercept> {
-        let url = format!(
-            "{}://{}{}{}",
-            uri.scheme()?,
-            uri.host()?,
-            uri.port().map_or("", |_| ":"),
-            uri.port().map_or(String::new(), |p| p.to_string())
-        )
-        .parse()
-        .expect("should be valid Url");
-
-        (self.func)(&url)
-            .and_then(|result| result.ok())
-            .and_then(|target| {
-                let m = matcher::Matcher::builder()
-                    .all(String::from(target))
-                    .build();
-
-                m.intercept(uri)
-            })
-        //.map(|scheme| scheme.if_no_auth(&self.auth))
+    fn call(&self, uri: &Uri, host: &str) -> crate::Result<Option<matcher::Intercept>> {
+        let scheme = uri
+            .scheme_str()
+            .ok_or_else(|| crate::error::builder("missing destination scheme"))?;
+        let origin = match uri.port_u16() {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        };
+        let origin = Url::parse(&origin).map_err(crate::error::builder)?;
+        (self.func)(&origin).transpose()
     }
 }
 
@@ -806,4 +820,364 @@ pub(crate) fn encode_basic_auth(username: &str, password: &str) -> HeaderValue {
     crate::util::basic_auth(username, Some(password))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
+    const TARGET: &str = "http://proxy.example:8080";
+
+    #[test]
+    fn explicit_and_custom_share_exclusion_rules() {
+        for (list, dest, excluded) in [
+            (".internal.example", "http://internal.example/", true),
+            ("internal.example", "http://sub.INTERNAL.example./", true),
+            ("internal.example", "http://notinternal.example/", false),
+            ("192.0.2.4", "http://192.0.2.4/", true),
+            ("192.0.2.0/24", "https://192.0.2.4/", true),
+            ("2001:db8::/32", "https://[2001:db8::4]/", true),
+            ("*", "http://192.0.2.4/", true),
+            ("", "http://internal.example/", false),
+        ] {
+            let dest = dest.parse().unwrap();
+            let explicit = Proxy::all(TARGET)
+                .unwrap()
+                .no_proxy(NoProxy::from_string(list))
+                .into_matcher();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let custom = Proxy::custom(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(TARGET)
+            })
+            .no_proxy(NoProxy::from_string(list))
+            .into_matcher();
+            for matcher in [explicit, custom] {
+                assert_eq!(matcher.intercept(&dest).unwrap().is_none(), excluded);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(!excluded));
+        }
+    }
+
+    #[test]
+    fn invalid_targets_are_not_no_match() {
+        let dest = Uri::from_static("http://origin.example/");
+        for target in [
+            "http://[",
+            "ftp://proxy.example:8080",
+            "file://proxy.example/a",
+        ] {
+            assert!(Proxy::all(target).is_err());
+            assert!(Proxy::http(target).is_err());
+            assert!(Proxy::https(target).is_err());
+            let matcher = Proxy::custom(move |_| Some(target)).into_matcher();
+            assert!(matcher.intercept(&dest).is_err());
+        }
+        let intentional = Proxy::custom(|_| None::<&str>).into_matcher();
+        assert!(intentional.intercept(&dest).unwrap().is_none());
+
+        #[cfg(not(feature = "__tls"))]
+        assert!(Proxy::all("https://proxy.example/").is_err());
+        #[cfg(not(feature = "socks"))]
+        assert!(Proxy::all("socks5://proxy.example/").is_err());
+    }
+
+    #[test]
+    fn custom_observes_only_origin_and_keeps_dynamic_selection() {
+        let calls = AtomicUsize::new(0);
+        let matcher = Proxy::custom(move |origin| {
+            assert_eq!(origin.as_str(), "http://[2001:db8::1]:8080/");
+            let endpoint = match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => "http://first.example:8080/",
+                _ => "http://second.example:8080/",
+            };
+            Some(Url::parse(endpoint).unwrap())
+        })
+        .into_matcher();
+        let dest = Uri::from_static("http://test:test@[2001:db8::1]:8080/path?q=1");
+        for host in ["first.example", "second.example"] {
+            let target = matcher.intercept(&dest).unwrap().unwrap();
+            assert_eq!(target.uri().host(), Some(host));
+        }
+    }
+
+    #[test]
+    fn static_scheme_rules_and_bare_proxy_authority_are_preserved() {
+        let http = Uri::from_static("http://origin.example/");
+        let https = Uri::from_static("https://origin.example/");
+        let matcher = Proxy::http("proxy.example:8080").unwrap().into_matcher();
+        assert_eq!(
+            matcher.intercept(&http).unwrap().unwrap().uri(),
+            &Uri::from_static("http://proxy.example:8080/")
+        );
+        assert!(matcher.intercept(&https).unwrap().is_none());
+        let matcher = Proxy::https(TARGET).unwrap().into_matcher();
+        assert!(matcher.intercept(&http).unwrap().is_none());
+        assert!(matcher.intercept(&https).unwrap().is_some());
+    }
+
+    #[test]
+    fn basic_credentials_preserve_bytes_and_http_last_setter_wins() {
+        use base64::{prelude::BASE64_STANDARD, Engine as _};
+
+        let dest = Uri::from_static("http://origin.example/");
+        for proxy in [
+            Proxy::all("http://url%41:url%25@proxy.example:8080/").unwrap(),
+            Proxy::custom(|_| Some("http://url%41:url%25@proxy.example:8080/")),
+        ] {
+            let auth = |proxy: Proxy| {
+                proxy
+                    .into_matcher()
+                    .intercept(&dest)
+                    .unwrap()
+                    .unwrap()
+                    .http_non_tunnel_basic_auth()
+                    .unwrap()
+            };
+            assert_eq!(auth(proxy.clone()), "Basic dXJsQTp1cmwl");
+            for (user, pass) in [("u%41", "p%25%FFé"), ("", ""), ("😃", "密码")] {
+                let expected =
+                    format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}")));
+                let literal = auth(proxy.clone().basic_auth(user, pass));
+                assert_eq!(literal, expected.as_str());
+                assert!(literal.is_sensitive());
+                let overwritten = auth(
+                    proxy
+                        .clone()
+                        .custom_http_auth(HeaderValue::from_static("old"))
+                        .basic_auth(user, pass),
+                );
+                assert_eq!(overwritten, literal);
+                let custom = auth(
+                    proxy
+                        .clone()
+                        .basic_auth(user, pass)
+                        .custom_http_auth(HeaderValue::from_static("custom")),
+                );
+                assert_eq!(custom, "custom");
+                assert!(custom.is_sensitive());
+            }
+        }
+    }
+
+    #[test]
+    fn debug_has_endpoint_but_never_proxy_credentials() {
+        let proxy = Proxy::all(
+            "http://url-secret-user:url-secret-pass@proxy.example:8080/private?secret=1",
+        )
+        .unwrap()
+        .basic_auth("setter-secret-user", "setter-secret-pass");
+        let debug = format!("{proxy:?}");
+        assert!(debug.contains("proxy.example:8080"), "{debug}");
+        assert!(debug.contains("All"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[test]
+    fn custom_headers_replace_and_are_shared_across_matches() {
+        let bare = Proxy::custom(|_| Some(TARGET));
+        assert!(!bare.clone().into_matcher().maybe_has_http_custom_headers());
+        let mut old = HeaderMap::new();
+        old.insert("x-old", HeaderValue::from_static("old"));
+        let mut new = HeaderMap::new();
+        new.append("x-new", HeaderValue::from_static("first"));
+        new.append("x-new", HeaderValue::from_static("second"));
+        let matcher = bare.headers(old).headers(new.clone()).into_matcher();
+        assert!(matcher.maybe_has_http_custom_headers());
+        let dest = Uri::from_static("http://origin.example/");
+        let a = matcher.intercept(&dest).unwrap().unwrap();
+        let b = matcher.intercept(&dest).unwrap().unwrap();
+        let a = a.http_non_tunnel_custom_headers().unwrap();
+        let b = b.http_non_tunnel_custom_headers().unwrap();
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(a, &new);
+    }
+
+    #[cfg(feature = "socks")]
+    #[test]
+    fn socks5_basic_auth_preserves_raw_str_and_url_defaults() {
+        let dest = Uri::from_static("http://origin.example/");
+        for proxy in [
+            Proxy::all("socks5://url%41:p%25@proxy.example/").unwrap(),
+            Proxy::custom(|_| Some("socks5://url%41:p%25@proxy.example/")),
+        ] {
+            let incoming = proxy
+                .clone()
+                .into_matcher()
+                .intercept(&dest)
+                .unwrap()
+                .unwrap();
+            assert_eq!(incoming.uri().port_u16(), Some(1080));
+            assert_eq!(incoming.raw_auth(), Some(("urlA", "p%")));
+            let supplied = proxy
+                .basic_auth("u%41", "pä%FF")
+                .custom_http_auth(HeaderValue::from_static("http only"))
+                .into_matcher()
+                .intercept(&dest)
+                .unwrap()
+                .unwrap();
+            assert_eq!(supplied.raw_auth(), Some(("u%41", "pä%FF")));
+            assert!(supplied.http_non_tunnel_basic_auth().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_direct_and_proxy_requests_use_the_selected_endpoint() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        async fn respond(listener: TcpListener, body: &str) -> String {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 4_096);
+                head.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        }
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = origin.local_addr().unwrap();
+        let direct_url = format!("http://{direct}/direct");
+        // Reserve a disposable endpoint so an incorrect direct connection
+        // cannot reach another service.
+        let proxied_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_destination = format!(
+            "http://{}/through-proxy",
+            proxied_origin.local_addr().unwrap()
+        );
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+        let mut proxy_headers = HeaderMap::new();
+        proxy_headers.insert("x-proxy-only", HeaderValue::from_static("yes"));
+        let client = crate::Client::builder()
+            .no_proxy()
+            .proxy(
+                Proxy::custom(move |origin| {
+                    (origin.port() != Some(direct.port())).then(|| proxy_url.clone())
+                })
+                .basic_auth("", "")
+                .headers(proxy_headers),
+            )
+            .build()
+            .unwrap();
+        let requests = async {
+            assert_eq!(
+                client
+                    .get(direct_url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"direct"
+            );
+            assert_eq!(
+                client
+                    .get(&proxy_destination)
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"proxy"
+            );
+        };
+
+        let (direct_head, proxy_head, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(respond(origin, "direct"), respond(proxy, "proxy"), requests)
+        })
+        .await
+        .unwrap();
+        drop(proxied_origin);
+        let direct_head = direct_head.to_ascii_lowercase();
+        assert!(direct_head.starts_with("get /direct http/1.1\r\n"));
+        assert!(!direct_head.contains("proxy-authorization"));
+        assert!(!direct_head.contains("x-proxy-only"));
+        assert!(proxy_head.starts_with(&format!("GET {proxy_destination} HTTP/1.1\r\n")));
+        assert!(proxy_head.contains("proxy-authorization: Basic Og==\r\n"));
+        assert!(proxy_head.contains("x-proxy-only: yes\r\n"));
+    }
+
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn custom_socks5_handshake_uses_configured_raw_credentials() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = origin.local_addr().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("socks5h://{}", proxy.local_addr().unwrap());
+        let client = crate::Client::builder()
+            .no_proxy()
+            .proxy(Proxy::custom(move |_| Some(target.clone())).basic_auth("u%41", "pä%FF"))
+            .build()
+            .unwrap();
+        let server = async {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 5);
+            let n = stream.read_u8().await.unwrap() as usize;
+            let mut methods = vec![0; n];
+            stream.read_exact(&mut methods).await.unwrap();
+            assert!(methods.contains(&2));
+            stream.write_all(b"\x05\x02").await.unwrap();
+
+            assert_eq!(stream.read_u8().await.unwrap(), 1);
+            let user_len = stream.read_u8().await.unwrap() as usize;
+            let mut user = vec![0; user_len];
+            stream.read_exact(&mut user).await.unwrap();
+            let pass_len = stream.read_u8().await.unwrap() as usize;
+            let mut pass = vec![0; pass_len];
+            stream.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user, b"u%41");
+            assert_eq!(pass, "pä%FF".as_bytes());
+            stream.write_all(b"\x01\x00").await.unwrap();
+
+            let mut connect = [0; 10];
+            stream.read_exact(&mut connect).await.unwrap();
+            assert_eq!(&connect[..8], b"\x05\x01\x00\x01\x7f\x00\x00\x01");
+            assert_eq!(connect[8..], dst.port().to_be_bytes());
+            stream
+                .write_all(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(head.len() < 4_096);
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            assert!(!head.contains("proxy-authorization"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let request = async {
+            let res = client.get(format!("http://{dst}/")).send().await.unwrap();
+            assert_eq!(res.status(), crate::StatusCode::OK);
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(server, request)
+        })
+        .await
+        .unwrap();
+        drop(origin);
+    }
+}

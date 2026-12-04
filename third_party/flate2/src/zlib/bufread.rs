@@ -37,6 +37,7 @@ use crate::{Compress, Decompress};
 pub struct ZlibEncoder<R> {
     obj: R,
     data: Compress,
+    state: zio::ReadState<crate::CompressError>,
 }
 
 impl<R: BufRead> ZlibEncoder<R> {
@@ -46,6 +47,7 @@ impl<R: BufRead> ZlibEncoder<R> {
         ZlibEncoder {
             obj: r,
             data: Compress::new(level, true),
+            state: zio::ReadState::Active,
         }
     }
 
@@ -55,12 +57,14 @@ impl<R: BufRead> ZlibEncoder<R> {
         ZlibEncoder {
             obj: r,
             data: compression,
+            state: zio::ReadState::Active,
         }
     }
 }
 
 pub fn reset_encoder_data<R>(zlib: &mut ZlibEncoder<R>) {
-    zlib.data.reset()
+    zlib.data.reset();
+    zlib.state = zio::ReadState::Active;
 }
 
 impl<R> ZlibEncoder<R> {
@@ -116,7 +120,7 @@ impl<R> ZlibEncoder<R> {
 
 impl<R: BufRead> Read for ZlibEncoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        zio::read(&mut self.obj, &mut self.data, buf)
+        zio::read(&mut self.obj, &mut self.data, &mut self.state, buf)
     }
 }
 
@@ -173,6 +177,7 @@ impl<R: BufRead + Write> Write for ZlibEncoder<R> {
 pub struct ZlibDecoder<R> {
     obj: R,
     data: Decompress,
+    state: zio::ReadState<crate::DecompressError>,
 }
 
 impl<R: BufRead> ZlibDecoder<R> {
@@ -182,6 +187,7 @@ impl<R: BufRead> ZlibDecoder<R> {
         ZlibDecoder {
             obj: r,
             data: Decompress::new(true),
+            state: zio::ReadState::Active,
         }
     }
 
@@ -191,12 +197,14 @@ impl<R: BufRead> ZlibDecoder<R> {
         ZlibDecoder {
             obj: r,
             data: decompression,
+            state: zio::ReadState::Active,
         }
     }
 }
 
 pub fn reset_decoder_data<R>(zlib: &mut ZlibDecoder<R>) {
-    zlib.data.reset(true);
+    zlib.data.reset_configured();
+    zlib.state = zio::ReadState::Active;
 }
 
 impl<R> ZlibDecoder<R> {
@@ -249,7 +257,7 @@ impl<R> ZlibDecoder<R> {
 
 impl<R: BufRead> Read for ZlibDecoder<R> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        zio::read(&mut self.obj, &mut self.data, into)
+        zio::read(&mut self.obj, &mut self.data, &mut self.state, into)
     }
 }
 
@@ -297,7 +305,7 @@ mod test {
 
         output.clear();
         assert_eq!(
-            decoder.read(&mut output).unwrap(),
+            decoder.read(&mut [0; 1]).unwrap(),
             0,
             "subsequent read of decoder returns 0, but inner reader can return additional data"
         );

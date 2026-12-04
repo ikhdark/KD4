@@ -295,3 +295,248 @@ async fn revert_migration(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn script(version: i64, kind: MigrationType, sql: &'static str) -> Migration {
+        use sqlx_core::sql_str::SqlSafeStr;
+        Migration::new(version, "test".into(), kind, sql.into_sql_str(), false)
+    }
+
+    async fn versions(conn: &mut SqliteConnection) -> Vec<i64> {
+        query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(conn)
+            .await
+            .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct CustomSource(Vec<Migration>);
+
+    impl MigrationSource<'static> for CustomSource {
+        fn resolve(
+            self,
+        ) -> BoxFuture<'static, Result<Vec<Migration>, sqlx_core::error::BoxDynError>> {
+            Box::pin(async { Ok(self.0) })
+        }
+    }
+
+    #[test]
+    fn custom_source_runs_skips_and_reverts_in_order() {
+        sqlx_core::rt::test_block_on(async {
+            use MigrationType::*;
+            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            let migrator = Migrator::new(CustomSource(vec![
+                script(2, ReversibleUp, "INSERT INTO example VALUES (2);"),
+                script(1, ReversibleDown, "DROP TABLE example;"),
+                script(3, Simple, "INSERT INTO example VALUES (3);"),
+                script(2, ReversibleDown, "DELETE FROM example WHERE value = 2;"),
+                script(1, ReversibleUp, "CREATE TABLE example(value INT);"),
+            ]))
+            .await
+            .unwrap();
+            assert_eq!(
+                migrator.iter().map(|m| m.version).collect::<Vec<_>>(),
+                [1, 1, 2, 2, 3]
+            );
+            migrator.run_to(1, &mut conn).await.unwrap();
+            assert_eq!(versions(&mut conn).await, [1]);
+            migrator.run_to(2, &mut conn).await.unwrap();
+            assert_eq!(versions(&mut conn).await, [1, 2]);
+
+            let permissive = Migrator {
+                ignore_missing: true,
+                migrations: Cow::Borrowed(&[]),
+                ..Migrator::DEFAULT
+            };
+            permissive.run(&mut conn).await.unwrap();
+
+            migrator.undo(&mut conn, 0).await.unwrap();
+            assert!(versions(&mut conn).await.is_empty());
+
+            migrator.run_to(1, &mut conn).await.unwrap();
+            migrator.skip(&mut conn, Some(2)).await.unwrap();
+            assert_eq!(versions(&mut conn).await, [1, 2]);
+            let rows: i64 = query_scalar("SELECT COUNT(*) FROM example")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0);
+
+            migrator.run(&mut conn).await.unwrap();
+            assert!(matches!(
+                migrator.undo(&mut conn, 0).await,
+                Err(MigrateError::NoDownMigration(3))
+            ));
+            assert_eq!(versions(&mut conn).await, [1, 2, 3]);
+        });
+    }
+
+    #[test]
+    fn targeted_operations_validate_all_history_before_pending_writes() {
+        sqlx_core::rt::test_block_on(async {
+            use MigrationType::*;
+            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            Migrator::with_migrations(vec![script(2, Simple, "SELECT 2;")])
+                .run(&mut conn)
+                .await
+                .unwrap();
+            let changed = Migrator::with_migrations(vec![
+                script(1, Simple, "CREATE TABLE must_not_exist(value INT);"),
+                script(2, Simple, "SELECT 22;"),
+            ]);
+            assert!(matches!(
+                changed.run_to(1, &mut conn).await,
+                Err(MigrateError::VersionMismatch(2))
+            ));
+            assert!(matches!(
+                changed.skip(&mut conn, Some(1)).await,
+                Err(MigrateError::VersionMismatch(2))
+            ));
+            assert!(matches!(
+                changed.run(&mut conn).await,
+                Err(MigrateError::VersionMismatch(2))
+            ));
+            assert_eq!(versions(&mut conn).await, [2]);
+            let exists: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'must_not_exist')",
+            )
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert!(!exists);
+
+            let mut only_down =
+                Migrator::with_migrations(vec![script(2, ReversibleDown, "SELECT 2;")]);
+            assert!(matches!(
+                only_down.run(&mut conn).await,
+                Err(MigrateError::VersionMissing(2))
+            ));
+            only_down.set_ignore_missing(true);
+            only_down.run(&mut conn).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn undo_uses_configured_schema_and_failed_scripts_roll_back() {
+        sqlx_core::rt::test_block_on(async {
+            use MigrationType::*;
+            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            conn.execute("ATTACH DATABASE ':memory:' AS ext;")
+                .await
+                .unwrap();
+            let mut migrator = Migrator::with_migrations(vec![
+                script(1, ReversibleUp, "CREATE TABLE example(value INT);"),
+                script(
+                    1,
+                    ReversibleDown,
+                    "DROP TABLE example; INSERT INTO missing VALUES (1);",
+                ),
+                script(
+                    2,
+                    Simple,
+                    "CREATE TABLE partial(value INT); INSERT INTO missing VALUES (1);",
+                ),
+            ]);
+            migrator.dangerous_set_table_name("ext.history");
+            migrator.create_schema("ext");
+            migrator.undo(&mut conn, 0).await.unwrap();
+            migrator.run_to(1, &mut conn).await.unwrap();
+            assert!(matches!(
+                migrator.run(&mut conn).await,
+                Err(MigrateError::ExecuteMigration(_, 2))
+            ));
+            assert!(matches!(
+                migrator.undo(&mut conn, 0).await,
+                Err(MigrateError::ExecuteMigration(_, 1))
+            ));
+            let applied: Vec<i64> = query_scalar("SELECT version FROM ext.history")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(applied, [1]);
+            let tables: Vec<String> =
+                query_scalar("SELECT name FROM sqlite_master WHERE name IN ('example', 'partial')")
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(tables, ["example"]);
+            let mut unknown = Migrator::DEFAULT;
+            unknown.dangerous_set_table_name("unattached.history");
+            unknown.create_schema("unattached");
+            let forward_error = unknown.run(&mut conn).await.unwrap_err().to_string();
+            let undo_error = unknown.undo(&mut conn, 0).await.unwrap_err().to_string();
+            assert_eq!(undo_error, forward_error);
+        });
+    }
+
+    #[test]
+    fn cancelling_sql_after_a_write_rolls_back_and_leaves_connection_reusable() {
+        use std::future::{poll_fn, Future};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::task::{Poll, Waker};
+
+        sqlx_core::rt::test_block_on(async {
+            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            conn.execute("CREATE TABLE example(value INT);")
+                .await
+                .unwrap();
+
+            let (resume, wait) = mpsc::channel();
+            let reached = Arc::new(Mutex::new((false, None::<Waker>)));
+            let worker_state = Arc::clone(&reached);
+            conn.lock_handle()
+                .await
+                .unwrap()
+                .set_update_hook(move |update| {
+                    if update.table == "example" {
+                        let waker = {
+                            let mut state = worker_state.lock().unwrap();
+                            if state.0 {
+                                return;
+                            }
+                            state.0 = true;
+                            state.1.take()
+                        };
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                    }
+                });
+
+            let migrator = Migrator::with_migrations(vec![script(
+                1,
+                MigrationType::Simple,
+                "INSERT INTO example VALUES (1);",
+            )]);
+            let mut migration = Box::pin(migrator.run(&mut conn));
+            poll_fn(|cx| {
+                {
+                    let mut state = reached.lock().unwrap();
+                    if state.0 {
+                        return Poll::Ready(());
+                    }
+                    state.1 = Some(cx.waker().clone());
+                }
+                assert!(migration.as_mut().poll(cx).is_pending());
+                Poll::Pending
+            })
+            .await;
+            drop(migration);
+            resume.send(()).unwrap();
+
+            assert!(versions(&mut conn).await.is_empty());
+            let count: i64 = query_scalar("SELECT COUNT(*) FROM example")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+            migrator.run(&mut conn).await.unwrap();
+            assert_eq!(versions(&mut conn).await, [1]);
+        });
+    }
+}

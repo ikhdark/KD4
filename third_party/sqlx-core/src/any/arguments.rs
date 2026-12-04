@@ -23,8 +23,25 @@ impl Arguments for AnyArguments {
     where
         T: Encode<'t, Self::Database> + Type<Self::Database>,
     {
-        let _: IsNull = value.encode(&mut self.values)?;
-        Ok(())
+        let len = self.values.0.len();
+        let produced = value.produces();
+
+        match value.encode(&mut self.values) {
+            Ok(IsNull::Yes) if self.values.0.len() == len => {
+                let kind = produced.unwrap_or_else(T::type_info).kind;
+                self.values.0.push(AnyValueKind::Null(kind));
+                Ok(())
+            }
+            Ok(_) if self.values.0.len() == len + 1 => Ok(()),
+            Ok(_) => {
+                self.values.0.truncate(len);
+                Err("an Any encoder must append exactly one argument (or return NULL without appending)".into())
+            }
+            Err(error) => {
+                self.values.0.truncate(len);
+                Err(error)
+            }
+        }
     }
 
     fn len(&self) -> usize {
@@ -32,6 +49,11 @@ impl Arguments for AnyArguments {
     }
 }
 
+/// The append-only buffer for encoders used with `Any`.
+///
+/// Encoders must not modify earlier arguments. A successful encode appends one
+/// entry, or returns [`IsNull::Yes`] without appending. Any entries appended by a
+/// failing encoder are discarded.
 #[derive(Default)]
 pub struct AnyArgumentBuffer(#[doc(hidden)] pub Vec<AnyValueKind>);
 
@@ -83,5 +105,99 @@ impl AnyArguments {
             }?
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::any::AnyTypeInfo;
+
+    enum TestValue {
+        Null(Option<AnyTypeInfoKind>),
+        ExplicitNull,
+        Fails,
+        Missing,
+        Multiple,
+    }
+
+    impl Type<Any> for TestValue {
+        fn type_info() -> AnyTypeInfo {
+            AnyTypeInfo {
+                kind: AnyTypeInfoKind::Text,
+            }
+        }
+    }
+
+    impl Encode<'_, Any> for TestValue {
+        fn produces(&self) -> Option<AnyTypeInfo> {
+            match self {
+                Self::Null(Some(kind)) => Some(AnyTypeInfo { kind: *kind }),
+                _ => None,
+            }
+        }
+
+        fn encode_by_ref(&self, buf: &mut AnyArgumentBuffer) -> Result<IsNull, BoxDynError> {
+            match self {
+                Self::Null(_) => Ok(IsNull::Yes),
+                Self::ExplicitNull => {
+                    buf.0.push(AnyValueKind::Null(AnyTypeInfoKind::Blob));
+                    Ok(IsNull::Yes)
+                }
+                Self::Fails => {
+                    buf.0
+                        .extend([AnyValueKind::Integer(99), AnyValueKind::Bool(true)]);
+                    Err("test encoding error".into())
+                }
+                Self::Missing => Ok(IsNull::No),
+                Self::Multiple => {
+                    buf.0
+                        .extend([AnyValueKind::Integer(99), AnyValueKind::Bool(true)]);
+                    Ok(IsNull::No)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_encoders_add_one_slot_and_preserve_type_and_order() {
+        use AnyTypeInfoKind as Kind;
+
+        let mut args = AnyArguments::default();
+        args.add(TestValue::Null(None)).unwrap();
+        args.add(Some(TestValue::Null(Some(Kind::Double)))).unwrap();
+        args.add(TestValue::ExplicitNull).unwrap();
+        args.add(None::<i64>).unwrap();
+        args.add(Some(42_i32)).unwrap();
+        args.add(true).unwrap();
+        assert!(matches!(
+            args.values.0.as_slice(),
+            [
+                AnyValueKind::Null(Kind::Text),
+                AnyValueKind::Null(Kind::Double),
+                AnyValueKind::Null(Kind::Blob),
+                AnyValueKind::Null(Kind::BigInt),
+                AnyValueKind::Integer(42),
+                AnyValueKind::Bool(true),
+            ]
+        ));
+    }
+
+    #[test]
+    fn unsuccessful_encoders_leave_existing_arguments_unchanged() {
+        let mut args = AnyArguments::default();
+        args.add(1_i32).unwrap();
+        assert_eq!(
+            args.add(TestValue::Fails).unwrap_err().to_string(),
+            "test encoding error"
+        );
+        assert!(args.add(TestValue::Missing).is_err());
+        assert!(args.add(TestValue::Multiple).is_err());
+        assert_eq!(args.len(), 1);
+        args.add(2_i32).unwrap();
+        assert!(matches!(
+            args.values.0.as_slice(),
+            [AnyValueKind::Integer(1), AnyValueKind::Integer(2)]
+        ));
     }
 }

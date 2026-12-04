@@ -52,7 +52,7 @@ impl<'q, DB: Database, O> QueryAs<'q, DB, O, <DB as Database>::Arguments> {
     /// Bind a value for use with this SQL query.
     ///
     /// See [`Query::bind`](Query::bind).
-    pub fn bind<T: 'q + Encode<'q, DB> + Type<DB>>(mut self, value: T) -> Self {
+    pub fn bind<'t, T: Encode<'t, DB> + Type<DB>>(mut self, value: T) -> Self {
         self.inner = self.inner.bind(value);
         self
     }
@@ -95,10 +95,18 @@ where
         O: 'e,
         A: 'e,
     {
-        executor
-            .fetch(self.inner)
-            .map(|row| O::from_row(&row?))
-            .boxed()
+        self.fetch_inner(executor).boxed()
+    }
+
+    pub(crate) fn fetch_inner<'e, 'c: 'e, E>(self, executor: E) -> impl futures_core::Stream<Item = Result<O, Error>> + Send + 'e
+    where
+        'q: 'e,
+        E: 'e + Executor<'c, Database = DB>,
+        DB: 'e,
+        O: 'e,
+        A: 'e,
+    {
+        executor.fetch(self.inner).map(|row| O::from_row(&row?))
     }
 
     /// Execute multiple queries and return the generated results as a stream
@@ -115,6 +123,20 @@ where
         O: 'e,
         A: 'e,
     {
+        self.fetch_many_inner(executor).boxed()
+    }
+
+    pub(crate) fn fetch_many_inner<'e, 'c: 'e, E>(
+        self,
+        executor: E,
+    ) -> impl futures_core::Stream<Item = Result<Either<DB::QueryResult, O>, Error>> + Send + 'e
+    where
+        'q: 'e,
+        E: 'e + Executor<'c, Database = DB>,
+        DB: 'e,
+        O: 'e,
+        A: 'e,
+    {
         executor
             .fetch_many(self.inner)
             .map(|v| match v {
@@ -122,7 +144,6 @@ where
                 Ok(Either::Left(v)) => Ok(Either::Left(v)),
                 Err(e) => Err(e),
             })
-            .boxed()
     }
 
     /// Execute the query and return all the resulting rows collected into a [`Vec`].
@@ -238,7 +259,7 @@ where
 /// // Get the first row of the result (note the `LIMIT 1` for efficiency)
 /// // This assumes the `time` feature of SQLx is enabled.
 /// let oldest_user: (i32, String, time::OffsetDateTime) = sqlx::query_as(
-///     "SELECT id, username, created_at FROM users ORDER BY created_at LIMIT 1"
+///     "SELECT id, username, created_at FROM users ORDER BY created_at, id LIMIT 1"
 /// )
 ///     .fetch_one(&mut conn)
 ///     .await?;
@@ -297,7 +318,7 @@ where
 ///
 /// #[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
 /// struct User {
-///     id: i64,
+///     id: i32,
 ///     username: String,
 ///     // Note: the derive won't compile if the `time` feature of SQLx is not enabled.
 ///     created_at: OffsetDateTime,
@@ -307,7 +328,7 @@ where
 ///
 /// // Get the first row of the result (note the `LIMIT 1` for efficiency)
 /// let oldest_user: User = sqlx::query_as(
-///     "SELECT id, username, created_at FROM users ORDER BY created_at LIMIT 1"
+///     "SELECT id, username, created_at FROM users ORDER BY created_at, id LIMIT 1"
 /// )
 ///     .fetch_one(&mut conn)
 ///     .await?;

@@ -208,7 +208,7 @@ pub unsafe fn arm_set_tls(data: *mut c_void) -> io::Result<()> {
     backend::runtime::syscalls::tls::arm_set_tls(data)
 }
 
-/// `prctl(PR_SET_FS, data)`—Set the x86-64 `fs` register.
+/// `arch_prctl(ARCH_SET_FS, data)`—Set the calling thread's x86-64 FS base.
 ///
 /// # Safety
 ///
@@ -566,7 +566,7 @@ pub unsafe fn tkill(tid: Pid, sig: Signal) -> io::Result<()> {
     backend::runtime::syscalls::tkill(tid, sig)
 }
 
-/// `rt_sigprocmask(how, set, oldset)`—Adjust the process signal mask.
+/// `rt_sigprocmask(how, set, oldset)`—Adjust the calling thread's signal mask.
 ///
 /// If this is ever exposed publicly, we should think about whether it should
 /// mask out signals reserved by libc.

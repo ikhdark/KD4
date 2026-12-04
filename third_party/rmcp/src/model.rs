@@ -60,7 +60,7 @@ pub fn object(value: serde_json::Value) -> JsonObject {
 #[macro_export]
 macro_rules! object {
     ({$($tt:tt)*}) => {
-        $crate::model::object(serde_json::json! {
+        $crate::model::object($crate::serde_json::json! {
             {$($tt)*}
         })
     };
@@ -81,6 +81,14 @@ pub trait ConstString: Default {
         Self::VALUE
     }
 }
+/// Declare a type that serializes to one fixed string.
+///
+/// ```
+/// // No serde, schemars, ConstString, or Cow imports needed.
+/// rmcp::const_string!(Status = "ready");
+/// let obj = rmcp::object!({"status": Status});
+/// assert_eq!(obj["status"], "ready");
+/// ```
 #[macro_export]
 macro_rules! const_string {
     ($name:ident = $value:literal) => {
@@ -88,55 +96,67 @@ macro_rules! const_string {
         #[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
         pub struct $name;
 
-        impl ConstString for $name {
+        impl $crate::model::ConstString for $name {
             const VALUE: &str = $value;
         }
 
-        impl serde::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        impl $crate::serde::Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error>
             where
-                S: serde::Serializer,
+                S: $crate::serde::Serializer,
             {
-                $value.serialize(serializer)
+                serializer.serialize_str($value)
             }
         }
 
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> Result<$name, D::Error>
+        impl<'de> $crate::serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> ::core::result::Result<$name, D::Error>
             where
-                D: serde::Deserializer<'de>,
+                D: $crate::serde::Deserializer<'de>,
             {
-                let s: String = serde::Deserialize::deserialize(deserializer)?;
+                let s: ::std::string::String = $crate::serde::Deserialize::deserialize(deserializer)?;
                 if s == $value {
-                    Ok($name)
+                    ::core::result::Result::Ok($name)
                 } else {
-                    Err(serde::de::Error::custom(format!(concat!(
+                    ::core::result::Result::Err($crate::serde::de::Error::custom(concat!(
                         "expect const string value \"",
                         $value,
                         "\""
-                    ))))
+                    )))
                 }
             }
         }
 
-        #[cfg(feature = "schemars")]
-        impl schemars::JsonSchema for $name {
-            fn schema_name() -> Cow<'static, str> {
-                Cow::Borrowed(stringify!($name))
+        $crate::__rmcp_const_string_schema!($name = $value);
+    };
+}
+
+#[cfg(feature = "schemars")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __rmcp_const_string_schema {
+    ($name:ident = $value:literal) => {
+        impl $crate::schemars::JsonSchema for $name {
+            fn schema_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(stringify!($name))
             }
 
-            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                use serde_json::{Map, json};
-
-                let mut schema_map = Map::new();
-                schema_map.insert("type".to_string(), json!("string"));
-                schema_map.insert("format".to_string(), json!("const"));
-                schema_map.insert("const".to_string(), json!($value));
-
-                schemars::Schema::from(schema_map)
+            fn json_schema(_: &mut $crate::schemars::SchemaGenerator) -> $crate::schemars::Schema {
+                $crate::schemars::Schema::from($crate::object!({
+                    "type": "string",
+                    "format": "const",
+                    "const": $value
+                }))
             }
         }
     };
+}
+
+#[cfg(not(feature = "schemars"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __rmcp_const_string_schema {
+    ($name:ident = $value:literal) => {};
 }
 
 const_string!(JsonRpcVersion2_0 = "2.0");
@@ -406,7 +426,10 @@ impl schemars::JsonSchema for NumberOrString {
         use serde_json::{Map, json};
 
         let mut number_schema = Map::new();
-        number_schema.insert("type".to_string(), json!("number"));
+        number_schema.insert("type".to_string(), json!("integer"));
+        number_schema.insert("format".to_string(), json!("int64"));
+        number_schema.insert("minimum".to_string(), json!(i64::MIN));
+        number_schema.insert("maximum".to_string(), json!(i64::MAX));
 
         let mut string_schema = Map::new();
         string_schema.insert("type".to_string(), json!("string"));
@@ -608,6 +631,26 @@ impl JsonRpcError {
             jsonrpc: JsonRpcVersion2_0,
             id,
             error,
+        }
+    }
+
+    /// Serialize this error for a legacy JSON-RPC binding that requires
+    /// `"id": null` when the request ID could not be determined.
+    ///
+    /// The ordinary serializer omits an absent ID for modern MCP. Bindings
+    /// that allow omission, including some legacy HTTP errors, should keep
+    /// using the ordinary serializer.
+    pub fn as_legacy_wire(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct LegacyError<'a> {
+            jsonrpc: JsonRpcVersion2_0,
+            id: &'a Option<RequestId>,
+            error: &'a ErrorData,
+        }
+        LegacyError {
+            jsonrpc: self.jsonrpc,
+            id: &self.id,
+            error: &self.error,
         }
     }
 }
@@ -1104,7 +1147,7 @@ impl CustomResult {
 
     /// Deserialize the result into a strongly-typed structure.
     pub fn result_as<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-        serde_json::from_value(self.0.clone())
+        T::deserialize(&self.0)
     }
 }
 
@@ -1175,7 +1218,7 @@ impl CustomNotification {
     pub fn params_as<T: DeserializeOwned>(&self) -> Result<Option<T>, serde_json::Error> {
         self.params
             .as_ref()
-            .map(|params| serde_json::from_value(params.clone()))
+            .map(T::deserialize)
             .transpose()
     }
 }
@@ -1211,7 +1254,7 @@ impl CustomRequest {
     pub fn params_as<T: DeserializeOwned>(&self) -> Result<Option<T>, serde_json::Error> {
         self.params
             .as_ref()
-            .map(|params| serde_json::from_value(params.clone()))
+            .map(T::deserialize)
             .transpose()
     }
 }
@@ -1497,7 +1540,7 @@ const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
 fn server_info_from_meta(meta: &MetaObject) -> Option<Implementation> {
     meta.get(SERVER_INFO_META_KEY)
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .and_then(|value| Implementation::deserialize(value).ok())
 }
 
 fn set_server_info_on_meta(meta: &mut MetaObject, server_info: Implementation) {
@@ -2298,6 +2341,10 @@ pub struct SubscriptionFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(with = "Vec<String>"))]
     pub resource_subscriptions: Option<Vec<String>>,
+    /// Task IDs whose status notifications are requested (SEP-2663).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "Vec<String>"))]
+    pub task_ids: Option<Vec<String>>,
 }
 
 impl SubscriptionFilter {
@@ -2313,19 +2360,6 @@ impl SubscriptionFilter {
 
     /// Return the subset present in both filters.
     pub fn intersection(&self, other: &Self) -> Self {
-        let resource_subscriptions = self
-            .resource_subscriptions
-            .as_ref()
-            .and_then(|requested| {
-                other.resource_subscriptions.as_ref().map(|accepted| {
-                    requested
-                        .iter()
-                        .filter(|uri| accepted.contains(uri))
-                        .cloned()
-                        .collect()
-                })
-            })
-            .filter(|uris: &Vec<String>| !uris.is_empty());
         Self {
             tools_list_changed: (self.tools_list_changed == Some(true)
                 && other.tools_list_changed == Some(true))
@@ -2336,7 +2370,11 @@ impl SubscriptionFilter {
             resources_list_changed: (self.resources_list_changed == Some(true)
                 && other.resources_list_changed == Some(true))
             .then_some(true),
-            resource_subscriptions,
+            resource_subscriptions: subscription_intersection(
+                self.resource_subscriptions.as_deref(),
+                other.resource_subscriptions.as_deref(),
+            ),
+            task_ids: subscription_intersection(self.task_ids.as_deref(), other.task_ids.as_deref()),
         }
     }
 
@@ -2349,15 +2387,12 @@ impl SubscriptionFilter {
         ]
         .into_iter()
         .all(|(accepted, requested)| accepted != Some(true) || requested == Some(true));
-        let resources_are_subset = self.resource_subscriptions.as_ref().is_none_or(|accepted| {
-            accepted.iter().all(|uri| {
-                other
-                    .resource_subscriptions
-                    .as_ref()
-                    .is_some_and(|requested| requested.contains(uri))
-            })
-        });
-        booleans_are_subset && resources_are_subset
+        booleans_are_subset
+            && subscription_is_subset(
+                self.resource_subscriptions.as_deref(),
+                other.resource_subscriptions.as_deref(),
+            )
+            && subscription_is_subset(self.task_ids.as_deref(), other.task_ids.as_deref())
     }
 
     /// Return the requested notification types advertised by server capabilities.
@@ -2387,8 +2422,36 @@ impl SubscriptionFilter {
                 .is_some_and(|resources| resources.subscribe == Some(true))
                 .then(|| self.resource_subscriptions.clone())
                 .flatten(),
+            task_ids: capabilities.supports_tasks().then(|| self.task_ids.clone()).flatten(),
         }
     }
+}
+
+fn subscription_membership(list: &[String]) -> impl Fn(&String) -> bool + '_ {
+    // Keep small filters allocation-free; large filters need one borrowed
+    // index instead of a separate full scan per lookup.
+    let index = (list.len() > 8).then(|| {
+        list.iter().map(String::as_str).collect::<std::collections::HashSet<_>>()
+    });
+    move |item| match &index {
+        Some(index) => index.contains(item.as_str()),
+        None => list.contains(item),
+    }
+}
+
+fn subscription_intersection(left: Option<&[String]>, right: Option<&[String]>) -> Option<Vec<String>> {
+    let (left, right) = (left?, right?);
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let contains = subscription_membership(right);
+    let items: Vec<_> = left.iter().filter(|item| contains(item)).cloned().collect();
+    (!items.is_empty()).then_some(items)
+}
+
+fn subscription_is_subset(left: Option<&[String]>, right: Option<&[String]>) -> bool {
+    let left = left.unwrap_or_default();
+    left.is_empty() || right.is_some_and(|items| left.iter().all(subscription_membership(items)))
 }
 
 /// Builder for [`SubscriptionFilter`].
@@ -2432,6 +2495,18 @@ impl SubscriptionFilterBuilder {
             .resource_subscriptions
             .get_or_insert_default()
             .push(uri.into());
+        self
+    }
+
+    /// Opt in to status updates for the supplied task IDs.
+    pub fn task_ids(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.filter.task_ids = Some(ids.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Add one task ID to the status subscription set.
+    pub fn task_id(mut self, id: impl Into<String>) -> Self {
+        self.filter.task_ids.get_or_insert_default().push(id.into());
         self
     }
 
@@ -3008,11 +3083,10 @@ impl<T> SamplingContent<T> {
 
     /// Iterate over all content items
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        let items: Vec<&T> = match self {
-            SamplingContent::Single(item) => vec![item],
-            SamplingContent::Multiple(items) => items.iter().collect(),
-        };
-        items.into_iter()
+        match self {
+            SamplingContent::Single(item) => std::slice::from_ref(item).iter(),
+            SamplingContent::Multiple(items) => items.iter(),
+        }
     }
 }
 
@@ -3352,73 +3426,62 @@ impl CreateMessageRequestParams {
     /// - ToolUse content is only allowed in assistant messages
     /// - ToolResult content is only allowed in user messages
     /// - Messages with tool result content MUST NOT contain other content types
-    /// - Every assistant ToolUse must be balanced with a corresponding user ToolResult
+    /// - Each assistant tool-use group must have distinct IDs and be balanced
+    ///   by the immediately following user message
     pub fn validate(&self) -> Result<(), String> {
+        use SamplingMessageContentBlock::{ToolResult, ToolUse};
+
+        let mut pending = std::collections::HashSet::new();
         for msg in &self.messages {
-            for content in msg.content.iter() {
-                // ToolUse only in assistant messages, ToolResult only in user messages
-                match content {
-                    SamplingMessageContentBlock::ToolUse(_) if msg.role != Role::Assistant => {
-                        return Err("ToolUse content is only allowed in assistant messages".into());
+            if !pending.is_empty() {
+                if msg.role != Role::User {
+                    return Err("ToolUse must be followed by a user ToolResult message".into());
+                }
+                for content in msg.content.iter() {
+                    let ToolResult(result) = content else {
+                        return Err(
+                            "SamplingMessage with tool result content MUST NOT contain other content types"
+                                .into(),
+                        );
+                    };
+                    if !pending.remove(result.tool_use_id.as_str()) {
+                        return Err(format!(
+                            "ToolResult with toolUseId '{}' has no matching ToolUse",
+                            result.tool_use_id
+                        ));
                     }
-                    SamplingMessageContentBlock::ToolResult(_) if msg.role != Role::User => {
-                        return Err("ToolResult content is only allowed in user messages".into());
+                }
+                if !pending.is_empty() {
+                    return Err("ToolUse not balanced with ToolResult in the next message".into());
+                }
+                continue;
+            }
+
+            for content in msg.content.iter() {
+                match content {
+                    ToolUse(tool) => {
+                        if msg.role != Role::Assistant {
+                            return Err("ToolUse content is only allowed in assistant messages".into());
+                        }
+                        if !pending.insert(tool.id.as_str()) {
+                            return Err(format!("duplicate ToolUse id '{}'", tool.id));
+                        }
+                    }
+                    ToolResult(result) => {
+                        if msg.role != Role::User {
+                            return Err("ToolResult content is only allowed in user messages".into());
+                        }
+                        return Err(format!(
+                            "ToolResult with toolUseId '{}' has no matching ToolUse",
+                            result.tool_use_id
+                        ));
                     }
                     _ => {}
                 }
             }
-
-            // Tool result messages MUST NOT contain other content types
-            let contents: Vec<_> = msg.content.iter().collect();
-            let has_tool_result = contents
-                .iter()
-                .any(|c| matches!(c, SamplingMessageContentBlock::ToolResult(_)));
-            if has_tool_result
-                && contents
-                    .iter()
-                    .any(|c| !matches!(c, SamplingMessageContentBlock::ToolResult(_)))
-            {
-                return Err(
-                    "SamplingMessage with tool result content MUST NOT contain other content types"
-                        .into(),
-                );
-            }
         }
-
-        // Every assistant ToolUse must be balanced with a user ToolResult
-        self.validate_tool_use_result_balance()?;
-
-        Ok(())
-    }
-
-    fn validate_tool_use_result_balance(&self) -> Result<(), String> {
-        let mut pending_tool_use_ids: Vec<String> = Vec::new();
-        for msg in &self.messages {
-            if msg.role == Role::Assistant {
-                for content in msg.content.iter() {
-                    if let SamplingMessageContentBlock::ToolUse(tu) = content {
-                        pending_tool_use_ids.push(tu.id.clone());
-                    }
-                }
-            } else if msg.role == Role::User {
-                for content in msg.content.iter() {
-                    if let SamplingMessageContentBlock::ToolResult(tr) = content {
-                        if !pending_tool_use_ids.contains(&tr.tool_use_id) {
-                            return Err(format!(
-                                "ToolResult with toolUseId '{}' has no matching ToolUse",
-                                tr.tool_use_id
-                            ));
-                        }
-                        pending_tool_use_ids.retain(|id| id != &tr.tool_use_id);
-                    }
-                }
-            }
-        }
-        if !pending_tool_use_ids.is_empty() {
-            return Err(format!(
-                "ToolUse with id(s) {:?} not balanced with ToolResult",
-                pending_tool_use_ids
-            ));
+        if !pending.is_empty() {
+            return Err("ToolUse not balanced with ToolResult in the next message".into());
         }
         Ok(())
     }
@@ -3983,13 +4046,25 @@ enum ElicitRequestParamsWire {
         #[serde(default)]
         elicitation_id: String,
     },
-    #[serde(untagged, rename_all = "camelCase")]
-    LegacyForm {
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
-        meta: Option<RequestMetaObject>,
-        message: String,
-        requested_schema: ElicitationSchema,
-    },
+    #[serde(untagged)]
+    LegacyForm(LegacyElicitationForm),
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+struct LegacyElicitationForm {
+    #[serde(default, rename = "mode", skip_serializing, deserialize_with = "reject_legacy_mode")]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    _mode: (),
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    meta: Option<RequestMetaObject>,
+    message: String,
+    requested_schema: ElicitationSchema,
+}
+
+fn reject_legacy_mode<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("legacy elicitation forms must omit mode"))
 }
 
 impl TryFrom<ElicitRequestParamsWire> for ElicitRequestParams {
@@ -4002,11 +4077,12 @@ impl TryFrom<ElicitRequestParamsWire> for ElicitRequestParams {
                 message,
                 requested_schema,
             }
-            | ElicitRequestParamsWire::LegacyForm {
+            | ElicitRequestParamsWire::LegacyForm(LegacyElicitationForm {
                 meta,
                 message,
                 requested_schema,
-            } => Ok(ElicitRequestParams::FormElicitationParams {
+                ..
+            }) => Ok(ElicitRequestParams::FormElicitationParams {
                 meta,
                 message,
                 requested_schema,
@@ -5057,37 +5133,97 @@ ts_union!(
     | CustomNotification;
 );
 
-ts_union!(
-    export type ServerResult =
-    | DiscoverResult
-    | InitializeResult
-    | CompleteResult
-    | GetPromptResult
-    | ListPromptsResult
-    | ListResourcesResult
-    | ListResourceTemplatesResult
-    | ReadResourceResult
-    | SubscriptionsListenResult
-    | ListToolsResult
-    | ListSkillsResult
-    | GetSkillResult
-    | ElicitResult
-    | CreateTaskResult
-    | GetTaskResult
-    | CallToolResult
-    | InputRequiredResult
-    // TaskAckResult must come after CallToolResult/InputRequiredResult in this
-    // untagged union: it only carries `resultType`, so it would otherwise
-    // shadow any result that includes `resultType: "complete"`.
-    | TaskAckResult
-    | EmptyResult
-    | CustomResult
-    ;
+// ResultType is an open discriminator. Check it before trying structural
+// complete-result forms, so an extension/interim shape cannot be mistaken
+// for a standard response and lose arbitrary fields.
+macro_rules! server_result_union {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Serialize, Clone)]
+        #[serde(untagged)]
+        #[allow(clippy::large_enum_variant)]
+        #[non_exhaustive]
+        #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+        pub enum ServerResult {
+            $($variant($variant),)+
+            InputRequiredResult(InputRequiredResult),
+            CreateTaskResult(CreateTaskResult),
+            CustomResult(CustomResult),
+        }
+
+        ts_union!(@impl_from ServerResult {
+            $(| $variant)+ | InputRequiredResult | CreateTaskResult | CustomResult;
+        });
+
+        impl<'de> Deserialize<'de> for ServerResult {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let wire = Value::deserialize(deserializer)?;
+                match wire.get("resultType") {
+                    None | Some(Value::String(_)) => {}
+                    Some(_) => return Err(serde::de::Error::custom("resultType must be a string")),
+                }
+                match wire.get("resultType").and_then(Value::as_str) {
+                    None | Some("complete") => {}
+                    Some("input_required") => {
+                        return InputRequiredResult::deserialize(&wire)
+                            .map(Self::InputRequiredResult)
+                            .map_err(serde::de::Error::custom);
+                    }
+                    Some("task") => {
+                        return CreateTaskResult::deserialize(&wire)
+                            .map(Self::CreateTaskResult)
+                            .map_err(serde::de::Error::custom);
+                    }
+                    Some(_) => return Ok(Self::CustomResult(CustomResult(wire))),
+                }
+
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum CompleteResultShape {
+                    $($variant($variant),)+
+                }
+
+                match CompleteResultShape::deserialize(&wire) {
+                    $(Ok(CompleteResultShape::$variant(result)) => Ok(Self::$variant(result)),)+
+                    Err(_) => Ok(Self::CustomResult(CustomResult(wire))),
+                }
+            }
+        }
+    };
+}
+
+server_result_union!(
+    DiscoverResult,
+    InitializeResult,
+    CompleteResult,
+    GetPromptResult,
+    ListPromptsResult,
+    ListResourcesResult,
+    ListResourceTemplatesResult,
+    ReadResourceResult,
+    SubscriptionsListenResult,
+    ListToolsResult,
+    ListSkillsResult,
+    GetSkillResult,
+    ElicitResult,
+    GetTaskResult,
+    CallToolResult,
+    TaskAckResult,
+    EmptyResult,
 );
 
 impl ServerResult {
     pub fn empty(_: ()) -> ServerResult {
         ServerResult::EmptyResult(EmptyResult {})
+    }
+
+    /// Upgrade an empty legacy acknowledgement for a peer using SEP-2322.
+    ///
+    /// The modern generic empty result and a task acknowledgement are
+    /// indistinguishable on the wire. Keep the existing typed shape for both.
+    pub fn ensure_complete_empty_result(&mut self) {
+        if matches!(self, Self::EmptyResult(_)) {
+            *self = Self::TaskAckResult(TaskAckResult::new());
+        }
     }
 
     /// Empty `tasks/update` / `tasks/cancel` acknowledgement carrying the
@@ -5323,6 +5459,238 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn subscription_filter_preserves_task_ids_and_large_membership_order() {
+        let task_ids = ["t2", "t1", "t2"];
+        let mut requested = SubscriptionFilter::builder().task_ids(task_ids).build();
+        let supported = ServerCapabilities::builder().enable_tasks().build();
+        assert_eq!(
+            serde_json::to_value(&requested).unwrap(),
+            json!({ "taskIds": task_ids })
+        );
+        assert_eq!(
+            serde_json::from_value::<SubscriptionFilter>(json!({ "taskIds": task_ids })).unwrap(),
+            requested
+        );
+        assert_eq!(requested.supported_by(&supported), requested);
+        assert_eq!(
+            requested.supported_by(&ServerCapabilities::default()),
+            SubscriptionFilter::default()
+        );
+
+        requested.resource_subscriptions = Some(vec!["r12".into(), "r3".into(), "r12".into()]);
+        let accepted = SubscriptionFilter::builder()
+            .resource_subscriptions((0..20).map(|i| format!("r{i}")).rev())
+            .task_id("t2")
+            .build();
+        let intersection = requested.intersection(&accepted);
+        assert_eq!(intersection.task_ids, Some(vec!["t2".to_owned(); 2]));
+        assert_eq!(intersection.resource_subscriptions, requested.resource_subscriptions);
+        assert!(intersection.is_subset_of(&requested));
+        assert!(intersection.is_subset_of(&accepted));
+        assert!(!requested.is_subset_of(&accepted));
+        assert!(!accepted.is_subset_of(&requested));
+        assert_eq!(
+            accepted.intersection(&SubscriptionFilter::new()),
+            SubscriptionFilter::new()
+        );
+    }
+
+    #[test]
+    fn server_result_dispatches_by_discriminator_before_standard_shape() {
+        let interim = json!({
+            "resultType": "input_required", "messages": [], "inputRequests": {},
+            "requestState": "opaque"
+        });
+        let parsed: ServerResult = serde_json::from_value(interim).unwrap();
+        let ServerResult::InputRequiredResult(interim) = parsed else {
+            panic!("interim result was not dispatched to input_required");
+        };
+        assert_eq!(interim.request_state.as_deref(), Some("opaque"));
+        assert_eq!(interim.input_requests.unwrap().len(), 0);
+
+        let extension = json!({
+            "resultType": "com.example/custom", "tools": [], "customData": {"nested": [42]}
+        });
+        let ServerResult::CustomResult(custom) =
+            serde_json::from_value::<ServerResult>(extension.clone()).unwrap()
+        else {
+            panic!("extension fields were classified as a standard result");
+        };
+        assert_eq!(custom.0, extension);
+
+        let legacy = json!({"tools": []});
+        let modern = json!({"resultType":"complete", "tools": []});
+        for value in [legacy, modern] {
+            let parsed: ServerResult = serde_json::from_value(value).unwrap();
+            assert!(matches!(parsed, ServerResult::ListToolsResult(_)));
+        }
+        assert!(serde_json::from_value::<ServerResult>(json!({
+            "resultType":"input_required", "tools": []
+        })).is_err());
+        assert!(serde_json::from_value::<ServerResult>(json!({"resultType":"task"})).is_err());
+
+        let task = CreateTaskResult::new(Task::new("t", TaskStatus::Working, "start", "last"));
+        let mut value = serde_json::to_value(task).unwrap();
+        value["tools"] = json!([]);
+        assert!(matches!(
+            serde_json::from_value::<ServerResult>(value).unwrap(),
+            ServerResult::CreateTaskResult(_)
+        ));
+
+        // Integration through the outer buffered JSON-RPC/flatten path.
+        let parsed: ServerJsonRpcMessage = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 7, "result": extension
+        })).unwrap();
+        let (ServerResult::CustomResult(custom), RequestId::Number(7)) =
+            parsed.into_response().unwrap()
+        else {
+            panic!("outer JSON-RPC decode lost custom result or request ID");
+        };
+        assert_eq!(custom.0, extension);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn sampling_requires_immediate_balanced_tool_groups() {
+        use SamplingMessageContentBlock::{Text, ToolResult, ToolUse};
+        let message = |role, items| SamplingMessage {
+            role,
+            content: SamplingContent::Multiple(items),
+            meta: None,
+        };
+        let uses = |ids: &[&str]| message(
+            Role::Assistant,
+            ids.iter().map(|id| ToolUse(ToolUseContent::new(*id, "sample", JsonObject::new()))).collect(),
+        );
+        let results = |ids: &[&str]| message(
+            Role::User,
+            ids.iter().map(|id| ToolResult(ToolResultContent::new(*id, vec![]))).collect(),
+        );
+        let text = |role| message(role, vec![Text(TextContent::new("text"))]);
+        let validate = |history| CreateMessageRequestParams::new(history, 10).validate();
+
+        assert!(validate(vec![
+            text(Role::User),
+            uses(&["a", "b"]),
+            results(&["b", "a"]),
+            uses(&["a"]),
+            results(&["a"]),
+            text(Role::Assistant),
+        ]).is_ok());
+        for history in [
+            vec![uses(&["a"]), text(Role::User), results(&["a"])],
+            vec![uses(&["a"]), text(Role::Assistant), results(&["a"])],
+            vec![uses(&["a", "a"]), results(&["a"])],
+            vec![uses(&["a", "b"]), results(&["a"]), results(&["b"])],
+            vec![uses(&["a"]), results(&["a", "a"])],
+            vec![uses(&["a"]), results(&["different"])],
+            vec![results(&["a"])],
+            vec![uses(&["a"])],
+            vec![uses(&["a"]), message(Role::User, vec![
+                ToolResult(ToolResultContent::new("a", vec![])),
+                Text(TextContent::new("not a tool result")),
+            ])],
+        ] {
+            assert!(validate(history).is_err());
+        }
+
+        let ids: Vec<_> = (0..1024).map(|i| format!("tool-{i}")).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        assert!(validate(vec![uses(&ids), results(&ids)]).is_ok());
+        assert_eq!(SamplingContent::Single(5).iter().next(), Some(&5));
+        assert!(SamplingContent::<u32>::Multiple(vec![]).iter().next().is_none());
+    }
+
+    #[test]
+    fn legacy_elicitation_only_applies_when_mode_is_absent() {
+        let legacy = json!({
+            "message": "Please respond",
+            "requestedSchema": {"type": "object", "properties": {}}
+        });
+        assert!(matches!(
+            serde_json::from_value::<ElicitRequestParams>(legacy.clone()).unwrap(),
+            ElicitRequestParams::FormElicitationParams { .. }
+        ));
+        for unsupported_or_invalid in [json!("bogus"), json!("url"), json!(null), json!(12)] {
+            let mut invalid = legacy.clone();
+            invalid["mode"] = unsupported_or_invalid;
+            assert!(serde_json::from_value::<ElicitRequestParams>(invalid).is_err());
+        }
+        let mut tagged = legacy;
+        tagged["mode"] = json!("form");
+        assert!(matches!(
+            serde_json::from_value::<ElicitRequestParams>(tagged).unwrap(),
+            ElicitRequestParams::FormElicitationParams { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_result_can_keep_legacy_shape_or_carry_complete_and_metadata() {
+        let mut empty = ServerResult::empty(());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+        empty.ensure_complete_empty_result();
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({"resultType": "complete"}));
+        let wire = json!({"resultType": "complete", "_meta": {"test": 5}});
+        let parsed: ServerResult = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(parsed, ServerResult::TaskAckResult(_)));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+    }
+
+    #[test]
+    fn typed_custom_payloads_borrow_value_storage_and_preserve_results() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Typed {
+            items: Vec<i32>,
+        }
+        let wire = json!({"items": [1, 2], "unused": {"deep": [[1, 2]]}});
+        let want = Typed { items: vec![1, 2] };
+        assert_eq!(CustomResult::new(wire.clone()).result_as::<Typed>().unwrap(), want);
+        assert_eq!(
+            CustomRequest::new("custom", Some(wire.clone())).params_as::<Typed>().unwrap(),
+            Some(Typed { items: vec![1, 2] })
+        );
+        assert_eq!(
+            CustomNotification::new("custom", Some(wire)).params_as::<Typed>().unwrap(),
+            Some(Typed { items: vec![1, 2] })
+        );
+        assert_eq!(CustomRequest::new("custom", None).params_as::<Typed>().unwrap(), None);
+        assert!(CustomResult::new(json!({"items": "wrong"})).result_as::<Typed>().is_err());
+    }
+
+    #[cfg(feature = "schemars")]
+    #[test]
+    fn numeric_id_schema_requires_a_signed_64_bit_integer_or_string() {
+        let schema = serde_json::to_value(schemars::schema_for!(NumberOrString)).unwrap();
+        assert_eq!(schema["oneOf"][0]["type"], "integer");
+        assert_eq!(schema["oneOf"][0]["minimum"], i64::MIN);
+        assert_eq!(schema["oneOf"][0]["maximum"], i64::MAX);
+        assert_eq!(schema["oneOf"][1]["type"], "string");
+        assert!(serde_json::from_value::<RequestId>(json!(1.25)).is_err());
+        assert_eq!(serde_json::from_value::<RequestId>(json!(1.0)).unwrap(), RequestId::Number(1));
+    }
+
+    #[test]
+    fn legacy_unknown_error_id_is_explicit_null_only_on_legacy_wire() {
+        for error in [
+            ErrorData::invalid_request("invalid", None),
+            ErrorData::parse_error("parse", None),
+        ] {
+            let unknown = JsonRpcError::new(None, error.clone());
+            let modern = serde_json::to_value(&unknown).unwrap();
+            assert!(modern.get("id").is_none());
+            let legacy = serde_json::to_value(unknown.as_legacy_wire()).unwrap();
+            assert_eq!(legacy["id"], Value::Null);
+            assert!(legacy.as_object().unwrap().contains_key("id"));
+            assert_eq!(serde_json::from_value::<JsonRpcError>(legacy).unwrap(), unknown);
+
+            let known = JsonRpcError::new(Some(RequestId::Number(9)), error);
+            let modern = serde_json::to_value(&known).unwrap();
+            assert_eq!(modern["id"], 9);
+            assert_eq!(serde_json::to_value(known.as_legacy_wire()).unwrap(), modern);
+        }
+    }
 
     #[test]
     fn known_versions_are_ordered_oldest_first() {

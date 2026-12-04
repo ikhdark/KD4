@@ -10,12 +10,8 @@ use crate::backend::fd::{AsFd, AsRawFd};
 use crate::ffi::CStr;
 use core::mem::{self, MaybeUninit};
 use itoa::{Buffer, Integer};
-#[cfg(all(feature = "std", unix))]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(all(feature = "std", target_os = "wasi"))]
-use std::os::wasi::ffi::OsStrExt;
 #[cfg(feature = "std")]
-use {core::fmt, std::ffi::OsStr, std::path::Path};
+use {core::fmt, std::path::Path};
 
 /// Format an integer into a decimal `Path` component, without constructing a
 /// temporary `PathBuf` or `String`.
@@ -113,8 +109,7 @@ impl DecInt {
 impl AsRef<Path> for DecInt {
     #[inline]
     fn as_ref(&self) -> &Path {
-        let as_os_str: &OsStr = OsStrExt::from_bytes(self.as_bytes());
-        Path::new(as_os_str)
+        Path::new(self.as_str())
     }
 }
 

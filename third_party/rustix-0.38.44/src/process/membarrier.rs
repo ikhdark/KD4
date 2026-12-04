@@ -82,6 +82,10 @@ pub fn membarrier(cmd: MembarrierCommand) -> io::Result<()> {
 /// `membarrier(cmd, MEMBARRIER_CMD_FLAG_CPU, cpu)`—Perform a memory barrier
 /// with a specific CPU.
 ///
+/// The CPU flag is valid only with [`MembarrierCommand::PrivateExpeditedRseq`].
+/// Register it first via [`membarrier`] with
+/// [`MembarrierCommand::RegisterPrivateExpeditedRseq`].
+///
 /// # References
 ///  - [Linux]
 ///

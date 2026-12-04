@@ -10,6 +10,10 @@ use core::{fmt, mem};
 
 /// Implements an `ioctl` with no real arguments.
 ///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
+///
 /// To compute a value for the `OPCODE` argument, see the functions in the
 /// [`opcode`] module.
 ///
@@ -56,6 +60,10 @@ unsafe impl<const OPCODE: Opcode> Ioctl for NoArg<OPCODE> {
 ///
 /// Some `ioctl`s just read data into the userspace. As this is a popular
 /// pattern, this structure implements it.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 ///
 /// To compute a value for the `OPCODE` argument, see the functions in the
 /// [`opcode`] module.
@@ -110,6 +118,10 @@ unsafe impl<const OPCODE: Opcode, Output> Ioctl for Getter<OPCODE, Output> {
 /// the `ioctl`.
 ///
 /// The opcode must be read-only.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 ///
 /// To compute a value for the `OPCODE` argument, see the functions in the
 /// [`opcode`] module.
@@ -166,6 +178,10 @@ unsafe impl<const OPCODE: Opcode, Input> Ioctl for Setter<OPCODE, Input> {
 /// The ioctl takes a reference to a struct that it reads its input from,
 /// then writes output to the same struct.
 ///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
+///
 /// To compute a value for the `OPCODE` argument, see the functions in the
 /// [`opcode`] module.
 ///
@@ -208,6 +224,10 @@ unsafe impl<'a, const OPCODE: Opcode, T> Ioctl for Updater<'a, OPCODE, T> {
 }
 
 /// Implements an `ioctl` that passes an integer into the `ioctl`.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 ///
 /// To compute a value for the `OPCODE` argument, see the functions in the
 /// [`opcode`] module.

@@ -1562,6 +1562,12 @@ where
     L: Layer<S>,
     S: Subscriber,
 {
+    fn on_register_dispatch(&self, subscriber: &Dispatch) {
+        if let Some(layer) = self {
+            layer.on_register_dispatch(subscriber);
+        }
+    }
+
     fn on_layer(&mut self, subscriber: &mut S) {
         if let Some(ref mut layer) = self {
             layer.on_layer(subscriber)
@@ -1778,6 +1784,11 @@ feature! {
         L: Layer<S>,
         S: Subscriber,
     {
+        fn on_register_dispatch(&self, subscriber: &Dispatch) {
+            for layer in self {
+                layer.on_register_dispatch(subscriber);
+            }
+        }
 
         fn on_layer(&mut self, subscriber: &mut S) {
             for l in self {
@@ -1786,17 +1797,16 @@ feature! {
         }
 
         fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-            // Return highest level of interest.
-            let mut interest = Interest::never();
-            for l in self {
-                let new_interest = l.register_callsite(metadata);
-                if (interest.is_sometimes() && new_interest.is_always())
-                    || (interest.is_never() && !new_interest.is_never())
-                {
-                    interest = new_interest;
+            // Global filtering is conjunctive, like `enabled`. `Filtered`
+            // layers report their separate interests to the Registry and
+            // return Always here so they cannot reject a sibling's callsite.
+            let mut interest = Interest::always();
+            for layer in self {
+                let next = layer.register_callsite(metadata);
+                if next.is_never() || (interest.is_always() && next.is_sometimes()) {
+                    interest = next;
                 }
             }
-
             interest
         }
 
@@ -1864,11 +1874,22 @@ feature! {
             }
         }
 
+        fn on_id_change(&self, old: &span::Id, new: &span::Id, ctx: Context<'_, S>) {
+            for layer in self {
+                layer.on_id_change(old, new, ctx.clone());
+            }
+        }
+
         #[doc(hidden)]
         unsafe fn downcast_raw(&self, id: TypeId) -> Option<*const ()> {
             // If downcasting to `Self`, return a pointer to `self`.
             if id == TypeId::of::<Self>() {
                 return Some(self as *const _ as *const ());
+            }
+
+            if id == TypeId::of::<NoneLayerMarker>() {
+                return self.iter().all(layer_is_none)
+                    .then_some(&NONE_LAYER_MARKER as *const _ as *const ());
             }
 
             // Someone is looking for per-layer filters. But, this `Vec`

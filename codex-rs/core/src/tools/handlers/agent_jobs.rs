@@ -18,6 +18,8 @@ use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::schema_validation::DenyExternalSchemaRetrieval;
+use codex_protocol::schema_validation::check_input_schema;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::StreamExt;
@@ -311,6 +313,13 @@ fn validate_agent_job_output_schema(schema: &Value) -> Result<(), FunctionCallEr
             "output_schema must be a JSON Schema object".to_string(),
         ));
     }
+    check_input_schema(schema)
+        .map_err(|error| FunctionCallError::RespondToModel(format!("invalid output_schema: {error}")))?;
+    if jsonschema::Draft::default().detect(schema) == jsonschema::Draft::Unknown {
+        return Err(FunctionCallError::RespondToModel(
+            "output_schema declares an unsupported JSON Schema dialect".to_string(),
+        ));
+    }
     jsonschema::meta::validate(schema).map_err(|error| {
         FunctionCallError::RespondToModel(format!(
             "output_schema is not a valid JSON Schema: {error}"
@@ -329,18 +338,39 @@ fn validate_agent_job_output_schema(schema: &Value) -> Result<(), FunctionCallEr
             "output_schema root type must allow JSON object results".to_string(),
         ));
     }
-    jsonschema::validator_for(schema).map_err(|error| {
-        FunctionCallError::RespondToModel(format!("output_schema could not be compiled: {error}"))
-    })?;
+    jsonschema::options()
+        .with_retriever(DenyExternalSchemaRetrieval)
+        .build(schema)
+        .map_err(|error| {
+            FunctionCallError::RespondToModel(format!("output_schema could not be compiled: {error}"))
+        })?;
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn agent_job_input_schema_budget() {
+    let schema = serde_json::json!({"type": "object"});
+    let result = serde_json::json!({"field": "value"});
+    assert!(validate_agent_job_output_schema(&schema).is_ok());
+    assert!(validate_agent_job_result(&schema, &result).is_ok());
+    let oversized = serde_json::json!({"type": "object", "description": "a".repeat(4 * 1024 * 1024)});
+    assert!(validate_agent_job_output_schema(&oversized).is_err());
+    assert!(validate_agent_job_result(&oversized, &result).is_err());
+}
+
 fn validate_agent_job_result(schema: &Value, result: &Value) -> Result<(), FunctionCallError> {
-    let validator = jsonschema::validator_for(schema).map_err(|error| {
-        FunctionCallError::Fatal(format!(
-            "stored agent job output_schema could not be compiled: {error}"
-        ))
+    check_input_schema(schema).map_err(|error| {
+        FunctionCallError::Fatal(format!("invalid stored agent job output_schema: {error}"))
     })?;
+    let validator = jsonschema::options()
+        .with_retriever(DenyExternalSchemaRetrieval)
+        .build(schema)
+        .map_err(|error| {
+            FunctionCallError::Fatal(format!(
+                "stored agent job output_schema could not be compiled: {error}"
+            ))
+        })?;
     let Some(failure) = crate::tools::registry::argument_schema_diagnostic(&validator, schema, result)
     else {
         return Ok(());

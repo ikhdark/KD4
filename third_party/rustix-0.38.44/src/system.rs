@@ -1,9 +1,7 @@
 //! Uname and other system-level functions.
 //!
-//! # Safety
-//!
-//! This function converts from `struct utsname` fields provided from the
-//! kernel into `&str` references, which assumes that they're NUL-terminated.
+//! The [`Uname`] accessors borrow NUL-terminated fields from the kernel as
+//! [`CStr`] values; those fields are not necessarily UTF-8.
 #![allow(unsafe_code)]
 
 use crate::backend;
@@ -58,7 +56,7 @@ pub fn uname() -> Uname {
 pub struct Uname(backend::system::types::RawUname);
 
 impl Uname {
-    /// `sysname`—Operating system release name
+    /// `sysname`—Operating system name.
     #[inline]
     pub fn sysname(&self) -> &CStr {
         Self::to_cstr(self.0.sysname.as_ptr().cast())
@@ -143,7 +141,7 @@ impl fmt::Debug for Uname {
 /// # References
 ///  - [Linux]
 ///
-/// [Linux]: https://man7.org/linux/man-pages/man2/uname.2.html
+/// [Linux]: https://man7.org/linux/man-pages/man2/sysinfo.2.html
 #[cfg(linux_kernel)]
 #[inline]
 pub fn sysinfo() -> Sysinfo {

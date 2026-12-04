@@ -1,62 +1,43 @@
 use crate::canonical::ir::{
-    ArrayLeaf, BoundCardinality, Bounds, ContainsFacet, Distinctness, LengthBounds, Schema,
+    drop_subsumed as prune, ArrayLeaf, BoundCardinality, Bounds, ContainsFacet, Distinctness,
+    LengthBounds, Schema,
 };
 
-/// Array leaves merged per distinctness state and item schema, free of subsumed windows. Inserts
-/// are batched; the form is restored before any read, so the order in which leaves arrive cannot
-/// change the result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Array leaves merged per distinctness state and item schema, free of subsumed windows.
+/// A read caches a projection, not a new batch: absorbed or widened leaves must not affect the
+/// result of later inserts. Removing leaves explicitly starts a new batch from the survivors.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ArrayLeaves {
     leaves: Vec<ArrayLeaf>,
-    canonical: bool,
-}
-
-impl Default for ArrayLeaves {
-    fn default() -> Self {
-        Self {
-            leaves: Vec::new(),
-            canonical: true,
-        }
-    }
+    canonical: Option<Vec<ArrayLeaf>>,
 }
 
 impl ArrayLeaves {
-    pub(crate) fn insert(&mut self, leaf: ArrayLeaf) {
-        self.leaves.push(leaf);
-        self.canonical = false;
-    }
-
-    fn canonicalize(&mut self) {
-        if self.canonical {
-            return;
+    pub(crate) fn insert(&mut self, mut leaf: ArrayLeaf) {
+        if !leaf.contains.is_sorted() {
+            leaf.contains.sort_unstable();
         }
-        let was_empty = self.leaves.is_empty();
-        self.leaves = merge(std::mem::take(&mut self.leaves));
-        extend_over_bare_windows(&mut self.leaves);
-        hand_off_empty(&mut self.leaves);
-        // Extending can overlap the windows of leaves sharing their facets; fold those again.
-        self.leaves = merge(std::mem::take(&mut self.leaves));
-        absorb_trivially_distinct(&mut self.leaves);
-        absorb_trivially_conforming(&mut self.leaves);
-        drop_subsumed(&mut self.leaves);
-        self.canonical = true;
-        // `is_empty` reads the batch without canonicalizing, which relies on this.
-        debug_assert_eq!(
-            self.leaves.is_empty(),
-            was_empty,
-            "merging emptied the leaves"
-        );
+        self.canonical = None;
+        self.leaves.push(leaf);
     }
 
     pub(crate) fn clear(&mut self) {
         self.leaves.clear();
-        self.canonical = true;
+        self.canonical = None;
     }
 
-    /// Dropping leaves can neither make two of the rest mergeable nor subsume one by another.
-    pub(crate) fn retain(&mut self, keep: impl FnMut(&ArrayLeaf) -> bool) {
-        self.canonicalize();
-        self.leaves.retain(keep);
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&ArrayLeaf) -> bool) {
+        // Test the canonical leaves, as callers use their settled bounds to move or remove them.
+        // A no-op retain still leaves the original batch intact.
+        let old_len = self.as_slice().len();
+        if let Some(canonical) = &mut self.canonical {
+            canonical.retain(keep);
+            if canonical.len() != old_len {
+                self.leaves.clone_from(canonical);
+            }
+        } else {
+            self.leaves.retain(&mut keep);
+        }
     }
 
     /// Merging never removes the last leaf, so this reads the batch without canonicalizing.
@@ -65,8 +46,11 @@ impl ArrayLeaves {
     }
 
     pub(crate) fn as_slice(&mut self) -> &[ArrayLeaf] {
-        self.canonicalize();
-        &self.leaves
+        if self.leaves.len() < 2 {
+            return &self.leaves;
+        }
+        self.canonical
+            .get_or_insert_with(|| canonicalize(self.leaves.clone()))
     }
 }
 
@@ -74,10 +58,27 @@ impl IntoIterator for ArrayLeaves {
     type Item = ArrayLeaf;
     type IntoIter = std::vec::IntoIter<ArrayLeaf>;
 
-    fn into_iter(mut self) -> Self::IntoIter {
-        self.canonicalize();
-        self.leaves.into_iter()
+    fn into_iter(self) -> Self::IntoIter {
+        self.canonical
+            .unwrap_or_else(|| canonicalize(self.leaves))
+            .into_iter()
     }
+}
+
+fn canonicalize(leaves: Vec<ArrayLeaf>) -> Vec<ArrayLeaf> {
+    if leaves.len() < 2 {
+        return leaves;
+    }
+    let mut leaves = merge(leaves);
+    extend_over_bare_windows(&mut leaves);
+    hand_off_empty(&mut leaves);
+    // Extending can overlap the windows of leaves sharing their facets; fold those again.
+    let mut leaves = merge(leaves);
+    absorb_trivially_distinct(&mut leaves);
+    absorb_trivially_conforming(&mut leaves);
+    drop_subsumed(&mut leaves);
+    debug_assert!(!leaves.is_empty(), "merging emptied the leaves");
+    leaves
 }
 
 /// Fold the length windows of leaves that agree on distinctness and the item schema.
@@ -191,11 +192,31 @@ fn constrains_only_length(leaf: &ArrayLeaf) -> bool {
 ///       ]
 /// ```
 fn extend_over_bare_windows(leaves: &mut [ArrayLeaf]) {
-    let bare: Vec<LengthBounds> = leaves
-        .iter()
-        .filter(|leaf| constrains_only_length(leaf))
-        .map(|leaf| leaf.lengths.clone())
-        .collect();
+    let one = BoundCardinality::from(1);
+    let bare = Bounds::merge_all(
+        leaves
+            .iter()
+            .filter_map(|leaf| {
+                if constrains_only_length(leaf) {
+                    return Some(leaf.lengths.clone());
+                }
+                // An earlier union may already have absorbed a bare short window into this
+                // branch. Recover the lengths for which that branch still accepts every array.
+                if leaf.distinctness == Distinctness::AllDistinct
+                    && leaf.items.is_none()
+                    && leaf.prefix.is_empty()
+                    && leaf.contains.is_empty()
+                    && leaf.lengths.minimum.as_ref().is_none_or(|min| min <= &one)
+                {
+                    return Some(leaf.lengths.clone().intersect(LengthBounds {
+                        minimum: None,
+                        maximum: Some(one.clone()),
+                    }));
+                }
+                None
+            })
+            .collect(),
+    );
     if bare.is_empty() {
         return;
     }
@@ -222,8 +243,21 @@ fn extend_over_bare_windows(leaves: &mut [ArrayLeaf]) {
     }
 }
 
+/// Whether the empty array satisfies all facets except the length window.
+fn facets_accept_empty(leaf: &ArrayLeaf) -> bool {
+    leaf.distinctness != Distinctness::SomeRepeated
+        && leaf.contains.iter().all(|facet| {
+            facet.minimum.as_ref().is_some_and(BoundCardinality::is_zero)
+        })
+}
+
+fn accepts_empty(leaf: &ArrayLeaf) -> bool {
+    facets_accept_empty(leaf)
+        && leaf.lengths.minimum.as_ref().is_none_or(BoundCardinality::is_zero)
+}
+
 /// Drop a `minItems: 1` when another branch admits the empty array: the drop adds only `[]`, which
-/// that branch accepts and which satisfies any item schema and distinctness vacuously.
+/// that branch accepts. The empty array vacuously satisfies any item schema.
 /// ```text
 /// e.g.  anyOf [
 ///         {"type": "array", "uniqueItems": true, "minItems": 1},
@@ -234,18 +268,7 @@ fn extend_over_bare_windows(leaves: &mut [ArrayLeaf]) {
 ///       ]
 /// ```
 fn hand_off_empty(leaves: &mut [ArrayLeaf]) {
-    // A `contains` demand floors the length on its own, so such a leaf rejects the empty array
-    // even with no window minimum.
-    if !leaves.iter().any(|leaf| {
-        leaf.lengths
-            .minimum
-            .as_ref()
-            .is_none_or(BoundCardinality::is_zero)
-            && leaf
-                .contains
-                .iter()
-                .all(|facet| facet.effective_minimum().is_zero())
-    }) {
+    if !leaves.iter().any(accepts_empty) {
         return;
     }
     let one = BoundCardinality::from(1);
@@ -333,13 +356,13 @@ fn absorb_trivially_conforming(leaves: &mut Vec<ArrayLeaf>) {
         return;
     };
     let window = leaves[trivial].lengths.clone();
-    // Merging the pair yields one window exactly when they overlap or touch. A `contains` leaf
-    // stays apart: the empty array fails its demand, so widening over it would admit too much.
+    // Merging the pair yields one window exactly when they overlap or touch. Only targets whose
+    // other facets already admit the empty array can absorb the whole window.
     let Some((target, widened)) = leaves
         .iter()
         .enumerate()
         .filter(|(_, leaf)| {
-            (leaf.items.is_some() || !leaf.prefix.is_empty()) && leaf.contains.is_empty()
+            (leaf.items.is_some() || !leaf.prefix.is_empty()) && facets_accept_empty(leaf)
         })
         .find_map(|(index, leaf)| {
             let merged = Bounds::merge_all(vec![leaf.lengths.clone(), window.clone()]);
@@ -362,71 +385,56 @@ fn absorb_trivially_conforming(leaves: &mut Vec<ArrayLeaf>) {
 ///         {"type": "array", "uniqueItems": true}
 ///       ]  =>  {"type": "array"}
 fn drop_subsumed(leaves: &mut Vec<ArrayLeaf>) {
-    if leaves.len() < 2 {
-        return;
-    }
-    let mut keep = vec![true; leaves.len()];
-    for (index, leaf) in leaves.iter().enumerate() {
-        for (other_index, other) in leaves.iter().enumerate() {
-            if index == other_index || !keep[other_index] || !keep[index] {
-                continue;
-            }
-            // Element constraints are compared only for equality: deciding that one schema admits
-            // every element another does needs a subsumption test the algebra does not have. So
-            // `other` is looser exactly when its per-index schemas are an equal prefix of `leaf`'s,
-            // it places nothing beyond them, and every count demand it makes is one `leaf` repeats
-            // verbatim, while `leaf` constrains further.
-            let repeats_demands = other
-                .contains
-                .iter()
-                .all(|demand| leaf.contains.contains(demand));
-            let looser_items = other.items.is_none()
-                && repeats_demands
-                && leaf.prefix.starts_with(&other.prefix)
-                && (leaf.items.is_some()
-                    || leaf.prefix.len() > other.prefix.len()
-                    || leaf.contains.len() > other.contains.len());
-            let same_elements = other.prefix == leaf.prefix
-                && other.items == leaf.items
-                && other.contains == leaf.contains;
-            // A window of at most one item holds nothing that can repeat, so a demand for distinct
-            // elements is met there whatever the leaf says.
-            let distinct_already = leaf
-                .lengths
-                .maximum
-                .as_ref()
-                .is_some_and(|max| *max <= BoundCardinality::from(1));
+    let one = BoundCardinality::from(1);
+    prune(
+        leaves,
+        |leaf| Some((leaf.lengths.minimum.clone(), leaf.lengths.maximum.clone())),
+        |_, other, _, leaf| {
+            // A one-item window is already distinct. Check this and the indexed length window
+            // before comparing any per-index schemas or demands.
             let looser_distinctness = match other.distinctness {
                 Distinctness::Unconstrained => true,
-                Distinctness::AllDistinct => match leaf.distinctness {
-                    Distinctness::AllDistinct => true,
-                    Distinctness::Unconstrained | Distinctness::SomeRepeated => distinct_already,
-                },
-                Distinctness::SomeRepeated => match leaf.distinctness {
-                    Distinctness::SomeRepeated => true,
-                    Distinctness::Unconstrained | Distinctness::AllDistinct => false,
-                },
+                Distinctness::AllDistinct => {
+                    leaf.distinctness == Distinctness::AllDistinct
+                        || leaf.lengths.maximum.as_ref().is_some_and(|max| max <= &one)
+                }
+                Distinctness::SomeRepeated => leaf.distinctness == Distinctness::SomeRepeated,
             };
-            let wider = other.lengths.covers(&leaf.lengths)
-                && looser_distinctness
-                && (looser_items || same_elements);
-            // Leaves agreeing on every facet but the window were folded by merging, so one of the
-            // facets is strictly looser here and decides which leaf goes.
-            debug_assert!(
-                !wider || other.distinctness != leaf.distinctness || !same_elements,
-                "merging left two leaves carrying the same facets"
-            );
-            let free_of_distinctness = matches!(other.distinctness, Distinctness::Unconstrained)
-                && !matches!(leaf.distinctness, Distinctness::Unconstrained);
-            if wider && (free_of_distinctness || looser_items) {
-                keep[index] = false;
+            if !looser_distinctness {
+                return false;
+            }
+            // Equality, or a strict prefix/subset of constraints, is the only implication we
+            // recognize here. Matching counts must cover precisely the same schema and window.
+            let free_of_distinctness = other.distinctness == Distinctness::Unconstrained
+                && leaf.distinctness != Distinctness::Unconstrained;
+            let same_elements = free_of_distinctness
+                && other.items == leaf.items
+                && other.prefix == leaf.prefix
+                && other.contains == leaf.contains;
+            let looser_items = other.items.is_none()
+                && (leaf.items.is_some()
+                    || leaf.prefix.len() > other.prefix.len()
+                    || leaf.contains.len() > other.contains.len())
+                && leaf.prefix.starts_with(&other.prefix)
+                && contains_all(&leaf.contains, &other.contains);
+            same_elements || looser_items
+        },
+    );
+}
+
+/// Both slices are sorted when inserted. Reusing a matching facet preserves the original
+/// membership (not multiplicity) test if a facet is repeated.
+fn contains_all(facets: &[ContainsFacet], demands: &[ContainsFacet]) -> bool {
+    debug_assert!(facets.is_sorted() && demands.is_sorted());
+    let mut rest = facets;
+    demands.iter().all(|demand| {
+        while let Some((first, tail)) = rest.split_first() {
+            match first.cmp(demand) {
+                std::cmp::Ordering::Less => rest = tail,
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Greater => return false,
             }
         }
-    }
-    let mut index = 0;
-    leaves.retain(|_| {
-        let keeps = keep[index];
-        index += 1;
-        keeps
-    });
+        false
+    })
 }

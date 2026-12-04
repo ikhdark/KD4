@@ -1,3 +1,4 @@
+use super::buffer::Retired;
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{Buffer, BufferStatus, Config, Counts, Prioritized, Recv, Send, Stream, StreamId};
@@ -12,7 +13,7 @@ use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::{fmt, io};
 
 #[derive(Debug)]
@@ -111,6 +112,48 @@ struct SendBuffer<B> {
     inner: Mutex<Buffer<Frame<B>>>,
 }
 
+// Declare this before locking Inner. User-owned DATA destructors can
+// release a handle to the same connection, so their last owner must
+// outlive both mutex guards.
+struct DeferredDrops<'a, B> {
+    buffer: &'a SendBuffer<B>,
+    retired: Retired<Frame<B>>,
+}
+
+struct LockedBuffer<'a, B> {
+    buffer: MutexGuard<'a, Buffer<Frame<B>>>,
+    retired: &'a mut Retired<Frame<B>>,
+}
+
+impl<'a, B> std::ops::Deref for LockedBuffer<'a, B> {
+    type Target = Buffer<Frame<B>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buffer
+    }
+}
+
+impl<B> std::ops::DerefMut for LockedBuffer<'_, B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buffer
+    }
+}
+
+impl<B> Drop for LockedBuffer<'_, B> {
+    fn drop(&mut self) {
+        self.buffer.take_retired(self.retired);
+    }
+}
+
+impl<B> DeferredDrops<'_, B> {
+    fn lock(&mut self) -> LockedBuffer<'_, B> {
+        LockedBuffer {
+            buffer: self.buffer.inner.lock().unwrap(),
+            retired: &mut self.retired,
+        }
+    }
+}
+
 // ===== impl Streams =====
 
 impl<B, P> Streams<B, P>
@@ -154,9 +197,7 @@ where
             me.refs += 1;
 
             // Pending-accepted remotely-reset streams are counted.
-            if stream.state.is_remote_reset() {
-                me.counts.dec_num_remote_reset_streams();
-            }
+            me.counts.release_remote_reset(stream);
 
             StreamRef {
                 opaque: OpaqueStreamRef::new(self.inner.clone(), stream),
@@ -199,8 +240,9 @@ where
             ready!(dst.poll_ready(cx))?;
 
             let status = {
+                let mut deferred = self.send_buffer.defer_drops();
                 let mut me = self.inner.lock().unwrap();
-                let status = me.buffer_pending(&self.send_buffer, dst)?;
+                let status = me.buffer_pending(&mut deferred, dst)?;
 
                 // Register the task while holding the same lock used to
                 // observe that all pending frames have been buffered. A
@@ -223,8 +265,9 @@ where
             ready!(dst.flush(cx))?;
 
             let reclaimed = {
+                let mut deferred = self.send_buffer.defer_drops();
                 let mut me = self.inner.lock().unwrap();
-                me.reclaim_written_frame(&self.send_buffer, dst)
+                me.reclaim_written_frame(&mut deferred, dst)
             };
 
             if !reclaimed {
@@ -238,10 +281,11 @@ where
         frame: &frame::Settings,
         is_initial: bool,
     ) -> Result<(), Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
 
-        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let mut send_buffer = deferred.lock();
         let send_buffer = &mut *send_buffer;
 
         me.counts.apply_remote_settings(frame, is_initial);
@@ -318,6 +362,7 @@ where
         if *request.method() == Method::HEAD {
             stream.content_length = ContentLength::Head;
         }
+        stream.is_connect = *request.method() == Method::CONNECT;
 
         // Convert the message
         let headers =
@@ -390,31 +435,36 @@ impl<B> DynStreams<'_, B> {
 
     /// Reports whether the connection must refuse the stream opened by the peer.
     pub fn recv_headers(&mut self, frame: frame::Headers) -> Result<RecvOutcome, Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
 
-        me.recv_headers(self.peer, self.send_buffer, frame)
+        me.recv_headers(self.peer, &mut deferred, frame)
     }
 
     pub fn recv_data(&mut self, frame: frame::Data) -> Result<(), Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
-        me.recv_data(self.peer, self.send_buffer, frame)
+        me.recv_data(self.peer, &mut deferred, frame)
     }
 
     pub fn recv_reset(&mut self, frame: frame::Reset) -> Result<(), Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
 
-        me.recv_reset(self.send_buffer, frame)
+        me.recv_reset(&mut deferred, frame)
     }
 
     /// Notify all streams that a connection-level error happened.
     pub fn handle_error(&mut self, err: proto::Error) -> StreamId {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
-        me.handle_error(self.send_buffer, err)
+        me.handle_error(&mut deferred, err)
     }
 
     pub fn recv_go_away(&mut self, frame: &frame::GoAway) -> Result<(), Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
-        me.recv_go_away(self.send_buffer, frame)
+        me.recv_go_away(&mut deferred, frame)
     }
 
     pub fn last_processed_id(&self) -> StreamId {
@@ -422,19 +472,22 @@ impl<B> DynStreams<'_, B> {
     }
 
     pub fn recv_window_update(&mut self, frame: frame::WindowUpdate) -> Result<(), Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
-        me.recv_window_update(self.send_buffer, frame)
+        me.recv_window_update(&mut deferred, frame)
     }
 
     /// Reports whether the connection must refuse the promised stream.
     pub fn recv_push_promise(&mut self, frame: frame::PushPromise) -> Result<RecvOutcome, Error> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
-        me.recv_push_promise(self.send_buffer, frame)
+        me.recv_push_promise(&mut deferred, frame)
     }
 
     pub fn recv_eof(&mut self, clear_pending_accept: bool) -> Result<(), ()> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().map_err(|_| ())?;
-        me.recv_eof(self.send_buffer, clear_pending_accept)
+        me.recv_eof(&mut deferred, clear_pending_accept)
     }
 
     pub fn send_reset(
@@ -442,8 +495,9 @@ impl<B> DynStreams<'_, B> {
         id: StreamId,
         reason: Reason,
     ) -> Result<(), crate::proto::error::GoAway> {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
-        me.send_reset(self.send_buffer, id, reason)
+        me.send_reset(&mut deferred, id, reason)
     }
 
     pub fn send_go_away(&mut self, last_processed_id: StreamId) {
@@ -470,14 +524,13 @@ impl Inner {
     fn recv_headers<B>(
         &mut self,
         peer: peer::Dyn,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         frame: frame::Headers,
     ) -> Result<RecvOutcome, Error> {
         let id = frame.stream_id();
 
-        // The GOAWAY process has begun. All streams with a greater ID than
-        // specified as part of GOAWAY should be ignored.
-        if id > self.actions.recv.max_stream_id() {
+        // The last-stream ID in our GOAWAY applies to peer-initiated streams.
+        if !peer.is_local_init(id) && id > self.actions.recv.max_stream_id() {
             tracing::trace!(
                 "id ({:?}) > max_stream_id ({:?}), ignoring HEADERS",
                 id,
@@ -554,6 +607,9 @@ impl Inner {
                     Ok(()) => Ok(()),
                     Err(RecvHeaderBlockError::Oversize) => {
                         if peer.is_server() {
+                            if !stream.state.is_recv_end_stream() {
+                                actions.charge_local_error_reset(counts)?;
+                            }
                             let mut resp = frame::Headers::new(
                                 stream.id,
                                 frame::Pseudo::response(
@@ -562,7 +618,7 @@ impl Inner {
                                 HeaderMap::new(),
                             );
                             resp.set_end_stream();
-                            let mut send_buffer = send_buffer.inner.lock().unwrap();
+                            let mut send_buffer = send_buffer.lock();
                             let sent = actions.send.send_headers(
                                 resp, &mut send_buffer, stream, counts, &mut actions.task);
                             debug_assert!(sent.is_ok(), "oversize response should not fail");
@@ -602,7 +658,7 @@ impl Inner {
     fn recv_data<B>(
         &mut self,
         peer: peer::Dyn,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         frame: frame::Data,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
@@ -612,7 +668,7 @@ impl Inner {
             None => {
                 // The GOAWAY process has begun. All streams with a greater ID
                 // than specified as part of GOAWAY should be ignored.
-                if id > self.actions.recv.max_stream_id() {
+                if !peer.is_local_init(id) && id > self.actions.recv.max_stream_id() {
                     tracing::trace!(
                         "id ({:?}) > max_stream_id ({:?}), ignoring DATA",
                         id,
@@ -652,15 +708,21 @@ impl Inner {
             let sz = frame.flow_controlled_len();
             let is_end_stream = frame.is_end_stream();
             let payload_len = frame.payload().len();
-            let mut res = actions.recv.recv_data(frame, stream);
-            // A stream can receive at most one final DATA frame, so it cannot
-            // be used to create unbounded framing overhead on that stream.
-            if res.is_ok() && !is_end_stream {
-                res = counts.record_data_frame(payload_len).map_err(|_| {
-                    tracing::debug!("too many small DATA frames");
-                    Error::library_go_away_data(Reason::ENHANCE_YOUR_CALM, "too_many_data_frames")
-                });
-            }
+            let buffered = actions.recv.recv_data(frame, stream);
+            // Non-final empty DATA has a separate rolling-window budget. A small
+            // payload can incur overhead debt only if retained; large frames
+            // still replenish the connection's traffic-averaging budget.
+            let res = match buffered {
+                Ok(retained)
+                    if !is_end_stream && (retained || payload_len == 0
+                        || payload_len >= proto::DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD) => {
+                    counts.record_data_frame(payload_len).map_err(|_| {
+                        tracing::debug!("too many small DATA frames");
+                        Error::library_go_away_data(Reason::ENHANCE_YOUR_CALM, "too_many_data_frames")
+                    })
+                }
+                result => result.map(|_| ()),
+            };
 
             // Any stream error after receiving a DATA frame means
             // we won't give the data to the user, and so they can't
@@ -676,7 +738,7 @@ impl Inner {
 
     fn recv_reset<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         frame: frame::Reset,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
@@ -686,9 +748,8 @@ impl Inner {
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
 
-        // The GOAWAY process has begun. All streams with a greater ID than
-        // specified as part of GOAWAY should be ignored.
-        if id > self.actions.recv.max_stream_id() {
+        // Our GOAWAY cutoff describes streams initiated by the peer.
+        if !self.counts.peer().is_local_init(id) && id > self.actions.recv.max_stream_id() {
             tracing::trace!(
                 "id ({:?}) > max_stream_id ({:?}), ignoring RST_STREAM",
                 id,
@@ -714,7 +775,7 @@ impl Inner {
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
 
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         let actions = &mut self.actions;
@@ -729,12 +790,12 @@ impl Inner {
 
     fn recv_window_update<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         frame: frame::WindowUpdate,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
 
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         if id.is_zero() {
@@ -779,10 +840,10 @@ impl Inner {
         Ok(())
     }
 
-    fn handle_error<B>(&mut self, send_buffer: &SendBuffer<B>, err: proto::Error) -> StreamId {
+    fn handle_error<B>(&mut self, send_buffer: &mut DeferredDrops<'_, B>, err: proto::Error) -> StreamId {
         let actions = &mut self.actions;
         let counts = &mut self.counts;
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         let last_processed_id = actions.recv.last_processed_id();
@@ -801,12 +862,12 @@ impl Inner {
 
     fn recv_go_away<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         frame: &frame::GoAway,
     ) -> Result<(), Error> {
         let actions = &mut self.actions;
         let counts = &mut self.counts;
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         let last_stream_id = frame.last_stream_id();
@@ -832,33 +893,35 @@ impl Inner {
 
     fn recv_push_promise<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         frame: frame::PushPromise,
     ) -> Result<RecvOutcome, Error> {
         let id = frame.stream_id();
         let promised_id = frame.promised_id();
 
         // First, ensure that the initiating stream is still in a valid state.
-        let parent_key = match self.store.find_mut(&id) {
+        let (parent_key, abandon) = match self.store.find_mut(&id) {
             Some(stream) => {
-                // The GOAWAY process has begun. All streams with a greater ID
-                // than specified as part of GOAWAY should be ignored.
-                if id > self.actions.recv.max_stream_id() {
+                // The promised child, not the locally initiated parent,
+                // is subject to the cutoff in our GOAWAY.
+                if promised_id > self.actions.recv.max_stream_id() {
                     tracing::trace!(
                         "id ({:?}) > max_stream_id ({:?}), ignoring PUSH_PROMISE",
-                        id,
+                        promised_id,
                         self.actions.recv.max_stream_id()
                     );
                     return Ok(RecvOutcome::Processed);
                 }
 
-                // The stream must be receive open
-                if !stream.state.ensure_recv_open()? {
+                // Reserve an already-sent promise even when it races with
+                // a local reset and cannot be handed to a consumer.
+                let locally_reset = stream.state.is_local_reset();
+                if !locally_reset && !stream.state.ensure_recv_open()? {
                     proto_err!(conn: "recv_push_promise: initiating stream is not opened");
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
-                stream.key()
+                (stream.key(), locally_reset || stream.ref_count == 0)
             }
             None => {
                 proto_err!(conn: "recv_push_promise: initiating stream is in an invalid state");
@@ -903,12 +966,17 @@ impl Inner {
                 // them by withholding the response HEADERS. `recv_headers` will
                 // see `is_counted` and avoid counting the stream a second time.
                 counts.inc_num_recv_streams(stream);
+                stream.state.reserve_remote()?;
+                if abandon {
+                    maybe_cancel(stream, actions, counts);
+                    return Ok(None);
+                }
                 let stream_valid = actions.recv.recv_push_promise(frame, stream);
 
                 match stream_valid {
                     Ok(()) => Ok(Some(stream.key())),
                     _ => {
-                        let mut send_buffer = send_buffer.inner.lock().unwrap();
+                        let mut send_buffer = send_buffer.lock();
                         actions
                             .reset_on_recv_stream_err(
                                 &mut *send_buffer,
@@ -936,12 +1004,12 @@ impl Inner {
 
     fn recv_eof<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         clear_pending_accept: bool,
     ) -> Result<(), ()> {
         let actions = &mut self.actions;
         let counts = &mut self.counts;
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         if actions.conn_error.is_none() {
@@ -972,14 +1040,14 @@ impl Inner {
 
     fn buffer_pending<T, B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         // Send WINDOW_UPDATE frames first
@@ -1010,13 +1078,13 @@ impl Inner {
 
     fn reclaim_written_frame<T, B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> bool
     where
         B: Buf,
     {
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
         self.actions
@@ -1026,7 +1094,7 @@ impl Inner {
 
     fn send_reset<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         id: StreamId,
         reason: Reason,
     ) -> Result<(), crate::proto::error::GoAway> {
@@ -1062,7 +1130,7 @@ impl Inner {
         };
 
         let stream = self.store.resolve(key);
-        let mut send_buffer = send_buffer.inner.lock().unwrap();
+        let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
         self.actions.send_reset(
             stream,
@@ -1194,12 +1262,13 @@ impl<B> StreamRef<B> {
     where
         B: Buf,
     {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
 
         let stream = me.store.resolve(self.opaque.key);
         let actions = &mut me.actions;
-        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let mut send_buffer = deferred.lock();
         let send_buffer = &mut *send_buffer;
 
         me.counts.transition(stream, |counts, stream| {
@@ -1235,11 +1304,12 @@ impl<B> StreamRef<B> {
     }
 
     pub fn send_reset(&mut self, reason: Reason) {
+        let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
 
         let stream = me.store.resolve(self.opaque.key);
-        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let mut send_buffer = deferred.lock();
         let send_buffer = &mut *send_buffer;
 
         match me
@@ -1268,10 +1338,6 @@ impl<B> StreamRef<B> {
         let send_buffer = &mut *send_buffer;
 
         me.counts.transition(stream, |counts, stream| {
-            // For informational responses (1xx), we need to send headers without
-            // changing the stream state. This allows multiple informational responses
-            // to be sent before the final response.
-
             // Validate that this is actually an informational response
             debug_assert!(
                 frame.is_informational(),
@@ -1332,38 +1398,24 @@ impl<B> StreamRef<B> {
         let send_buffer = &mut *send_buffer;
 
         let actions = &mut me.actions;
+        let parent = &mut me.store.resolve(self.opaque.key);
+        if me.counts.peer().is_local_init(parent.id) || !parent.state.can_send_push() {
+            return Err(UserError::UnexpectedFrameType);
+        }
         let promised_id = actions.send.reserve_local()?;
+        let promised = crate::server::Peer::convert_push_message(parent.id, promised_id, request)?;
+        actions.send.send_push_promise(promised, send_buffer, parent, &mut actions.task)?;
 
         let child_key = {
-            let mut child_stream = me.store.insert(
+            let mut child = Stream::new(
                 promised_id,
-                Stream::new(
-                    promised_id,
-                    actions.send.init_window_sz(),
-                    actions.recv.init_window_sz(),
-                ),
+                actions.send.init_window_sz(),
+                actions.recv.init_window_sz(),
             );
-            child_stream.state.reserve_local()?;
-            child_stream.is_pending_push = true;
-            child_stream.key()
+            child.state.reserve_local().expect("new pushed stream is idle");
+            child.is_pending_push = true;
+            me.store.insert(promised_id, child).key()
         };
-
-        let pushed = {
-            let mut stream = me.store.resolve(self.opaque.key);
-
-            let frame = crate::server::Peer::convert_push_message(stream.id, promised_id, request)?;
-
-            actions
-                .send
-                .send_push_promise(frame, send_buffer, &mut stream, &mut actions.task)
-        };
-
-        if let Err(err) = pushed {
-            let mut child_stream = me.store.resolve(child_key);
-            child_stream.unlink();
-            child_stream.remove();
-            return Err(err);
-        }
 
         me.refs += 1;
         let opaque =
@@ -1506,8 +1558,9 @@ impl OpaqueStreamRef {
             .poll_pushed(cx, &mut stream)
             .map_ok(|(h, key)| {
                 me.refs += 1;
-                let opaque_ref =
-                    OpaqueStreamRef::new(self.inner.clone(), &mut me.store.resolve(key));
+                let mut child = me.store.resolve(key);
+                me.counts.release_remote_reset(&mut child);
+                let opaque_ref = OpaqueStreamRef::new(self.inner.clone(), &mut child);
                 (h, opaque_ref)
             })
     }
@@ -1690,6 +1743,8 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
             let mut ppp = stream.pending_push_promises.take();
             while let Some(promise) = ppp.pop(stream.store_mut()) {
                 counts.transition(promise, |counts, stream| {
+                    counts.release_remote_reset(stream);
+                    actions.recv.release_closed_capacity(stream, &mut actions.task, counts);
                     maybe_cancel(stream, actions, counts);
                 });
             }
@@ -1724,6 +1779,10 @@ impl<B> SendBuffer<B> {
     fn new() -> Self {
         let inner = Mutex::new(Buffer::new());
         SendBuffer { inner }
+    }
+
+    fn defer_drops(&self) -> DeferredDrops<'_, B> {
+        DeferredDrops { buffer: self, retired: Retired::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1777,16 +1836,32 @@ impl Actions {
 
     fn reset_on_recv_stream_err_deferred<B>(
         &mut self,
-        send_buffer: &SendBuffer<B>,
+        send_buffer: &mut DeferredDrops<'_, B>,
         stream: &mut store::Ptr,
         counts: &mut Counts,
         res: Result<(), Error>,
     ) -> Result<(), Error> {
         if matches!(res, Err(Error::Reset(..))) {
-            let mut send_buffer = send_buffer.inner.lock().unwrap();
+            let mut send_buffer = send_buffer.lock();
             self.reset_on_recv_stream_err(&mut send_buffer, stream, counts, res)
         } else {
             res
+        }
+    }
+
+    fn charge_local_error_reset(&mut self, counts: &mut Counts) -> Result<(), Error> {
+        if counts.can_inc_num_local_error_resets() {
+            counts.inc_num_local_error_resets();
+            Ok(())
+        } else {
+            tracing::warn!(
+                "locally-reset streams reached limit ({:?})",
+                counts.max_local_error_resets().unwrap(),
+            );
+            Err(Error::library_go_away_data(
+                Reason::ENHANCE_YOUR_CALM,
+                "too_many_internal_resets",
+            ))
         }
     }
 
@@ -1800,26 +1875,12 @@ impl Actions {
         if let Err(Error::Reset(stream_id, reason, initiator)) = res {
             debug_assert_eq!(stream_id, stream.id);
 
-            if counts.can_inc_num_local_error_resets() {
-                counts.inc_num_local_error_resets();
-
-                // Reset the stream.
-                self.send
-                    .send_reset(reason, initiator, buffer, stream, counts, &mut self.task);
-                self.recv.enqueue_reset_expiration(stream, counts);
-                // if a RecvStream is parked, ensure it's notified
-                stream.notify_recv();
-                Ok(())
-            } else {
-                tracing::warn!(
-                    "reset_on_recv_stream_err; locally-reset streams reached limit ({:?})",
-                    counts.max_local_error_resets().unwrap(),
-                );
-                Err(Error::library_go_away_data(
-                    Reason::ENHANCE_YOUR_CALM,
-                    "too_many_internal_resets",
-                ))
-            }
+            self.charge_local_error_reset(counts)?;
+            self.send
+                .send_reset(reason, initiator, buffer, stream, counts, &mut self.task);
+            self.recv.enqueue_reset_expiration(stream, counts);
+            stream.notify_recv();
+            Ok(())
         } else {
             res
         }
@@ -1864,5 +1925,261 @@ impl Actions {
     fn clear_queues(&mut self, clear_pending_accept: bool, store: &mut Store, counts: &mut Counts) {
         self.recv.clear_queues(clear_pending_accept, store, counts);
         self.send.clear_queues(store, counts);
+    }
+}
+
+#[cfg(test)]
+mod audit_contract {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct InspectDrop {
+        body: Bytes,
+        stream_state: Arc<Mutex<Inner>>,
+        send_buffer: Arc<SendBuffer<Self>>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Buf for InspectDrop {
+        fn remaining(&self) -> usize {
+            self.body.remaining()
+        }
+
+        fn chunk(&self) -> &[u8] {
+            self.body.chunk()
+        }
+
+        fn advance(&mut self, cnt: usize) {
+            self.body.advance(cnt);
+        }
+    }
+
+    impl Drop for InspectDrop {
+        fn drop(&mut self) {
+            assert!(self.stream_state.try_lock().is_ok(), "DATA dropped with stream lock held");
+            assert!(self.send_buffer.inner.try_lock().is_ok(), "DATA dropped with send lock held");
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct DiscardWake;
+    impl Wake for DiscardWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    fn config() -> Config {
+        Config {
+            initial_max_send_streams: 8,
+            local_max_buffer_size: 1024,
+            local_next_stream_id: 1.into(),
+            local_push_enabled: true,
+            extended_connect_protocol_enabled: false,
+            local_reset_duration: std::time::Duration::ZERO,
+            local_reset_max: 0,
+            remote_reset_max: 1,
+            remote_init_window_sz: frame::DEFAULT_INITIAL_WINDOW_SIZE,
+            remote_max_initiated: None,
+            local_max_error_reset_streams: None,
+            data_frame_budget: proto::DataFrameBudget::Auto,
+        }
+    }
+
+    fn request() -> Request<()> {
+        Request::post("https://example.test/echo").body(()).unwrap()
+    }
+
+    #[test]
+    fn payload_destruction_is_outside_both_locks_on_reset_and_write_completion() {
+        let mut streams = Streams::<InspectDrop, client::Peer>::new(config());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let payload = |streams: &Streams<InspectDrop, client::Peer>| InspectDrop {
+            body: Bytes::from_static(b"hello"),
+            stream_state: streams.inner.clone(),
+            send_buffer: streams.send_buffer.clone(),
+            dropped: dropped.clone(),
+        };
+
+        let (mut canceled, _) = streams.send_request(request(), false, None).unwrap();
+        canceled.send_data(payload(&streams), false).unwrap();
+        canceled.send_reset(Reason::CANCEL);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        let (mut sent, _) = streams.send_request(request(), false, None).unwrap();
+        sent.send_data(payload(&streams), true).unwrap();
+        let (transport, _peer) = tokio::io::duplex(4096);
+        let mut codec = Codec::new(transport);
+        let waker = Waker::from(Arc::new(DiscardWake));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(streams.poll_complete(&mut cx, &mut codec), Poll::Ready(Ok(()))));
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        streams.recv_eof(true).unwrap();
+        drop((canceled, sent));
+    }
+
+    #[test]
+    fn pending_request_cancel_discards_queued_body_and_trailers() {
+        use futures_core::Stream as _;
+        use std::pin::Pin;
+
+        let mut config = config();
+        config.initial_max_send_streams = 1;
+        let mut streams = Streams::<Bytes, client::Peer>::new(config);
+        let (transport, peer) = tokio::io::duplex(4096);
+        let mut writer = Codec::new(transport);
+        let mut reader = Codec::<_, Bytes>::new(peer);
+        let waker = Waker::from(Arc::new(DiscardWake));
+        let mut cx = Context::from_waker(&waker);
+
+        let (mut first, _) = streams.send_request(request(), true, None).unwrap();
+        assert!(matches!(
+            streams.poll_complete(&mut cx, &mut writer),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (mut queued, pending) = streams.send_request(request(), false, None).unwrap();
+        assert!(pending);
+        let id = queued.stream_id();
+        queued.send_data(Bytes::from_static(b"canceled"), false).unwrap();
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-complete", "yes".parse().unwrap());
+        queued.send_trailers(trailers).unwrap();
+        queued.send_reset(Reason::CANCEL);
+        first.send_reset(Reason::CANCEL);
+
+        assert!(matches!(
+            streams.poll_complete(&mut cx, &mut writer),
+            Poll::Ready(Ok(()))
+        ));
+        drop(writer);
+
+        let mut observed = Vec::new();
+        loop {
+            match Pin::new(&mut reader).poll_next(&mut cx) {
+                Poll::Ready(Some(frame)) => observed.push(frame.unwrap()),
+                Poll::Ready(None) => break,
+                Poll::Pending => panic!("the in-memory writer was flushed and dropped"),
+            }
+        }
+        assert_eq!(observed.len(), 4, "{observed:?}");
+        for stream_id in [first.stream_id(), id] {
+            let frames: Vec<_> = observed
+                .iter()
+                .filter(|frame| match frame {
+                    frame::Frame::Headers(headers) => headers.stream_id() == stream_id,
+                    frame::Frame::Reset(reset) => reset.stream_id() == stream_id,
+                    _ => false,
+                })
+                .collect();
+            assert!(matches!(frames.as_slice(), [
+                frame::Frame::Headers(_),
+                frame::Frame::Reset(reset),
+            ] if reset.reason() == Reason::CANCEL), "{observed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_content_revalidation_and_connect_tunnel_coexist() {
+        use http::Method;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut connection = server::handshake(server_io).await.unwrap();
+            let (request, mut responder) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), Method::CONNECT);
+            let mut tunnel = responder.send_response(Response::new(()), false).unwrap();
+            tunnel
+                .send_data(Bytes::from_static(b"tunnel bytes"), true)
+                .unwrap();
+
+            let (_, mut responder) = connection.accept().await.unwrap().unwrap();
+            responder
+                .send_response(Response::builder().status(204).body(()).unwrap(), true)
+                .unwrap();
+
+            let (_, mut responder) = connection.accept().await.unwrap().unwrap();
+            responder
+                .send_response(
+                    Response::builder()
+                        .status(304)
+                        .header("content-length", "128")
+                        .body(())
+                        .unwrap(),
+                    true,
+                )
+                .unwrap();
+            while matches!(connection.accept().await, Some(Ok(_))) {}
+        });
+
+        let (mut sender, connection) = client::handshake(client_io).await.unwrap();
+        let client = tokio::spawn(connection);
+        let connect = Request::builder()
+            .method(Method::CONNECT)
+            .uri(
+                http::Uri::builder()
+                    .authority("example.test:443")
+                    .build()
+                    .unwrap(),
+            )
+            .body(())
+            .unwrap();
+        let (response, mut upload) = sender.send_request(connect, false).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        let mut tunnel = response.into_body();
+        assert_eq!(
+            tunnel.data().await.unwrap().unwrap(),
+            Bytes::from_static(b"tunnel bytes"),
+        );
+        assert!(tunnel.data().await.is_none());
+        upload.send_data(Bytes::new(), true).unwrap();
+
+        for status in [204, 304] {
+            let (response, _) = sender.send_request(request(), true).unwrap();
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == 304 {
+                assert_eq!(response.headers()["content-length"], "128");
+            }
+            let mut body = response.into_body();
+            assert!(body.is_end_stream());
+            assert!(body.data().await.is_none());
+        }
+
+        client.abort();
+        let _ = client.await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_interim_final_data_and_trailers_round_trip() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut connection = server::handshake(server_io).await.unwrap();
+            let (_, mut response) = connection.accept().await.unwrap().unwrap();
+            response.send_informational(Response::builder().status(103).body(()).unwrap()).unwrap();
+            let mut body = response.send_response(Response::new(()), false).unwrap();
+            body.send_data(Bytes::from_static(b"hello"), false).unwrap();
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-complete", "yes".parse().unwrap());
+            body.send_trailers(trailers).unwrap();
+            while matches!(connection.accept().await, Some(Ok(_))) {}
+        });
+
+        let (mut sender, connection) = client::handshake(client_io).await.unwrap();
+        let client = tokio::spawn(connection);
+        let (mut response, _) = sender.send_request(request(), true).unwrap();
+        let interim = std::future::poll_fn(|cx| response.poll_informational(cx)).await.unwrap().unwrap();
+        assert_eq!(interim.status(), 103);
+        let mut body = response.await.unwrap().into_body();
+        assert_eq!(body.data().await.unwrap().unwrap(), Bytes::from_static(b"hello"));
+        assert_eq!(body.trailers().await.unwrap().unwrap()["x-complete"], "yes");
+
+        client.abort();
+        let _ = client.await;
+        server.abort();
+        let _ = server.await;
     }
 }

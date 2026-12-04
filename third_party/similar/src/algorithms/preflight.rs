@@ -1,10 +1,9 @@
 use alloc::vec::Vec;
-use core::any::type_name;
 use core::hash::Hash;
 use core::ops::{Index, Range};
 
 use crate::algorithms::DiffHook;
-use crate::algorithms::utils::{HashBucket, common_prefix_len, common_suffix_len, stable_hash};
+use crate::algorithms::utils::{HashBucket, check_deadline, common_edge_len, stable_hash};
 use crate::deadline_support::{Instant, deadline_exceeded};
 use crate::types::int_key_map_with_capacity;
 
@@ -70,13 +69,6 @@ where
         || new_len < DISJOINT_FAST_PATH_MIN_LEN
         || old_len.saturating_mul(new_len) < DISJOINT_FAST_PATH_MIN_WORK
     {
-        return false;
-    }
-
-    // This fast-path relies on hashing values from both sides into the same
-    // map. Restrict it to apparent same-output types to avoid cross-type hash
-    // compatibility pitfalls.
-    if type_name::<Old::Output>() != type_name::<New::Output>() {
         return false;
     }
 
@@ -157,11 +149,15 @@ where
     Ok(true)
 }
 
-fn record_actions(ids: &[usize], opposite_counts: &[usize]) -> Vec<RecordAction> {
+fn record_actions(ids: &[usize], opposite_counts: &[usize], deadline: Option<Instant>) -> Option<Vec<RecordAction>> {
     let frequency_limit = ids.len().isqrt().clamp(1, MAX_MATCH_FREQUENCY_THRESHOLD);
     ids.iter()
-        .map(|&id| {
-            if id == NO_MATCH_RECORD_ID {
+        .enumerate()
+        .map(|(i, &id)| {
+            if check_deadline(deadline, i) {
+                return None;
+            }
+            Some(if id == NO_MATCH_RECORD_ID {
                 RecordAction::Discard
             } else {
                 match opposite_counts[id] {
@@ -169,7 +165,7 @@ fn record_actions(ids: &[usize], opposite_counts: &[usize]) -> Vec<RecordAction>
                     count if count < frequency_limit => RecordAction::Keep,
                     _ => RecordAction::Investigate,
                 }
-            }
+            })
         })
         .collect()
 }
@@ -221,6 +217,7 @@ pub(crate) fn reduce_for_myers<Old, New>(
     new: &New,
     new_range: Range<usize>,
     deadline: Option<Instant>,
+    shared_hash: bool,
 ) -> Option<MyersPreflight>
 where
     Old: Index<usize> + ?Sized,
@@ -236,16 +233,18 @@ where
 
     let original_old_range = old_range;
     let original_new_range = new_range;
-    let prefix_len = common_prefix_len(
+    let prefix_len = common_edge_len(
         old,
         original_old_range.clone(),
         new,
         original_new_range.clone(),
+        deadline,
+        false,
     );
     let old_after_prefix = original_old_range.start + prefix_len..original_old_range.end;
     let new_after_prefix = original_new_range.start + prefix_len..original_new_range.end;
     let suffix_len =
-        common_suffix_len(old, old_after_prefix.clone(), new, new_after_prefix.clone());
+        common_edge_len(old, old_after_prefix.clone(), new, new_after_prefix.clone(), deadline, true);
     let old_range = old_after_prefix.start..old_after_prefix.end - suffix_len;
     let new_range = new_after_prefix.start..new_after_prefix.end - suffix_len;
     let trimmed = TrimmedDiffInput {
@@ -257,7 +256,7 @@ where
         suffix_len,
     };
 
-    if !should_scan(old, &old_range, new, &new_range, deadline) {
+    if !shared_hash || !should_scan(old, &old_range, new, &new_range, deadline) {
         return Some(MyersPreflight::Trimmed(trimmed));
     }
 
@@ -276,10 +275,10 @@ where
 
         let hash = stable_hash(&old[old_index]);
         let id = if let Some(bucket) = by_hash.get_mut(&hash) {
-            if let Some((_, id)) = bucket
-                .iter()
-                .find(|(index, _)| old[old_index] == old[*index])
-            {
+            let Some(found) = bucket.find_at_deadline(deadline, |(index, _)| old[old_index] == old[*index]) else {
+                return Some(MyersPreflight::Trimmed(trimmed));
+            };
+            if let Some((_, id)) = found {
                 *id
             } else {
                 let id = old_counts.len();
@@ -307,15 +306,14 @@ where
         }
 
         let hash = stable_hash(&new[new_index]);
-        let id = by_hash
-            .get(&hash)
-            .and_then(|bucket| {
-                bucket
-                    .iter()
-                    .find(|(index, _)| new[new_index] == old[*index])
-            })
-            .map(|(_, id)| *id)
-            .unwrap_or(NO_MATCH_RECORD_ID);
+        let id = if let Some(bucket) = by_hash.get(&hash) {
+            let Some(found) = bucket.find_at_deadline(deadline, |(index, _)| new[new_index] == old[*index]) else {
+                return Some(MyersPreflight::Trimmed(trimmed));
+            };
+            found.map_or(NO_MATCH_RECORD_ID, |(_, id)| *id)
+        } else {
+            NO_MATCH_RECORD_ID
+        };
         if id != NO_MATCH_RECORD_ID {
             new_counts[id] = new_counts[id].saturating_add(1);
         }
@@ -323,7 +321,9 @@ where
     }
     drop(by_hash);
 
-    let old_actions = record_actions(&old_values, &new_counts);
+    let Some(old_actions) = record_actions(&old_values, &new_counts, deadline) else {
+        return Some(MyersPreflight::Trimmed(trimmed));
+    };
     let mut reduced_old_values = Vec::new();
     let mut old_indices = Vec::new();
     for (offset, &id) in old_values.iter().enumerate() {
@@ -341,7 +341,9 @@ where
     drop(old_values);
     drop(new_counts);
 
-    let new_actions = record_actions(&new_values, &old_counts);
+    let Some(new_actions) = record_actions(&new_values, &old_counts, deadline) else {
+        return Some(MyersPreflight::Trimmed(trimmed));
+    };
     let mut reduced_new_values = Vec::new();
     let mut new_indices = Vec::new();
     for (offset, &id) in new_values.iter().enumerate() {
@@ -407,7 +409,7 @@ where
         }
         if let Some(candidates) = by_hash.get(&stable_hash(&new[new_idx])) {
             let new_item = &new[new_idx];
-            if candidates.iter().any(|&old_idx| new_item == &old[old_idx]) {
+            if candidates.find_at_deadline(deadline, |&old_idx| new_item == &old[old_idx])?.is_some() {
                 common_items += 1;
                 if common_items > common_item_budget {
                     return Some(true);
@@ -498,7 +500,7 @@ fn test_myers_reduction_suppresses_scattered_popular_records() {
     }
 
     let Some(MyersPreflight::Reduced(reduced)) =
-        reduce_for_myers(&old, 0..old.len(), &new, 0..new.len(), None)
+        reduce_for_myers(&old, 0..old.len(), &new, 0..new.len(), None, true)
     else {
         panic!("expected Myers reduction");
     };

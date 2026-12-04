@@ -132,6 +132,10 @@ where
     fn name() -> Cow<'static, str> {
         std::any::type_name::<Self>().into()
     }
+    /// Apply negotiated, connection-scoped wire format choices. Transports
+    /// without version-sensitive framing do not need to do anything.
+    fn set_peer_protocol_version(&mut self, _version: &crate::model::ProtocolVersion) {}
+
     /// Send a message to the transport
     ///
     /// Notice that the future returned by this function should be `Send` and `'static`.
@@ -170,13 +174,14 @@ where
     }
 }
 
-/// A transport that can send a single message and then close itself
+/// A transport that accepts one incoming message and closes its output on a
+/// response, an error, or explicit shutdown.
 pub struct OneshotTransport<R>
 where
     R: ServiceRole,
 {
     message: Option<RxJsonRpcMessage<R>>,
-    sender: tokio::sync::mpsc::Sender<TxJsonRpcMessage<R>>,
+    sender: Option<tokio::sync::mpsc::Sender<TxJsonRpcMessage<R>>>,
     termination: Arc<tokio::sync::Semaphore>,
 }
 
@@ -191,7 +196,7 @@ where
         (
             Self {
                 message: Some(message),
-                sender,
+                sender: Some(sender),
                 termination: Arc::new(tokio::sync::Semaphore::new(0)),
             },
             receiver,
@@ -210,29 +215,102 @@ where
         item: TxJsonRpcMessage<R>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let sender = self.sender.clone();
-        let terminate = matches!(item, TxJsonRpcMessage::<R>::Response(_))
-            || matches!(item, TxJsonRpcMessage::<R>::Error(_));
+        let terminate = matches!(item, TxJsonRpcMessage::<R>::Response(_) | TxJsonRpcMessage::<R>::Error(_));
         let termination = self.termination.clone();
         async move {
-            sender.send(item).await?;
-            if terminate {
-                termination.add_permits(1);
+            let Some(sender) = sender else {
+                return Err(tokio::sync::mpsc::error::SendError(item));
+            };
+            let permit = tokio::select! {
+                biased;
+                _ = termination.acquire() => return Err(tokio::sync::mpsc::error::SendError(item)),
+                permit = sender.reserve() => permit,
+            };
+            match permit {
+                Ok(permit) => {
+                    permit.send(item);
+                    if terminate {
+                        termination.close();
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    termination.close();
+                    Err(tokio::sync::mpsc::error::SendError(item))
+                }
             }
-            Ok(())
         }
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<R>> {
-        if let Some(msg) = self.message.take() {
-            return Some(msg);
+        if let Some(sender) = &self.sender {
+            if !sender.is_closed() && !self.termination.is_closed() {
+                if let Some(msg) = self.message.take() {
+                    return Some(msg);
+                }
+                tokio::select! {
+                    _ = self.termination.acquire() => {},
+                    _ = sender.closed() => {},
+                }
+            }
         }
-        let _ = self.termination.acquire().await;
+        self.termination.close();
+        self.sender.take();
+        self.message.take();
         None
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.termination.close();
+        self.sender.take();
         self.message.take();
         std::future::ready(Ok(()))
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod oneshot_tests {
+    use super::*;
+    use crate::RoleServer;
+
+    fn fixture() -> (
+        OneshotTransport<RoleServer>,
+        tokio::sync::mpsc::Receiver<TxJsonRpcMessage<RoleServer>>,
+    ) {
+        let ping = serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
+        OneshotTransport::new(ping)
+    }
+
+    #[tokio::test]
+    async fn audited_oneshot_explicit_close_closes_output_and_receives_stable_eof() {
+        let (mut transport, mut rx) = fixture();
+        transport.close().await.unwrap();
+        let (first, second) = (transport.receive().await, transport.receive().await);
+        assert!(first.is_none() && second.is_none());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+
+    #[tokio::test]
+    async fn audited_oneshot_receiver_loss_completes_a_pending_receive() {
+        let (mut transport, rx) = fixture();
+        assert!(transport.receive().await.is_some());
+        let ((), eof) = tokio::join!(
+            async { tokio::task::yield_now().await; drop(rx); },
+            tokio::time::timeout(std::time::Duration::from_secs(2), transport.receive())
+        );
+        assert!(eof.unwrap().is_none());
+        assert!(transport.receive().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn audited_oneshot_delivers_terminal_result_before_eof() {
+        let (mut transport, mut rx) = fixture();
+        assert!(transport.receive().await.is_some());
+        let result = serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).unwrap();
+        transport.send(result).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(TxJsonRpcMessage::<RoleServer>::Response(_))));
+        assert!(transport.receive().await.is_none());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
     }
 }
 

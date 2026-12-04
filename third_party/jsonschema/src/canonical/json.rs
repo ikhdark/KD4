@@ -168,9 +168,7 @@ impl<'value, 'pool> ObjectEntryScratch<'value, 'pool> {
     fn with_capacity(pool: &'pool RefCell<Vec<Vec<ObjectEntry<'value>>>>, capacity: usize) -> Self {
         let mut entries = pool.borrow_mut().pop().unwrap_or_default();
         entries.clear();
-        if entries.capacity() < capacity {
-            entries.reserve(capacity - entries.capacity());
-        }
+        entries.reserve(capacity);
         Self { entries, pool }
     }
 
@@ -237,7 +235,8 @@ fn push_digits(output: &mut String, digits: &[u8]) {
 }
 
 /// Canonical text for a valid JSON-number token, borrowing the input when it is already canonical.
-/// `None` only when the exponent magnitude overflows `usize` (32-bit targets), leaving the raw text.
+/// Expansions past the digit cap are written in scientific form without narrowing the exponent
+/// to the platform's pointer width.
 #[cfg(feature = "arbitrary-precision")]
 #[doc(hidden)]
 #[inline]
@@ -338,37 +337,46 @@ pub fn canonical_number(raw: &str) -> Option<Cow<'_, str>> {
         negative,
     };
 
-    let fraction_len = i64::try_from(parts.fraction_len).unwrap_or(i64::MAX);
-    let shift = exponent.saturating_sub(fraction_len);
+    let significant_len = digits
+        .iter()
+        .rposition(|&byte| byte != b'0')
+        .expect("at least one nonzero digit")
+        + 1;
+    // Strip trailing zeros before choosing notation. Compute the final lengths
+    // without narrowing the shift to usize, including on 32-bit targets.
+    let shift = i128::from(exponent) - parts.fraction_len as i128
+        + (digits.len() - significant_len) as i128;
+    let point = significant_len as i128 + shift;
+    let cap = MAX_EXPANDED_INTEGER_DIGITS as i128;
+    if point > cap || shift < -cap {
+        return canonical_scientific_number(&digits, &parts).map(Cow::Owned);
+    }
 
-    let prefix_len = if shift >= 0 {
-        let extra_zeros = usize::try_from(shift).ok()?;
-        let expanded_len = digits.len().checked_add(extra_zeros)?;
-        if expanded_len > MAX_EXPANDED_INTEGER_DIGITS {
-            return canonical_scientific_number(&digits, &parts).map(Cow::Owned);
-        }
-        digits.resize(expanded_len, b'0');
-        digits.len()
+    let significant = &digits[..significant_len];
+    let unsigned_len = if shift >= 0 {
+        point as usize
+    } else if point > 0 {
+        significant.len() + 1
     } else {
-        let drop_len = usize::try_from(shift.unsigned_abs()).ok()?;
-        if drop_len <= digits.len()
-            && digits[digits.len() - drop_len..]
-                .iter()
-                .all(|&byte| byte == b'0')
-        {
-            digits.len() - drop_len
-        } else {
-            return canonical_fractional_number(&digits, drop_len, &parts).map(Cow::Owned);
-        }
+        2 + (-shift) as usize
     };
-
-    // Prefix is non-empty with no leading zero.
-    let prefix = &digits[..prefix_len];
-    let mut output = String::with_capacity(prefix.len() + usize::from(negative));
+    let mut output = String::with_capacity(unsigned_len + usize::from(negative));
     if negative {
         output.push('-');
     }
-    push_digits(&mut output, prefix);
+    if shift >= 0 {
+        push_digits(&mut output, significant);
+        output.extend(std::iter::repeat_n('0', shift as usize));
+    } else if point > 0 {
+        let point = point as usize;
+        push_digits(&mut output, &significant[..point]);
+        output.push('.');
+        push_digits(&mut output, &significant[point..]);
+    } else {
+        output.push_str("0.");
+        output.extend(std::iter::repeat_n('0', (-point) as usize));
+        push_digits(&mut output, significant);
+    }
     Some(Cow::Owned(output))
 }
 
@@ -379,45 +387,6 @@ struct NumberParts<'a> {
     fraction_len: usize,
     exponent_digits: &'a str,
     negative: bool,
-}
-
-/// Plain-decimal normal form: `digits` (leading zeros pre-stripped) sit `point_offset` places right of the
-/// point. Trailing zeros are stripped before the `MAX_EXPANDED_INTEGER_DIGITS` cap check so equal values never
-/// straddle it; past the cap the scientific form takes over.
-#[cfg(feature = "arbitrary-precision")]
-fn canonical_fractional_number(
-    digits: &[u8],
-    point_offset: usize,
-    parts: &NumberParts<'_>,
-) -> Option<String> {
-    let last_non_zero = digits.iter().rposition(|&byte| byte != b'0')?;
-    // Stripped trailing zeros sit right of the point, so the offset stays positive.
-    let point_offset = point_offset.checked_sub(digits.len() - 1 - last_non_zero)?;
-    if point_offset > MAX_EXPANDED_INTEGER_DIGITS {
-        return canonical_scientific_number(digits, parts);
-    }
-    let stripped = &digits[..=last_non_zero];
-    let mut output = String::with_capacity(
-        stripped
-            .len()
-            .max(point_offset)
-            .saturating_add(2)
-            .saturating_add(usize::from(parts.negative)),
-    );
-    if parts.negative {
-        output.push('-');
-    }
-    if stripped.len() > point_offset {
-        let integer_len = stripped.len() - point_offset;
-        push_digits(&mut output, &stripped[..integer_len]);
-        output.push('.');
-        push_digits(&mut output, &stripped[integer_len..]);
-    } else {
-        output.push_str("0.");
-        output.extend(std::iter::repeat_n('0', point_offset - stripped.len()));
-        push_digits(&mut output, stripped);
-    }
-    Some(output)
 }
 
 /// Scientific normal form `d[.rest]e{E}` for values whose plain expansion exceeds `MAX_EXPANDED_INTEGER_DIGITS`.
@@ -533,10 +502,14 @@ impl Serialize for CanonicalValue<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use serde_json::{json, Map, Value};
     use test_case::test_case;
 
-    use super::to_string;
+    #[cfg(feature = "arbitrary-precision")]
+    use super::MAX_EXPANDED_INTEGER_DIGITS;
+    use super::{to_string, ObjectEntryScratch};
 
     #[test]
     fn canonical_string_is_stable_for_equivalent_schemas() {
@@ -688,6 +661,40 @@ mod tests {
     fn oversized_plain_decimal_matches_scientific(plain: &str, scientific: &str) {
         assert_eq!(canonical(plain), scientific);
         assert_eq!(canonical(plain), canonical(scientific));
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn oversized_integral_forms_are_equal_and_idempotent() {
+        let plain = format!("1{}", "0".repeat(MAX_EXPANDED_INTEGER_DIGITS));
+        let with_fraction = format!("{plain}.0");
+        let scientific = "1e1048576";
+        assert_eq!(canonical(&plain), scientific);
+        assert_eq!(canonical(&with_fraction), scientific);
+        assert_eq!(canonical(&canonical(&with_fraction)), scientific);
+        assert_eq!(canonical(&format!("{plain}0e-1")), scientific);
+
+        let at_cap = &plain[..plain.len() - 1];
+        assert_eq!(canonical(&format!("{at_cap}.0")), at_cap);
+        assert_eq!(canonical("1e1048575"), at_cap);
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test_case("1e4294967296", "10e4294967295")]
+    #[test_case("1e-4294967296", "10e-4294967297")]
+    #[test_case("1e9223372036854775809", "10e9223372036854775808")]
+    fn very_large_exponents_are_canonical(scientific: &str, alternative: &str) {
+        assert_eq!(canonical(alternative), scientific);
+        assert_eq!(canonical(scientific), scientific);
+    }
+
+    #[test]
+    fn scratch_reserves_the_requested_length_after_reuse() {
+        let recycled = Vec::with_capacity(16);
+        let requested = recycled.capacity() + 1;
+        let pool = RefCell::new(vec![recycled]);
+        let scratch = ObjectEntryScratch::with_capacity(&pool, requested);
+        assert!(scratch.entries.capacity() >= requested);
     }
 
     // At the cap the plain decimal is the normal form, and the scientific form expands into it.

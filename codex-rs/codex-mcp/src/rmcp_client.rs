@@ -65,6 +65,7 @@ use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_protocol::protocol::McpToolCallProgressEvent;
 use codex_protocol::protocol::new_mcp_startup_attempt_id;
+use codex_protocol::schema_validation::check_input_schema;
 use codex_rmcp_client::ExecutorStdioServerLauncher;
 use codex_rmcp_client::LocalStdioServerLauncher;
 use codex_rmcp_client::RmcpClient;
@@ -280,9 +281,11 @@ impl NegotiatedCatalog {
                 if input && schema.get("properties").is_some_and(serde_json::Value::is_null) {
                     schema.insert("properties".into(), serde_json::json!({}));
                 }
+                let schema = serde_json::Value::Object(schema);
+                check_input_schema(&schema).map_err(|_| ())?;
                 jsonschema::options()
                     .with_retriever(NoExternalSchemaRetrieval)
-                    .build(&serde_json::Value::Object(schema))
+                    .build(&schema)
                     .map(Arc::new)
                     .map_err(|_| ())
             });
@@ -2416,3 +2419,52 @@ async fn make_rmcp_client(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn tool_schema_admission_preserves_input_compatibility_and_validator_sharing() {
+        let slots = Arc::new(HashMap::from([("tool".to_owned(), OnceLock::new())]));
+        let schema = Arc::new(
+            json!({
+                "type": "object",
+                "properties": null,
+                "$defs": { "constraint": { "required": ["answer"] } },
+                "$ref": "#/$defs/constraint"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let (first, second) = futures::join!(
+            NegotiatedCatalog::contract_validator(&slots, "tool", &schema, true),
+            NegotiatedCatalog::contract_validator(&slots, "tool", &schema, true)
+        );
+        let first = first.unwrap();
+        assert!(Arc::ptr_eq(&first, &second.unwrap()));
+        assert!(first.is_valid(&json!({"answer": 42})));
+        assert!(!first.is_valid(&json!({})));
+    }
+
+    #[tokio::test]
+    async fn tool_schema_admission_preserves_output_contract_validation() {
+        let slots = Arc::new(HashMap::from([("tool".to_owned(), OnceLock::new())]));
+        let schema = Arc::new(
+            json!({
+                "type": "object",
+                "properties": { "answer": { "type": "integer" } },
+                "required": ["answer"]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let validator = NegotiatedCatalog::contract_validator(&slots, "tool", &schema, false)
+            .await
+            .unwrap();
+        assert!(validator.is_valid(&json!({"answer": 42})));
+        assert!(!validator.is_valid(&json!({"answer": "42"})));
+    }
+}

@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tower::Layer;
 use tower::Service;
 
+use super::body::UploadError;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
 use super::wait;
@@ -382,9 +383,12 @@ impl ClientBuilder {
 
     /// Set a timeout for connect, read and write operations of a `Client`.
     ///
-    /// Default is 30 seconds.
+    /// The default is 30 seconds. This limits the wait for response headers
+    /// (including any upload) and each later blocking body operation separately.
+    /// It is not a total download deadline across multiple body reads. Use
+    /// [`RequestBuilder::timeout`] to also set a total request deadline.
     ///
-    /// Pass `None` to disable timeout.
+    /// Pass `None` to disable the client timeout.
     pub fn timeout<T>(mut self, timeout: T) -> ClientBuilder
     where
         T: Into<Option<Duration>>,
@@ -395,7 +399,8 @@ impl ClientBuilder {
 
     /// Set a timeout for only the connect phase of a `Client`.
     ///
-    /// Default is `None`.
+    /// The default is no connect timeout. Passing `None` leaves the existing
+    /// configuration unchanged; it does not clear a previously set timeout.
     pub fn connect_timeout<T>(self, timeout: T) -> ClientBuilder
     where
         T: Into<Option<Duration>>,
@@ -422,6 +427,10 @@ impl ClientBuilder {
 
     /// Set an optional timeout for idle sockets being kept-alive.
     ///
+    /// For HTTP/2 over TCP, age is measured from the last pool checkout, not
+    /// from when all streams finish. Expiration prevents future reuse without
+    /// interrupting existing streams.
+    ///
     /// Pass `None` to disable timeout.
     ///
     /// Default is 90 seconds.
@@ -435,6 +444,18 @@ impl ClientBuilder {
     /// Sets the maximum idle connection per host allowed in the pool.
     pub fn pool_max_idle_per_host(self, max: usize) -> ClientBuilder {
         self.with_inner(move |inner| inner.pool_max_idle_per_host(max))
+    }
+
+    /// Set the maximum number of origins retained by the idle connection pool.
+    ///
+    /// The default is unbounded. Zero disables idle retention.
+    pub fn pool_max_idle_origins(self, max: usize) -> ClientBuilder {
+        self.with_inner(move |inner| inner.pool_max_idle_origins(max))
+    }
+
+    /// Share a permit budget for establishing new transport connections.
+    pub fn connect_budget(self, budget: Arc<tokio::sync::Semaphore>) -> ClientBuilder {
+        self.with_inner(move |inner| inner.connect_budget(budget))
     }
 
     /// Send headers as title case instead of lowercase.
@@ -1397,6 +1418,7 @@ type ThreadSender = mpsc::UnboundedSender<(async_impl::Request, OneshotResponse)
 struct InnerClientHandle {
     tx: Option<ThreadSender>,
     thread: Option<thread::JoinHandle<()>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Drop for InnerClientHandle {
@@ -1420,7 +1442,7 @@ impl ClientHandle {
         let timeout = builder.timeout;
         let builder = builder.inner;
         let (tx, rx) = mpsc::unbounded_channel::<(async_impl::Request, OneshotResponse)>();
-        let (spawn_tx, spawn_rx) = oneshot::channel::<crate::Result<()>>();
+        let (spawn_tx, spawn_rx) = oneshot::channel::<crate::Result<tokio::runtime::Handle>>();
         let handle = thread::Builder::new()
             .name("reqwest-internal-sync-runtime".into())
             .spawn(move || {
@@ -1439,6 +1461,7 @@ impl ClientHandle {
                     Ok(v) => v,
                 };
 
+                let runtime = rt.handle().clone();
                 let f = async move {
                     let client = match builder.build() {
                         Err(e) => {
@@ -1449,7 +1472,7 @@ impl ClientHandle {
                         }
                         Ok(v) => v,
                     };
-                    if let Err(e) = spawn_tx.send(Ok(())) {
+                    if let Err(e) = spawn_tx.send(Ok(runtime)) {
                         error!("Failed to communicate successful startup: {e:?}");
                         return;
                     }
@@ -1467,21 +1490,24 @@ impl ClientHandle {
                 trace!("({:?}) start runtime::block_on", thread::current().id());
                 rt.block_on(f);
                 trace!("({:?}) end runtime::block_on", thread::current().id());
-                drop(rt);
+                // Outstanding blocking work (including user upload readers
+                // and DNS) cannot be interrupted. Do not join it on last drop.
+                rt.shutdown_background();
                 trace!("({:?}) finished", thread::current().id());
             })
             .map_err(crate::error::builder)?;
 
         // Wait for the runtime thread to start up...
-        match wait::timeout(spawn_rx, None) {
-            Ok(Ok(())) => (),
+        let runtime = match wait::timeout(spawn_rx, None) {
+            Ok(Ok(runtime)) => runtime,
             Ok(Err(err)) => return Err(err),
             Err(_canceled) => event_loop_panicked(),
-        }
+        };
 
         let inner_handle = Arc::new(InnerClientHandle {
             tx: Some(tx),
             thread: Some(handle),
+            runtime,
         });
 
         Ok(ClientHandle {
@@ -1506,8 +1532,16 @@ impl ClientHandle {
         let result: Result<crate::Result<async_impl::Response>, wait::Waited<crate::Error>> =
             if let Some(body) = body {
                 let f = async move {
-                    body.send().await?;
-                    rx.await.map_err(|_canceled| event_loop_panicked())
+                    match body.send(&self.inner.runtime).await {
+                        Ok(()) | Err(UploadError::Closed) => {
+                            // The transport can stop consuming the upload after an
+                            // early response. Observe its result instead of the
+                            // channel-closure error. Otherwise let full-duplex
+                            // requests finish transmitting before returning.
+                            rx.await.map_err(|_canceled| event_loop_panicked())
+                        }
+                        Err(UploadError::Read(err)) => Err(err),
+                    }
                 };
                 wait::timeout(f, timeout)
             } else {
@@ -1580,4 +1614,212 @@ fn event_loop_panicked() -> ! {
     // recoverable. Additionally, the panic in the other thread
     // is not normal, and should likely be propagated.
     panic!("event loop thread panicked");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocking::Body;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc as channel;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    fn listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    fn request_headers(listener: TcpListener) -> BufReader<TcpStream> {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        stream.set_write_timeout(Some(DEADLINE)).unwrap();
+        let mut request = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                return request;
+            }
+        }
+    }
+
+    #[test]
+    fn audited_blocking_upload_retries_interrupted_reads() {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !std::mem::replace(&mut self.0, true) {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    (&b"abc"[..]).read(buf)
+                }
+            }
+        }
+
+        let (listener, url) = listener();
+        let server = thread::spawn(move || {
+            let mut request = request_headers(listener);
+            let mut body = [0; 3];
+            request.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"abc");
+            request
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(DEADLINE)
+            .build()
+            .unwrap();
+        let response = client
+            .post(url)
+            .body(Body::sized(InterruptOnce(false), 3))
+            .send()
+            .unwrap();
+        assert_eq!(response.text().unwrap(), "ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn audited_blocking_reader_deadline_and_last_client_drop() {
+        struct GatedReader {
+            started: channel::Sender<()>,
+            release: channel::Receiver<()>,
+            stopped: channel::Sender<()>,
+        }
+        impl Read for GatedReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.started.send(()).unwrap();
+                let _ = self.release.recv_timeout(DEADLINE);
+                Ok(0)
+            }
+        }
+        impl Drop for GatedReader {
+            fn drop(&mut self) {
+                let _ = self.stopped.send(());
+            }
+        }
+
+        let (_listener, url) = listener();
+        let (started, saw_start) = channel::channel();
+        let (release, gate) = channel::channel();
+        let (stopped, saw_stop) = channel::channel();
+        let (finished, result) = channel::channel();
+        let caller = thread::spawn(move || {
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap();
+            let error = client
+                .post(url)
+                .body(Body::new(GatedReader {
+                    started,
+                    release: gate,
+                    stopped,
+                }))
+                .send()
+                .unwrap_err();
+            drop(client);
+            finished.send(error.is_timeout()).unwrap();
+        });
+
+        saw_start.recv_timeout(DEADLINE).unwrap();
+        let completed_while_blocked = result.recv_timeout(Duration::from_secs(2));
+        let _ = release.send(());
+        saw_stop.recv_timeout(DEADLINE).unwrap();
+        let _ = caller.join();
+        assert_eq!(completed_while_blocked, Ok(true));
+    }
+
+    #[test]
+    fn audited_blocking_early_http_response_survives_upload_closure() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct MeteredUpload(Arc<AtomicU64>);
+        impl Read for MeteredUpload {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'x');
+                self.0.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+
+        let (listener, url) = listener();
+        let server = thread::spawn(move || {
+            let mut request = request_headers(listener);
+            request.get_mut().write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\n413").unwrap();
+            request
+                .get_mut()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            // Do not reset the connection by closing with unread request bytes.
+            let _ = io::copy(&mut request, &mut io::sink());
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(DEADLINE)
+            .build()
+            .unwrap();
+        let len = 32 * 1024 * 1024;
+        let read = Arc::new(AtomicU64::new(0));
+        let response = client
+            .post(url)
+            .body(Body::sized(MeteredUpload(read.clone()), len))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), crate::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.text().unwrap(), "413");
+        server.join().unwrap();
+        assert!(
+            read.load(Ordering::Relaxed) < len,
+            "upload was not cut short"
+        );
+    }
+
+    #[test]
+    fn audited_blocking_request_timeout_is_total_but_client_timeout_is_per_operation() {
+        let timeout = Duration::from_millis(400);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .build()
+            .unwrap();
+        for request_timeout in [false, true] {
+            let (listener, url) = listener();
+            let (send_tail, gate) = channel::channel();
+            let server = thread::spawn(move || {
+                let mut request = request_headers(listener);
+                request
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na",
+                    )
+                    .unwrap();
+                gate.recv_timeout(DEADLINE).unwrap();
+                let _ = request.get_mut().write_all(b"b");
+            });
+            let mut request = client.get(url);
+            if request_timeout {
+                request = request.timeout(timeout);
+            }
+            let mut response = request.send().unwrap();
+            let mut data = [0];
+            response.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"a");
+            thread::sleep(timeout + Duration::from_millis(100));
+            send_tail.send(()).unwrap();
+            if request_timeout {
+                assert!(response.bytes().unwrap_err().is_timeout());
+            } else {
+                assert_eq!(response.bytes().unwrap(), &b"b"[..]);
+            }
+            server.join().unwrap();
+        }
+    }
 }

@@ -178,6 +178,7 @@ impl PingPong {
                 ping.sent = true;
             }
         } else if let Some(ref users) = self.user_pings {
+            users.0.ping_task.register(cx.waker());
             if users.0.state.load(Ordering::Acquire) == USER_STATE_PENDING_PING {
                 if !dst.poll_ready(cx)?.is_ready() {
                     return Poll::Pending;
@@ -189,8 +190,6 @@ impl PingPong {
                     .0
                     .state
                     .store(USER_STATE_PENDING_PONG, Ordering::Release);
-            } else {
-                users.0.ping_task.register(cx.waker());
             }
         }
 
@@ -288,4 +287,78 @@ impl Drop for UserPingsRx {
 
 fn broken_pipe() -> io::Error {
     io::ErrorKind::BrokenPipe.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures_core::Stream as _;
+    use std::pin::Pin;
+    use std::sync::Barrier;
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn submitting_user_ping_during_connection_poll_cannot_strand_it() {
+        for _ in 0..32 {
+            let mut connection = PingPong::new();
+            let user = connection.take_user_pings().unwrap();
+            let (transport, peer) = tokio::io::duplex(256);
+            let mut codec = Codec::<_, Bytes>::new(transport);
+            let mut reader = Codec::<_, Bytes>::new(peer);
+            let count = Arc::new(WakeCount::default());
+            let waker = Waker::from(count.clone());
+            let mut cx = Context::from_waker(&waker);
+
+            // The connection and submitter may run in either order.
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    user.send_ping().unwrap();
+                });
+                start.wait();
+                assert!(matches!(
+                    connection.send_pending_ping(&mut cx, &mut codec),
+                    Poll::Ready(Ok(()))
+                ));
+            });
+
+            // Either the connection saw the ping in its poll or it was
+            // notified to poll again. No other activity is required.
+            if user.0.state.load(Ordering::Acquire) == USER_STATE_PENDING_PING {
+                assert_ne!(count.0.load(Ordering::Relaxed), 0);
+                assert!(matches!(
+                    connection.send_pending_ping(&mut cx, &mut codec),
+                    Poll::Ready(Ok(()))
+                ));
+            }
+            assert!(matches!(codec.flush(&mut cx), Poll::Ready(Ok(()))));
+            let Poll::Ready(Some(Ok(crate::frame::Frame::Ping(ping)))) =
+                Pin::new(&mut reader).poll_next(&mut cx)
+            else {
+                panic!("expected a user ping on the in-memory transport");
+            };
+            assert!(!ping.is_ack());
+            assert_eq!(ping.payload(), &Ping::USER);
+            assert!(user.poll_pong(&mut cx).is_pending());
+            connection.recv_ping(Ping::pong(ping.into_payload()));
+            assert!(matches!(user.poll_pong(&mut cx), Poll::Ready(Ok(()))));
+
+            assert!(user.poll_pong(&mut cx).is_pending());
+            let before_drop = count.0.load(Ordering::Relaxed);
+            drop(connection);
+            assert!(count.0.load(Ordering::Relaxed) > before_drop);
+            assert!(matches!(user.poll_pong(&mut cx), Poll::Ready(Err(_))));
+        }
+    }
 }

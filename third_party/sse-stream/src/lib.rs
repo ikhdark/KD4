@@ -1,4 +1,4 @@
-#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]
+//! Server-sent event streams and HTTP body adapters.
 
 // reference: https://html.spec.whatwg.org/multipage/server-sent-events.html
 

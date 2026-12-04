@@ -79,6 +79,7 @@ pub(super) struct Stream {
 
     /// Set to true when the stream is pending accept
     pub is_pending_accept: bool,
+    pub is_remote_reset_counted: bool,
 
     /// Receive data flow control
     pub recv_flow: FlowControl,
@@ -114,6 +115,8 @@ pub(super) struct Stream {
 
     /// Validate content-length headers
     pub content_length: ContentLength,
+    pub is_connect: bool,
+    pub pending_informational: usize,
 }
 
 /// State related to validating a stream's content-length
@@ -121,6 +124,7 @@ pub(super) struct Stream {
 pub enum ContentLength {
     Omitted,
     Head,
+    NoContent,
     Remaining(u64),
 }
 
@@ -182,6 +186,7 @@ impl Stream {
             // ===== Fields related to receiving =====
             next_pending_accept: None,
             is_pending_accept: false,
+            is_remote_reset_counted: false,
             recv_flow,
             in_flight_recv_data: 0,
             next_window_update: None,
@@ -194,6 +199,8 @@ impl Stream {
             push_task: None,
             pending_push_promises: store::Queue::new(),
             content_length: ContentLength::Omitted,
+            is_connect: false,
+            pending_informational: 0,
         }
     }
 
@@ -238,7 +245,7 @@ impl Stream {
     /// Returns true if the stream is closed
     pub fn is_closed(&self) -> bool {
         // The state has fully transitioned to closed.
-        self.state.is_closed() &&
+        self.state.is_closed() && !self.is_pending_push &&
             // Because outbound frames transition the stream state before being
             // buffered, we have to ensure that all frames have been flushed.
             self.pending_send.is_empty() &&
@@ -341,7 +348,7 @@ impl Stream {
                 Some(val) => *rem = val,
                 None => return Err(()),
             },
-            ContentLength::Head if len != 0 => {
+            ContentLength::Head | ContentLength::NoContent if len != 0 => {
                 return Err(());
             }
             _ => {}
@@ -594,5 +601,9 @@ impl store::Next for NextResetExpire {
 impl ContentLength {
     pub fn is_head(&self) -> bool {
         matches!(*self, Self::Head)
+    }
+
+    pub fn disallows_content(&self) -> bool {
+        matches!(*self, Self::Head | Self::NoContent)
     }
 }

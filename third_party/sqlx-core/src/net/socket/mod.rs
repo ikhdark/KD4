@@ -77,6 +77,11 @@ where
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     ready!(this.socket.poll_read_ready(cx))?;
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    // Cooperate with the executor if interruptions persist.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 ready => return Poll::Ready(ready),
             }
         }
@@ -103,6 +108,11 @@ where
             match this.socket.try_write(this.buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     ready!(this.socket.poll_write_ready(cx))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    // Cooperate with the executor if interruptions persist.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
                 ready => return Poll::Ready(ready),
             }

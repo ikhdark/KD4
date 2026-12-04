@@ -8,6 +8,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{self, Poll};
 use std::time::Duration;
 
@@ -43,6 +44,7 @@ pub struct Client<C, B> {
     #[cfg(feature = "http2")]
     h2_builder: hyper::client::conn::http2::Builder<Exec>,
     pool: pool::Pool<PoolClient<B>, PoolKey>,
+    connect_budget: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +70,9 @@ enum ErrorKind {
     UserUnsupportedRequestMethod,
     UserUnsupportedVersion,
     UserAbsoluteUriRequired,
+    UserUriContainsUserinfo,
+    UserConnectPortRequired,
+    UnsupportedProtocol,
     SendRequest,
 }
 
@@ -311,14 +316,14 @@ where
 
             // CONNECT always sends authority-form, so check it first...
             if req.method() == Method::CONNECT {
-                authority_form(req.uri_mut());
+                authority_form(req.uri_mut()).map_err(TrySendError::Nope)?;
             } else if pooled.conn_info.is_proxied {
                 absolute_form(req.uri_mut());
             } else {
                 origin_form(req.uri_mut());
             }
         } else if req.method() == Method::CONNECT && !pooled.is_http2() {
-            authority_form(req.uri_mut());
+            authority_form(req.uri_mut()).map_err(TrySendError::Nope)?;
         }
 
         let mut res = match pooled.try_send_request(req).await {
@@ -373,6 +378,7 @@ where
             match self.one_connection_for(pool_key.clone()).await {
                 Ok(pooled) => return Ok(pooled),
                 Err(ClientConnectError::Normal(err)) => return Err(err),
+                Err(ClientConnectError::ConnectingAbandoned) => continue,
                 Err(ClientConnectError::CheckoutIsClosed(reason)) => {
                     if !self.config.retry_canceled_requests {
                         return Err(e!(Connect, reason));
@@ -413,26 +419,30 @@ where
         //   (an idle connection became available first), the started
         //   connection future is spawned into the runtime to complete,
         //   and then be inserted into the pool as an idle connection.
-        let checkout = self.pool.checkout(pool_key.clone());
-        let connect = self.connect_to(pool_key);
+        let mut checkout = self.pool.checkout(pool_key.clone());
+        let mut connect_key = Some(pool_key);
+        let mut connect = None;
         let is_ver_h2 = self.config.ver == Ver::Http2;
 
-        // The order of the `select` is depended on below...
+        // Poll checkout first, as select did. Don't clone the connector and
+        // builders until checkout needs to wait.
+        let selected = poll_fn(|cx| {
+            if let Poll::Ready(result) = checkout.poll_unpin(cx) {
+                return Poll::Ready(Either::Left(result));
+            }
+            connect
+                .get_or_insert_with(|| self.connect_to(connect_key.take().expect("first connect attempt")))
+                .poll_unpin(cx)
+                .map(Either::Right)
+        })
+        .await;
 
-        match future::select(checkout, connect).await {
-            // Checkout won, connect future may have been started or not.
-            //
-            // If it has, let it finish and insert back into the pool,
-            // so as to not waste the socket...
-            Either::Left((Ok(checked_out), connecting)) => {
-                // This depends on the `select` above having the correct
-                // order, such that if the checkout future were ready
-                // immediately, the connect future will never have been
-                // started.
-                //
-                // If it *wasn't* ready yet, then the connect future will
-                // have been started...
-                if connecting.started() {
+        match selected {
+            Either::Left(Ok(checked_out)) => {
+                // Preserve speculative pooling by default. Budgeted clients cancel the loser
+                // instead, including attempts still queued for an establishment permit.
+                if let Some(connecting) = connect.filter(|_| self.connect_budget.is_none()) {
+                    debug_assert!(connecting.started());
                     let bg = connecting
                         .map_err(|err| {
                             trace!("background connect error: {}", err);
@@ -448,7 +458,7 @@ where
                 Ok(checked_out)
             }
             // Connect won, checkout can just be dropped.
-            Either::Right((Ok(connected), _checkout)) => Ok(connected),
+            Either::Right(Ok(connected)) => Ok(connected),
             // Either checkout or connect could get canceled:
             //
             // 1. Connect is canceled if this is HTTP/2 and there is
@@ -457,20 +467,28 @@ where
             //    idle connection reliably.
             //
             // In both cases, we should just wait for the other future.
-            Either::Left((Err(err), connecting)) => {
+            Either::Left(Err(err)) => {
+                if matches!(err, pool::Error::ConnectingAbandoned) {
+                    let connecting = connect.unwrap_or_else(|| self.connect_to(connect_key.take().expect("first connect attempt")));
+                    return match connecting.await {
+                        Err(err) if err.is_canceled() => Err(ClientConnectError::ConnectingAbandoned),
+                        result => result.map_err(ClientConnectError::Normal),
+                    };
+                }
                 if err.is_canceled() {
+                    let connecting = connect.unwrap_or_else(|| self.connect_to(connect_key.take().expect("first connect attempt")));
                     connecting.await.map_err(ClientConnectError::Normal)
                 } else {
                     Err(ClientConnectError::Normal(e!(Connect, err)))
                 }
             }
-            Either::Right((Err(err), checkout)) => {
+            Either::Right(Err(err)) => {
                 if err.is_canceled() {
                     checkout.await.map_err(move |err| {
-                        if is_ver_h2 && err.is_canceled() {
-                            ClientConnectError::CheckoutIsClosed(err)
-                        } else {
-                            ClientConnectError::Normal(e!(Connect, err))
+                        match err {
+                            pool::Error::ConnectingAbandoned => ClientConnectError::ConnectingAbandoned,
+                            err if is_ver_h2 && err.is_canceled() => ClientConnectError::CheckoutIsClosed(err),
+                            err => ClientConnectError::Normal(e!(Connect, err)),
                         }
                     })
                 } else {
@@ -495,6 +513,7 @@ where
         let ver = self.config.ver;
         let is_ver_h2 = ver == Ver::Http2;
         let connector = self.connector.clone();
+        let connect_budget = self.connect_budget.clone();
         hyper_lazy(move || {
             // Try to take a "connecting lock".
             //
@@ -511,157 +530,153 @@ where
                 }
             };
             let dst = domain_as_uri(pool_key);
-            Either::Left(
-                connector
-                    .connect(super::connect::sealed::Internal, dst)
-                    .map_err(|src| e!(Connect, src))
-                    .and_then(move |io| {
-                        let connected = io.connected();
-                        // If ALPN is h2 and we aren't http2_only already,
-                        // then we need to convert our pool checkout into
-                        // a single HTTP2 one.
-                        let connecting = if connected.alpn == Alpn::H2 && !is_ver_h2 {
-                            match connecting.alpn_h2(&pool) {
-                                Some(lock) => {
-                                    trace!("ALPN negotiated h2, updating pool");
-                                    lock
+            Either::Left(Box::pin(async move {
+                // Dropping the future leaves the guard marked as abandoned.
+                // Only an actual connector/handshake error marks it as failed.
+                let mut connecting = Some(connecting);
+                let result = async {
+                    let _permit = match connect_budget {
+                        Some(budget) => Some(budget.acquire_owned().await.map_err(|err| e!(Connect, err))?),
+                        None => None,
+                    };
+                    let io = connector
+                        .connect(super::connect::sealed::Internal, dst)
+                        .await
+                        .map_err(|src| e!(Connect, src))?;
+                    let connected = io.connected();
+                    let is_h2 = is_ver_h2 || connected.alpn == Alpn::H2;
+                    #[cfg(feature = "http2")]
+                    if is_h2 && !is_ver_h2 {
+                        connecting = connecting.take().expect("connection owns its guard").alpn_h2(&pool);
+                        if connecting.is_none() {
+                            return Err(e!(Canceled, "ALPN upgraded to HTTP/2"));
+                        }
+                        trace!("ALPN negotiated h2, updating pool");
+                    }
+
+                    let tx = if is_h2 {
+                        #[cfg(feature = "http2")] {
+                            let (mut tx, conn) =
+                                h2_builder.handshake(io).await.map_err(Error::tx)?;
+
+                            trace!(
+                                "http2 handshake complete, spawning background dispatcher task"
+                            );
+                            executor.execute(
+                                conn.map_err(|e| debug!("client connection error: {}", e))
+                                    .map(|_| ()),
+                            );
+
+                            // Wait for 'conn' to ready up before we
+                            // declare this tx as usable
+                            tx.ready().await.map_err(Error::tx)?;
+                            PoolTx::Http2(tx)
+                        }
+                        #[cfg(not(feature = "http2"))]
+                        return Err(e!(UnsupportedProtocol, "HTTP/2 support is disabled"));
+                    } else {
+                        #[cfg(feature = "http1")] {
+                            // Perform the HTTP/1.1 handshake on the provided I/O stream.
+                            // Uses the h1_builder to establish a connection, returning a sender (tx) for requests
+                            // and a connection task (conn) that manages the connection lifecycle.
+                            let (mut tx, conn) =
+                                h1_builder.handshake(io).await.map_err(crate::client::legacy::client::Error::tx)?;
+
+                            // Log that the HTTP/1.1 handshake has completed successfully.
+                            // This indicates the connection is established and ready for request processing.
+                            trace!(
+                                "http1 handshake complete, spawning background dispatcher task"
+                            );
+                            // Create a oneshot channel to communicate errors from the connection task.
+                            // err_tx sends errors from the connection task, and err_rx receives them
+                            // to correlate connection failures with request readiness errors.
+                            let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+                            // Spawn the connection task in the background using the executor.
+                            // The task manages the HTTP/1.1 connection, including upgrades (e.g., WebSocket).
+                            // Errors are sent via err_tx to ensure they can be checked if the sender (tx) fails.
+                            executor.execute(
+                                conn.with_upgrades()
+                                    .map_err(|e| {
+                                        // Log the connection error at debug level for diagnostic purposes.
+                                        debug!("client connection error: {:?}", e);
+                                        // Log that the error is being sent to the error channel.
+                                        trace!("sending connection error to error channel");
+                                        // Send the error via the oneshot channel, ignoring send failures
+                                        // (e.g., if the receiver is dropped, which is handled later).
+                                        let _ =err_tx.send(e);
+                                    })
+                                    .map(|_| ()),
+                            );
+                            // Log that the client is waiting for the connection to be ready.
+                            // Readiness indicates the sender (tx) can accept a request without blocking.
+                            trace!("waiting for connection to be ready");
+                            // Check if the sender is ready to accept a request.
+                            // This ensures the connection is fully established before proceeding.
+                            // aka:
+                            // Wait for 'conn' to ready up before we
+                            // declare this tx as usable
+                            match tx.ready().await {
+                                // If ready, the connection is usable for sending requests.
+                                Ok(_) => {
+                                    // Log that the connection is ready for use.
+                                    trace!("connection is ready");
+                                    // Drop the error receiver, as it’s no longer needed since the sender is ready.
+                                    // This prevents waiting for errors that won’t occur in a successful case.
+                                    drop(err_rx);
+                                    // Wrap the sender in PoolTx::Http1 for use in the connection pool.
+                                    PoolTx::Http1(tx)
                                 }
-                                None => {
-                                    // Another connection has already upgraded,
-                                    // the pool checkout should finish up for us.
-                                    let canceled = e!(Canceled, "ALPN upgraded to HTTP/2");
-                                    return Either::Right(future::err(canceled));
-                                }
-                            }
-                        } else {
-                            connecting
-                        };
-
-                        #[cfg_attr(not(feature = "http2"), allow(unused))]
-                        let is_h2 = is_ver_h2 || connected.alpn == Alpn::H2;
-
-                        Either::Left(Box::pin(async move {
-                            let tx = if is_h2 {
-                                #[cfg(feature = "http2")] {
-                                    let (mut tx, conn) =
-                                        h2_builder.handshake(io).await.map_err(Error::tx)?;
-
-                                    trace!(
-                                        "http2 handshake complete, spawning background dispatcher task"
-                                    );
-                                    executor.execute(
-                                        conn.map_err(|e| debug!("client connection error: {}", e))
-                                            .map(|_| ()),
-                                    );
-
-                                    // Wait for 'conn' to ready up before we
-                                    // declare this tx as usable
-                                    tx.ready().await.map_err(Error::tx)?;
-                                    PoolTx::Http2(tx)
-                                }
-                                #[cfg(not(feature = "http2"))]
-                                panic!("http2 feature is not enabled");
-                            } else {
-                                #[cfg(feature = "http1")] {
-                                    // Perform the HTTP/1.1 handshake on the provided I/O stream.
-                                    // Uses the h1_builder to establish a connection, returning a sender (tx) for requests
-                                    // and a connection task (conn) that manages the connection lifecycle.
-                                    let (mut tx, conn) =
-                                        h1_builder.handshake(io).await.map_err(crate::client::legacy::client::Error::tx)?;
-
-                                    // Log that the HTTP/1.1 handshake has completed successfully.
-                                    // This indicates the connection is established and ready for request processing.
-                                    trace!(
-                                        "http1 handshake complete, spawning background dispatcher task"
-                                    );
-                                    // Create a oneshot channel to communicate errors from the connection task.
-                                    // err_tx sends errors from the connection task, and err_rx receives them
-                                    // to correlate connection failures with request readiness errors.
-                                    let (err_tx, err_rx) = tokio::sync::oneshot::channel();
-                                    // Spawn the connection task in the background using the executor.
-                                    // The task manages the HTTP/1.1 connection, including upgrades (e.g., WebSocket).
-                                    // Errors are sent via err_tx to ensure they can be checked if the sender (tx) fails.
-                                    executor.execute(
-                                        conn.with_upgrades()
-                                            .map_err(|e| {
-                                                // Log the connection error at debug level for diagnostic purposes.
-                                                debug!("client connection error: {:?}", e);
-                                                // Log that the error is being sent to the error channel.
-                                                trace!("sending connection error to error channel");
-                                                // Send the error via the oneshot channel, ignoring send failures
-                                                // (e.g., if the receiver is dropped, which is handled later).
-                                                let _ =err_tx.send(e);
-                                            })
-                                            .map(|_| ()),
-                                    );
-                                    // Log that the client is waiting for the connection to be ready.
-                                    // Readiness indicates the sender (tx) can accept a request without blocking.
-                                    trace!("waiting for connection to be ready");
-                                    // Check if the sender is ready to accept a request.
-                                    // This ensures the connection is fully established before proceeding.
-                                    // aka:
-                                    // Wait for 'conn' to ready up before we
-                                    // declare this tx as usable
-                                    match tx.ready().await {
-                                        // If ready, the connection is usable for sending requests.
-                                        Ok(_) => {
-                                            // Log that the connection is ready for use.
-                                            trace!("connection is ready");
-                                            // Drop the error receiver, as it’s no longer needed since the sender is ready.
-                                            // This prevents waiting for errors that won’t occur in a successful case.
-                                            drop(err_rx);
-                                            // Wrap the sender in PoolTx::Http1 for use in the connection pool.
-                                            PoolTx::Http1(tx)
-                                        }
-                                        // If the sender fails with a closed channel error, check for a specific connection error.
-                                        // This distinguishes between a vague ChannelClosed error and an actual connection failure.
-                                        Err(e) if e.is_closed() => {
-                                            // Log that the channel is closed, indicating a potential connection issue.
-                                            trace!("connection channel closed, checking for connection error");
-                                            // Check the oneshot channel for a specific error from the connection task.
-                                            match err_rx.await {
-                                                // If an error was received, it’s a specific connection failure.
-                                                Ok(err) => {
-                                                     // Log the specific connection error for diagnostics.
-                                                    trace!("received connection error: {:?}", err);
-                                                    // Return the error wrapped in Error::tx to propagate it.
-                                                    return Err(crate::client::legacy::client::Error::tx(err));
-                                                }
-                                                // If the error channel is closed, no specific error was sent.
-                                                // Fall back to the vague ChannelClosed error.
-                                                Err(_) => {
-                                                    // Log that the error channel is closed, indicating no specific error.
-                                                    trace!("error channel closed, returning the vague ChannelClosed error");
-                                                    // Return the original error wrapped in Error::tx.
-                                                    return Err(crate::client::legacy::client::Error::tx(e));
-                                                }
-                                            }
-                                        }
-                                        // For other errors (e.g., timeout, I/O issues), propagate them directly.
-                                        // These are not ChannelClosed errors and don’t require error channel checks.
-                                        Err(e) => {
-                                            // Log the specific readiness failure for diagnostics.
-                                            trace!("connection readiness failed: {:?}", e);
+                                // If the sender fails with a closed channel error, check for a specific connection error.
+                                // This distinguishes between a vague ChannelClosed error and an actual connection failure.
+                                Err(e) if e.is_closed() => {
+                                    // Log that the channel is closed, indicating a potential connection issue.
+                                    trace!("connection channel closed, checking for connection error");
+                                    // Check the oneshot channel for a specific error from the connection task.
+                                    match err_rx.await {
+                                        // If an error was received, it’s a specific connection failure.
+                                        Ok(err) => {
+                                             // Log the specific connection error for diagnostics.
+                                            trace!("received connection error: {:?}", err);
                                             // Return the error wrapped in Error::tx to propagate it.
+                                            return Err(crate::client::legacy::client::Error::tx(err));
+                                        }
+                                        // If the error channel is closed, no specific error was sent.
+                                        // Fall back to the vague ChannelClosed error.
+                                        Err(_) => {
+                                            // Log that the error channel is closed, indicating no specific error.
+                                            trace!("error channel closed, returning the vague ChannelClosed error");
+                                            // Return the original error wrapped in Error::tx.
                                             return Err(crate::client::legacy::client::Error::tx(e));
                                         }
                                     }
                                 }
-                                #[cfg(not(feature = "http1"))] {
-                                    panic!("http1 feature is not enabled");
+                                // For other errors (e.g., timeout, I/O issues), propagate them directly.
+                                // These are not ChannelClosed errors and don’t require error channel checks.
+                                Err(e) => {
+                                    // Log the specific readiness failure for diagnostics.
+                                    trace!("connection readiness failed: {:?}", e);
+                                    // Return the error wrapped in Error::tx to propagate it.
+                                    return Err(crate::client::legacy::client::Error::tx(e));
                                 }
-                            };
+                            }
+                        }
+                        #[cfg(not(feature = "http1"))] {
+                            return Err(e!(UnsupportedProtocol, "HTTP/1 support is disabled"));
+                        }
+                    };
 
-                            Ok(pool.pooled(
-                                connecting,
-                                PoolClient {
-                                    conn_info: connected,
-                                    tx,
-                                },
-                            ))
-                        }))
-                    }),
-            )
+                    Ok(PoolClient { conn_info: connected, tx })
+                }.await;
+                match result {
+                    Ok(client) => Ok(pool.pooled(connecting.expect("successful connection owns its guard"), client)),
+                    Err(err) => {
+                        if let Some(connecting) = connecting {
+                            connecting.failed();
+                        }
+                        Err(err)
+                    }
+                }
+            }))
         })
     }
 }
@@ -717,6 +732,7 @@ impl<C: Clone, B> Clone for Client<C, B> {
             h2_builder: self.h2_builder.clone(),
             connector: self.connector.clone(),
             pool: self.pool.clone(),
+            connect_budget: self.connect_budget.clone(),
         }
     }
 }
@@ -741,7 +757,7 @@ impl ResponseFuture {
 
     fn error_version(ver: Version) -> Self {
         warn!("Request has unsupported version \"{:?}\"", ver);
-        ResponseFuture::new(Box::pin(future::err(e!(UserUnsupportedVersion))))
+        ResponseFuture::new(future::err(e!(UserUnsupportedVersion)))
     }
 }
 
@@ -885,6 +901,7 @@ where
 enum ClientConnectError {
     Normal(Error),
     CheckoutIsClosed(pool::Error),
+    ConnectingAbandoned,
 }
 
 fn origin_form(uri: &mut Uri) {
@@ -910,7 +927,7 @@ fn absolute_form(uri: &mut Uri) {
     );
 }
 
-fn authority_form(uri: &mut Uri) {
+fn authority_form(uri: &mut Uri) -> Result<(), Error> {
     if let Some(path) = uri.path_and_query() {
         // `https://hyper.rs` would parse with `/` path, don't
         // annoy people about that...
@@ -918,23 +935,37 @@ fn authority_form(uri: &mut Uri) {
             warn!("HTTP/1.1 CONNECT request stripping path: {:?}", path);
         }
     }
-    *uri = match uri.authority() {
-        Some(auth) => {
-            let mut parts = ::http::uri::Parts::default();
-            parts.authority = Some(auth.clone());
-            Uri::from_parts(parts).expect("authority is valid")
+    let auth = uri.authority().expect("authority_form needs an authority");
+    let authority = if auth.port_u16().is_some() {
+        auth.clone()
+    } else {
+        if auth.as_str() != auth.host() {
+            return Err(e!(UserConnectPortRequired));
         }
-        None => {
-            unreachable!("authority_form with relative uri");
-        }
+        let port = match uri.scheme_str() {
+            Some("http") => 80,
+            Some("https") => 443,
+            _ => return Err(e!(UserConnectPortRequired)),
+        };
+        format!("{}:{port}", auth.host())
+            .parse()
+            .map_err(|_| e!(UserConnectPortRequired))?
     };
+    let mut parts = ::http::uri::Parts::default();
+    parts.authority = Some(authority);
+    *uri = Uri::from_parts(parts).expect("authority is valid");
+    Ok(())
 }
 
 fn extract_domain(uri: &mut Uri, is_http_connect: bool) -> Result<PoolKey, Error> {
     let uri_clone = uri.clone();
     match (uri_clone.scheme(), uri_clone.authority()) {
+        (_, Some(auth)) if auth.as_str().contains('@') => Err(e!(UserUriContainsUserinfo)),
         (Some(scheme), Some(auth)) => Ok((scheme.clone(), auth.clone())),
         (None, Some(auth)) if is_http_connect => {
+            if auth.port_u16().is_none() {
+                return Err(e!(UserConnectPortRequired));
+            }
             let scheme = match auth.port_u16() {
                 Some(443) => {
                     set_scheme(uri, Scheme::HTTPS);
@@ -1019,7 +1050,18 @@ pub struct Builder {
     #[cfg(feature = "http2")]
     h2_builder: hyper::client::conn::http2::Builder<Exec>,
     pool_config: pool::Config,
+    connect_budget: Option<Arc<tokio::sync::Semaphore>>,
     pool_timer: Option<timer::Timer>,
+}
+
+// Auto needs an HTTP/1 fallback. In an HTTP/2-only build, use prior knowledge
+// even when the connector has no ALPN metadata.
+fn default_version() -> Ver {
+    if cfg!(all(feature = "http2", not(feature = "http1"))) {
+        Ver::Http2
+    } else {
+        Ver::Auto
+    }
 }
 
 impl Builder {
@@ -1033,7 +1075,7 @@ impl Builder {
             client_config: Config {
                 retry_canceled_requests: true,
                 set_host: true,
-                ver: Ver::Auto,
+                ver: default_version(),
             },
             exec: exec.clone(),
             #[cfg(feature = "http1")]
@@ -1043,12 +1085,21 @@ impl Builder {
             pool_config: pool::Config {
                 idle_timeout: Some(Duration::from_secs(90)),
                 max_idle_per_host: usize::MAX,
+                max_idle_origins: usize::MAX,
             },
             pool_timer: None,
+            connect_budget: None,
         }
     }
     /// Set an optional timeout for idle sockets being kept-alive.
-    /// A `Timer` is required for this to take effect. See `Builder::pool_timer`
+    ///
+    /// A shared HTTP/2 entry ages from its last pool checkout, even while a
+    /// stream is active. Once the entry expires it is not reused for new
+    /// requests, but expiration does not interrupt existing streams.
+    ///
+    /// A `Timer` is required for background expiration. See `Builder::pool_timer`.
+    /// `Duration::ZERO` skips idle retention, even without a timer, but can
+    /// still hand off a connection directly to requests already waiting.
     ///
     /// Pass `None` to disable timeout.
     ///
@@ -1092,6 +1143,24 @@ impl Builder {
     /// Default is `usize::MAX` (no limit).
     pub fn pool_max_idle_per_host(&mut self, max_idle: usize) -> &mut Self {
         self.pool_config.max_idle_per_host = max_idle;
+        self
+    }
+
+    /// Limit the number of origins retained by the idle connection pool.
+    ///
+    /// Zero disables idle retention; the default `usize::MAX` is unbounded.
+    pub fn pool_max_idle_origins(&mut self, max_idle_origins: usize) -> &mut Self {
+        self.pool_config.max_idle_origins = max_idle_origins;
+        self
+    }
+
+    /// Use a shared budget for new connection establishment.
+    ///
+    /// Pool hits do not acquire a permit. If checkout wins, a speculative attempt
+    /// is canceled instead of continuing in the background. Without a budget,
+    /// connections are established without a limit.
+    pub fn connect_budget(&mut self, budget: Arc<tokio::sync::Semaphore>) -> &mut Self {
+        self.connect_budget = Some(budget);
         self
     }
 
@@ -1318,11 +1387,12 @@ impl Builder {
     ///
     /// Note that setting this to true prevents HTTP/1 from being allowed.
     ///
-    /// Default is false.
+    /// Default is false when HTTP/1 support is enabled. Without HTTP/1
+    /// support, the client always uses HTTP/2 prior knowledge.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_only(&mut self, val: bool) -> &mut Self {
-        self.client_config.ver = if val { Ver::Http2 } else { Ver::Auto };
+        self.client_config.ver = if val { Ver::Http2 } else { default_version() };
         self
     }
 
@@ -1641,6 +1711,7 @@ impl Builder {
             h2_builder: self.h2_builder.clone(),
             connector,
             pool: pool::Pool::new(self.pool_config, exec, timer),
+            connect_budget: self.connect_budget.clone(),
         }
     }
 }
@@ -1708,5 +1779,130 @@ impl Error {
 
     fn closed(src: hyper::Error) -> Self {
         e!(ChannelClosed, src)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn connect_authority_has_an_effective_port_and_keeps_ipv6_brackets() {
+        for (input, target) in [
+            ("http://example.test/", "example.test:80"),
+            ("https://example.test/", "example.test:443"),
+            ("https://example.test:8443/abc", "example.test:8443"),
+            ("http://[::1]/", "[::1]:80"),
+            ("[::1]:443", "[::1]:443"),
+        ] {
+            let mut uri: Uri = input.parse().unwrap();
+            extract_domain(&mut uri, true).unwrap();
+            authority_form(&mut uri).unwrap();
+            assert_eq!(uri.to_string(), target);
+        }
+        let mut uri: Uri = "example.test".parse().unwrap();
+        assert!(matches!(extract_domain(&mut uri, true), Err(Error { kind: ErrorKind::UserConnectPortRequired, .. })));
+        let mut uri: Uri = "custom://example.test/".parse().unwrap();
+        assert!(matches!(authority_form(&mut uri), Err(Error { kind: ErrorKind::UserConnectPortRequired, .. })));
+    }
+
+    #[test]
+    fn userinfo_is_rejected_before_creating_a_pool_key() {
+        let mut uri: Uri = "http://example-user@example.test/".parse().unwrap();
+        assert!(matches!(extract_domain(&mut uri, false), Err(Error { kind: ErrorKind::UserUriContainsUserinfo, .. })));
+        let mut uri: Uri = "http://example.test/".parse().unwrap();
+        assert!(extract_domain(&mut uri, false).is_ok());
+    }
+
+    #[cfg(all(feature = "tokio", feature = "http2"))]
+    #[tokio::test]
+    async fn canceled_h2_owner_does_not_fail_independent_request() {
+        use crate::rt::{TokioExecutor, TokioIo};
+        use http_body_util::Empty;
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Waker;
+
+        struct Io(TokioIo<tokio::io::DuplexStream>);
+
+        impl super::super::connect::Connection for Io {
+            fn connected(&self) -> Connected {
+                Connected::new()
+            }
+        }
+
+        impl hyper::rt::Read for Io {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut task::Context<'_>,
+                buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                hyper::rt::Read::poll_read(Pin::new(&mut self.0), cx, buf)
+            }
+        }
+
+        impl hyper::rt::Write for Io {
+            fn poll_write(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>, buf: &[u8])
+                -> Poll<std::io::Result<usize>> {
+                hyper::rt::Write::poll_write(Pin::new(&mut self.0), cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>)
+                -> Poll<std::io::Result<()>> {
+                hyper::rt::Write::poll_flush(Pin::new(&mut self.0), cx)
+            }
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>)
+                -> Poll<std::io::Result<()>> {
+                hyper::rt::Write::poll_shutdown(Pin::new(&mut self.0), cx)
+            }
+        }
+
+        #[derive(Clone)]
+        struct Connector(Arc<AtomicUsize>);
+
+        impl tower_service::Service<Uri> for Connector {
+            type Response = Io;
+            type Error = Infallible;
+            type Future = Pin<Box<dyn Future<Output = Result<Io, Infallible>> + Send>>;
+
+            fn poll_ready(&mut self, _: &mut task::Context<'_>) -> Poll<Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _: Uri) -> Self::Future {
+                let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Box::pin(std::future::pending());
+                }
+
+                let (client, server) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(|_| async {
+                        Ok::<_, Infallible>(Response::new(Empty::<bytes::Bytes>::new()))
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(server), service).await;
+                });
+                Box::pin(future::ok(Io(TokioIo::new(client))))
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder.http2_only(true).retry_canceled_requests(false);
+        let client = builder.build::<_, Empty<bytes::Bytes>>(Connector(attempts.clone()));
+        let uri: Uri = "http://example.test/".parse().unwrap();
+        let mut owner = client.get(uri.clone());
+        let mut independent = client.get(uri);
+        let cx = &mut task::Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut owner).poll(cx).is_pending());
+        assert!(Pin::new(&mut independent).poll(cx).is_pending());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        drop(owner);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), independent)
+            .await.expect("independent request stalled").unwrap();
+        assert_eq!(result.status(), http::StatusCode::OK);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

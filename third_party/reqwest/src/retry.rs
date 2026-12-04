@@ -13,17 +13,18 @@
 //! retry. Note however that providing a specific retry policy will override
 //! the default, and you will need to explicitly include that behavior.
 //!
-//! All policies default to including a retry budget that permits 20% extra
-//! requests to be sent.
+//! Custom policies include a retry budget by default. It earns credit for
+//! retries in proportion to 20% of qualifying attempts, plus a reserve for
+//! low traffic. The built-in protocol retry policy has no budget.
 //!
 //! # Scoped
 //!
 //! A client's retry policy is scoped. That means that the policy doesn't
 //! apply to all requests, but only those within a user-defined scope.
 //!
-//! Since all policies include a budget by default, it doesn't make sense to
-//! apply it on _all_ requests. Rather, the retry history applied by a budget
-//! should likely only be applied to the same host.
+//! Retry history for a scoped budget is only shared among requests within
+//! that scope. For example, use a host scope to keep one server's traffic
+//! from funding retries to another.
 //!
 //! # Classifiers
 //!
@@ -123,15 +124,19 @@ impl Builder {
         self
     }
 
-    /// Sets the max extra load the budget will allow.
+    /// Sets the proportional retry credit earned by qualifying attempts.
     ///
-    /// Think of the amount of requests your client generates, and how much
-    /// load that puts on the server. This option configures as a percentage
-    /// how much extra load is allowed via retries.
+    /// An in-scope attempt adds credit when a replay is still possible under
+    /// the per-request limit and the classifier returns success (do not retry).
+    /// For example, `0.2` earns one retry per five such attempts. Streaming
+    /// bodies that cannot be cloned and attempts at the retry limit do not
+    /// earn credit, even if they succeed.
     ///
-    /// For example, if you send 1,000 requests per second, setting a maximum
-    /// extra load value of `0.3` would allow 300 more requests per second
-    /// in retries. A value of `2.5` would allow 2,500 more requests.
+    /// The budget uses a ten-second window and a reserve equivalent to ten
+    /// retries per second. This is not a strict percentage cap: `0.0`
+    /// disables proportional credit, but still permits retries from the
+    /// reserve. Set [`Self::max_retries_per_request`] to zero to disallow all
+    /// retries.
     ///
     /// # Panics
     ///
@@ -251,11 +256,13 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
     }
 
     fn clone_request(&mut self, req: &Req) -> Option<Req> {
-        if self.retry_cnt > 0 && !self.scope.applies_to(req) {
-            return None;
-        }
         if self.retry_cnt >= self.max_retries_per_request {
             log::trace!("max_retries_per_request hit");
+            return None;
+        }
+        // Tower only calls retry() for a retained request. Gate retention even
+        // on the first send so excluded requests never reach the classifier or budget.
+        if !self.scope.applies_to(req) {
             return None;
         }
         let body = req.body().try_clone()?;
@@ -273,6 +280,21 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
 fn is_retryable_error(err: &crate::Error) -> bool {
     use std::error::Error as _;
 
+    #[cfg(feature = "http3")]
+    {
+        // A rejected request is explicitly safe to replay; an HTTP/3
+        // connection timeout does not prove the request was not processed.
+        let mut cause = err.source();
+        while let Some(err) = cause {
+            if err.is::<crate::async_impl::h3_client::RequestRejected>() {
+                return true;
+            }
+            // Only traverse reqwest's own wrappers, not arbitrary errors
+            // returned by user-provided request bodies or resolvers.
+            cause = err.downcast_ref::<crate::Error>().and_then(|e| e.source());
+        }
+    }
+
     // pop the reqwest::Error
     let err = if let Some(err) = err.source() {
         err
@@ -286,17 +308,8 @@ fn is_retryable_error(err: &crate::Error) -> bool {
         return false;
     };
 
-    #[cfg(not(any(feature = "http3", feature = "http2")))]
+    #[cfg(not(feature = "http2"))]
     let _err = err;
-
-    #[cfg(feature = "http3")]
-    if let Some(cause) = err.source() {
-        if let Some(err) = cause.downcast_ref::<h3::error::ConnectionError>() {
-            log::trace!("determining if HTTP/3 error {err} can be retried");
-            // TODO: Does h3 provide an API for checking the error?
-            return err.to_string().as_str() == "timeout";
-        }
-    }
 
     #[cfg(feature = "http2")]
     if let Some(cause) = err.source() {
@@ -487,5 +500,157 @@ mod classify {
                 Self::Dyn(_) => f.write_str("Classifier"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Body;
+    use http::{Method, Request, Response, StatusCode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::{retry::Retry, service_fn, ServiceExt};
+
+    fn post(uri: &str) -> Req {
+        Request::post(uri).body(Body::from("payload")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scoped_retry_checks_scope_before_classification_and_budget() {
+        let classifications = Arc::new(AtomicUsize::new(0));
+        let mut policy = for_host("included.test")
+            .classify_fn({
+                let classifications = classifications.clone();
+                move |attempt| {
+                    classifications.fetch_add(1, Ordering::Relaxed);
+                    if attempt.status() == Some(StatusCode::SERVICE_UNAVAILABLE) {
+                        attempt.retryable()
+                    } else {
+                        attempt.success()
+                    }
+                }
+            })
+            .max_retries_per_request(1)
+            .into_policy();
+
+        // A reserve would hide an incorrect deposit or withdrawal.
+        let budget = Arc::new(Budget::new(Duration::from_secs(10), 0, 1.0));
+        policy.budget = Some(budget.clone());
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let svc = Retry::new(
+            policy,
+            service_fn({
+                let seen = seen.clone();
+                move |req: Req| {
+                    assert_eq!(req.method(), Method::POST);
+                    if req.uri().path() == "/stream" {
+                        assert_eq!(req.body().as_bytes(), None);
+                    } else {
+                        assert_eq!(req.body().as_bytes(), Some(&b"payload"[..]));
+                    }
+                    let mut seen = seen.lock().unwrap();
+                    let uri = req.uri().to_string();
+                    let status = if req.uri().path() == "/fail" && !seen.contains(&uri) {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    };
+                    seen.push(uri);
+                    std::future::ready(Ok::<_, crate::Error>(
+                        Response::builder().status(status).body(()).unwrap(),
+                    ))
+                }
+            }),
+        );
+
+        let excluded_success = "http://excluded.test/ok";
+        let included_success = "http://included.test/ok";
+        let excluded_failure = "http://excluded.test/fail";
+        let included_failure = "http://included.test/fail";
+
+        svc.clone().oneshot(post(excluded_success)).await.unwrap();
+        assert!(!budget.withdraw(), "an excluded success earned budget");
+        let included_stream = "http://included.test/stream";
+        let streaming_req = Request::post(included_stream)
+            .body(Body::wrap(http_body_util::Full::new(
+                bytes::Bytes::from_static(b"payload"),
+            )))
+            .unwrap();
+        assert_eq!(
+            svc.clone().oneshot(streaming_req).await.unwrap().status(),
+            StatusCode::OK,
+        );
+        assert!(!budget.withdraw(), "a non-replayable success earned budget");
+
+        svc.clone().oneshot(post(included_success)).await.unwrap();
+        assert_eq!(
+            svc.clone()
+                .oneshot(post(excluded_failure))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        assert_eq!(
+            svc.oneshot(post(included_failure)).await.unwrap().status(),
+            StatusCode::OK,
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                excluded_success,
+                included_stream,
+                included_success,
+                excluded_failure,
+                included_failure,
+                included_failure,
+            ],
+        );
+        assert_eq!(classifications.load(Ordering::Relaxed), 2);
+        assert!(
+            !budget.withdraw(),
+            "a success at the retry limit earned budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn never_does_not_clone_extensions() {
+        struct CountClone(Arc<AtomicUsize>);
+
+        impl Clone for CountClone {
+            fn clone(&self) -> Self {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Self(self.0.clone())
+            }
+        }
+
+        let clones = Arc::new(AtomicUsize::new(0));
+        let mut req = post("http://example.test/fail");
+        req.extensions_mut().insert(CountClone(clones.clone()));
+
+        let svc = Retry::new(
+            never().into_policy(),
+            service_fn(|req: Req| {
+                assert!(req.extensions().get::<CountClone>().is_some());
+                std::future::ready(Ok::<_, crate::Error>(
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(())
+                        .unwrap(),
+                ))
+            }),
+        );
+        assert_eq!(
+            svc.oneshot(req).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        assert_eq!(clones.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn zero_proportional_credit_still_has_reserve() {
+        let policy = for_host("included.test").max_extra_load(0.0).into_policy();
+        assert!(policy.budget.unwrap().withdraw());
     }
 }

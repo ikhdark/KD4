@@ -28,13 +28,18 @@ extern "C" {
     fn clear_timeout(handle: JsValue) -> JsValue;
 }
 
-async fn promise<T>(promise: js_sys::Promise) -> Result<T, crate::error::BoxError>
+async fn promise<T>(
+    promise: js_sys::Promise,
+    abort: &AbortGuard,
+) -> Result<T, crate::error::BoxError>
 where
     T: JsCast,
 {
     use wasm_bindgen_futures::JsFuture;
 
-    let js_val = JsFuture::from(promise).await.map_err(crate::error::wasm)?;
+    let js_val = JsFuture::from(promise)
+        .await
+        .map_err(|error| abort.map_error(error))?;
 
     js_val
         .dyn_into::<T>()
@@ -44,7 +49,13 @@ where
 /// A guard that cancels a fetch request when dropped.
 struct AbortGuard {
     ctrl: AbortController,
-    timeout: Option<(JsValue, Closure<dyn FnMut()>)>,
+    timeout: Option<Timeout>,
+}
+
+struct Timeout {
+    id: JsValue,
+    reason: js_sys::Object,
+    _callback: Closure<dyn FnMut()>,
 }
 
 impl AbortGuard {
@@ -61,25 +72,42 @@ impl AbortGuard {
         self.ctrl.signal()
     }
 
-    fn timeout(&mut self, timeout: Duration) {
+    fn timeout(&mut self, timeout: Duration) -> crate::Result<()> {
+        let millis = timeout.as_millis().try_into().map_err(|_| {
+            crate::error::builder("request timeout exceeds the browser timer's maximum delay")
+        })?;
+        let reason = js_sys::Object::new();
+        let callback_reason = reason.clone();
         let ctrl = self.ctrl.clone();
-        let abort =
-            Closure::once(move || ctrl.abort_with_reason(&"reqwest::errors::TimedOut".into()));
-        let timeout = set_timeout(
-            abort.as_ref().unchecked_ref::<js_sys::Function>(),
-            timeout.as_millis().try_into().expect("timeout"),
-        );
-        if let Some((id, _)) = self.timeout.replace((timeout, abort)) {
-            clear_timeout(id);
+        let callback = Closure::once(move || ctrl.abort_with_reason(callback_reason.as_ref()));
+        let id = set_timeout(callback.as_ref().unchecked_ref::<Function>(), millis);
+        if let Some(previous) = self.timeout.replace(Timeout {
+            id,
+            reason,
+            _callback: callback,
+        }) {
+            clear_timeout(previous.id);
         }
+        Ok(())
+    }
+
+    fn map_error(&self, error: JsValue) -> crate::error::BoxError {
+        // Fetch also uses the signal's abort reason to reject body consumption.
+        // Compare JS identity before converting to a generic Rust error.
+        if let Some(timeout) = &self.timeout {
+            if js_sys::Object::is(&error, timeout.reason.as_ref()) {
+                return crate::error::TimedOut.into();
+            }
+        }
+        crate::error::wasm(error)
     }
 }
 
 impl Drop for AbortGuard {
     fn drop(&mut self) {
         self.ctrl.abort();
-        if let Some((id, _)) = self.timeout.take() {
-            clear_timeout(id);
+        if let Some(timeout) = self.timeout.take() {
+            clear_timeout(timeout.id);
         }
     }
 }

@@ -603,6 +603,18 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         // Only response metadata matters; do not wait for the body or its EOF.
         drop(body_stream);
 
+        if response.status == StatusCode::UNAUTHORIZED.as_u16()
+            && let Some(challenge) = response_auth_challenge(&response.headers)
+        {
+            return Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(challenge)));
+        }
+        if response.status == StatusCode::FORBIDDEN.as_u16()
+            && let Some(challenge) = insufficient_scope_challenge(&response.headers)
+        {
+            return Err(StreamableHttpError::InsufficientScope(InsufficientScopeError::new(
+                challenge.www_authenticate_header, challenge.required_scope,
+            )));
+        }
         if response.status == StatusCode::METHOD_NOT_ALLOWED.as_u16() {
             return Ok(());
         }
@@ -671,7 +683,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                 StreamableHttpClientAdapterError::Header,
             )?;
         }
-        if let Some(last_event_id) = last_event_id {
+        if let Some(last_event_id) = last_event_id.filter(|cursor| !cursor.is_empty()) {
             insert_header(
                 &mut headers,
                 HeaderName::from_static("last-event-id"),

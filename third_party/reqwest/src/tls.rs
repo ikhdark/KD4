@@ -16,14 +16,15 @@
 //! enable configuration that is shared among available backends. This allows
 //! reqwest to change the default to `native-tls` (or another) by configuration.
 //!
-//! <div class="warning">This feature is enabled by default, and takes
-//! precedence if any other crate enables it. This is true even if you declare
-//! `features = []`. You must set `default-features = false` instead.</div>
+//! <div class="warning">This feature is enabled by default. To disable it for
+//! a dependency declaration, set `default-features = false`; `features = []`
+//! is not enough. Cargo features are additive, so other declarations can
+//! still enable it.</div>
 //!
-//! Since Cargo features are additive, other crates in your dependency tree can
-//! cause the default backend to be enabled. If you wish to ensure your
-//! `Client` uses a specific backend, call the appropriate builder methods
-//! (such as [`tls_backend_rustls()`][]).
+//! If both backends are enabled, the default selection is native TLS unless
+//! `http3` is enabled, in which case the default is rustls. To ensure your
+//! `Client` uses a specific backend, use the appropriate builder method,
+//! such as [`tls_backend_rustls()`][].
 //!
 //! [`tls_backend_rustls()`]: crate::ClientBuilder::tls_backend_rustls()
 //!
@@ -72,7 +73,7 @@ use rustls::{
     server::ParsedCertificate, DigitallySignedStruct, Error as TLSError, RootCertStore,
     SignatureScheme,
 };
-use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{pem::PemObject, CertificateDer};
 #[cfg(feature = "__rustls")]
 use rustls_pki_types::{ServerName, UnixTime};
 use std::{
@@ -99,7 +100,7 @@ pub struct Certificate {
 #[cfg(feature = "__rustls")]
 #[derive(Clone)]
 enum Cert {
-    Der(Vec<u8>),
+    Der(CertificateDer<'static>),
     Pem(Vec<u8>),
 }
 
@@ -168,11 +169,14 @@ impl Certificate {
             #[cfg(feature = "__native-tls")]
             native: native_tls_crate::Certificate::from_der(der).map_err(crate::error::builder)?,
             #[cfg(feature = "__rustls")]
-            original: Cert::Der(der.to_owned()),
+            original: Cert::Der(CertificateDer::from(der).into_owned()),
         })
     }
 
     /// Create a `Certificate` from a PEM encoded certificate
+    ///
+    /// With rustls, the PEM is checked for certificates when it is loaded into
+    /// the client. A PEM with no certificates is rejected at that point.
     ///
     /// # Examples
     ///
@@ -189,6 +193,12 @@ impl Certificate {
     /// # }
     /// ```
     pub fn from_pem(pem: &[u8]) -> crate::Result<Certificate> {
+        // Schannel's decoder treats a zero-length slice as a C string.
+        #[cfg(all(windows, feature = "__native-tls"))]
+        if pem.is_empty() {
+            return Err(crate::error::builder("PEM contains no certificates"));
+        }
+
         Ok(Certificate {
             #[cfg(feature = "__native-tls")]
             native: native_tls_crate::Certificate::from_pem(pem).map_err(crate::error::builder)?,
@@ -217,10 +227,18 @@ impl Certificate {
     pub fn from_pem_bundle(pem_bundle: &[u8]) -> crate::Result<Vec<Certificate>> {
         let mut reader = BufReader::new(pem_bundle);
 
-        Self::read_pem_certs(&mut reader)?
-            .iter()
-            .map(|cert_vec| Certificate::from_der(cert_vec))
-            .collect::<crate::Result<Vec<Certificate>>>()
+        Self::pem_certs(&mut reader)
+            .map(|cert| {
+                let cert = cert?;
+                Ok(Certificate {
+                    #[cfg(feature = "__native-tls")]
+                    native: native_tls_crate::Certificate::from_der(cert.as_ref())
+                        .map_err(crate::error::builder)?,
+                    #[cfg(feature = "__rustls")]
+                    original: Cert::Der(cert),
+                })
+            })
+            .collect()
     }
 
     /*
@@ -243,29 +261,34 @@ impl Certificate {
         use std::io::Cursor;
 
         match self.original {
-            Cert::Der(buf) => root_cert_store
-                .add(buf.into())
-                .map_err(crate::error::builder)?,
+            Cert::Der(cert) => root_cert_store.add(cert).map_err(crate::error::builder)?,
             Cert::Pem(buf) => {
                 let mut reader = Cursor::new(buf);
-                let certs = Self::read_pem_certs(&mut reader)?;
-                for c in certs {
-                    root_cert_store
-                        .add(c.into())
-                        .map_err(crate::error::builder)?;
+                let certs = Self::read_required_pem_certs(&mut reader)?;
+                for cert in certs {
+                    root_cert_store.add(cert).map_err(crate::error::builder)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn read_pem_certs(reader: &mut impl BufRead) -> crate::Result<Vec<Vec<u8>>> {
-        rustls_pki_types::CertificateDer::pem_reader_iter(reader)
-            .map(|result| match result {
-                Ok(cert) => Ok(cert.as_ref().to_vec()),
-                Err(_) => Err(crate::error::builder("invalid certificate encoding")),
-            })
-            .collect()
+    #[cfg(feature = "__rustls")]
+    fn read_required_pem_certs(
+        reader: &mut impl BufRead,
+    ) -> crate::Result<Vec<CertificateDer<'static>>> {
+        let certs = Self::pem_certs(reader).collect::<crate::Result<Vec<_>>>()?;
+        if certs.is_empty() {
+            return Err(crate::error::builder("PEM contains no certificates"));
+        }
+        Ok(certs)
+    }
+
+    fn pem_certs(
+        reader: impl BufRead,
+    ) -> impl Iterator<Item = crate::Result<CertificateDer<'static>>> {
+        CertificateDer::pem_reader_iter(reader)
+            .map(|result| result.map_err(|_| crate::error::builder("invalid certificate encoding")))
     }
 }
 
@@ -652,13 +675,10 @@ pub(crate) fn rustls_der(
     let mut ders = Vec::with_capacity(certs.len());
     for cert in certs {
         match cert.original {
-            Cert::Der(buf) => ders.push(buf.into()),
+            Cert::Der(cert) => ders.push(cert),
             Cert::Pem(buf) => {
                 let mut reader = std::io::Cursor::new(buf);
-                let pems = Certificate::read_pem_certs(&mut reader)?;
-                for c in pems {
-                    ders.push(c.into());
-                }
+                ders.extend(Certificate::read_required_pem_certs(&mut reader)?);
             }
         }
     }
@@ -812,6 +832,58 @@ impl std::fmt::Debug for TlsInfo {
         f.debug_struct("TlsInfo")
             .field("version", &self.version)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn audit_tls_backend_default_matches_features() {
+        #[cfg(all(feature = "__native-tls", not(feature = "http3")))]
+        assert!(matches!(TlsBackend::default(), TlsBackend::NativeTls));
+        #[cfg(any(feature = "http3", not(feature = "__native-tls")))]
+        assert!(matches!(TlsBackend::default(), TlsBackend::Rustls));
+    }
+
+    #[test]
+    fn audit_empty_pem_bundle_is_not_a_singular_certificate() {
+        for input in [
+            b"".as_slice(),
+            b" \n\t",
+            b"non-PEM data",
+            b"-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n",
+        ] {
+            assert!(Certificate::from_pem_bundle(input).unwrap().is_empty());
+
+            #[cfg(feature = "__native-tls")]
+            assert!(Certificate::from_pem(input).is_err());
+
+            #[cfg(all(feature = "__rustls", not(feature = "__native-tls")))]
+            {
+                let cert = Certificate::from_pem(input).unwrap();
+                assert!(rustls_store(vec![cert.clone()]).is_err());
+                #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
+                assert!(rustls_der(vec![cert]).is_err());
+            }
+        }
+    }
+
+    #[cfg(all(feature = "__rustls", not(feature = "__native-tls"), windows))]
+    #[test]
+    fn audit_pem_import_preserves_der_order_and_bytes() {
+        // These are synthetic PEM payloads for the byte conversion boundary,
+        // not certificates that would be accepted by a trust store.
+        let input = b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
+                      -----BEGIN CERTIFICATE-----\nBAUG\n-----END CERTIFICATE-----\n";
+        let bundled = rustls_der(Certificate::from_pem_bundle(input).unwrap()).unwrap();
+        let from_one = rustls_der(vec![Certificate::from_pem(input).unwrap()]).unwrap();
+        for ders in [bundled, from_one] {
+            assert_eq!(ders.len(), 2);
+            assert_eq!(ders[0].as_ref(), &[1, 2, 3]);
+            assert_eq!(ders[1].as_ref(), &[4, 5, 6]);
+        }
     }
 }
 

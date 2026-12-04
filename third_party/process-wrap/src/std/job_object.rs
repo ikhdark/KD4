@@ -5,7 +5,6 @@ use std::{
 		process::CommandExt,
 	},
 	process::{Command, ExitStatus},
-	time::Duration,
 };
 
 #[cfg(feature = "tracing")]
@@ -15,7 +14,7 @@ use windows::Win32::{Foundation::HANDLE, System::Threading::PROCESS_CREATION_FLA
 use crate::{
 	ChildExitStatus,
 	windows::{
-		JobObjectHandle, JobPort, job_creation_flags, make_job_object, resume_threads, wait_on_job,
+		JobObjectHandle, job_creation_flags, make_job_object, resume_initial_thread, wait_on_job,
 	},
 };
 
@@ -35,6 +34,8 @@ use super::{ChildWrapper, CommandWrap, CommandWrapper};
 ///
 /// [`CreationFlags`] may be registered before or after [`JobObject`]; process-wrap preserves its flags
 /// and distinguishes explicit suspension from the temporary suspension needed for assignment.
+/// Custom spawners that start additional threads before assignment must request explicit
+/// suspension and resume the primary thread themselves after `spawn` returns.
 ///
 /// This wrapper provides a child wrapper: [`JobObjectChild`].
 ///
@@ -119,8 +120,8 @@ impl CommandWrapper for JobObject {
 			}
 		};
 
-		let job_port = match make_job_object(handle, kill_on_drop) {
-			Ok(job_port) => job_port,
+		let job = match make_job_object(handle, kill_on_drop) {
+			Ok(job) => job,
 			Err(error) => {
 				terminate_child(&mut *inner);
 				return Err(error);
@@ -128,32 +129,37 @@ impl CommandWrapper for JobObject {
 		};
 
 		if policy.resume_after_assignment {
-			if let Err(error) = resume_threads(handle) {
-				let _ = job_port.job.terminate(1);
+			if let Err(error) = resume_initial_thread(handle) {
+				let _ = job.terminate(1);
 				terminate_child(&mut *inner);
 				return Err(error);
 			}
 		}
 
-		Ok(Box::new(JobObjectChild::new(inner, job_port)))
+		Ok(Box::new(JobObjectChild::new(inner, job)))
 	}
 }
 
 /// Wrapper for `Child` which waits on all processes within the job.
+///
+/// [`ChildWrapper::into_inner`] returns the inner child wrapper without job-wide waiting or
+/// termination and drops this wrapper's job handle. Closing the last handle to a kill-on-close
+/// job can terminate its processes, including the returned child. Use
+/// [`Self::into_inner_with_job`] to keep ownership of the job when unwrapping.
 #[derive(Debug)]
 pub struct JobObjectChild {
 	inner: Box<dyn ChildWrapper>,
 	exit_status: ChildExitStatus,
-	job_port: JobPort,
+	job: JobObjectHandle,
 }
 
 impl JobObjectChild {
-	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(job_port)))]
-	pub(crate) fn new(inner: Box<dyn ChildWrapper>, job_port: JobPort) -> Self {
+	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(job)))]
+	pub(crate) fn new(inner: Box<dyn ChildWrapper>, job: JobObjectHandle) -> Self {
 		Self {
 			inner,
 			exit_status: ChildExitStatus::Running,
-			job_port,
+			job,
 		}
 	}
 
@@ -163,7 +169,16 @@ impl JobObjectChild {
 	/// terminate the job while another thread waits on the child, and it keeps the job open after
 	/// the child is dropped. See [`JobObjectHandle`].
 	pub fn job_handle(&self) -> &JobObjectHandle {
-		&self.job_port.job
+		&self.job
+	}
+
+	/// Unwrap the inner child and transfer ownership of the job handle.
+	///
+	/// Unlike [`ChildWrapper::into_inner`], this method transfers the handle to the caller.
+	/// Holding it keeps the job open and defers kill-on-last-close. Other drop guards on the
+	/// child remain in effect.
+	pub fn into_inner_with_job(self) -> (Box<dyn ChildWrapper>, JobObjectHandle) {
+		(self.inner, self.job)
 	}
 }
 
@@ -175,16 +190,9 @@ impl ChildWrapper for JobObjectChild {
 		self.inner.as_mut()
 	}
 	fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
-		let JobPort {
-			job,
-			completion_port,
-		} = self.job_port;
-		drop(completion_port);
-		// Leak our handle to the job, so it stays open: closing the last one would kill the
-		// processes in it if `KillOnDrop` was used, and leave the unwrapped child useless.
-		std::mem::forget(job);
-
-		self.inner
+		let (inner, job) = self.into_inner_with_job();
+		drop(job);
+		inner
 	}
 	fn process_handle(&self) -> Option<BorrowedHandle<'_>> {
 		child_process_handle(self.inner.as_ref())
@@ -192,7 +200,7 @@ impl ChildWrapper for JobObjectChild {
 
 	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(self)))]
 	fn start_kill(&mut self) -> Result<()> {
-		self.job_port.job.terminate(1)
+		self.job.terminate(1)
 	}
 
 	#[cfg_attr(feature = "tracing", instrument(level = "debug", skip(self)))]
@@ -203,7 +211,7 @@ impl ChildWrapper for JobObjectChild {
 
 		// Wait for the leader first: by the time it exits, its descendants usually have too.
 		let status = self.inner.wait()?;
-		wait_on_job(&self.job_port.job, &self.job_port.completion_port, None)?;
+		wait_on_job(&self.job)?;
 		self.exit_status = ChildExitStatus::Exited(status);
 		Ok(status)
 	}
@@ -214,11 +222,7 @@ impl ChildWrapper for JobObjectChild {
 			return Ok(Some(*status));
 		}
 
-		let job_is_empty = wait_on_job(
-			&self.job_port.job,
-			&self.job_port.completion_port,
-			Some(Duration::ZERO),
-		)?;
+		let job_is_empty = self.job.is_empty()?;
 		let Some(status) = self.inner.try_wait()? else {
 			return Ok(None);
 		};

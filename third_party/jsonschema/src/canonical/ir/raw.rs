@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 use strum::{IntoStaticStr, VariantArray};
 
 /// What stopped a run from modeling a document.
@@ -91,45 +91,7 @@ impl Ord for RawJson {
 }
 
 pub(crate) fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
-    match value {
-        Value::Null => state.write_u8(0),
-        Value::Bool(item) => {
-            state.write_u8(1);
-            item.hash(state);
-        }
-        Value::Number(item) => {
-            state.write_u8(2);
-            state.write_u8(number_tag(item));
-            if let Some(number) = item.as_u64() {
-                number.hash(state);
-            } else if let Some(number) = item.as_i64() {
-                number.hash(state);
-            } else if let Some(number) = item.as_f64() {
-                number.to_bits().hash(state);
-            } else {
-                item.to_string().hash(state);
-            }
-        }
-        Value::String(item) => {
-            state.write_u8(3);
-            item.hash(state);
-        }
-        Value::Array(items) => {
-            state.write_u8(4);
-            state.write_usize(items.len());
-            for item in items {
-                hash_value(item, state);
-            }
-        }
-        Value::Object(items) => {
-            state.write_u8(5);
-            state.write_usize(items.len());
-            for (key, item) in items {
-                key.hash(state);
-                hash_value(item, state);
-            }
-        }
-    }
+    value.hash(state);
 }
 
 pub(crate) fn compare_values(left: &Value, right: &Value) -> Ordering {
@@ -156,18 +118,49 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Ordering {
             }
             left.len().cmp(&right.len())
         }
-        (Value::Object(left), Value::Object(right)) => {
-            for ((left_key, left_value), (right_key, right_value)) in left.iter().zip(right) {
-                let ordering = left_key
-                    .cmp(right_key)
-                    .then_with(|| compare_values(left_value, right_value));
-                if ordering != Ordering::Equal {
-                    return ordering;
+        (Value::Object(left), Value::Object(right)) => compare_objects(left, right),
+        (left, right) => rank(left).cmp(&rank(right)),
+    }
+}
+
+fn compare_objects(left: &Map<String, Value>, right: &Map<String, Value>) -> Ordering {
+    fn compare_entries<'a>(
+        left: impl Iterator<Item = (&'a String, &'a Value)>,
+        right: impl Iterator<Item = (&'a String, &'a Value)>,
+    ) -> Ordering {
+        let mut left = left;
+        let mut right = right;
+        loop {
+            match (left.next(), right.next()) {
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some((lk, lv)), Some((rk, rv))) => {
+                    let ordering = lk.cmp(rk).then_with(|| compare_values(lv, rv));
+                    if ordering != Ordering::Equal {
+                        return ordering;
+                    }
                 }
             }
-            left.len().cmp(&right.len())
         }
-        (left, right) => rank(left).cmp(&rank(right)),
+    }
+
+    // The default serde_json backend is already sorted. With preserve_order, only
+    // sort the side that needs it, without mutating the verbatim document.
+    let mut left_sorted = None;
+    let mut right_sorted = None;
+    for (map, scratch) in [(left, &mut left_sorted), (right, &mut right_sorted)] {
+        if !map.keys().is_sorted() {
+            let mut entries = Vec::from_iter(map);
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            *scratch = Some(entries);
+        }
+    }
+    match (left_sorted, right_sorted) {
+        (None, None) => compare_entries(left.iter(), right.iter()),
+        (Some(l), None) => compare_entries(l.into_iter(), right.iter()),
+        (None, Some(r)) => compare_entries(left.iter(), r.into_iter()),
+        (Some(l), Some(r)) => compare_entries(l.into_iter(), r.into_iter()),
     }
 }
 
@@ -194,18 +187,80 @@ fn number_tag(number: &Number) -> u8 {
     }
 }
 
-// The f64-bits tie-break on exact text keeps `Ord` consistent with `Eq` under `arbitrary-precision`,
-// where distinct numerals ("1.0" / "1.00") share one f64 approximation but compare unequal.
 fn compare_numbers(left: &Number, right: &Number) -> Ordering {
+    fn ordered_bits(number: f64) -> u64 {
+        // serde_json's float-backed Number equates the two signed zeros.
+        if number == 0.0 {
+            0
+        } else {
+            number.to_bits()
+        }
+    }
+
     match (number_tag(left), number_tag(right)) {
         (0, 0) => left.as_u64().cmp(&right.as_u64()),
         (1, 1) => left.as_i64().cmp(&right.as_i64()),
         (2, 2) => left
             .as_f64()
-            .map(f64::to_bits)
-            .cmp(&right.as_f64().map(f64::to_bits))
-            .then_with(|| left.to_string().cmp(&right.to_string())),
-        (3, 3) => left.to_string().cmp(&right.to_string()),
+            .map(ordered_bits)
+            .cmp(&right.as_f64().map(ordered_bits)),
+        (3, 3) => Ordering::Equal,
         (left, right) => left.cmp(&right),
+    }
+    // Arbitrary-precision Number compares the original spelling, not the
+    // approximation used to order floats. Do not break ties for equal Numbers.
+    .then_with(|| {
+        if left == right {
+            Ordering::Equal
+        } else {
+            left.to_string().cmp(&right.to_string())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{BuildHasher, RandomState};
+
+    use super::{compare_values, Ordering, RawJson, RawReason, Value};
+
+    fn assert_equal_identity(left: Value, right: Value) {
+        let left = RawJson::new(left, RawReason::Unmodeled, None);
+        let right = RawJson::new(right, RawReason::Unmodeled, None);
+        let hasher = RandomState::new();
+        assert_eq!(left, right);
+        assert_eq!(hasher.hash_one(&left), hasher.hash_one(&right));
+        assert_eq!(left.cmp(&right), Ordering::Equal);
+    }
+
+    #[test]
+    fn raw_signed_zeros_follow_the_active_number_identity() {
+        let left = serde_json::json!({"x":[0.0]});
+        let right = serde_json::json!({"x":[-0.0]});
+        // serde_json's arbitrary_precision can be enabled independently by a downstream crate.
+        if left == right {
+            let neighbor = serde_json::json!({"x":[-1.0]});
+            assert_eq!(
+                compare_values(&left, &neighbor),
+                compare_values(&right, &neighbor)
+            );
+            assert_equal_identity(left, right);
+        } else {
+            assert_ne!(compare_values(&left, &right), Ordering::Equal);
+        }
+    }
+
+    #[test]
+    fn raw_object_order_is_not_identity() {
+        let left = serde_json::from_str(r#"{"x":[{"a":1,"b":2}],"y":null}"#).unwrap();
+        let right = serde_json::from_str(r#"{"y":null,"x":[{"b":2,"a":1}]}"#).unwrap();
+        assert_equal_identity(left, right);
+    }
+
+    #[test]
+    fn raw_retains_integer_and_decimal_number_identity() {
+        let integer = serde_json::from_str("1").unwrap();
+        let decimal = serde_json::from_str("1.0").unwrap();
+        assert_ne!(compare_values(&integer, &decimal), Ordering::Equal);
     }
 }

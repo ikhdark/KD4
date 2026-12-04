@@ -301,32 +301,35 @@ impl SampleLayout {
         grouped
     }
 
-    /// If there are any samples aliasing each other.
+    /// Whether this layout might have overlapping or unaddressable samples.
     ///
-    /// If this is not the case, it would always be safe to allow mutable access to two different
-    /// samples at the same time. Otherwise, this operation would need additional checks. When one
-    /// dimension overflows `usize` with its stride we also consider this aliasing.
+    /// A false result proves distinct in-bounds coordinates have distinct, addressable indices.
+    /// A true result can be conservative for interleaved strides whose bounding spans overlap.
     #[must_use]
     pub fn has_aliased_samples(&self) -> bool {
-        let grouped = self.increasing_stride_dims();
-        let (min_dim, mid_dim, max_dim) = (grouped[0], grouped[1], grouped[2]);
-
-        let min_size = match min_dim.checked_len() {
-            None => return true,
-            Some(size) => size,
-        };
-
-        let mid_size = match mid_dim.checked_len() {
-            None => return true,
-            Some(size) => size,
-        };
-
-        if max_dim.checked_len().is_none() {
-            return true;
+        if self.width == 0 || self.height == 0 || self.channels == 0 {
+            return false;
         }
 
-        // Each higher dimension must walk over all of one lower dimension.
-        min_size > mid_dim.stride() || mid_size > max_dim.stride()
+        // Each varying axis must step beyond the span covered by the preceding axes.
+        // Singleton axes do not contribute to the span, regardless of their stride.
+        let mut span = 1usize;
+        for Dim(stride, extent) in self.increasing_stride_dims() {
+            if extent == 1 {
+                continue;
+            }
+            if stride < span {
+                return true;
+            }
+            let Some(len) = stride
+                .checked_mul(extent - 1)
+                .and_then(|n| span.checked_add(n))
+            else {
+                return true;
+            };
+            span = len;
+        }
+        false
     }
 
     /// Check if a buffer fulfills the requirements of a normal form.
@@ -346,21 +349,21 @@ impl SampleLayout {
             return false;
         }
 
-        if form >= NormalForm::ImagePacked {
-            // has aliased already checked for overflows.
-            let grouped = self.increasing_stride_dims();
-            let (min_dim, mid_dim, max_dim) = (grouped[0], grouped[1], grouped[2]);
-
-            if 1 != min_dim.stride() {
-                return false;
-            }
-
-            if min_dim.len() != mid_dim.stride() {
-                return false;
-            }
-
-            if mid_dim.len() != max_dim.stride() {
-                return false;
+        if form >= NormalForm::ImagePacked
+            && self.width != 0
+            && self.height != 0
+            && self.channels != 0
+        {
+            let mut packed_len = 1usize;
+            for Dim(stride, extent) in self.increasing_stride_dims() {
+                if extent == 1 {
+                    continue;
+                }
+                if stride != packed_len {
+                    return false;
+                }
+                // The checked span test above implies this product fits for a packed axis.
+                packed_len *= extent;
             }
         }
 
@@ -369,7 +372,7 @@ impl SampleLayout {
                 return false;
             }
 
-            if self.width as usize * self.width_stride != self.height_stride {
+            if (self.width as usize).checked_mul(self.width_stride) != Some(self.height_stride) {
                 return false;
             }
         }
@@ -379,7 +382,7 @@ impl SampleLayout {
                 return false;
             }
 
-            if self.height as usize * self.height_stride != self.width_stride {
+            if (self.height as usize).checked_mul(self.height_stride) != Some(self.width_stride) {
                 return false;
             }
         }
@@ -459,15 +462,6 @@ impl SampleLayout {
 impl Dim {
     fn stride(self) -> usize {
         self.0
-    }
-
-    /// Length of this dimension in memory.
-    fn checked_len(self) -> Option<usize> {
-        self.0.checked_mul(self.1)
-    }
-
-    fn len(self) -> usize {
-        self.0 * self.1
     }
 }
 
@@ -876,11 +870,9 @@ impl<Buffer> FlatSamples<Buffer> {
         self.layout.fits(len)
     }
 
-    /// If there are any samples aliasing each other.
+    /// Whether this layout might have overlapping or unaddressable samples.
     ///
-    /// If this is not the case, it would always be safe to allow mutable access to two different
-    /// samples at the same time. Otherwise, this operation would need additional checks. When one
-    /// dimension overflows `usize` with its stride we also consider this aliasing.
+    /// See [`SampleLayout::has_aliased_samples`] for the conservative check.
     pub fn has_aliased_samples(&self) -> bool {
         self.layout.has_aliased_samples()
     }
@@ -1181,12 +1173,6 @@ where
     /// conversion from `FlatSamples`–the resulting slice may still contain holes.
     pub fn image_slice(&self) -> &[P::Subpixel] {
         &self.samples().as_ref()[..self.min_length()]
-    }
-
-    pub(crate) fn strides_wh(&self) -> (usize, usize) {
-        // Note `c` stride must be `1` for a valid `View` so we can ignore it here.
-        let (_, w, h) = self.inner.layout.strides_cwh();
-        (w, h)
     }
 
     /// Return the mutable portion of the buffer that holds sample values.

@@ -1,0 +1,57 @@
+[package]
+edition = "2021"
+rust-version = "1.85.0"
+name = "jsonschema-macros"
+version = "0.60.2"
+authors = ["Dmitry Dygalo <dmitry@dygalo.dev>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Compile-time JSON Schema validator generation for the jsonschema crate"
+readme = false
+license = "MIT"
+repository = "https://github.com/Stranger6667/jsonschema"
+resolver = "3"
+
+[features]
+arbitrary-precision = ["jsonschema-macros-core/arbitrary-precision"]
+float-roundtrip = ["jsonschema-macros-core/float-roundtrip"]
+
+[lib]
+name = "jsonschema_macros"
+path = "src/lib.rs"
+proc-macro = true
+
+[dependencies.jsonschema-macros-core]
+version = "0.60.2"
+path = "../jsonschema-macros-core"
+
+[dependencies.proc-macro2]
+version = "1"
+
+[lints.clippy]
+dbg_macro = "warn"
+empty_drop = "warn"
+empty_structs_with_brackets = "warn"
+exit = "warn"
+get_unwrap = "warn"
+module_name_repetitions = "allow"
+print_stderr = "warn"
+print_stdout = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+similar_names = "allow"
+too_many_arguments = "allow"
+too_many_lines = "allow"
+
+[lints.clippy.pedantic]
+level = "warn"
+priority = -2
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_code = "warn"

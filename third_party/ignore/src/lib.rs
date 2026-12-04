@@ -136,12 +136,16 @@ impl Clone for Error {
                 ancestor: ancestor.clone(),
                 child: child.clone(),
             },
-            Error::Io(ref err) => match err.raw_os_error() {
-                Some(e) => Error::Io(std::io::Error::from_raw_os_error(e)),
-                None => {
-                    Error::Io(std::io::Error::new(err.kind(), err.to_string()))
+            Error::Io(ref err) => {
+                let clone_io = |err: &std::io::Error| match err.raw_os_error() {
+                    Some(code) => std::io::Error::from_raw_os_error(code),
+                    None => std::io::Error::new(err.kind(), err.to_string()),
+                };
+                match IgnoreReaderFailure::get(err) {
+                    Some(failure) => Error::ignore_reader_failure(clone_io(&failure.0)),
+                    None => Error::Io(clone_io(err)),
                 }
-            },
+            }
             Error::Glob { ref glob, ref err } => {
                 Error::Glob { glob: glob.clone(), err: err.clone() }
             }
@@ -153,7 +157,58 @@ impl Clone for Error {
     }
 }
 
+#[derive(Debug)]
+struct IgnoreReaderFailure(std::io::Error);
+
+impl IgnoreReaderFailure {
+    fn get(err: &std::io::Error) -> Option<&IgnoreReaderFailure> {
+        err.get_ref()?.downcast_ref()
+    }
+
+    fn unwrap(err: std::io::Error) -> std::io::Error {
+        if IgnoreReaderFailure::get(&err).is_none() {
+            return err;
+        }
+        err.into_inner()
+            .unwrap()
+            .downcast::<IgnoreReaderFailure>()
+            .unwrap()
+            .0
+    }
+}
+
+impl std::fmt::Display for IgnoreReaderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for IgnoreReaderFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl Error {
+    fn ignore_reader_failure(err: std::io::Error) -> Error {
+        Error::Io(std::io::Error::new(err.kind(), IgnoreReaderFailure(err)))
+    }
+
+    /// Returns true if a configured ignore reader rejected a read or check.
+    ///
+    /// Unlike a missing file or malformed rule, this failure prevents the
+    /// walk or incremental lookup from using the incomplete matcher.
+    pub fn is_ignore_reader_failure(&self) -> bool {
+        match self {
+            Error::Partial(errs) => errs.iter().any(Error::is_ignore_reader_failure),
+            Error::WithLineNumber { err, .. }
+            | Error::WithPath { err, .. }
+            | Error::WithDepth { err, .. } => err.is_ignore_reader_failure(),
+            Error::Io(err) => IgnoreReaderFailure::get(err).is_some(),
+            _ => false,
+        }
+    }
+
     /// Returns true if this is a partial error.
     ///
     /// A partial error occurs when only some operations failed while others
@@ -209,7 +264,7 @@ impl Error {
             Error::WithPath { ref err, .. } => err.io_error(),
             Error::WithDepth { ref err, .. } => err.io_error(),
             Error::Loop { .. } => None,
-            Error::Io(ref err) => Some(err),
+            Error::Io(ref err) => Some(IgnoreReaderFailure::get(err).map_or(err, |failure| &failure.0)),
             Error::Glob { .. } => None,
             Error::UnrecognizedFileType(_) => None,
             Error::InvalidDefinition => None,
@@ -234,7 +289,7 @@ impl Error {
             Error::WithPath { err, .. } => err.into_io_error(),
             Error::WithDepth { err, .. } => err.into_io_error(),
             Error::Loop { .. } => None,
-            Error::Io(err) => Some(err),
+            Error::Io(err) => Some(IgnoreReaderFailure::unwrap(err)),
             Error::Glob { .. } => None,
             Error::UnrecognizedFileType(_) => None,
             Error::InvalidDefinition => None,
@@ -320,9 +375,13 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Error::Partial(ref errs) => {
-                let msgs: Vec<String> =
-                    errs.iter().map(|err| err.to_string()).collect();
-                write!(f, "{}", msgs.join("\n"))
+                for (i, err) in errs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("\n")?;
+                    }
+                    write!(f, "{}", err)?;
+                }
+                Ok(())
             }
             Error::WithLineNumber { line, ref err } => {
                 write!(f, "line {}: {}", line, err)
@@ -370,7 +429,7 @@ impl PartialErrorBuilder {
     }
 
     fn push_ignore_io(&mut self, err: Error) {
-        if !err.is_io() {
+        if !err.is_io() || err.is_ignore_reader_failure() {
             self.push(err);
         }
     }
@@ -495,6 +554,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partial_error_display_preserves_child_order_and_separators() {
+        let first = crate::Error::InvalidDefinition;
+        let second = crate::Error::UnrecognizedFileType(String::from("missing"));
+        let expected = format!("{first}\n{second}");
+        assert_eq!(crate::Error::Partial(vec![first, second]).to_string(), expected);
+        assert_eq!(crate::Error::Partial(vec![]).to_string(), "");
+    }
+
+    #[test]
+    fn ignore_reader_failure_preserves_original_os_error() {
+        let err = crate::Error::ignore_reader_failure(std::io::Error::from_raw_os_error(5));
+        assert!(err.is_ignore_reader_failure());
+        assert_eq!(err.io_error().unwrap().raw_os_error(), Some(5));
+        let cloned = err.clone();
+        assert!(cloned.is_ignore_reader_failure());
+        assert_eq!(cloned.into_io_error().unwrap().raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn tempdir_claims_distinct_directories() {
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        assert_ne!(a.path(), b.path());
+        fs::write(a.path().join("owned"), b"a").unwrap();
+        fs::write(b.path().join("owned"), b"b").unwrap();
+        drop(a);
+        assert_eq!(fs::read(b.path().join("owned")).unwrap(), b"b");
+    }
+
     /// A simple wrapper for creating a temporary directory that is
     /// automatically deleted when it's dropped.
     ///
@@ -505,7 +594,12 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+                && !std::thread::panicking()
+            {
+                panic!("failed to remove {}: {err}", self.0.display());
+            }
         }
     }
 
@@ -513,22 +607,25 @@ mod tests {
         /// Create a new empty temporary directory under the system's configured
         /// temporary directory.
         pub fn new() -> Result<TempDir> {
-            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::{
+                sync::atomic::{AtomicUsize, Ordering},
+                time::{SystemTime, UNIX_EPOCH},
+            };
 
-            static TRIES: usize = 100;
             static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            const TRIES: usize = 100;
 
             let tmpdir = env::temp_dir();
+            let pid = std::process::id();
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             for _ in 0..TRIES {
                 let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-                let path = tmpdir.join("rust-ignore").join(count.to_string());
-                if path.is_dir() {
-                    continue;
+                let path = tmpdir.join(format!("rust-ignore-{pid}-{stamp}-{count}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(TempDir(path)),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err!("failed to create {}: {}", path.display(), err)),
                 }
-                fs::create_dir_all(&path).map_err(|e| {
-                    err!("failed to create {}: {}", path.display(), e)
-                })?;
-                return Ok(TempDir(path));
             }
             Err(err!("failed to create temp dir after {} tries", TRIES))
         }

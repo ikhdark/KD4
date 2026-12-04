@@ -207,7 +207,7 @@ pub fn fsconfig_set_fd<Key: path::Arg, Fd: AsFd, AuxFd: AsFd>(
     key.into_with_c_str(|key| backend::mount::syscalls::fsconfig_set_fd(fs_fd, key, fd))
 }
 
-/// `fsconfig(fs_fd, FSCONFIG_CMD_CREATE, key, NULL, 0)`
+/// `fsconfig(fs_fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0)`
 ///
 /// # References
 ///  - [Unfinished draft]
@@ -219,7 +219,7 @@ pub fn fsconfig_create<Fd: AsFd>(fs_fd: Fd) -> io::Result<()> {
     backend::mount::syscalls::fsconfig_create(fs_fd.as_fd())
 }
 
-/// `fsconfig(fs_fd, FSCONFIG_CMD_RECONFIGURE, key, NULL, 0)`
+/// `fsconfig(fs_fd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0)`
 ///
 /// # References
 ///  - [Unfinished draft]

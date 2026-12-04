@@ -499,6 +499,16 @@ define_colors! {
 pub trait FromPrimitive<Component> {
     /// Converts from any pixel component type to this type.
     fn from_primitive(component: Component) -> Self;
+
+    // Most conversions use the historical source-domain luminance. Cross-depth
+    // integer sources override this to defer rounding until the destination.
+    fn from_rgb_luma(rgb: &[Component]) -> Self
+    where
+        Component: Primitive + Enlargeable,
+        Self: Sized,
+    {
+        Self::from_primitive(rgb_to_luma(rgb))
+    }
 }
 
 impl<T: Primitive> FromPrimitive<T> for T {
@@ -508,8 +518,7 @@ impl<T: Primitive> FromPrimitive<T> for T {
 }
 
 // from f32:
-// Note that in to-integer-conversion we are performing rounding but NumCast::from is implemented
-// as truncate towards zero. We emulate rounding by adding a bias.
+// Float-to-integer conversion rounds to the nearest channel code.
 
 // All other special values are clamped inbetween 0.0 and 1.0 (infinities and subnormals)
 // NaN however always maps to NaN therefore we have to force it towards some value.
@@ -536,6 +545,11 @@ impl FromPrimitive<f32> for u16 {
 // from u16:
 
 impl FromPrimitive<u16> for u8 {
+    fn from_rgb_luma(rgb: &[u16]) -> Self {
+        let divisor = SRGB_LUMA_DIV * 257;
+        ((weighted_rgb_luma(rgb) + divisor / 2) / divisor) as u8
+    }
+
     fn from_primitive(c16: u16) -> Self {
         fn from(c: impl Into<u32>) -> u32 {
             c.into()
@@ -551,6 +565,10 @@ impl FromPrimitive<u16> for u8 {
 }
 
 impl FromPrimitive<u16> for f32 {
+    fn from_rgb_luma(rgb: &[u16]) -> Self {
+        (weighted_rgb_luma(rgb) as f64 / (SRGB_LUMA_DIV * u16::MAX as u32) as f64) as f32
+    }
+
     fn from_primitive(int: u16) -> Self {
         (int as f32 / u16::MAX as f32).clamp(0.0, 1.0)
     }
@@ -559,12 +577,20 @@ impl FromPrimitive<u16> for f32 {
 // from u8:
 
 impl FromPrimitive<u8> for f32 {
+    fn from_rgb_luma(rgb: &[u8]) -> Self {
+        (weighted_rgb_luma(rgb) as f64 / (SRGB_LUMA_DIV * u8::MAX as u32) as f64) as f32
+    }
+
     fn from_primitive(int: u8) -> Self {
         (int as f32 / u8::MAX as f32).clamp(0.0, 1.0)
     }
 }
 
 impl FromPrimitive<u8> for u16 {
+    fn from_rgb_luma(rgb: &[u8]) -> Self {
+        ((weighted_rgb_luma(rgb) * 257 + SRGB_LUMA_DIV / 2) / SRGB_LUMA_DIV) as u16
+    }
+
     fn from_primitive(c8: u8) -> Self {
         let x = c8.to_u64().unwrap();
         NumCast::from((x << 8) | x).unwrap()
@@ -607,11 +633,15 @@ const SRGB_LUMA: [u32; 3] = [2126, 7152, 722];
 const SRGB_LUMA_DIV: u32 = 10000;
 
 #[inline]
-fn rgb_to_luma<T: Primitive + Enlargeable>(rgb: &[T]) -> T {
-    let l = <T::Larger as NumCast>::from(SRGB_LUMA[0]).unwrap() * rgb[0].to_larger()
+fn weighted_rgb_luma<T: Enlargeable + Copy>(rgb: &[T]) -> T::Larger {
+    <T::Larger as NumCast>::from(SRGB_LUMA[0]).unwrap() * rgb[0].to_larger()
         + <T::Larger as NumCast>::from(SRGB_LUMA[1]).unwrap() * rgb[1].to_larger()
-        + <T::Larger as NumCast>::from(SRGB_LUMA[2]).unwrap() * rgb[2].to_larger();
-    T::clamp_from(l / <T::Larger as NumCast>::from(SRGB_LUMA_DIV).unwrap())
+        + <T::Larger as NumCast>::from(SRGB_LUMA[2]).unwrap() * rgb[2].to_larger()
+}
+
+#[inline]
+fn rgb_to_luma<T: Primitive + Enlargeable>(rgb: &[T]) -> T {
+    T::clamp_from(weighted_rgb_luma(rgb) / <T::Larger as NumCast>::from(SRGB_LUMA_DIV).unwrap())
 }
 
 // `FromColor` for Luma
@@ -642,7 +672,7 @@ where
     fn from_color(&mut self, other: &Rgb<S>) {
         let gray = self.channels_mut();
         let rgb = other.channels();
-        gray[0] = T::from_primitive(rgb_to_luma(rgb));
+        gray[0] = T::from_rgb_luma(rgb);
     }
 }
 
@@ -653,8 +683,7 @@ where
     fn from_color(&mut self, other: &Rgba<S>) {
         let gray = self.channels_mut();
         let rgb = other.channels();
-        let l = rgb_to_luma(rgb);
-        gray[0] = T::from_primitive(l);
+        gray[0] = T::from_rgb_luma(rgb);
     }
 }
 
@@ -679,7 +708,7 @@ where
     fn from_color(&mut self, other: &Rgb<S>) {
         let gray_a = self.channels_mut();
         let rgb = other.channels();
-        gray_a[0] = T::from_primitive(rgb_to_luma(rgb));
+        gray_a[0] = T::from_rgb_luma(rgb);
         gray_a[1] = T::DEFAULT_MAX_VALUE;
     }
 }
@@ -691,7 +720,7 @@ where
     fn from_color(&mut self, other: &Rgba<S>) {
         let gray_a = self.channels_mut();
         let rgba = other.channels();
-        gray_a[0] = T::from_primitive(rgb_to_luma(rgba));
+        gray_a[0] = T::from_rgb_luma(rgba);
         gray_a[1] = T::from_primitive(rgba[3]);
     }
 }
@@ -825,36 +854,59 @@ pub(crate) trait Blend {
     fn blend(&mut self, other: &Self);
 }
 
+// SRC-over in the pixel's channel space. Wide integers use f64 precision for
+// nontrivial mixtures; copy endpoints and unchanged channels in their original
+// type so even integer values not representable in f64 remain exact there.
+fn blend_alpha<T: Primitive, const N: usize>(background: &mut [T; N], foreground: &[T; N]) {
+    let alpha = N - 1;
+    let bg_alpha = background[alpha];
+    let fg_alpha = foreground[alpha];
+    if fg_alpha.is_zero() {
+        return;
+    }
+    if fg_alpha == T::DEFAULT_MAX_VALUE || bg_alpha.is_zero() {
+        *background = *foreground;
+        return;
+    }
+
+    let max = T::DEFAULT_MAX_VALUE.to_f64().unwrap();
+    let bg = bg_alpha.to_f64().unwrap() / max;
+    let fg = fg_alpha.to_f64().unwrap() / max;
+    let bg_weight = bg * (1.0 - fg);
+    let alpha_final = fg + bg_weight;
+    if alpha_final == 0.0 {
+        return;
+    }
+
+    let integer = <T as NumCast>::from(0.5).is_some_and(|half| half.is_zero());
+    let restore = |value: f64| -> T {
+        let value = if integer { value.round() } else { value };
+        // For wide integers, the floating representation of MAX can be
+        // just outside the type's range. Return the original bounds directly.
+        if value >= T::max_value().to_f64().unwrap() {
+            T::max_value()
+        } else if value <= T::min_value().to_f64().unwrap() {
+            T::min_value()
+        } else {
+            NumCast::from(value).unwrap()
+        }
+    };
+
+    for (dst, &src) in background[..alpha].iter_mut().zip(foreground) {
+        if *dst != src {
+            let dst_value = dst.to_f64().unwrap();
+            let src_value = src.to_f64().unwrap();
+            *dst = restore(src_value * (fg / alpha_final) + dst_value * (bg_weight / alpha_final));
+        }
+    }
+    if bg_alpha != T::DEFAULT_MAX_VALUE {
+        background[alpha] = restore(alpha_final * max);
+    }
+}
+
 impl<T: Primitive> Blend for LumaA<T> {
     fn blend(&mut self, other: &LumaA<T>) {
-        let max_t = T::DEFAULT_MAX_VALUE;
-        let max_t = max_t.to_f32().unwrap();
-        let (bg_luma, bg_a) = (self.0[0], self.0[1]);
-        let (fg_luma, fg_a) = (other.0[0], other.0[1]);
-
-        let (bg_luma, bg_a) = (
-            bg_luma.to_f32().unwrap() / max_t,
-            bg_a.to_f32().unwrap() / max_t,
-        );
-        let (fg_luma, fg_a) = (
-            fg_luma.to_f32().unwrap() / max_t,
-            fg_a.to_f32().unwrap() / max_t,
-        );
-
-        let alpha_final = bg_a + fg_a - bg_a * fg_a;
-        if alpha_final == 0.0 {
-            return;
-        };
-        let bg_luma_a = bg_luma * bg_a;
-        let fg_luma_a = fg_luma * fg_a;
-
-        let out_luma_a = fg_luma_a + bg_luma_a * (1.0 - fg_a);
-        let out_luma = out_luma_a / alpha_final;
-
-        *self = LumaA([
-            NumCast::from(max_t * out_luma).unwrap(),
-            NumCast::from(max_t * alpha_final).unwrap(),
-        ]);
+        blend_alpha(&mut self.0, &other.0);
     }
 }
 
@@ -866,65 +918,7 @@ impl<T: Primitive> Blend for Luma<T> {
 
 impl<T: Primitive> Blend for Rgba<T> {
     fn blend(&mut self, other: &Rgba<T>) {
-        // http://stackoverflow.com/questions/7438263/alpha-compositing-algorithm-blend-modes#answer-11163848
-
-        if other.0[3].is_zero() {
-            return;
-        }
-        if other.0[3] == T::DEFAULT_MAX_VALUE {
-            *self = *other;
-            return;
-        }
-
-        // First, as we don't know what type our pixel is, we have to convert to floats between 0.0 and 1.0
-        let max_t = T::DEFAULT_MAX_VALUE;
-        let max_t = max_t.to_f32().unwrap();
-        let (bg_r, bg_g, bg_b, bg_a) = (self.0[0], self.0[1], self.0[2], self.0[3]);
-        let (fg_r, fg_g, fg_b, fg_a) = (other.0[0], other.0[1], other.0[2], other.0[3]);
-        let (bg_r, bg_g, bg_b, bg_a) = (
-            bg_r.to_f32().unwrap() / max_t,
-            bg_g.to_f32().unwrap() / max_t,
-            bg_b.to_f32().unwrap() / max_t,
-            bg_a.to_f32().unwrap() / max_t,
-        );
-        let (fg_r, fg_g, fg_b, fg_a) = (
-            fg_r.to_f32().unwrap() / max_t,
-            fg_g.to_f32().unwrap() / max_t,
-            fg_b.to_f32().unwrap() / max_t,
-            fg_a.to_f32().unwrap() / max_t,
-        );
-
-        // Work out what the final alpha level will be
-        let alpha_final = bg_a + fg_a - bg_a * fg_a;
-        if alpha_final == 0.0 {
-            return;
-        };
-
-        // We premultiply our channels by their alpha, as this makes it easier to calculate
-        let (bg_r_a, bg_g_a, bg_b_a) = (bg_r * bg_a, bg_g * bg_a, bg_b * bg_a);
-        let (fg_r_a, fg_g_a, fg_b_a) = (fg_r * fg_a, fg_g * fg_a, fg_b * fg_a);
-
-        // Standard formula for src-over alpha compositing
-        let (out_r_a, out_g_a, out_b_a) = (
-            fg_r_a + bg_r_a * (1.0 - fg_a),
-            fg_g_a + bg_g_a * (1.0 - fg_a),
-            fg_b_a + bg_b_a * (1.0 - fg_a),
-        );
-
-        // Unmultiply the channels by our resultant alpha channel
-        let (out_r, out_g, out_b) = (
-            out_r_a / alpha_final,
-            out_g_a / alpha_final,
-            out_b_a / alpha_final,
-        );
-
-        // Cast back to our initial type on return
-        *self = Rgba([
-            NumCast::from(max_t * out_r).unwrap(),
-            NumCast::from(max_t * out_g).unwrap(),
-            NumCast::from(max_t * out_b).unwrap(),
-            NumCast::from(max_t * alpha_final).unwrap(),
-        ]);
+        blend_alpha(&mut self.0, &other.0);
     }
 }
 
@@ -940,47 +934,41 @@ pub(crate) trait Invert {
     fn invert(&mut self);
 }
 
+#[inline]
+fn invert_channel<T: Primitive>(value: T) -> T {
+    let (min, max) = (T::DEFAULT_MIN_VALUE, T::DEFAULT_MAX_VALUE);
+    // Avoid both an overflowing range width and an overflowing sum of
+    // endpoints for types with a custom, same-sign range.
+    if min >= T::zero() {
+        min + (max - value)
+    } else if max <= T::zero() {
+        max + (min - value)
+    } else {
+        (min + max) - value
+    }
+}
+
 impl<T: Primitive> Invert for LumaA<T> {
     fn invert(&mut self) {
-        let l = self.0;
-        let max = T::DEFAULT_MAX_VALUE;
-
-        *self = LumaA([max - l[0], l[1]]);
+        self.0[0] = invert_channel(self.0[0]);
     }
 }
 
 impl<T: Primitive> Invert for Luma<T> {
     fn invert(&mut self) {
-        let l = self.0;
-
-        let max = T::DEFAULT_MAX_VALUE;
-        let l1 = max - l[0];
-
-        *self = Luma([l1]);
+        self.0[0] = invert_channel(self.0[0]);
     }
 }
 
 impl<T: Primitive> Invert for Rgba<T> {
     fn invert(&mut self) {
-        let rgba = self.0;
-
-        let max = T::DEFAULT_MAX_VALUE;
-
-        *self = Rgba([max - rgba[0], max - rgba[1], max - rgba[2], rgba[3]]);
+        self.0[..3].iter_mut().for_each(|c| *c = invert_channel(*c));
     }
 }
 
 impl<T: Primitive> Invert for Rgb<T> {
     fn invert(&mut self) {
-        let rgb = self.0;
-
-        let max = T::DEFAULT_MAX_VALUE;
-
-        let r1 = max - rgb[0];
-        let g1 = max - rgb[1];
-        let b1 = max - rgb[2];
-
-        *self = Rgb([r1, g1, b1]);
+        self.0 = self.0.map(invert_channel);
     }
 }
 
@@ -1062,6 +1050,105 @@ mod tests {
         let b = Rgba([255_u8, 255, 255, 0]);
         a.blend(&b);
         assert_eq!(a.0, [255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn blend_preserves_alpha_identities() {
+        macro_rules! check {
+            ($t:ty) => {
+                for fg_alpha in [1, 7, <$t>::MAX / 2, <$t>::MAX - 1] {
+                    let mut opaque = LumaA([0 as $t, <$t>::MAX]);
+                    opaque.blend(&LumaA([0, fg_alpha]));
+                    assert_eq!(opaque, LumaA([0, <$t>::MAX]));
+                    let mut opaque = Rgba([0 as $t, 0, 0, <$t>::MAX]);
+                    opaque.blend(&Rgba([0, 0, 0, fg_alpha]));
+                    assert_eq!(opaque, Rgba([0, 0, 0, <$t>::MAX]));
+
+                    let mut luma = LumaA([3 as $t, fg_alpha]);
+                    luma.blend(&LumaA([17, 0]));
+                    assert_eq!(luma, LumaA([3, fg_alpha]));
+                    let mut rgba = Rgba([3 as $t, 4, 5, fg_alpha]);
+                    rgba.blend(&Rgba([17, 18, 19, 0]));
+                    assert_eq!(rgba, Rgba([3, 4, 5, fg_alpha]));
+
+                    let mut luma = LumaA([17 as $t, 0]);
+                    luma.blend(&LumaA([3, fg_alpha]));
+                    assert_eq!(luma, LumaA([3, fg_alpha]));
+                    let mut rgba = Rgba([17 as $t, 18, 19, 0]);
+                    rgba.blend(&Rgba([3, 4, 5, fg_alpha]));
+                    assert_eq!(rgba, Rgba([3, 4, 5, fg_alpha]));
+
+                    let mut rgb = Rgba([<$t>::MAX, 42, 7, 1]);
+                    rgb.blend(&Rgba([<$t>::MAX, 42, 7, fg_alpha]));
+                    assert_eq!(rgb.0[..3], [<$t>::MAX, 42, 7]);
+                }
+            };
+        }
+        check!(u8);
+        check!(u16);
+        check!(u32);
+        check!(u64);
+        check!(usize);
+
+        let mut luma = LumaA([0.1f64, 1.0]);
+        luma.blend(&LumaA([0.1, 0.5]));
+        assert_eq!(luma, LumaA([0.1, 1.0]));
+
+        // Distinct values above the last f64-representable u64 must not panic.
+        let mut rgba = Rgba([u64::MAX, 0, u64::MAX - 1, u64::MAX - 1]);
+        rgba.blend(&Rgba([u64::MAX, u64::MAX, u64::MAX - 2, 1 << 63]));
+        assert_eq!(rgba.0[0], u64::MAX);
+        assert_eq!(rgba.0[1], 1 << 63);
+        assert_eq!(rgba.0[3], u64::MAX);
+
+        let mut rgb = Rgba([0u8, 0, 0, 255]);
+        rgb.blend(&Rgba([255, 128, 1, 128]));
+        assert_eq!(rgb, Rgba([128, 64, 1, 255]));
+    }
+
+    #[test]
+    fn invert_signed_channels_around_both_endpoints() {
+        macro_rules! check {
+            ($t:ty) => {
+                let mut rgb = Rgb([<$t>::MIN, <$t>::MAX, 0]);
+                rgb.invert();
+                assert_eq!(rgb, Rgb([<$t>::MAX, <$t>::MIN, -1]));
+                let mut rgba = Rgba([<$t>::MIN, <$t>::MAX, 0, 5]);
+                rgba.invert();
+                assert_eq!(rgba, Rgba([<$t>::MAX, <$t>::MIN, -1, 5]));
+                let mut luma = Luma([<$t>::MIN]);
+                luma.invert();
+                assert_eq!(luma, Luma([<$t>::MAX]));
+                let mut luma_a = LumaA([<$t>::MIN, 5]);
+                luma_a.invert();
+                assert_eq!(luma_a, LumaA([<$t>::MAX, 5]));
+            };
+        }
+        check!(i8);
+        check!(i16);
+        check!(i32);
+        check!(i64);
+        check!(isize);
+    }
+
+    #[test]
+    fn cross_depth_luma_rounds_at_destination() {
+        use crate::buffer::ConvertBuffer;
+        use crate::ImageBuffer;
+
+        let rgb = ImageBuffer::from_pixel(1, 1, Rgb([255u8, 0, 0]));
+        let same_depth: ImageBuffer<Luma<u8>, _> = rgb.convert();
+        let float: ImageBuffer<Luma<f32>, _> = rgb.convert();
+        let depth16: ImageBuffer<LumaA<u16>, _> = rgb.convert();
+        assert_eq!(same_depth.get_pixel(0, 0).0, [54]);
+        assert_eq!(float.get_pixel(0, 0).0, [0.2126]);
+        assert_eq!(depth16.get_pixel(0, 0).0, [13_933, u16::MAX]);
+
+        let rgba = ImageBuffer::from_pixel(1, 1, Rgba([65_535u16, 0, 0, 32_768]));
+        let depth8: ImageBuffer<LumaA<u8>, _> = rgba.convert();
+        let float: ImageBuffer<Luma<f32>, _> = rgba.convert();
+        assert_eq!(depth8.get_pixel(0, 0).0, [54, 128]);
+        assert_eq!(float.get_pixel(0, 0).0, [0.2126]);
     }
 
     #[test]

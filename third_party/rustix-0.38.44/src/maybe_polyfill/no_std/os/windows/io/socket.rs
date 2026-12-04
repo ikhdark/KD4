@@ -7,7 +7,6 @@
 
 use super::raw::*;
 use crate::backend::c;
-use crate::backend::fd::LibcFd as LibcSocket;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::forget;
@@ -46,7 +45,10 @@ pub struct BorrowedSocket<'socket> {
 
 /// An owned socket.
 ///
-/// This closes the socket on drop.
+/// Drop calls Winsock `closesocket` and cannot report failures. Positive
+/// linger on a blocking socket can block. If a nonblocking socket cannot
+/// close immediately because of positive linger, Drop attempts a graceful
+/// background close without waiting for the configured linger interval.
 ///
 /// This uses `repr(transparent)` and has the representation of a host socket,
 /// so it can be used in FFI in places where a socket is passed as a consumed
@@ -132,7 +134,7 @@ impl Drop for OwnedSocket {
     #[inline]
     fn drop(&mut self) {
         unsafe {
-            let _ = c::closesocket(self.socket as LibcSocket);
+            crate::backend::io::syscalls::close(self.socket);
         }
     }
 }

@@ -25,11 +25,15 @@
 //!
 //! * `zlib-rs` - this implementation utilizes the `zlib-rs` crate, a Rust rewrite of zlib.
 //!   This backend is the fastest, at the cost of some `unsafe` Rust code.
+//!   It requires at least Rust 1.75 for `zlib-rs` 0.6.7; newer releases of
+//!   this optional dependency can raise that requirement.
 //!
 //! Several backends implemented in C are also available.
 //! These are useful in case you are already using a specific C implementation
 //! and need the result of compression to be bit-identical.
-//! See the crate's README for details on the available C backends.
+//! Use `zlib` for stock zlib, `zlib-ng` for native zlib-ng, or
+//! `zlib-ng-compat` for zlib-ng through `libz-sys`. The compatibility mode
+//! can resolve to stock zlib if another dependency enables that backend.
 //!
 //! The `zlib-rs` backend typically outperforms all the C implementations.
 //!
@@ -274,7 +278,3 @@ fn random_bytes() -> impl Iterator<Item = u8> {
 
     iter::repeat(()).map(|_| rand::rng().random())
 }
-
-#[allow(rustdoc::bare_urls)]
-#[doc = include_str!("../README.md")]
-mod readme {}

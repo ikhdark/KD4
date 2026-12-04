@@ -65,7 +65,7 @@ where
         Self::new_with_capacity(writer, operation, 32 * 1024)
     }
 
-    /// Creates a new `Writer` with user defined capacity.
+    /// Creates a new `Writer` with the given capacity (one byte if zero).
     ///
     /// All output from the given operation will be forwarded to `writer`.
     pub fn new_with_capacity(
@@ -82,20 +82,24 @@ where
 
     /// Creates a new `Writer` using the given output buffer.
     ///
-    /// The output buffer _must_ have pre-allocated capacity (its capacity will not be changed after).
-    ///
-    /// Usually you would use `Vec::with_capacity(desired_buffer_size)`.
+    /// The vector is scratch space: its contents are discarded and its
+    /// allocation is reused. If it has no capacity, one byte is allocated.
+    /// Its capacity then stays fixed.
     pub fn with_output_buffer(
-        output_buffer: Vec<u8>,
+        mut output_buffer: Vec<u8>,
         writer: W,
         operation: D,
     ) -> Self {
+        output_buffer.clear();
+        if output_buffer.capacity() == 0 {
+            output_buffer.reserve_exact(1);
+        }
+
         Writer {
             writer,
             operation,
 
             offset: 0,
-            // 32KB buffer? That's what flate2 uses
             buffer: output_buffer,
 
             finished: false,

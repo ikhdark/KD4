@@ -20,18 +20,15 @@ use crate::{Compress, Decompress};
 /// use std::io;
 /// use flate2::Compression;
 /// use flate2::bufread::DeflateEncoder;
-/// use std::fs::File;
-/// use std::io::BufReader;
 ///
-/// # fn main() {
-/// #    println!("{:?}", open_hello_world().unwrap());
+/// # fn main() -> io::Result<()> {
+/// let compressed = compress(b"hello world".as_slice())?;
+/// assert!(!compressed.is_empty());
+/// # Ok(())
 /// # }
 /// #
-/// // Opens sample file, compresses the contents and returns a Vector
-/// fn open_hello_world() -> io::Result<Vec<u8>> {
-///    let f = File::open("examples/hello_world.txt")?;
-///    let b = BufReader::new(f);
-///    let mut deflater = DeflateEncoder::new(b, Compression::fast());
+/// fn compress(input: impl io::BufRead) -> io::Result<Vec<u8>> {
+///    let mut deflater = DeflateEncoder::new(input, Compression::fast());
 ///    let mut buffer = Vec::new();
 ///    deflater.read_to_end(&mut buffer)?;
 ///    Ok(buffer)
@@ -41,6 +38,7 @@ use crate::{Compress, Decompress};
 pub struct DeflateEncoder<R> {
     obj: R,
     data: Compress,
+    state: zio::ReadState<crate::CompressError>,
 }
 
 impl<R: BufRead> DeflateEncoder<R> {
@@ -50,12 +48,14 @@ impl<R: BufRead> DeflateEncoder<R> {
         DeflateEncoder {
             obj: r,
             data: Compress::new(level, false),
+            state: zio::ReadState::Active,
         }
     }
 }
 
 pub fn reset_encoder_data<R>(zlib: &mut DeflateEncoder<R>) {
     zlib.data.reset();
+    zlib.state = zio::ReadState::Active;
 }
 
 impl<R> DeflateEncoder<R> {
@@ -111,7 +111,7 @@ impl<R> DeflateEncoder<R> {
 
 impl<R: BufRead> Read for DeflateEncoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        zio::read(&mut self.obj, &mut self.data, buf)
+        zio::read(&mut self.obj, &mut self.data, &mut self.state, buf)
     }
 }
 
@@ -166,10 +166,12 @@ impl<W: BufRead + Write> Write for DeflateEncoder<W> {
 pub struct DeflateDecoder<R> {
     obj: R,
     data: Decompress,
+    state: zio::ReadState<crate::DecompressError>,
 }
 
 pub fn reset_decoder_data<R>(zlib: &mut DeflateDecoder<R>) {
-    zlib.data.reset(false);
+    zlib.data.reset_configured();
+    zlib.state = zio::ReadState::Active;
 }
 
 impl<R: BufRead> DeflateDecoder<R> {
@@ -179,6 +181,7 @@ impl<R: BufRead> DeflateDecoder<R> {
         DeflateDecoder {
             obj: r,
             data: Decompress::new(false),
+            state: zio::ReadState::Active,
         }
     }
 }
@@ -241,7 +244,7 @@ impl<R> DeflateDecoder<R> {
 
 impl<R: BufRead> Read for DeflateDecoder<R> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        zio::read(&mut self.obj, &mut self.data, into)
+        zio::read(&mut self.obj, &mut self.data, &mut self.state, into)
     }
 }
 
@@ -289,7 +292,7 @@ mod test {
 
         output.clear();
         assert_eq!(
-            decoder.read(&mut output).unwrap(),
+            decoder.read(&mut [0; 1]).unwrap(),
             0,
             "subsequent read of decoder returns 0, but inner reader can return additional data"
         );

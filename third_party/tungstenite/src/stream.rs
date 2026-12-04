@@ -8,7 +8,7 @@
 use std::ops::Deref;
 use std::{
     fmt::{self, Debug},
-    io::{Read, Result as IoResult, Write},
+    io::{IoSlice, IoSliceMut, Read, Result as IoResult, Write},
 };
 
 use std::net::TcpStream;
@@ -109,6 +109,16 @@ impl<S: Read + Write> Read for MaybeTlsStream<S> {
             MaybeTlsStream::Rustls(ref mut s) => s.read(buf),
         }
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> IoResult<usize> {
+        match self {
+            Self::Plain(s) => s.read_vectored(bufs),
+            #[cfg(feature = "native-tls")]
+            Self::NativeTls(s) => s.read_vectored(bufs),
+            #[cfg(feature = "__rustls-tls")]
+            Self::Rustls(s) => s.read_vectored(bufs),
+        }
+    }
 }
 
 impl<S: Read + Write> Write for MaybeTlsStream<S> {
@@ -119,6 +129,16 @@ impl<S: Read + Write> Write for MaybeTlsStream<S> {
             MaybeTlsStream::NativeTls(ref mut s) => s.write(buf),
             #[cfg(feature = "__rustls-tls")]
             MaybeTlsStream::Rustls(ref mut s) => s.write(buf),
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> IoResult<usize> {
+        match self {
+            Self::Plain(s) => s.write_vectored(bufs),
+            #[cfg(feature = "native-tls")]
+            Self::NativeTls(s) => s.write_vectored(bufs),
+            #[cfg(feature = "__rustls-tls")]
+            Self::Rustls(s) => s.write_vectored(bufs),
         }
     }
 

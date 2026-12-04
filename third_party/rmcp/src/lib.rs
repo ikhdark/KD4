@@ -1,6 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
-#![doc = include_str!("../README.md")]
+//! Model Context Protocol types, services, and transports.
 
 mod error;
 pub use error::{ErrorData, RmcpError};

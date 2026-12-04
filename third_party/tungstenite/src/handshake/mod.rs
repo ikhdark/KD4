@@ -134,3 +134,101 @@ fn version_as_str(ver: Version) -> crate::Result<&'static str> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    use crate::{
+        accept_hdr_with_config,
+        client::{client_with_config, IntoClientRequest},
+        handshake::server::{Request, Response},
+        http::header,
+        protocol::{Message, WebSocketConfig},
+    };
+
+    fn deadlines(stream: &TcpStream) {
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    }
+
+    fn round_trip(config: WebSocketConfig, compression_expected: bool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                deadlines(&stream);
+                let mut server = accept_hdr_with_config(
+                    stream,
+                    |request: &Request, mut response: Response| {
+                        assert_eq!(
+                            request.headers().get_all(header::SEC_WEBSOCKET_PROTOCOL).iter().count(),
+                            2
+                        );
+                        response.headers_mut().insert(
+                            header::SEC_WEBSOCKET_PROTOCOL,
+                            "second".parse().unwrap(),
+                        );
+                        Ok(response)
+                    },
+                    Some(config),
+                ).unwrap();
+                for _ in 0..2 {
+                    let message = server.read().unwrap();
+                    server.send(message).unwrap();
+                }
+            });
+
+            // Connect before building the request so the server cannot be
+            // left waiting in accept if a local assertion fails.
+            let stream = TcpStream::connect(addr).unwrap();
+            deadlines(&stream);
+            let mut request = format!("ws://{addr}/test").into_client_request().unwrap();
+            request.headers_mut().insert(header::CONNECTION, "keep-alive, Upgrade".parse().unwrap());
+            request.headers_mut().append(header::SEC_WEBSOCKET_PROTOCOL, "first".parse().unwrap());
+            request.headers_mut().append(header::SEC_WEBSOCKET_PROTOCOL, "second".parse().unwrap());
+
+            if compression_expected {
+                request.headers_mut().insert(
+                    header::SEC_WEBSOCKET_EXTENSIONS,
+                    "permessage-deflate, permessage-deflate; server_no_context_takeover"
+                        .parse()
+                        .unwrap(),
+                );
+            }
+            let (mut client, response) = client_with_config(request, stream, Some(config)).unwrap();
+            assert_eq!(response.headers()[header::SEC_WEBSOCKET_PROTOCOL], "second");
+            if compression_expected {
+                assert_eq!(
+                    response.headers()[header::SEC_WEBSOCKET_EXTENSIONS],
+                    "permessage-deflate",
+                );
+            } else {
+                assert!(!response.headers().contains_key(header::SEC_WEBSOCKET_EXTENSIONS));
+            }
+
+            let message = Message::text("hello tungstenite ".repeat(1500));
+            for _ in 0..2 {
+                client.send(message.clone()).unwrap();
+                assert_eq!(client.read().unwrap(), message);
+            }
+        });
+    }
+
+    #[test]
+    fn multi_value_subprotocol_survives_the_native_handshake() {
+        round_trip(WebSocketConfig::default(), false);
+    }
+
+    #[cfg(feature = "deflate")]
+    #[test]
+    fn negotiated_compression_preserves_messages_and_takeover() {
+        let mut config = WebSocketConfig::default();
+        config.extensions.permessage_deflate =
+            Some(crate::extensions::compression::deflate::DeflateConfig::new());
+        round_trip(config, true);
+    }
+}

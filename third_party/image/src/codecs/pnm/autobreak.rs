@@ -60,14 +60,14 @@ impl<W: io::Write> AutoBreak<W> {
 impl<W: io::Write> io::Write for AutoBreak<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if self.has_newline {
-            self.flush()?;
+            self.flush_buf()?;
             self.has_newline = false;
         }
 
         if !self.line.is_empty() && self.line.len() + buffer.len() > self.line_capacity {
             self.line.push(b'\n');
             self.has_newline = true;
-            self.flush()?;
+            self.flush_buf()?;
             self.has_newline = false;
         }
 
@@ -106,6 +106,46 @@ mod tests {
         }
 
         assert_eq!(output.as_slice(), b"0123456789\n0123456789");
+    }
+
+    #[test]
+    fn retries_a_partial_line_without_an_extra_newline() {
+        #[derive(Default)]
+        struct OnceError {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+
+        impl io::Write for OnceError {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                match self.writes {
+                    1 => self.bytes.write(&input[..1]),
+                    2 => Err(io::ErrorKind::WouldBlock.into()),
+                    _ => self.bytes.write(input),
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut output = OnceError::default();
+        {
+            let mut writer = AutoBreak::new(&mut output, 3).unwrap();
+            writer.write_all(b"abc").unwrap();
+            assert_eq!(
+                writer.write(b"def").unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            writer.write_all(b"def").unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(output.bytes, b"abc\ndef");
+        assert_eq!(output.flushes, 1);
     }
 
     #[test]

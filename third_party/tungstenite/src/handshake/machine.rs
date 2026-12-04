@@ -2,7 +2,7 @@
 
 use bytes::Buf;
 use log::*;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 
 use crate::{
     error::{Error, ProtocolError, Result},
@@ -20,11 +20,21 @@ pub struct HandshakeMachine<Stream> {
 impl<Stream> HandshakeMachine<Stream> {
     /// Start reading data from the peer.
     pub fn start_read(stream: Stream) -> Self {
-        Self { stream, state: HandshakeState::Reading(ReadBuffer::new(), AttackCheck::new()) }
+        Self { stream, state: HandshakeState::Reading(ReadBuffer::new(), None) }
+    }
+    /// Use bounded incremental HTTP header framing for the built-in handshakes.
+    pub(crate) fn start_read_http(stream: Stream) -> Self {
+        Self { stream, state: HandshakeState::Reading(ReadBuffer::new(), Some(HttpHead::new())) }
     }
     /// Start writing data to the peer.
     pub fn start_write<D: Into<Vec<u8>>>(stream: Stream, data: D) -> Self {
-        HandshakeMachine { stream, state: HandshakeState::Writing(Cursor::new(data.into())) }
+        let data = data.into();
+        let state = if data.is_empty() {
+            HandshakeState::Flushing
+        } else {
+            HandshakeState::Writing(Cursor::new(data))
+        };
+        Self { stream, state }
     }
     /// Returns a shared reference to the inner stream.
     pub fn get_ref(&self) -> &Stream {
@@ -41,39 +51,58 @@ impl<Stream: Read + Write> HandshakeMachine<Stream> {
     pub fn single_round<Obj: TryParse>(mut self) -> Result<RoundResult<Obj, Stream>> {
         trace!("Doing handshake round.");
         match self.state {
-            HandshakeState::Reading(mut buf, mut attack_check) => {
-                let read = buf.read_from(&mut self.stream).no_block()?;
+            HandshakeState::Reading(mut buf, mut http) => {
+                let read = retry_interrupted(|| buf.read_from(&mut self.stream)).no_block()?;
                 match read {
                     Some(0) => Err(Error::Protocol(ProtocolError::HandshakeIncomplete)),
-                    Some(count) => {
-                        attack_check.check_incoming_packet_size(count)?;
-                        // TODO: this is slow for big headers with too many small packets.
-                        // The parser has to be reworked in order to work on streams instead
-                        // of buffers.
-                        Ok(if let Some((size, obj)) = Obj::try_parse(Buf::chunk(&buf))? {
-                            buf.advance(size);
-                            RoundResult::StageFinished(StageResult::DoneReading {
-                                result: obj,
-                                stream: self.stream,
-                                tail: buf.into_vec(),
-                            })
-                        } else {
-                            RoundResult::Incomplete(HandshakeMachine {
-                                state: HandshakeState::Reading(buf, attack_check),
+                    Some(_) => {
+                        loop {
+                            let bytes = buf.chunk();
+                            let limit =
+                                http.as_ref().map_or(MAX_HEADER_BYTES, |head| head.remaining);
+                            let input = &bytes[..bytes.len().min(limit)];
+                            let parsed = match http.as_mut() {
+                                Some(head) => head.parse::<Obj>(input)?,
+                                None => Obj::try_parse(input)?,
+                            };
+                            if let Some((size, obj)) = parsed {
+                                buf.advance(size);
+                                if let Some(head) = http.as_mut() {
+                                    if obj.is_interim_http_response() {
+                                        *head = HttpHead::with_remaining(limit - size);
+                                        // An informational response has no body. Parse any
+                                        // buffered next head before attempting another read.
+                                        continue;
+                                    }
+                                }
+                                return Ok(RoundResult::StageFinished(StageResult::DoneReading {
+                                    result: obj,
+                                    stream: self.stream,
+                                    tail: buf.into_vec(),
+                                }));
+                            }
+                            if bytes.len() >= limit {
+                                return Err(Error::AttackAttempt);
+                            }
+                            return Ok(RoundResult::Incomplete(HandshakeMachine {
+                                state: HandshakeState::Reading(buf, http),
                                 ..self
-                            })
-                        })
+                            }));
+                        }
                     }
                     None => Ok(RoundResult::WouldBlock(HandshakeMachine {
-                        state: HandshakeState::Reading(buf, attack_check),
+                        state: HandshakeState::Reading(buf, http),
                         ..self
                     })),
                 }
             }
             HandshakeState::Writing(mut buf) => {
-                assert!(buf.has_remaining());
-                if let Some(size) = self.stream.write(Buf::chunk(&buf)).no_block()? {
-                    assert!(size > 0);
+                if let Some(size) =
+                    retry_interrupted(|| self.stream.write(buf.chunk())).no_block()?
+                {
+                    if size == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                    }
                     buf.advance(size);
                     Ok(if buf.has_remaining() {
                         RoundResult::Incomplete(HandshakeMachine {
@@ -93,13 +122,15 @@ impl<Stream: Read + Write> HandshakeMachine<Stream> {
                     }))
                 }
             }
-            HandshakeState::Flushing => Ok(match self.stream.flush().no_block()? {
-                Some(()) => RoundResult::StageFinished(StageResult::DoneWriting(self.stream)),
-                None => RoundResult::WouldBlock(HandshakeMachine {
-                    state: HandshakeState::Flushing,
-                    ..self
-                }),
-            }),
+            HandshakeState::Flushing => {
+                Ok(match retry_interrupted(|| self.stream.flush()).no_block()? {
+                    Some(()) => RoundResult::StageFinished(StageResult::DoneWriting(self.stream)),
+                    None => RoundResult::WouldBlock(HandshakeMachine {
+                        state: HandshakeState::Flushing,
+                        ..self
+                    }),
+                })
+            }
         }
     }
 }
@@ -129,62 +160,80 @@ pub enum StageResult<Obj, Stream> {
 pub trait TryParse: Sized {
     /// Return Ok(None) if incomplete, Err on syntax error.
     fn try_parse(data: &[u8]) -> Result<Option<(usize, Self)>>;
+
+    #[doc(hidden)]
+    fn is_interim_http_response(&self) -> bool {
+        false
+    }
 }
 
 /// The handshake state.
 #[derive(Debug)]
 enum HandshakeState {
     /// Reading data from the peer.
-    Reading(ReadBuffer, AttackCheck),
+    Reading(ReadBuffer, Option<HttpHead>),
     /// Sending data to the peer.
     Writing(Cursor<Vec<u8>>),
     /// Flushing data to ensure that all intermediately buffered contents reach their destination.
     Flushing,
 }
 
-/// Attack mitigation. Contains counters needed to prevent DoS attacks
-/// and reject valid but useless headers.
-#[derive(Debug)]
-pub(crate) struct AttackCheck {
-    /// Number of HTTP header successful reads (TCP packets).
-    number_of_packets: usize,
-    /// Total number of bytes in HTTP header.
-    number_of_bytes: usize,
+const MAX_HEADER_BYTES: usize = 65536;
+
+fn retry_interrupted<T>(mut io: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match io() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
-impl AttackCheck {
-    /// Initialize attack checking for incoming buffer.
+/// Scan each byte at most once looking for the end of the HTTP head, then
+/// hand that prefix to httparse. Geometric prefix checks still detect malformed
+/// input before the head is complete without quadratic parser work on short reads.
+#[derive(Debug)]
+struct HttpHead {
+    remaining: usize,
+    scanned: usize,
+    line_start: usize,
+    saw_start_line: bool,
+    next_parse: usize,
+}
+
+impl HttpHead {
     fn new() -> Self {
-        Self { number_of_packets: 0, number_of_bytes: 0 }
+        Self::with_remaining(MAX_HEADER_BYTES)
     }
 
-    /// Check the size of an incoming packet. To be called immediately after `read()`
-    /// passing its returned bytes count as `size`.
-    fn check_incoming_packet_size(&mut self, size: usize) -> Result<()> {
-        self.number_of_packets += 1;
-        self.number_of_bytes += size;
+    fn with_remaining(remaining: usize) -> Self {
+        Self { remaining, scanned: 0, line_start: 0, saw_start_line: false, next_parse: 1 }
+    }
 
-        // TODO: these values are hardcoded. Instead of making them configurable,
-        // rework the way HTTP header is parsed to remove this check at all.
-        const MAX_BYTES: usize = 65536;
-        const MAX_PACKETS: usize = 512;
-        const MIN_PACKET_SIZE: usize = 128;
-        const MIN_PACKET_CHECK_THRESHOLD: usize = 64;
+    fn parse<Obj: TryParse>(&mut self, bytes: &[u8]) -> Result<Option<(usize, Obj)>> {
+        for i in self.scanned..bytes.len() {
+            if bytes[i] != b'\n' {
+                continue;
+            }
 
-        if self.number_of_bytes > MAX_BYTES {
-            return Err(Error::AttackAttempt);
+            // httparse permits CRLF or LF, and skips leading empty lines.
+            let line = &bytes[self.line_start..i];
+            self.line_start = i + 1;
+            if line.is_empty() || line == b"\r" {
+                if self.saw_start_line {
+                    return Obj::try_parse(&bytes[..=i]);
+                }
+            } else {
+                self.saw_start_line = true;
+            }
         }
+        self.scanned = bytes.len();
 
-        if self.number_of_packets > MAX_PACKETS {
-            return Err(Error::AttackAttempt);
+        if bytes.len() >= self.next_parse {
+            self.next_parse = bytes.len() * 2;
+            Obj::try_parse(bytes)
+        } else {
+            Ok(None)
         }
-
-        if self.number_of_packets > MIN_PACKET_CHECK_THRESHOLD
-            && self.number_of_packets * MIN_PACKET_SIZE > self.number_of_bytes
-        {
-            return Err(Error::AttackAttempt);
-        }
-
-        Ok(())
     }
 }

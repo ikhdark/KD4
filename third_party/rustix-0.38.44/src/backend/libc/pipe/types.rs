@@ -14,6 +14,9 @@ bitflags! {
         /// `O_CLOEXEC`
         const CLOEXEC = bitcast!(c::O_CLOEXEC);
         /// `O_DIRECT`
+        ///
+        /// Flag availability does not imply support by `pipe2`. NetBSD and
+        /// DragonFly BSD do not accept this flag for pipes.
         #[cfg(not(any(
             solarish,
             target_os = "espidf",
@@ -39,7 +42,7 @@ bitflags! {
     /// [`tee`].
     ///
     /// [`splice`]: crate::pipe::splice
-    /// [`vmsplice`]: crate::pipe::splice
+    /// [`vmsplice`]: crate::pipe::vmsplice
     /// [`tee`]: crate::pipe::tee
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]

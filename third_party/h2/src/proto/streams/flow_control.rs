@@ -132,6 +132,22 @@ impl FlowControl {
         Ok(())
     }
 
+    /// Check transient stream windows when a SETTINGS frame changes the initial size more than once.
+    pub(super) fn check_initial_window_bounds(
+        &self,
+        old: WindowSize,
+        min: WindowSize,
+        max: WindowSize,
+    ) -> Result<(), Reason> {
+        let baseline = i64::from(self.window_size.0) - i64::from(old);
+        if baseline + i64::from(max) > i64::from(MAX_WINDOW_SIZE)
+            || baseline + i64::from(min) < i64::from(i32::MIN)
+        {
+            return Err(Reason::FLOW_CONTROL_ERROR);
+        }
+        Ok(())
+    }
+
     /// Decrement the send-side window size.
     ///
     /// This is called after receiving a SETTINGS frame with a lower
@@ -266,4 +282,15 @@ impl From<Window> for isize {
     fn from(w: Window) -> isize {
         w.0 as isize
     }
+}
+
+#[test]
+fn transient_initial_window_bounds_are_checked_before_a_final_delta() {
+    let mut flow = FlowControl::new();
+    flow.inc_window(MAX_WINDOW_SIZE - 1).unwrap();
+    assert_eq!(flow.check_initial_window_bounds(10, 9, 11), Ok(()));
+    assert_eq!(
+        flow.check_initial_window_bounds(10, 9, 12),
+        Err(Reason::FLOW_CONTROL_ERROR)
+    );
 }

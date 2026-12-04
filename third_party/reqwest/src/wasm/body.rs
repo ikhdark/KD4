@@ -99,24 +99,12 @@ impl Body {
         }
     }
 
-    /// into_part turns a regular body into the body of a multipart/form-data part.
-    #[cfg(feature = "multipart")]
-    pub(crate) fn into_part(self) -> Body {
-        match self.inner {
-            Inner::Single(single) => Self {
-                inner: Inner::Single(single),
-            },
-            Inner::MultipartForm(form) => Self {
-                inner: Inner::MultipartForm(form),
-            },
-        }
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         match &self.inner {
             Inner::Single(single) => single.is_empty(),
             #[cfg(feature = "multipart")]
-            Inner::MultipartForm(form) => form.is_empty(),
+            // Empty forms still need the browser to generate multipart framing.
+            Inner::MultipartForm(_) => false,
         }
     }
 

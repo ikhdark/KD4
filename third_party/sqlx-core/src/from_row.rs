@@ -287,7 +287,7 @@ use crate::{error::Error, row::Row};
 ///
 ///
 /// ```rust,ignore
-/// use sqlx::{FromRow, sqlite::SqliteRow, sqlx::Row};
+/// use sqlx::{FromRow, sqlite::SqliteRow, Row};
 /// struct MyCustomType {
 ///     custom: String,
 /// }

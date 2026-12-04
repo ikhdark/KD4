@@ -31,7 +31,32 @@ pub(crate) fn write(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<usize> {
 }
 
 pub(crate) unsafe fn close(raw_fd: RawFd) {
-    let _ = c::closesocket(raw_fd as c::SOCKET);
+    use windows_sys::Win32::Networking::WinSock as win;
+
+    let socket = raw_fd as win::SOCKET;
+    if win::closesocket(socket) != win::SOCKET_ERROR
+        || win::WSAGetLastError() != win::WSAEWOULDBLOCK
+    {
+        return;
+    }
+
+    // This error leaves the socket open and no close pending. Restore the
+    // default graceful background close instead of blocking or abandoning
+    // ownership. Do not retry any other error; the handle may no longer be valid.
+    let linger = win::LINGER {
+        l_onoff: 0,
+        l_linger: 0,
+    };
+    if win::setsockopt(
+        socket,
+        win::SOL_SOCKET,
+        win::SO_LINGER,
+        core::ptr::addr_of!(linger).cast(),
+        core::mem::size_of::<win::LINGER>() as i32,
+    ) == 0
+    {
+        let _ = win::closesocket(socket);
+    }
 }
 
 #[cfg(feature = "try_close")]

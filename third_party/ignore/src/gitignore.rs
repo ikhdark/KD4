@@ -2,14 +2,20 @@
 The gitignore module provides a way to match globs from a gitignore file
 against file paths.
 
-Note that this module implements the specification as described in the
-`gitignore` man page from scratch. That is, this module does *not* shell out to
-the `git` command line tool.
+This module does not run the `git` command. It implements Git-style patterns
+using globset, including the globset brace-alternation extension. Rule files
+use UTF-8; invalid UTF-8 lines are skipped with an error, and embedded NULs
+are not Git's byte-oriented end-of-pattern marker. For compatibility with
+existing ripgrep behavior, a backslash-escaped trailing slash is accepted as
+a directory marker even though Git does not match that spelling.
+
+By default there is no file-size or read-time limit. A walker can supply an
+[`IgnoreFileReader`] for bounded reads and cancellation.
 */
 
 use std::{
     fs::File,
-    io::{BufRead, BufReader, ErrorKind, Read},
+    io::{self, BufRead, BufReader, ErrorKind},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -31,7 +37,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct Glob {
     /// The file path that this glob was extracted from.
-    from: Option<PathBuf>,
+    from: Option<Arc<Path>>,
     /// The original glob string.
     original: String,
     /// The actual glob string used to convert to a regex.
@@ -45,7 +51,7 @@ pub struct Glob {
 impl Glob {
     /// Returns the file path that defined this glob.
     pub fn from(&self) -> Option<&Path> {
-        self.from.as_ref().map(|p| &**p)
+        self.from.as_deref()
     }
 
     /// The original glob as it was defined in a gitignore file.
@@ -363,21 +369,78 @@ fn trim_trailing_unescaped_spaces(line: &str) -> &str {
 
 /// Supplies bounded filesystem reads and cancellation for an ignore walk.
 pub trait IgnoreFileReader: Send + Sync + std::fmt::Debug {
-    /// Read a supported file completely, or report why it cannot be read.
-    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+    /// Read a supported file completely. A missing optional source must be
+    /// reported as `NotFound`; any other error stops ignore preprocessing.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
 
-    /// Recheck cancellation between parsing rules.
-    fn check(&self) -> std::io::Result<()>;
+    /// Recheck cancellation before reading and while parsing rules. Returning
+    /// an error discards the rules from the canceled file.
+    fn check(&self) -> io::Result<()>;
+}
+
+fn check_reader(path: &Path, reader: Option<&dyn IgnoreFileReader>) -> Result<(), Error> {
+    if let Some(reader) = reader {
+        reader.check().map_err(|err| Error::ignore_reader_failure(err).with_path(path))?;
+    }
+    Ok(())
+}
+
+fn read_custom(path: &Path, reader: &dyn IgnoreFileReader) -> Result<Vec<u8>, Error> {
+    check_reader(path, Some(reader))?;
+    let bytes = reader.read(path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            Error::Io(err)
+        } else {
+            Error::ignore_reader_failure(err)
+        }
+        .with_path(path)
+    })?;
+    check_reader(path, Some(reader))?;
+    Ok(bytes)
 }
 
 pub(crate) fn open_ignore_reader(
     path: &Path,
     reader: Option<&dyn IgnoreFileReader>,
-) -> std::io::Result<Box<dyn BufRead>> {
+) -> Result<Box<dyn BufRead>, Error> {
     match reader {
-        Some(reader) => Ok(Box::new(std::io::Cursor::new(reader.read(path)?))),
-        None => Ok(Box::new(BufReader::new(File::open(path)?))),
+        Some(reader) => Ok(Box::new(io::Cursor::new(read_custom(path, reader)?))),
+        None => File::open(path)
+            .map(|file| Box::new(BufReader::new(file)) as Box<dyn BufRead>)
+            .map_err(|err| Error::Io(err).with_path(path)),
     }
+}
+
+// On Windows, holding a handle opened without delete sharing pins the
+// final component while a path-based custom reader opens it. The default
+// reader uses this same handle. Never open the target of a .gitignore link.
+#[cfg(windows)]
+fn open_worktree_gitignore(path: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    Ok((meta.is_file()
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        .then_some(file))
+}
+
+#[cfg(not(windows))]
+fn open_worktree_gitignore(path: &Path) -> io::Result<Option<File>> {
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(None);
+    }
+    File::open(path).map(Some)
 }
 
 /// Builds a matcher for a single set of globs from a .gitignore file.
@@ -405,7 +468,7 @@ impl GitignoreBuilder {
             root: strip_prefix("./", root).unwrap_or(root).to_path_buf(),
             globs: vec![],
             case_insensitive: false,
-            allow_unclosed_class: true,
+            allow_unclosed_class: false,
             reader: None,
         }
     }
@@ -441,18 +504,23 @@ impl GitignoreBuilder {
     /// This consumes ownership of the builder unlike `build` because it
     /// must mutate the builder to add the global gitignore globs.
     ///
-    /// Note that this ignores the path given to this builder's constructor
-    /// and instead derives the path automatically from git's global
-    /// configuration.
+    /// The rule file's location is derived from Git's global configuration.
+    /// Anchored patterns still use the root given to the constructor, not the
+    /// root of each repository.
     pub fn build_global(mut self) -> (Gitignore, Option<Error>) {
-        match gitconfig_excludes_path_with_reader(self.reader.as_deref()) {
-            None => (Gitignore::empty(), None),
-            Some(path) => {
-                if self.reader.is_none() && !path.is_file() {
+        match GitConfigPaths::from_env().excludes_path(self.reader.as_deref()) {
+            Err(err) => (Gitignore::empty(), Some(err)),
+            Ok(None) => (Gitignore::empty(), None),
+            Ok(Some(path)) => {
+                if path.as_os_str().is_empty() || (self.reader.is_none() && !path.is_file()) {
                     (Gitignore::empty(), None)
                 } else {
                     let mut errs = PartialErrorBuilder::default();
-                    errs.maybe_push_ignore_io(self.add(path));
+                    let err = self.add(path);
+                    if err.as_ref().is_some_and(Error::is_ignore_reader_failure) {
+                        return (Gitignore::empty(), err);
+                    }
+                    errs.maybe_push_ignore_io(err);
                     match self.build() {
                         Ok(gi) => (gi, errs.into_error_option()),
                         Err(err) => {
@@ -474,18 +542,46 @@ impl GitignoreBuilder {
     /// all other valid globs will still be added.
     pub fn add<P: AsRef<Path>>(&mut self, path: P) -> Option<Error> {
         let path = path.as_ref();
-        let rdr = match open_ignore_reader(path, self.reader.as_deref()) {
-            Err(err) => return Some(Error::Io(err).with_path(path)),
+        self.add_file(path, false)
+    }
+
+    pub(crate) fn add_worktree_gitignore(&mut self, path: &Path) -> Option<Error> {
+        self.add_file(path, true)
+    }
+
+    fn add_file(&mut self, path: &Path, worktree_gitignore: bool) -> Option<Error> {
+        let reader = self.reader.as_deref();
+        let rdr = if worktree_gitignore {
+            if let Err(err) = check_reader(path, reader) {
+                return Some(err);
+            }
+            match open_worktree_gitignore(path) {
+                Ok(Some(file)) => match reader {
+                    Some(reader) => read_custom(path, reader)
+                        .map(|bytes| Box::new(io::Cursor::new(bytes)) as Box<dyn BufRead>),
+                    None => Ok(Box::new(BufReader::new(file)) as Box<dyn BufRead>),
+                },
+                Ok(None) => return None,
+                Err(err) if reader.is_some() && err.kind() != ErrorKind::NotFound => {
+                    Err(Error::ignore_reader_failure(err).with_path(path))
+                }
+                Err(err) => Err(Error::Io(err).with_path(path)),
+            }
+        } else {
+            open_ignore_reader(path, reader)
+        };
+        let rdr = match rdr {
+            Err(err) => return Some(err),
             Ok(rdr) => rdr,
         };
         log::debug!("opened gitignore file: {}", path.display());
         let mut errs = PartialErrorBuilder::default();
+        let mut staged = vec![];
+        let from: Arc<Path> = Arc::from(path);
         for (i, line) in rdr.lines().enumerate() {
-            if let Some(reader) = &self.reader
-                && let Err(error) = reader.check()
-            {
-                errs.push(Error::Io(error).with_path(path));
-                break;
+            if let Err(err) = check_reader(path, reader) {
+                errs.push(err);
+                return errs.into_error_option();
             }
             let lineno = (i + 1) as u64;
             let line = match line {
@@ -503,11 +599,25 @@ impl GitignoreBuilder {
             // Match Git's handling of .gitignore files that begin with the Unicode BOM
             const UTF8_BOM: &str = "\u{feff}";
             let line =
-                if i == 0 { line.trim_start_matches(UTF8_BOM) } else { &line };
+                if i == 0 { line.strip_prefix(UTF8_BOM).unwrap_or(&line) } else { &line };
 
-            if let Err(err) = self.add_line(Some(path.to_path_buf()), &line) {
-                errs.push(err.tagged(path, lineno));
+            match self.parse_line(Some(from.clone()), line) {
+                Ok(Some((glob, parsed))) if reader.is_some() => staged.push((glob, parsed)),
+                Ok(Some((glob, parsed))) => {
+                    self.builder.add(parsed);
+                    self.globs.push(glob);
+                }
+                Ok(None) => {}
+                Err(err) => errs.push(err.tagged(path, lineno)),
             }
+        }
+        if let Err(err) = check_reader(path, reader) {
+            errs.push(err);
+            return errs.into_error_option();
+        }
+        for (glob, parsed) in staged {
+            self.builder.add(parsed);
+            self.globs.push(glob);
         }
         errs.into_error_option()
     }
@@ -543,14 +653,26 @@ impl GitignoreBuilder {
     pub fn add_line(
         &mut self,
         from: Option<PathBuf>,
-        mut line: &str,
+        line: &str,
     ) -> Result<&mut GitignoreBuilder, Error> {
+        if let Some((glob, parsed)) = self.parse_line(from.map(Arc::from), line)? {
+            self.builder.add(parsed);
+            self.globs.push(glob);
+        }
+        Ok(self)
+    }
+
+    fn parse_line(
+        &self,
+        from: Option<Arc<Path>>,
+        mut line: &str,
+    ) -> Result<Option<(Glob, globset::Glob)>, Error> {
         if line.starts_with("#") {
-            return Ok(self);
+            return Ok(None);
         }
         line = trim_trailing_unescaped_spaces(line);
         if line.is_empty() {
-            return Ok(self);
+            return Ok(None);
         }
         let mut glob = Glob {
             from,
@@ -577,23 +699,22 @@ impl GitignoreBuilder {
                 is_absolute = true;
             }
         }
-        // A negation marker (or slash) with nothing after it leaves no pattern
-        // behind. Git treats such a line as a no-op (gitignore(5)); if we keep
-        // it, it compiles to a glob matching everything (e.g., "**/" for a
-        // bare "!"), which re-includes the entire subtree.
-        if line.is_empty() {
-            return Ok(self);
-        }
         // If it ends with a slash, then this should only match directories,
         // but the slash should otherwise not be used while globbing.
-        if line.as_bytes().last() == Some(&b'/') {
+        if let Some(without_slash) = line.strip_suffix('/') {
             glob.is_only_dir = true;
-            line = &line[..line.len() - 1];
-            // If the slash was escaped, then remove the escape.
-            // See: https://github.com/BurntSushi/ripgrep/issues/2236
-            if line.as_bytes().last() == Some(&b'\\') {
+            line = without_slash;
+            // Keep complete escaped backslash pairs. Only an odd final
+            // backslash escaped the slash (see ripgrep issue #2236).
+            let backslashes = line.as_bytes().iter().rev().take_while(|&&b| b == b'\\').count();
+            if backslashes % 2 != 0 {
                 line = &line[..line.len() - 1];
             }
+        }
+        // Markers with no remaining pattern are no-ops, including "//"
+        // and "!//". An empty glob must not match a synthetic root.
+        if line.is_empty() {
+            return Ok(None);
         }
         glob.actual = line.to_string();
         // If there is a literal slash, then this is a glob that must match the
@@ -621,9 +742,7 @@ impl GitignoreBuilder {
                 glob: Some(glob.original.clone()),
                 err: err.kind().to_string(),
             })?;
-        self.builder.add(parsed);
-        self.globs.push(glob);
-        Ok(self)
+        Ok(Some((glob, parsed)))
     }
 
     /// Toggle whether the globs should be matched case insensitively or not.
@@ -649,11 +768,8 @@ impl GitignoreBuilder {
     /// For example, if this is set then the glob `[abc` will be treated as the
     /// literal string `[abc` instead of returning an error.
     ///
-    /// By default, this is true in order to match established `gitignore`
-    /// semantics. Generally speaking, enabling this leads to worse failure
-    /// modes since the glob parser becomes more permissive. You might want to
-    /// enable this when compatibility (e.g., with POSIX glob implementations)
-    /// is more important than good error messages.
+    /// By default, this is false: Git does not match unclosed character
+    /// classes. Enable it only for callers that require the literal fallback.
     pub fn allow_unclosed_class(
         &mut self,
         yes: bool,
@@ -665,115 +781,268 @@ impl GitignoreBuilder {
 
 /// Return the file path of the current environment's global gitignore file.
 ///
-/// Note that the file path returned may not exist.
+/// The file path returned may not exist. Global and system config discovery
+/// supports unconditional includes, but does not evaluate repository-specific
+/// `includeIf` settings or Git's install-prefix system-config lookup. Set
+/// `GIT_CONFIG_SYSTEM` if the installation uses a different system path.
 pub fn gitconfig_excludes_path() -> Option<PathBuf> {
-    gitconfig_excludes_path_with_reader(None)
+    GitConfigPaths::from_env().excludes_path(None).ok().flatten()
 }
 
-fn gitconfig_excludes_path_with_reader(reader: Option<&dyn IgnoreFileReader>) -> Option<PathBuf> {
-    // When GIT_CONFIG_GLOBAL is set, it replaces both $HOME/.gitconfig and
-    // $XDG_CONFIG_HOME/git/config (per git 2.32+). Otherwise, git supports
-    // $HOME/.gitconfig and $XDG_CONFIG_HOME/git/config simultaneously, where
-    // $HOME/.gitconfig takes precedent.
-    gitconfig_global_env_contents(reader)
-        .and_then(|x| parse_excludes_file(&x))
-        .or_else(|| {
-            gitconfig_home_contents(reader).and_then(|x| parse_excludes_file(&x))
-        })
-        .or_else(|| {
-            gitconfig_xdg_contents(reader).and_then(|x| parse_excludes_file(&x))
-        })
-        // System-level config has the lowest priority for core.excludesFile.
-        // GIT_CONFIG_SYSTEM overrides the default /etc/gitconfig path.
-        .or_else(|| {
-            gitconfig_system_contents(reader).and_then(|x| parse_excludes_file(&x))
-        })
-        .or_else(excludes_file_default)
+/// Config routing reflects Git's global/system source precedence. Discovery
+/// intentionally uses the environment/home rather than running Git.
+struct GitConfigPaths {
+    system: Option<PathBuf>,
+    global: Vec<PathBuf>,
+    default_excludes: Option<PathBuf>,
 }
 
-/// Returns the file contents of git's global config file from the path
-/// specified by the `GIT_CONFIG_GLOBAL` environment variable.
-fn gitconfig_global_env_contents(reader: Option<&dyn IgnoreFileReader>) -> Option<Vec<u8>> {
-    let path = std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from)?;
-    if path.as_os_str().is_empty() {
+impl GitConfigPaths {
+    fn from_env() -> GitConfigPaths {
+        Self::from_values(
+            home_dir(),
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from),
+            std::env::var_os("GIT_CONFIG_SYSTEM").map(PathBuf::from),
+            std::env::var("GIT_CONFIG_NOSYSTEM").ok().as_deref(),
+        )
+    }
+
+    fn from_values(
+        home: Option<PathBuf>,
+        xdg: Option<PathBuf>,
+        global_override: Option<PathBuf>,
+        system_override: Option<PathBuf>,
+        no_system: Option<&str>,
+    ) -> GitConfigPaths {
+        let xdg_git = xdg.filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| home.as_ref().map(|p| p.join(".config")))
+            .map(|x| x.join("git"));
+        let global = match global_override {
+            Some(path) => vec![path],
+            None => {
+                let mut paths = vec![];
+                if let Some(home) = home {
+                    paths.push(home.join(".gitconfig"));
+                }
+                if let Some(ref xdg_git) = xdg_git {
+                    paths.push(xdg_git.join("config"));
+                }
+                paths
+            }
+        };
+        let system = (!no_system.is_some_and(git_bool))
+            .then(|| system_override.unwrap_or_else(|| PathBuf::from("/etc/gitconfig")));
+        GitConfigPaths {
+            system,
+            global,
+            default_excludes: xdg_git.map(|dir| dir.join("ignore")),
+        }
+    }
+
+    fn excludes_path(&self, reader: Option<&dyn IgnoreFileReader>) -> Result<Option<PathBuf>, Error> {
+        for path in self.global.iter().chain(self.system.iter()) {
+            if let Some(excludes) = config_excludes_at(path, reader, 0)? {
+                return Ok(Some(excludes));
+            }
+        }
+        Ok(self.default_excludes.clone())
+    }
+}
+
+fn git_bool(value: &str) -> bool {
+    if ["true", "yes", "on"].iter().any(|s| value.eq_ignore_ascii_case(s)) {
+        return true;
+    }
+    // Git also accepts signed base-0 integers and size suffixes. The sign
+    // and suffix do not affect whether the value is zero.
+    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let value = value.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = value.strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if value.starts_with('0') {
+        (value, 8)
+    } else {
+        (value, 10)
+    };
+    u64::from_str_radix(digits, radix).is_ok_and(|number| number != 0)
+}
+
+fn config_excludes_at(
+    path: &Path,
+    reader: Option<&dyn IgnoreFileReader>,
+    depth: usize,
+) -> Result<Option<PathBuf>, Error> {
+    // Git caps its include nesting at ten. In this best-effort global
+    // discovery, skip further includes rather than abort on malformed config.
+    if depth > 10 || path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let data = match reader {
+        Some(reader) => match read_custom(path, reader) {
+            Ok(data) => data,
+            Err(err) if err.is_ignore_reader_failure() => return Err(err),
+            Err(_) => return Ok(None),
+        },
+        None => match std::fs::read(path) {
+            Ok(data) => data,
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut excludes = None;
+    for (setting, value) in config_settings(&data) {
+        check_reader(path, reader)?;
+        match setting {
+            ConfigSetting::Excludes => excludes = Some(PathBuf::from(expand_tilde(&value))),
+            ConfigSetting::Include if !value.is_empty() => {
+                let include = path.parent().unwrap_or_else(|| Path::new(""))
+                    .join(expand_tilde(&value));
+                if let Some(included) = config_excludes_at(&include, reader, depth + 1)? {
+                    excludes = Some(included);
+                }
+            }
+            ConfigSetting::Include => {}
+        }
+    }
+    check_reader(path, reader)?;
+    Ok(excludes)
+}
+
+#[derive(Clone, Copy)]
+enum ConfigSetting {
+    Excludes,
+    Include,
+}
+
+fn config_settings(data: &[u8]) -> impl Iterator<Item = (ConfigSetting, String)> {
+    let mut section = None;
+    // Git treats one leading UTF-8 BOM as the file signature.
+    let mut input = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data).iter().copied();
+    std::iter::from_fn(move || loop {
+        let mut line = vec![];
+        let mut quoted = false;
+        let mut comment = false;
+        loop {
+            let Some(byte) = input.next() else {
+                if line.is_empty() {
+                    return None;
+                }
+                break;
+            };
+            if byte == b'\n' {
+                break;
+            }
+            if !quoted && matches!(byte, b'#' | b';') {
+                comment = true;
+            }
+            if comment {
+                continue;
+            }
+            if byte == b'"' {
+                quoted = !quoted;
+            }
+            if byte == b'\\' {
+                match input.next() {
+                    Some(b'\n') => continue,
+                    Some(b'\r') => {
+                        if let Some(next) = input.next() {
+                            if next == b'\n' {
+                                continue;
+                            }
+                            line.extend_from_slice(&[byte, b'\r', next]);
+                            continue;
+                        }
+                        line.extend_from_slice(&[byte, b'\r']);
+                        break;
+                    }
+                    Some(next) => {
+                        line.extend_from_slice(&[byte, next]);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            line.push(byte);
+        }
+        let mut line = line.trim_ascii();
+        if let Some(header) = line.strip_prefix(b"[") {
+            let Some(close) = header.iter().position(|b| *b == b']') else {
+                section = None;
+                continue;
+            };
+            let name = &header[..close];
+            section = if name.eq_ignore_ascii_case(b"core") {
+                Some(ConfigSetting::Excludes)
+            } else if name.eq_ignore_ascii_case(b"include") {
+                Some(ConfigSetting::Include)
+            } else {
+                None
+            };
+            line = header[close + 1..].trim_ascii_start();
+        }
+        if let Some(setting) = section
+            && let Some(equals) = line.iter().position(|b| *b == b'=')
+        {
+            let key = line[..equals].trim_ascii_end();
+            let expected: &[u8] = match setting {
+                ConfigSetting::Excludes => b"excludesfile",
+                ConfigSetting::Include => b"path",
+            };
+            if key.eq_ignore_ascii_case(expected)
+                && let Some(value) = config_value(&line[equals + 1..])
+            {
+                return Some((setting, value));
+            }
+        }
+    })
+}
+
+fn config_value(input: &[u8]) -> Option<String> {
+    let mut value = vec![];
+    let mut bytes = input.trim_ascii_start().iter().copied();
+    let mut quoted = false;
+    let mut trailing = 0;
+    while let Some(byte) = bytes.next() {
+        let preserved = match byte {
+            b'"' => {
+                quoted = !quoted;
+                trailing = 0;
+                continue;
+            }
+            b'\\' => match bytes.next()? {
+                b'"' => b'"',
+                b'\\' => b'\\',
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'b' => 8,
+                _ => return None,
+            },
+            b' ' | b'\t' if !quoted => {
+                value.push(byte);
+                trailing += 1;
+                continue;
+            }
+            b'\0' => return None,
+            _ => byte,
+        };
+        value.push(preserved);
+        trailing = 0;
+    }
+    if quoted {
         return None;
     }
-    let mut file = open_ignore_reader(&path, reader).ok()?;
-    let mut contents = vec![];
-    file.read_to_end(&mut contents).ok().map(|_| contents)
+    value.truncate(value.len() - trailing);
+    String::from_utf8(value).ok()
 }
 
-/// Returns the file contents of git's system-level config file.
-///
-/// Checks `GIT_CONFIG_SYSTEM` first, then falls back to `/etc/gitconfig`.
-fn gitconfig_system_contents(reader: Option<&dyn IgnoreFileReader>) -> Option<Vec<u8>> {
-    let path = std::env::var_os("GIT_CONFIG_SYSTEM")
-        .map(PathBuf::from)
-        .filter(|x| !x.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("/etc/gitconfig"));
-    let mut file = open_ignore_reader(&path, reader).ok()?;
-    let mut contents = vec![];
-    file.read_to_end(&mut contents).ok().map(|_| contents)
-}
-
-/// Returns the file contents of git's global config file, if one exists, in
-/// the user's home directory.
-fn gitconfig_home_contents(reader: Option<&dyn IgnoreFileReader>) -> Option<Vec<u8>> {
-    let home = home_dir()?;
-    let mut file = open_ignore_reader(&home.join(".gitconfig"), reader).ok()?;
-    let mut contents = vec![];
-    file.read_to_end(&mut contents).ok().map(|_| contents)
-}
-
-/// Returns the file contents of git's global config file, if one exists, in
-/// the user's XDG_CONFIG_HOME directory.
-fn gitconfig_xdg_contents(reader: Option<&dyn IgnoreFileReader>) -> Option<Vec<u8>> {
-    let path = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|x| !x.as_os_str().is_empty())
-        .or_else(|| home_dir().map(|p| p.join(".config")))
-        .map(|x| x.join("git/config"))?;
-    let mut file = open_ignore_reader(&path, reader).ok()?;
-    let mut contents = vec![];
-    file.read_to_end(&mut contents).ok().map(|_| contents)
-}
-
-/// Returns the default file path for a global .gitignore file.
-///
-/// Specifically, this respects XDG_CONFIG_HOME.
-fn excludes_file_default() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|x| !x.as_os_str().is_empty())
-        .or_else(|| home_dir().map(|p| p.join(".config")))
-        .map(|x| x.join("git/ignore"))
-}
-
-/// Extract git's `core.excludesfile` config setting from the raw file contents
-/// given.
+#[cfg(test)]
 fn parse_excludes_file(data: &[u8]) -> Option<PathBuf> {
-    use std::sync::OnceLock;
-
-    use regex_automata::{meta::Regex, util::syntax};
-
-    // N.B. This is the lazy approach, and isn't technically correct, but
-    // probably works in more circumstances. I guess we would ideally have
-    // a full INI parser. Yuck.
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::builder()
-            .configure(Regex::config().utf8_empty(false))
-            .syntax(syntax::Config::new().utf8(false))
-            .build(r#"(?im-u)^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$"#)
-            .unwrap()
-    });
-    // We don't care about amortizing allocs here I think. This should only
-    // be called ~once per traversal or so? (Although it's not guaranteed...)
-    let mut caps = re.create_captures();
-    re.captures(data, &mut caps);
-    let span = caps.get_group(1)?;
-    let candidate = &data[span];
-    std::str::from_utf8(candidate).ok().map(|s| PathBuf::from(expand_tilde(s)))
+    config_settings(data).filter_map(|(setting, value)| match setting {
+        ConfigSetting::Excludes => Some(PathBuf::from(expand_tilde(&value))),
+        ConfigSetting::Include => None,
+    }).last()
 }
 
 /// Expands a leading ~ in file paths to the value of $HOME.
@@ -804,7 +1073,7 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::ErrorKind, path::Path};
+    use std::{io::ErrorKind, path::{Path, PathBuf}};
 
     use super::{Gitignore, GitignoreBuilder};
     use crate::tests::TempDir;
@@ -813,6 +1082,94 @@ mod tests {
         let mut builder = GitignoreBuilder::new(root);
         builder.add_str(None, s).unwrap();
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn gitignore_single_bom_and_shared_provenance() {
+        let td = TempDir::new().unwrap();
+        let path = td.path().join(".gitignore");
+        for (patterns, ordinary, prefix) in [
+            ("name\nsecond", true, false),
+            ("\u{feff}name\nsecond", true, false),
+            ("\u{feff}\u{feff}name\nsecond", false, true),
+        ] {
+            std::fs::write(&path, patterns).unwrap();
+            let mut builder = GitignoreBuilder::new(td.path());
+            assert!(builder.add(&path).is_none());
+            let gi = builder.build().unwrap();
+            assert_eq!(gi.matched("name", false).is_ignore(), ordinary);
+            assert_eq!(gi.matched("\u{feff}name", false).is_ignore(), prefix);
+            assert_eq!(gi.globs[0].from(), Some(path.as_path()));
+            assert!(std::sync::Arc::ptr_eq(
+                gi.globs[0].from.as_ref().unwrap(),
+                gi.globs[1].from.as_ref().unwrap(),
+            ));
+        }
+    }
+
+    #[test]
+    fn directory_markers_keep_complete_escape_pairs() {
+        for (line, actual) in [
+            (r"name\/", r"**/name"),
+            (r"name\\/", r"**/name\\"),
+            (r"name\\\/", r"**/name\\"),
+            (r"name\\\\/", r"**/name\\\\"),
+        ] {
+            let gi = gi_from_str("", line);
+            assert_eq!(gi.globs[0].actual(), actual);
+            assert!(gi.globs[0].is_only_dir());
+        }
+    }
+
+    #[test]
+    fn malformed_character_class_does_not_match_by_default() {
+        let mut builder = GitignoreBuilder::new("");
+        assert!(builder.add_line(None, "[abc").is_err());
+        assert!(builder.build().unwrap().matched("[abc", false).is_none());
+        builder.allow_unclosed_class(true).add_line(None, "[abc").unwrap();
+        assert!(builder.build().unwrap().matched("[abc", false).is_ignore());
+    }
+
+    #[test]
+    fn slash_only_rules_do_not_match_the_synthetic_root() {
+        for pattern in ["/", "!/", "//", "!//"] {
+            let gi = gi_from_str("", pattern);
+            assert!(gi.matched("file", false).is_none());
+            assert!(gi.matched("", true).is_none());
+            assert!(gi.matched_path_or_any_parents("dir/file", false).is_none());
+        }
+    }
+
+    #[derive(Debug)]
+    struct CancelParsing(std::sync::atomic::AtomicUsize);
+
+    impl super::IgnoreFileReader for CancelParsing {
+        fn read(&self, _: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            Ok(b"accepted-in-stage\n{\nnever-committed\n".to_vec())
+        }
+
+        fn check(&self) -> std::io::Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.0.fetch_add(1, Ordering::Relaxed) >= 4 {
+                Err(std::io::Error::new(ErrorKind::Interrupted, "cancel injected"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn canceled_rule_file_cannot_publish_staged_rules() {
+        let mut builder = GitignoreBuilder::new("");
+        builder.add_line(None, "earlier").unwrap();
+        builder.set_reader(Some(std::sync::Arc::new(CancelParsing(0.into()))));
+        let err = builder.add("canceled-rules").unwrap();
+        assert!(err.is_partial(), "{err:?}");
+        assert!(err.is_ignore_reader_failure());
+        assert!(err.clone().is_ignore_reader_failure());
+        let gi = builder.build().unwrap();
+        assert!(gi.matched("earlier", false).is_ignore());
+        assert!(gi.matched("accepted-in-stage", false).is_none());
     }
 
     #[test]
@@ -1042,7 +1399,8 @@ mod tests {
     #[test]
     fn parse_excludes_file5() {
         let data = bytes("[core]\nexcludesFile = \" \"~/foo/bar \" \"");
-        assert!(super::parse_excludes_file(&data).is_none());
+        let got = super::parse_excludes_file(&data).unwrap();
+        assert_eq!(path_string(got), " ~/foo/bar  ");
     }
 
     #[test]
@@ -1050,6 +1408,105 @@ mod tests {
         let data = bytes("[core]\nexcludesFile = C:/Users/RUNNER~1/foo/bar");
         let got = super::parse_excludes_file(&data).unwrap();
         assert_eq!(path_string(got), "C:/Users/RUNNER~1/foo/bar");
+    }
+
+    #[test]
+    fn config_honors_sections_last_assignment_quotes_and_comments() {
+        let data = br#"[other]
+excludesFile = /decoy
+[core]
+excludesFile = /first
+[core "subsection"]
+excludesFile = /subsection
+[cOrE]
+ExcludesFile = "C:\\some folder\\rules#1" ; retained path
+"#;
+        assert_eq!(super::parse_excludes_file(data).unwrap(), std::path::Path::new(r"C:\some folder\rules#1"));
+        let empty = b"[core]\nexcludesFile=\n[other]\nexcludesFile=decoy\n";
+        assert_eq!(super::parse_excludes_file(empty).unwrap(), PathBuf::new());
+        let continued = b"[core]\r\nexcludesFile = \"space \\\r\npath\"\r\n";
+        assert_eq!(super::parse_excludes_file(continued).unwrap(), PathBuf::from("space path"));
+        let same_line = b"[core] excludesFile=same-line";
+        assert_eq!(super::parse_excludes_file(same_line).unwrap(), PathBuf::from("same-line"));
+    }
+
+    #[test]
+    fn config_routing_honors_overrides_nosystem_and_relative_includes() {
+        use std::{fs, path::Path};
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home");
+        let xdg = td.path().join("xdg");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(xdg.join("git")).unwrap();
+        fs::write(home.join(".gitconfig"), "[core]\nexcludesFile=home\n").unwrap();
+        fs::write(xdg.join("git/config"), "[core]\nexcludesFile=xdg\n").unwrap();
+        let system = td.path().join("system");
+        fs::write(&system, "[core]\nexcludesFile=system\n").unwrap();
+        let override_path = td.path().join("override");
+        let config = |override_value, no_system| super::GitConfigPaths::from_values(
+            Some(home.clone()), Some(xdg.clone()), override_value, Some(system.clone()), no_system,
+        ).excludes_path(None).unwrap().unwrap();
+        assert_eq!(config(None, None), Path::new("home"));
+        assert_eq!(config(Some(override_path.clone()), None), Path::new("system"));
+        fs::write(&override_path, b"").unwrap();
+        assert_eq!(config(Some(override_path.clone()), Some("false")), Path::new("system"));
+        assert_eq!(config(Some(override_path.clone()), Some("YeS")), xdg.join("git/ignore"));
+        assert_eq!(config(Some(PathBuf::new()), Some("1")), xdg.join("git/ignore"));
+        for flag in ["0x1", "-1", "01", "1k"] {
+            assert_eq!(config(Some(PathBuf::new()), Some(flag)), xdg.join("git/ignore"));
+        }
+        for flag in ["0", "0x0", "off", "09"] {
+            assert_eq!(config(Some(PathBuf::new()), Some(flag)), Path::new("system"));
+        }
+
+        fs::write(&override_path, "[other]\nexcludesFile=decoy\n").unwrap();
+        assert_eq!(config(Some(override_path.clone()), Some("on")), xdg.join("git/ignore"));
+        fs::write(&override_path, "[core]\nexcludesFile=first\n[include]\npath=extra\n").unwrap();
+        fs::write(td.path().join("extra"), "[core]\nexcludesFile=\"include rules\"\n").unwrap();
+        assert_eq!(config(Some(override_path.clone()), Some("1")), Path::new("include rules"));
+        fs::write(&override_path, "[include]\npath=extra\n[core]\nexcludesFile=last\n").unwrap();
+        assert_eq!(config(Some(override_path), Some("1")), Path::new("last"));
+    }
+
+    #[test]
+    fn config_reader_sees_only_enabled_optional_sources_and_preserves_policy_failure() {
+        #[derive(Debug, Default)]
+        struct Reader(std::sync::Mutex<Vec<PathBuf>>);
+
+        impl super::IgnoreFileReader for Reader {
+            fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+                self.0.lock().unwrap().push(path.to_path_buf());
+                match path.to_str().unwrap() {
+                    "override" => Err(std::io::Error::from(ErrorKind::NotFound)),
+                    "system" => Err(std::io::Error::other("policy rejected config")),
+                    _ => panic!("unexpected config source {path:?}"),
+                }
+            }
+
+            fn check(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let reader = Reader::default();
+        let config = |flag| super::GitConfigPaths::from_values(
+            Some(PathBuf::from("home")),
+            None,
+            Some(PathBuf::from("override")),
+            Some(PathBuf::from("system")),
+            Some(flag),
+        );
+        let default = Path::new("home").join(".config/git/ignore");
+        assert_eq!(config("true").excludes_path(Some(&reader)).unwrap(), Some(default));
+        assert_eq!(*reader.0.lock().unwrap(), [PathBuf::from("override")]);
+        let err = config("off").excludes_path(Some(&reader)).unwrap_err();
+        assert!(err.is_ignore_reader_failure());
+        assert_eq!(err.io_error().unwrap().kind(), ErrorKind::Other);
+        assert_eq!(*reader.0.lock().unwrap(), [
+            PathBuf::from("override"),
+            PathBuf::from("override"),
+            PathBuf::from("system"),
+        ]);
     }
 
     #[test]

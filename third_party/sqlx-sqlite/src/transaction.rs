@@ -15,6 +15,11 @@ impl TransactionManager for SqliteTransactionManager {
         conn.worker.begin(statement).await
     }
 
+    fn begin_rollback_marker(_conn: &SqliteConnection) -> Option<usize> {
+        // The worker knows whether an abandoned BEGIN command created its own scope.
+        None
+    }
+
     fn commit(conn: &mut SqliteConnection) -> impl Future<Output = Result<(), Error>> + Send + '_ {
         conn.worker.commit()
     }

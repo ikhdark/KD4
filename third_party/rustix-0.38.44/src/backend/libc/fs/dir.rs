@@ -151,12 +151,12 @@ impl Dir {
         } else {
             // We successfully read an entry.
             unsafe {
-                let dirent = &*dirent_ptr;
-
+                // readdir may return a record shorter than the binding's fixed
+                // d_name array. Access only the present fields and name bytes.
                 // We have our own copy of OpenBSD's dirent; check that the
                 // layout minimally matches libc's.
                 #[cfg(target_os = "openbsd")]
-                check_dirent_layout(dirent);
+                check_dirent_layout(dirent_ptr);
 
                 let result = DirEntry {
                     #[cfg(not(any(
@@ -166,15 +166,16 @@ impl Dir {
                         target_os = "nto",
                         target_os = "vita"
                     )))]
-                    d_type: dirent.d_type,
+                    d_type: (*dirent_ptr).d_type,
 
                     #[cfg(not(any(freebsdlike, netbsdlike, target_os = "vita")))]
-                    d_ino: dirent.d_ino,
+                    d_ino: (*dirent_ptr).d_ino,
 
                     #[cfg(any(freebsdlike, netbsdlike))]
-                    d_fileno: dirent.d_fileno,
+                    d_fileno: (*dirent_ptr).d_fileno,
 
-                    name: CStr::from_ptr(dirent.d_name.as_ptr()).to_owned(),
+                    name: CStr::from_ptr(core::ptr::addr_of!((*dirent_ptr).d_name).cast())
+                        .to_owned(),
                 };
 
                 Some(Ok(result))
@@ -334,7 +335,7 @@ struct libc_dirent {
 /// We have our own copy of OpenBSD's dirent; check that the layout
 /// minimally matches libc's.
 #[cfg(target_os = "openbsd")]
-fn check_dirent_layout(dirent: &c::dirent) {
+unsafe fn check_dirent_layout(dirent: *const c::dirent) {
     use crate::utils::as_ptr;
 
     // Check that the basic layouts match.
@@ -367,15 +368,14 @@ fn check_dirent_layout(dirent: &c::dirent) {
             )
         },
         {
-            let z = dirent;
-            let base = as_ptr(z) as usize;
+            let base = dirent as usize;
             (
-                (as_ptr(&z.d_fileno) as usize) - base,
-                (as_ptr(&z.d_off) as usize) - base,
-                (as_ptr(&z.d_reclen) as usize) - base,
-                (as_ptr(&z.d_type) as usize) - base,
-                (as_ptr(&z.d_namlen) as usize) - base,
-                (as_ptr(&z.d_name) as usize) - base,
+                (core::ptr::addr_of!((*dirent).d_fileno) as usize) - base,
+                (core::ptr::addr_of!((*dirent).d_off) as usize) - base,
+                (core::ptr::addr_of!((*dirent).d_reclen) as usize) - base,
+                (core::ptr::addr_of!((*dirent).d_type) as usize) - base,
+                (core::ptr::addr_of!((*dirent).d_namlen) as usize) - base,
+                (core::ptr::addr_of!((*dirent).d_name) as usize) - base,
             )
         }
     );

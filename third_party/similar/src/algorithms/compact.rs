@@ -14,6 +14,11 @@ use super::utils::{common_prefix_len, common_suffix_len};
 /// down the diff with the desire to connect as many hunks as possible.
 /// It still needs to be combined with [`Replace`](crate::algorithms::Replace)
 /// to get actual replace diff ops out.
+///
+/// Each `finish` compacts and forwards only the current batch. If the inner
+/// hook returns an error, the batch cannot be retried: some operations may
+/// already have been applied. Use [`NoFinishHook`](super::NoFinishHook) to
+/// combine multiple diff calls into a single batch.
 #[derive(Debug)]
 pub struct Compact<'old, 'new, Old: ?Sized, New: ?Sized, D> {
     d: D,
@@ -108,11 +113,58 @@ where
 
     fn finish(&mut self) -> Result<(), Self::Error> {
         cleanup_diff_ops(self.old, self.new, &mut self.ops);
-        for op in &self.ops {
+        for op in self.ops.drain(..) {
             op.apply_to_hook(&mut self.d)?;
         }
         self.d.finish()
     }
+}
+
+#[test]
+fn test_compact_reuse_does_not_replay() {
+    use crate::algorithms::{Capture, myers};
+
+    let values = [1, 2];
+    let mut hook = Compact::new(Capture::new(), &values, &values);
+    for i in 0..values.len() {
+        myers::diff_deadline_raw(&mut hook, &values, i..i + 1, &values, i..i + 1, None)
+            .unwrap();
+    }
+    assert_eq!(
+        hook.as_ref().ops(),
+        &[
+            DiffOp::Equal { old_index: 0, new_index: 0, len: 1 },
+            DiffOp::Equal { old_index: 1, new_index: 1, len: 1 },
+        ],
+    );
+}
+
+#[test]
+fn test_compact_does_not_retry_partial_delivery() {
+    #[derive(Default)]
+    struct Fallible {
+        seen: Vec<usize>,
+        fail_at: Option<usize>,
+    }
+    impl DiffHook for Fallible {
+        type Error = ();
+        fn equal(&mut self, old: usize, _: usize, _: usize) -> Result<(), Self::Error> {
+            if self.fail_at == Some(old) {
+                return Err(());
+            }
+            self.seen.push(old);
+            Ok(())
+        }
+    }
+
+    let values = [0, 1, 2];
+    let mut d = Compact::new(Fallible { fail_at: Some(1), ..Default::default() }, &values, &values);
+    d.equal(0, 0, 1).unwrap();
+    d.equal(1, 1, 1).unwrap();
+    assert_eq!(d.finish(), Err(()));
+    d.equal(2, 2, 1).unwrap();
+    d.finish().unwrap();
+    assert_eq!(d.as_ref().seen, [0, 2]);
 }
 
 /// Storage the compaction passes operate on.

@@ -208,7 +208,14 @@ impl Opcode {
 
     /// Create a new opcode from a direction, group, number, and size.
     ///
-    /// This corresponds to the C macro `_IOC(direction, group, number, size)`
+    /// This packs fields like the C macro `_IOC(direction, group, number, size)`.
+    /// The target-specific encoder masks off size bits outside its implemented
+    /// size field. Use a representable size to avoid encoding the same opcode
+    /// as a smaller size or differing from the C macro.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data_size` is larger than the raw opcode type can represent.
     #[cfg(any(linux_kernel, bsd))]
     #[inline]
     pub const fn from_components(
@@ -280,8 +287,9 @@ impl Opcode {
 
 /// The direction that an `ioctl` is going.
 ///
-/// Note that this is relative to userspace. `Read` means reading data from the
-/// kernel, and write means the kernel writing data to userspace.
+/// Directions are named from the userspace caller's perspective: `Read`
+/// transfers data from the kernel to userspace, and `Write` transfers data
+/// from userspace to the kernel.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Direction {
     /// None of the above.
@@ -293,7 +301,7 @@ pub enum Direction {
     /// Write data to the kernel.
     Write,
 
-    /// Read and write data to the kernel.
+    /// Transfer data in both directions.
     ReadWrite,
 }
 

@@ -101,7 +101,8 @@ pub enum NanosleepRelativeResult {
     Ok,
     /// The sleep was interrupted, the remaining time is returned.
     Interrupted(Timespec),
-    /// An invalid time value was provided.
+    /// Another sleep error, such as an invalid time value or a clock that
+    /// does not support sleeping.
     Err(io::Errno),
 }
 

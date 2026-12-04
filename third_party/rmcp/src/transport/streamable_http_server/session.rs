@@ -20,9 +20,9 @@
 //! Implement the [`SessionManager`] trait to back sessions with a database,
 //! Redis, or any other external store.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 
 pub use crate::transport::common::server_side_http::{ServerSseMessage, SessionId};
 use crate::{
@@ -35,7 +35,7 @@ pub mod never;
 pub mod store;
 
 pub use store::{
-    EventId, EventStore, EventStoreError, EventStream, SessionState, SessionStore,
+    EventId, EventStore, EventStoreError, EventStream, SessionLease, SessionState, SessionStore,
     SessionStoreError, StreamId,
 };
 
@@ -138,6 +138,22 @@ pub trait SessionManager: Send + Sync + 'static {
     ) -> impl Future<
         Output = Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>,
     > + Send;
+
+    /// Create a standalone stream with the HTTP service's configured retry hint.
+    /// A manager that does not allocate its own priming cursor emits a retry-only hint.
+    fn create_standalone_stream_with_retry(
+        &self,
+        id: &SessionId,
+        retry: Option<Duration>,
+    ) -> impl Future<
+        Output = Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>,
+    > + Send {
+        async move {
+            let stream = self.create_standalone_stream(id).await?;
+            let priming = futures::stream::iter(retry.map(ServerSseMessage::retry));
+            Ok(priming.chain(stream))
+        }
+    }
 
     /// Resume an SSE stream from the given `Last-Event-ID`, replaying any
     /// events the client missed.

@@ -10,7 +10,7 @@ use super::Connected;
 /// To capture a connection for a request, use [`capture_connection`].
 #[derive(Debug, Clone)]
 pub struct CaptureConnection {
-    rx: watch::Receiver<Option<Connected>>,
+    rx: watch::Receiver<Arc<Option<Connected>>>,
 }
 
 /// Capture the connection for a given request
@@ -80,42 +80,79 @@ pub fn capture_connection<B>(request: &mut Request<B>) -> CaptureConnection {
 /// This is inserted into `Extensions` to allow Hyper to back channel connection info
 #[derive(Clone)]
 pub(crate) struct CaptureConnectionExtension {
-    tx: Arc<watch::Sender<Option<Connected>>>,
+    tx: Arc<watch::Sender<Arc<Option<Connected>>>>,
 }
 
 impl CaptureConnectionExtension {
     pub(crate) fn set(&self, connected: &Connected) {
-        self.tx.send_replace(Some(connected.clone()));
+        self.tx.send_replace(Arc::new(Some(connected.clone())));
     }
 }
 
 impl CaptureConnection {
     /// Internal API to create the tx and rx half of [`CaptureConnection`]
     pub(crate) fn new() -> (CaptureConnectionExtension, Self) {
-        let (tx, rx) = watch::channel(None);
+        let (tx, rx) = watch::channel(Arc::new(None));
         (
             CaptureConnectionExtension { tx: Arc::new(tx) },
             CaptureConnection { rx },
         )
     }
 
-    /// Retrieve the connection metadata, if available
-    pub fn connection_metadata(&self) -> impl Deref<Target = Option<Connected>> + '_ {
-        self.rx.borrow()
+    /// Retrieve an owned snapshot of the connection metadata, if available.
+    ///
+    /// Holding the snapshot does not block later metadata updates.
+    pub fn connection_metadata(&self) -> impl Deref<Target = Option<Connected>> + use<> {
+        Arc::clone(&self.rx.borrow())
     }
 
     /// Wait for the connection to be established
     ///
-    /// If a connection was established, this will always return `Some(...)`. If the request never
-    /// successfully connected (e.g. DNS resolution failure), this method will never return.
+    /// Returns an owned snapshot. If the request drops its connection metadata sender before
+    /// successfully connecting (for example after DNS resolution fails), the snapshot is `None`.
     pub async fn wait_for_connection_metadata(
         &mut self,
-    ) -> impl Deref<Target = Option<Connected>> + '_ {
-        if self.rx.borrow().is_some() {
-            return self.rx.borrow();
+    ) -> impl Deref<Target = Option<Connected>> + use<> {
+        if self.rx.borrow().is_none() {
+            let _ = self.rx.changed().await;
         }
-        let _ = self.rx.changed().await;
-        self.rx.borrow()
+        self.connection_metadata()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_outlives_capture_and_does_not_block_publish() {
+        let (tx, mut capture) = CaptureConnection::new();
+        let before_connect = capture.connection_metadata();
+        let (done, published) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            tx.set(&Connected::new().negotiated_h2());
+            done.send(()).unwrap();
+        });
+
+        // Drop the snapshot before asserting to release an old implementation's
+        // read lock if it blocked the producer.
+        let result = published.recv_timeout(std::time::Duration::from_secs(2));
+        assert!(before_connect.is_none());
+        drop(before_connect);
+        producer.join().unwrap();
+        result.unwrap();
+
+        let connected = capture.wait_for_connection_metadata().await;
+        drop(capture);
+        assert!(connected.as_ref().unwrap().is_negotiated_h2());
+    }
+
+    #[tokio::test]
+    async fn wait_returns_none_when_request_drops_without_connecting() {
+        let mut request = Request::new(());
+        let mut capture = capture_connection(&mut request);
+        drop(request);
+        assert!(capture.wait_for_connection_metadata().await.is_none());
     }
 }
 

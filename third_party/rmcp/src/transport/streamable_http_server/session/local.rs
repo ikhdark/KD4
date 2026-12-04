@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use thiserror::Error;
 use tokio::{
     sync::{
@@ -15,6 +15,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::instrument;
 
 use crate::{
@@ -41,6 +42,9 @@ pub struct LocalSessionManager {
 
 impl LocalSessionManager {
     /// Configure this session manager to use a shared event store.
+    ///
+    /// Legacy session streams require the store's session-scoped persistence
+    /// and replay methods. Stateless streams use its unscoped methods.
     pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
         self.event_store = Some(event_store);
         self
@@ -117,9 +121,7 @@ impl SessionManager for LocalSessionManager {
         message: ClientJsonRpcMessage,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
         let handle = self.session_handle(id).await?;
-        let receiver = handle.establish_request_wise_channel().await?;
-        let http_request_id = receiver.http_request_id;
-        handle.push_message(message, http_request_id).await?;
+        let receiver = handle.establish_request_stream(message).await?;
         Ok(ReceiverStream::new(receiver.inner))
     }
 
@@ -127,9 +129,60 @@ impl SessionManager for LocalSessionManager {
         &self,
         id: &SessionId,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
+        self.create_standalone_stream_with_retry(id, self.session_config.sse_retry)
+            .await
+    }
+
+    async fn create_standalone_stream_with_retry(
+        &self,
+        id: &SessionId,
+        retry: Option<Duration>,
+    ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
         let handle = self.session_handle(id).await?;
-        let receiver = handle.establish_common_channel().await?;
-        Ok(ReceiverStream::new(receiver.inner))
+        let receiver = handle.establish_common_channel_with_retry(retry).await?;
+        let prelude = receiver.common_prelude;
+        let mut priming = prelude.as_ref().and_then(|p| p.priming.clone());
+        let mut replay = match prelude.and_then(|p| p.persisted_replay) {
+            Some((anchor, through)) => {
+                let event_store = self
+                    .event_store
+                    .as_ref()
+                    .expect("actor's configured event store");
+                let stream = event_store
+                    .replay_session_events_after(id, &anchor)
+                    .await
+                    .map_err(SessionError::EventStore)?;
+                Some((stream, through))
+            }
+            None => None,
+        };
+        let mut live = Some(ReceiverStream::new(receiver.inner));
+        Ok(futures::stream::poll_fn(move |cx| {
+            use std::{pin::Pin, task::Poll};
+            if let Some(priming) = priming.take() {
+                return Poll::Ready(Some(priming));
+            }
+            if let Some((stored, through)) = &mut replay {
+                return match stored.as_mut().poll_next(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Some(event)) => {
+                        if event.event_id.as_ref() == Some(through) {
+                            replay = None;
+                        }
+                        Poll::Ready(Some(event))
+                    }
+                    Poll::Ready(None) => {
+                        // Do not switch to live if the backend did not supply
+                        // the entire committed prefix of this same stream.
+                        replay = None;
+                        live = None;
+                        Poll::Ready(None)
+                    }
+                };
+            }
+            live.as_mut()
+                .map_or(Poll::Ready(None), |live| Pin::new(live).poll_next(cx))
+        }))
     }
 
     async fn resume(
@@ -137,14 +190,18 @@ impl SessionManager for LocalSessionManager {
         id: &SessionId,
         last_event_id: String,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + 'static, Self::Error> {
-        if let Some(event_store) = &self.event_store {
-            let stream = event_store
-                .replay_events_after(&last_event_id)
-                .await
-                .map_err(SessionError::EventStore)?;
-            return Ok(stream.left_stream());
-        }
         let handle = self.session_handle(id).await?;
+        if let Some(event_store) = &self.event_store {
+            let lifetime = handle.lifetime;
+            let stream = tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => return Err(SessionError::SessionServiceTerminated.into()),
+                stream = event_store.replay_session_events_after(id, &last_event_id) => {
+                    stream.map_err(SessionError::EventStore)?
+                }
+            };
+            return Ok(stream.take_until(lifetime.cancelled_owned()).left_stream());
+        }
         let receiver = handle.resume(last_event_id.parse()?).await?;
         Ok(ReceiverStream::new(receiver.inner).right_stream())
     }
@@ -217,7 +274,8 @@ impl std::str::FromStr for EventId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some((index, request_id)) = s.split_once("/") {
             let index = usize::from_str(index).map_err(EventIdParseError::InvalidIndex)?;
-            let request_id = u64::from_str(request_id).map_err(EventIdParseError::InvalidIndex)?;
+            let request_id =
+                u64::from_str(request_id).map_err(EventIdParseError::InvalidNumericRequestId)?;
             Ok(EventId {
                 http_request_id: Some(request_id),
                 index,
@@ -237,55 +295,78 @@ use super::{
 };
 
 struct CachedTx {
-    tx: Sender<ServerSseMessage>,
+    tx: Option<Sender<ServerSseMessage>>,
     cache: VecDeque<ServerSseMessage>,
     http_request_id: Option<HttpRequestId>,
     capacity: usize,
-    starting_index: usize,
+    next_index: usize,
     stream_id: StreamId,
+    session_id: SessionId,
     event_store: Option<Arc<dyn EventStore>>,
+    // Metadata only. The EventStore owns durable payloads and opaque IDs.
+    common_anchor: Option<String>,
+    last_stored_id: Option<String>,
 }
 
 impl CachedTx {
     fn new(
-        tx: Sender<ServerSseMessage>,
+        tx: Option<Sender<ServerSseMessage>>,
+        capacity: usize,
         http_request_id: Option<HttpRequestId>,
         starting_index: usize,
         stream_id: StreamId,
+        session_id: SessionId,
         event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
         Self {
-            cache: VecDeque::with_capacity(tx.capacity()),
-            capacity: tx.capacity(),
+            cache: VecDeque::new(),
+            capacity,
             tx,
             http_request_id,
-            starting_index,
+            next_index: starting_index,
             stream_id,
+            session_id,
             event_store,
+            common_anchor: None,
+            last_stored_id: None,
         }
     }
     fn new_common(
-        tx: Sender<ServerSseMessage>,
+        capacity: usize,
         session_id: &SessionId,
         event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
-        Self::new(tx, None, 0, format!("{session_id}:common"), event_store)
+        // Index 0 is the common stream's initial boundary, before any data.
+        Self::new(
+            None,
+            capacity,
+            None,
+            1,
+            format!("{session_id}:common"),
+            session_id.clone(),
+            event_store,
+        )
     }
 
-    fn next_event_id(&self) -> EventId {
-        let index = self.cache.back().map_or(self.starting_index, |m| {
-            m.event_id
-                .as_deref()
-                .unwrap_or_default()
-                .parse::<EventId>()
-                .expect("valid event id")
-                .index
-                + 1
-        });
-        EventId {
-            http_request_id: self.http_request_id,
-            index,
+    fn has_receiver(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    async fn ensure_common_anchor(&mut self) -> Result<(), SessionError> {
+        if let Some(event_store) = &self.event_store
+            && self.common_anchor.is_none()
+        {
+            let id = event_store
+                .store_session_event(
+                    &self.session_id,
+                    &self.stream_id,
+                    &ServerSseMessage::default(),
+                )
+                .await
+                .map_err(SessionError::EventStore)?;
+            self.common_anchor = Some(id);
         }
+        Ok(())
     }
 
     async fn send(&mut self, message: ServerJsonRpcMessage) -> Result<(), SessionError> {
@@ -302,52 +383,70 @@ impl CachedTx {
         &mut self,
         mut event: ServerSseMessage,
     ) -> Result<(), SessionError> {
-        let event_id = if let Some(event_store) = &self.event_store {
-            event_store
-                .store_event(&self.stream_id, &event)
+        if self.http_request_id.is_none() {
+            self.ensure_common_anchor().await?;
+        }
+        if let Some(event_store) = &self.event_store {
+            let event_id = event_store
+                .store_session_event(&self.session_id, &self.stream_id, &event)
                 .await
-                .map_err(SessionError::EventStore)?
+                .map_err(SessionError::EventStore)?;
+            if self.http_request_id.is_none() {
+                self.last_stored_id = Some(event_id.clone());
+            }
+            event.event_id = Some(event_id);
         } else {
-            self.next_event_id().to_string()
-        };
-        event.event_id = Some(event_id);
-        self.cache_and_send(event).await;
+            let index = self.next_index;
+            self.next_index = index.checked_add(1).ok_or(SessionError::InvalidEventId)?;
+            event.event_id = Some(
+                EventId {
+                    http_request_id: self.http_request_id,
+                    index,
+                }
+                .to_string(),
+            );
+            if self.cache.len() == self.capacity {
+                self.cache.pop_front();
+            }
+            self.cache.push_back(event.clone());
+        }
+        if let Some(tx) = &self.tx
+            && let Err(error) = tx.try_send(event)
+        {
+            // Never block the session control loop on an SSE consumer. Closing
+            // this sender lets the client drain its queued prefix and reconnect.
+            // The failed event (and subsequent events) remain in replay storage.
+            let full = matches!(error, tokio::sync::mpsc::error::TrySendError::Full(_));
+            tracing::trace!(full, "detaching unavailable SSE receiver");
+            self.tx = None;
+        }
         Ok(())
     }
 
-    async fn cache_and_send(&mut self, message: ServerSseMessage) {
-        if self.cache.len() >= self.capacity {
-            self.cache.pop_front();
-            self.cache.push_back(message.clone());
-        } else {
-            self.cache.push_back(message.clone());
-        }
-        let _ = self.tx.send(message).await.inspect_err(|e| {
-            let event_id = &e.0.event_id;
-            tracing::trace!(?event_id, "trying to send message in a closed session")
-        });
+    fn front_index(&self) -> usize {
+        self.next_index - self.cache.len()
     }
 
-    async fn sync(&mut self, index: usize) -> Result<(), SessionError> {
-        let Some(front) = self.cache.front() else {
-            return Ok(());
-        };
-        let front_event_id = front
-            .event_id
-            .as_deref()
-            .unwrap_or_default()
-            .parse::<EventId>()?;
-        let sync_index = index.saturating_sub(front_event_id.index);
-        if sync_index > self.cache.len() {
-            // invalid index
+    fn replay_offset(&self, cursor: usize) -> Result<usize, SessionError> {
+        let front = self.front_index();
+        if self.event_store.is_some()
+            || cursor >= self.next_index
+            || cursor < front.saturating_sub(1)
+        {
             return Err(SessionError::InvalidEventId);
         }
-        for message in self.cache.iter().skip(sync_index) {
-            let send_result = self.tx.send(message.clone()).await;
-            if send_result.is_err() {
-                let event_id: EventId = message.event_id.as_deref().unwrap_or_default().parse()?;
-                return Err(SessionError::ChannelClosed(Some(event_id.index as u64)));
-            }
+        Ok(cursor.saturating_add(1).saturating_sub(front))
+    }
+
+    fn replay_into(
+        &self,
+        tx: &Sender<ServerSseMessage>,
+        offset: usize,
+    ) -> Result<(), SessionError> {
+        // Only used with a fresh channel as large as this bounded cache.
+        for event in self.cache.iter().skip(offset) {
+            tx.try_send(event.clone())
+                .map_err(|_| SessionError::ChannelClosed(self.http_request_id))?;
         }
         Ok(())
     }
@@ -357,6 +456,7 @@ struct HttpRequestWise {
     resources: HashSet<ResourceKey>,
     tx: CachedTx,
     completed_at: Option<Instant>,
+    unbound_watch: Option<DropGuard>,
 }
 
 type HttpRequestId = u64;
@@ -371,6 +471,8 @@ pub struct LocalSessionWorker {
     next_http_request_id: HttpRequestId,
     tx_router: HashMap<HttpRequestId, HttpRequestWise>,
     resource_router: HashMap<ResourceKey, HttpRequestId>,
+    completed_deadlines: VecDeque<(Instant, HttpRequestId)>,
+    unbound_watches: FuturesUnordered<BoxFuture<'static, Option<HttpRequestId>>>,
     common: CachedTx,
     /// Shadow senders for secondary SSE streams (e.g. from POST EventSource
     /// reconnections). These keep the HTTP connections alive via SSE keep-alive
@@ -379,6 +481,7 @@ pub struct LocalSessionWorker {
     /// to replace the common channel.
     shadow_txs: Vec<Sender<ServerSseMessage>>,
     event_rx: Receiver<SessionEvent>,
+    _lifetime_guard: DropGuard,
     session_config: SessionConfig,
     event_store: Option<Arc<dyn EventStore>>,
 }
@@ -426,43 +529,70 @@ enum OutboundChannel {
 pub struct StreamableHttpMessageReceiver {
     pub http_request_id: Option<HttpRequestId>,
     pub inner: Receiver<ServerSseMessage>,
+    common_prelude: Option<CommonPrelude>,
+}
+
+#[derive(Debug)]
+struct CommonPrelude {
+    priming: Option<ServerSseMessage>,
+    persisted_replay: Option<(String, String)>,
 }
 
 impl LocalSessionWorker {
-    fn complete_request_wise_channel(&mut self, http_request_id: HttpRequestId) {
-        let Some(channel) = self.tx_router.get_mut(&http_request_id) else {
-            tracing::warn!(http_request_id, "http request wise channel not found");
-            return;
-        };
-        tracing::debug!(http_request_id, "close http request wise channel");
-        let resources: Vec<_> = channel.resources.drain().collect();
-        channel.completed_at = Some(Instant::now());
-        // Close the sender so the client's SSE stream ends,
-        // but keep the entry so the cache is available for
-        // late resume requests.
-        let (closed_tx, _) = tokio::sync::mpsc::channel(1);
-        channel.tx.tx = closed_tx;
-        for resource in resources {
-            self.resource_router.remove(&resource);
+    fn remove_request_wise_channel(&mut self, id: HttpRequestId) {
+        if let Some(channel) = self.tx_router.remove(&id) {
+            for resource in channel.resources {
+                if self.resource_router.get(&resource) == Some(&id) {
+                    self.resource_router.remove(&resource);
+                }
+            }
         }
     }
+
+    fn complete_request_wise_channel(&mut self, id: HttpRequestId) {
+        if self.event_store.is_some() || self.session_config.completed_cache_ttl.is_zero() {
+            self.remove_request_wise_channel(id);
+            return;
+        }
+        let Some(channel) = self.tx_router.get_mut(&id) else {
+            return;
+        };
+        if channel.completed_at.is_some() {
+            return;
+        }
+        tracing::debug!(id, "close http request wise channel");
+        let now = Instant::now();
+        channel.completed_at = Some(now);
+        channel.unbound_watch = None;
+        channel.tx.tx = None;
+        for resource in channel.resources.drain() {
+            if self.resource_router.get(&resource) == Some(&id) {
+                self.resource_router.remove(&resource);
+            }
+        }
+        if let Some(deadline) = now.checked_add(self.session_config.completed_cache_ttl) {
+            self.completed_deadlines.push_back((deadline, id));
+        }
+    }
+
     fn unregister_resource(&mut self, resource: &ResourceKey) {
-        let Some(http_request_id) = self.resource_router.remove(resource) else {
+        let Some(id) = self.resource_router.remove(resource) else {
             return;
         };
-        tracing::trace!(?resource, http_request_id, "unregister resource");
-        let Some(channel) = self.tx_router.get(&http_request_id) else {
-            tracing::warn!(http_request_id, "http request wise channel not found");
+        tracing::trace!(?resource, id, "unregister resource");
+        let Some(channel) = self.tx_router.get_mut(&id) else {
             return;
         };
-        if !channel.resources.is_empty() && !matches!(resource, ResourceKey::McpRequestId(_)) {
-            return;
+        channel.resources.remove(resource);
+        if channel.resources.is_empty() || matches!(resource, ResourceKey::McpRequestId(_)) {
+            self.complete_request_wise_channel(id);
         }
-        self.complete_request_wise_channel(http_request_id);
     }
+
     fn register_resource(&mut self, resource: ResourceKey, http_request_id: HttpRequestId) {
         tracing::trace!(?resource, http_request_id, "register resource");
         if let Some(channel) = self.tx_router.get_mut(&http_request_id) {
+            channel.unbound_watch = None;
             channel.resources.insert(resource.clone());
             self.resource_router.insert(resource, http_request_id);
         }
@@ -496,18 +626,40 @@ impl LocalSessionWorker {
         }
     }
     fn evict_expired_channels(&mut self) {
-        let ttl = self.session_config.completed_cache_ttl;
-        self.tx_router
-            .retain(|_, rw| rw.completed_at.is_none_or(|at| at.elapsed() < ttl));
+        let now = Instant::now();
+        while let Some(&(deadline, id)) = self.completed_deadlines.front() {
+            if deadline > now {
+                break;
+            }
+            self.completed_deadlines.pop_front();
+            // A manual close may already have removed this entry.
+            self.remove_request_wise_channel(id);
+        }
     }
-    fn next_completed_eviction_deadline(&self) -> Option<Instant> {
-        let ttl = self.session_config.completed_cache_ttl;
+
+    fn watch_unbound_receiver(&mut self, id: HttpRequestId, tx: Sender<ServerSseMessage>) {
+        let cancel = CancellationToken::new();
         self.tx_router
-            .values()
-            .filter_map(|rw| rw.completed_at)
-            .filter_map(|at| at.checked_add(ttl))
-            .min()
+            .get_mut(&id)
+            .expect("channel just allocated")
+            .unbound_watch = Some(cancel.clone().drop_guard());
+        let tx = tx.downgrade();
+        self.unbound_watches.push(
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    _ = async {
+                        if let Some(tx) = tx.upgrade() {
+                            tx.closed().await;
+                        }
+                    } => Some(id),
+                }
+            }
+            .boxed(),
+        );
     }
+
     fn next_http_request_id(&mut self) -> HttpRequestId {
         let id = self.next_http_request_id;
         self.next_http_request_id = self.next_http_request_id.wrapping_add(1);
@@ -519,10 +671,12 @@ impl LocalSessionWorker {
         let http_request_id = self.next_http_request_id();
         let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
         let mut cached_tx = CachedTx::new(
-            tx,
+            Some(tx.clone()),
+            self.session_config.channel_capacity,
             Some(http_request_id),
             0,
             uuid::Uuid::new_v4().to_string(),
+            self.id.clone(),
             self.event_store.clone(),
         );
         if let Some(retry) = self.session_config.sse_retry {
@@ -534,14 +688,57 @@ impl LocalSessionWorker {
                 resources: Default::default(),
                 tx: cached_tx,
                 completed_at: None,
+                unbound_watch: None,
             },
         );
+        self.watch_unbound_receiver(http_request_id, tx);
         tracing::debug!(http_request_id, "establish new request wise channel");
         Ok(StreamableHttpMessageReceiver {
             http_request_id: Some(http_request_id),
             inner: rx,
+            common_prelude: None,
         })
     }
+    async fn handoff_request_wise_channel(
+        &mut self,
+        mut responder: oneshot::Sender<Result<StreamableHttpMessageReceiver, SessionError>>,
+    ) -> Option<HttpRequestId> {
+        let result = tokio::select! {
+            biased;
+            _ = responder.closed() => return None,
+            result = self.establish_request_wise_channel() => result,
+        };
+        let id = result
+            .as_ref()
+            .ok()
+            .and_then(|receiver| receiver.http_request_id);
+        if responder.send(result).is_err() {
+            if let Some(id) = id {
+                self.remove_request_wise_channel(id);
+            }
+            return None;
+        }
+        id
+    }
+
+    fn route_client_message(
+        &mut self,
+        message: &ClientJsonRpcMessage,
+        http_request_id: Option<HttpRequestId>,
+    ) {
+        match message {
+            ClientJsonRpcMessage::Request(request) => {
+                if let Some(id) = http_request_id {
+                    self.register_request(request, id);
+                }
+            }
+            ClientJsonRpcMessage::Notification(notification) => {
+                self.catch_cancellation_notification(notification);
+            }
+            _ => {}
+        }
+    }
+
     fn resolve_outbound_channel(&self, message: &ServerJsonRpcMessage) -> OutboundChannel {
         match &message {
             // SEP-2260: requests carrying an OriginatingRequestId marker ride the
@@ -662,7 +859,12 @@ impl LocalSessionWorker {
                     return Err(SessionError::ChannelClosed(Some(id)));
                 }
             }
-            OutboundChannel::Common => self.common.send(message).await?,
+            OutboundChannel::Common => {
+                self.common.send(message).await?;
+                if !self.common.has_receiver() {
+                    self.shadow_txs.clear();
+                }
+            }
         }
         Ok(())
     }
@@ -671,33 +873,32 @@ impl LocalSessionWorker {
         last_event_id: EventId,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         self.evict_expired_channels();
-        // Clean up closed shadow senders before processing
-        self.shadow_txs.retain(|tx| !tx.is_closed());
 
         match last_event_id.http_request_id {
-            Some(http_request_id) => {
+            Some(id) => {
                 let request_wise = self
                     .tx_router
-                    .get_mut(&http_request_id)
-                    .ok_or(SessionError::ChannelClosed(Some(http_request_id)))?;
-                let is_completed = request_wise.completed_at.is_some();
+                    .get_mut(&id)
+                    .ok_or(SessionError::ChannelClosed(Some(id)))?;
+                let offset = request_wise.tx.replay_offset(last_event_id.index)?;
                 let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
-                request_wise.tx.tx = tx;
-                let index = last_event_id.index;
-                request_wise.tx.sync(index).await?;
-                if is_completed {
-                    // Drop the sender after replaying so the stream ends
-                    // instead of hanging indefinitely.
-                    let (closed_tx, _) = tokio::sync::mpsc::channel(1);
-                    request_wise.tx.tx = closed_tx;
+                request_wise.tx.replay_into(&tx, offset)?;
+                // A rejected cursor must not replace the live sender. A
+                // completed request is replay-only and returns EOF after replay.
+                if request_wise.completed_at.is_none() {
+                    request_wise.tx.tx = Some(tx.clone());
+                    if request_wise.unbound_watch.is_some() {
+                        self.watch_unbound_receiver(id, tx);
+                    }
                 }
                 Ok(StreamableHttpMessageReceiver {
-                    http_request_id: Some(http_request_id),
+                    http_request_id: Some(id),
                     inner: rx,
+                    common_prelude: None,
                 })
             }
             None => {
-                self.resume_or_shadow_common(Some(last_event_id.index))
+                self.resume_or_shadow_common(Some(last_event_id.index), None)
                     .await
             }
         }
@@ -705,64 +906,79 @@ impl LocalSessionWorker {
 
     async fn establish_common_channel(
         &mut self,
+        retry: Option<Duration>,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
-        let last_event_index = self.event_store.is_none().then_some(0);
-        self.resume_or_shadow_common(last_event_index).await
+        self.resume_or_shadow_common(None, retry).await
     }
 
-    /// Resume the common channel, or create a shadow stream if the primary is
-    /// still active.
-    ///
-    /// When the primary common channel is dead (receiver dropped), replace it
-    /// so this stream becomes the new primary notification channel. Cached
-    /// messages are replayed from `last_event_index` so the client receives
-    /// any events it missed (including server-initiated requests).
-    ///
-    /// When the primary is still active, create a "shadow" stream — an idle SSE
-    /// connection kept alive by keep-alive pings. This prevents multiple
-    /// EventSource connections (e.g. from POST response reconnections) from
-    /// killing each other by repeatedly replacing the common channel sender.
+    /// Keep one primary common stream and bounded, idle secondary connections.
+    /// Close the shadows when the primary dies so they can reconnect.
     async fn resume_or_shadow_common(
         &mut self,
-        last_event_index: Option<usize>,
+        cursor: Option<usize>,
+        retry: Option<Duration>,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
-        let is_replacing_dead_primary = self.common.tx.is_closed();
-        let capacity = if is_replacing_dead_primary {
-            self.session_config.channel_capacity
-        } else {
-            1 // Shadow streams only need keep-alive pings
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
-        if is_replacing_dead_primary {
-            // Primary common channel is dead — replace it.
-            tracing::debug!("Replacing dead common channel with new primary");
-            self.common.tx = tx;
-            if let Some(last_event_index) = last_event_index {
-                self.common.sync(last_event_index).await?;
-            }
-        } else {
-            // Primary common channel is still active. Create a shadow stream
-            // that stays alive via SSE keep-alive but doesn't receive
-            // notifications. This prevents competing EventSource connections
-            // from killing each other's channels.
+        // Check even if this connection would be a shadow.
+        let offset = cursor.map(|id| self.common.replay_offset(id)).transpose()?;
+        let (rx, common_prelude) = if self.common.has_receiver() {
+            self.shadow_txs.retain(|tx| !tx.is_closed());
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
             const MAX_SHADOW_STREAMS: usize = 32;
-
             if self.shadow_txs.len() >= MAX_SHADOW_STREAMS {
-                tracing::warn!(
-                    shadow_count = self.shadow_txs.len(),
-                    "Shadow stream limit reached, dropping oldest"
-                );
                 self.shadow_txs.remove(0);
             }
-            tracing::debug!(
-                shadow_count = self.shadow_txs.len(),
-                "Common channel active, creating shadow stream"
-            );
             self.shadow_txs.push(tx);
-        }
+            let priming = retry.map(ServerSseMessage::retry);
+            (
+                rx,
+                Some(CommonPrelude {
+                    priming,
+                    persisted_replay: None,
+                }),
+            )
+        } else {
+            self.shadow_txs.clear();
+            let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
+            let (priming, persisted_replay) = if self.event_store.is_some() {
+                self.common.ensure_common_anchor().await?;
+                let anchor = self
+                    .common
+                    .common_anchor
+                    .as_ref()
+                    .expect("persisted anchor");
+                let priming = retry.map(|retry| ServerSseMessage::priming(anchor.clone(), retry));
+                let replay = self
+                    .common
+                    .last_stored_id
+                    .clone()
+                    .map(|through| (anchor.clone(), through));
+                (priming, replay)
+            } else {
+                self.common.replay_into(&tx, offset.unwrap_or_default())?;
+                let priming = retry.map(|retry| {
+                    if self.common.front_index() <= 1 {
+                        ServerSseMessage::priming("0", retry)
+                    } else {
+                        // An initial client can receive the retained window
+                        // but must not be given a cursor promising an older prefix.
+                        ServerSseMessage::retry(retry)
+                    }
+                });
+                (priming, None)
+            };
+            self.common.tx = Some(tx);
+            (
+                rx,
+                Some(CommonPrelude {
+                    priming,
+                    persisted_replay,
+                }),
+            )
+        };
         Ok(StreamableHttpMessageReceiver {
             http_request_id: None,
             inner: rx,
+            common_prelude,
         })
     }
 
@@ -785,9 +1001,12 @@ impl LocalSessionWorker {
                     request_wise.tx.send_priming(interval).await?;
                 }
 
-                // Close the stream by dropping the sender
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                request_wise.tx.tx = tx;
+                // An unbound allocation has no in-flight request to resume.
+                if request_wise.unbound_watch.is_some() {
+                    self.remove_request_wise_channel(id);
+                } else {
+                    request_wise.tx.tx = None;
+                }
 
                 tracing::debug!(
                     http_request_id = id,
@@ -802,9 +1021,7 @@ impl LocalSessionWorker {
                     self.common.send_priming(interval).await?;
                 }
 
-                // Close the stream by dropping the sender
-                let (tx, _rx) = tokio::sync::mpsc::channel(1);
-                self.common.tx = tx;
+                self.common.tx = None;
 
                 // Also close all shadow streams
                 self.shadow_txs.clear();
@@ -824,6 +1041,10 @@ pub enum SessionEvent {
         http_request_id: Option<HttpRequestId>,
     },
     EstablishRequestWiseChannel {
+        responder: oneshot::Sender<Result<StreamableHttpMessageReceiver, SessionError>>,
+    },
+    EstablishRequestStream {
+        message: ClientJsonRpcMessage,
         responder: oneshot::Sender<Result<StreamableHttpMessageReceiver, SessionError>>,
     },
     CloseRequestWiseChannel {
@@ -849,6 +1070,10 @@ pub enum SessionEvent {
     EstablishCommonChannel {
         responder: oneshot::Sender<Result<StreamableHttpMessageReceiver, SessionError>>,
     },
+    EstablishCommonChannelWithRetry {
+        retry: Option<Duration>,
+        responder: oneshot::Sender<Result<StreamableHttpMessageReceiver, SessionError>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -866,6 +1091,7 @@ pub struct LocalSessionHandle {
     id: SessionId,
     // after all event_tx drop, inner task will be terminated
     event_tx: Sender<SessionEvent>,
+    lifetime: CancellationToken,
 }
 
 impl LocalSessionHandle {
@@ -914,7 +1140,23 @@ impl LocalSessionHandle {
             .map_err(|_| SessionError::SessionServiceTerminated)?
     }
 
-    /// close the http-request wise channel.
+    async fn establish_request_stream(
+        &self,
+        message: ClientJsonRpcMessage,
+    ) -> Result<StreamableHttpMessageReceiver, SessionError> {
+        let (responder, reply) = oneshot::channel();
+        self.event_tx
+            .send(SessionEvent::EstablishRequestStream { message, responder })
+            .await
+            .map_err(|_| SessionError::SessionServiceTerminated)?;
+        reply
+            .await
+            .map_err(|_| SessionError::SessionServiceTerminated)?
+    }
+
+    /// Close the request-wise channel and discard its in-memory routing and replay state.
+    /// Use [`Self::close_sse_stream`] to disconnect a live SSE stream without
+    /// discarding the in-flight request or its replay state.
     pub async fn close_request_wise_channel(
         &self,
         request_id: HttpRequestId,
@@ -944,7 +1186,23 @@ impl LocalSessionHandle {
             .map_err(|_| SessionError::SessionServiceTerminated)?
     }
 
-    /// Resume streaming response by the last event id. This is suitable for both request wise and common channel.
+    async fn establish_common_channel_with_retry(
+        &self,
+        retry: Option<Duration>,
+    ) -> Result<StreamableHttpMessageReceiver, SessionError> {
+        let (responder, reply) = oneshot::channel();
+        self.event_tx
+            .send(SessionEvent::EstablishCommonChannelWithRetry { retry, responder })
+            .await
+            .map_err(|_| SessionError::SessionServiceTerminated)?;
+        reply
+            .await
+            .map_err(|_| SessionError::SessionServiceTerminated)?
+    }
+
+    /// Resume streaming response strictly after the last local event ID, for request-wise
+    /// and common channels. With an external EventStore, use [`SessionManager::resume`]
+    /// instead to resolve the store's opaque cursor.
     pub async fn resume(
         &self,
         last_event_id: EventId,
@@ -1127,7 +1385,7 @@ impl Worker for LocalSessionWorker {
             .and_then(|d| Instant::now().checked_add(d));
         loop {
             self.evict_expired_channels();
-            let next_eviction = self.next_completed_eviction_deadline();
+            let next_eviction = self.completed_deadlines.front().map(|&(at, _)| at);
             let event = tokio::select! {
                 event = self.event_rx.recv() => {
                     if let Some(event) = event {
@@ -1141,6 +1399,23 @@ impl Worker for LocalSessionWorker {
                 }
                 _ = ct.cancelled() => {
                     return Err(WorkerQuitReason::Cancelled)
+                }
+                _ = async {
+                    if let Some(tx) = &self.common.tx {
+                        tx.closed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.common.tx = None;
+                    self.shadow_txs.clear();
+                    continue;
+                }
+                abandoned = self.unbound_watches.next(), if !self.unbound_watches.is_empty() => {
+                    if let Some(Some(id)) = abandoned {
+                        self.remove_request_wise_channel(id);
+                    }
+                    continue;
                 }
                 _ = async {
                     match idle_deadline {
@@ -1198,34 +1473,41 @@ impl Worker for LocalSessionWorker {
                     message: json_rpc_message,
                     http_request_id,
                 }) => {
-                    match &json_rpc_message {
-                        crate::model::JsonRpcMessage::Request(request) => {
-                            if let Some(http_request_id) = http_request_id {
-                                self.register_request(request, http_request_id)
-                            }
-                        }
-                        crate::model::JsonRpcMessage::Notification(notification) => {
-                            self.catch_cancellation_notification(notification)
-                        }
-                        _ => {}
-                    }
+                    self.route_client_message(&json_rpc_message, http_request_id);
                     context.send_to_handler(json_rpc_message).await?;
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishRequestWiseChannel {
                     responder,
                 }) => {
-                    let handle_result = self.establish_request_wise_channel().await;
-                    let _ = responder.send(handle_result);
+                    self.handoff_request_wise_channel(responder).await;
+                }
+                InnerEvent::FromHttpService(SessionEvent::EstablishRequestStream {
+                    message,
+                    responder,
+                }) => {
+                    // Commit allocation and dispatch in the same worker turn.
+                    // A dropped handoff cannot strand an unbound channel.
+                    if let Some(id) = self.handoff_request_wise_channel(responder).await {
+                        self.route_client_message(&message, Some(id));
+                        context.send_to_handler(message).await?;
+                    }
                 }
                 InnerEvent::FromHttpService(SessionEvent::EstablishCommonChannel { responder }) => {
-                    let handle_result = self.establish_common_channel().await;
+                    let handle_result = self.establish_common_channel(None).await;
+                    let _ = responder.send(handle_result);
+                }
+                InnerEvent::FromHttpService(SessionEvent::EstablishCommonChannelWithRetry {
+                    retry,
+                    responder,
+                }) => {
+                    let handle_result = self.establish_common_channel(retry).await;
                     let _ = responder.send(handle_result);
                 }
                 InnerEvent::FromHttpService(SessionEvent::CloseRequestWiseChannel {
                     id,
                     responder,
                 }) => {
-                    let _handle_result = self.tx_router.remove(&id);
+                    self.remove_request_wise_channel(id);
                     let _ = responder.send(Ok(()));
                 }
                 InnerEvent::FromHttpService(SessionEvent::Resume {
@@ -1272,13 +1554,14 @@ pub struct SessionConfig {
     /// Defaults to 5 minutes. Set to `None` to disable (not recommended
     /// for long-running servers behind proxies).
     pub keep_alive: Option<Duration>,
-    /// SSE retry interval for priming events on request-wise streams.
+    /// SSE retry interval for priming events on request-wise streams and
+    /// common streams opened directly through the session manager.
     /// When set, the session layer prepends a priming event with the correct
     /// stream-identifying event ID to each request-wise SSE stream.
     /// Default is 3 seconds, matching `StreamableHttpServerConfig::default()`.
     pub sse_retry: Option<Duration>,
     /// How long to retain completed request-wise channel caches for late
-    /// resume requests. After this duration, completed entries are evicted
+    /// resume requests when not using an EventStore. After this duration, completed entries are evicted
     /// and resume will return an error. Default is 60 seconds.
     pub completed_cache_ttl: Duration,
     /// Maximum duration to wait for the `initialize` request after session
@@ -1326,11 +1609,12 @@ fn create_local_session_with_event_store(
 ) -> (LocalSessionHandle, LocalSessionWorker) {
     let id = id.into();
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(config.channel_capacity);
-    let (common_tx, _) = tokio::sync::mpsc::channel(config.channel_capacity);
-    let common = CachedTx::new_common(common_tx, &id, event_store.clone());
+    let common = CachedTx::new_common(config.channel_capacity, &id, event_store.clone());
     tracing::info!(session_id = ?id, "create new session");
+    let lifetime = CancellationToken::new();
     let handle = LocalSessionHandle {
         event_tx,
+        lifetime: lifetime.clone(),
         id: id.clone(),
     };
     let session_worker = LocalSessionWorker {
@@ -1338,9 +1622,12 @@ fn create_local_session_with_event_store(
         id,
         tx_router: HashMap::new(),
         resource_router: HashMap::new(),
+        completed_deadlines: VecDeque::new(),
+        unbound_watches: FuturesUnordered::new(),
         common,
         shadow_txs: Vec::new(),
         event_rx,
+        _lifetime_guard: lifetime.drop_guard(),
         session_config: config.clone(),
         event_store,
     };
@@ -1480,6 +1767,7 @@ mod completed_channel_resume_tests {
             .await
             .unwrap();
         let replayed = drain_receiver(resumed).await;
+        assert_eq!(ids(&replayed), ["1/0"]);
         assert!(
             replayed
                 .iter()
@@ -1627,6 +1915,16 @@ mod completed_channel_resume_tests {
     async fn spawn_initialized_session(
         config: SessionConfig,
     ) -> (LocalSessionHandle, WorkerTransport<LocalSessionWorker>) {
+        let (handle, worker) = create_local_session("test-session", config);
+        let mut transport = WorkerTransport::spawn(worker);
+        initialize_worker(&handle, &mut transport).await;
+        (handle, transport)
+    }
+
+    async fn initialize_worker(
+        handle: &LocalSessionHandle,
+        transport: &mut WorkerTransport<LocalSessionWorker>,
+    ) {
         use crate::{
             model::{
                 ClientCapabilities, Implementation, InitializeRequest, InitializeRequestParams,
@@ -1635,8 +1933,6 @@ mod completed_channel_resume_tests {
             transport::Transport,
         };
 
-        let (handle, worker) = create_local_session("test-session", config);
-        let mut transport = WorkerTransport::spawn(worker);
         let init_handle = tokio::spawn({
             let handle = handle.clone();
             async move {
@@ -1665,7 +1961,492 @@ mod completed_channel_resume_tests {
             .await
             .unwrap();
         init_handle.await.unwrap().unwrap();
-        (handle, transport)
+    }
+
+    #[tokio::test]
+    async fn saturated_common_receiver_does_not_block_request_or_close() {
+        use crate::{model::PingRequest, transport::Transport};
+
+        let config = SessionConfig {
+            channel_capacity: 2,
+            ..SessionConfig::default()
+        };
+        let (handle, mut transport) = spawn_initialized_session(config).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let slow = handle.establish_common_channel().await.unwrap();
+            for i in 1..=3 {
+                transport.send(response(i)).await.unwrap();
+            }
+
+            let request = handle
+                .establish_request_stream(ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(4),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                transport.receive().await,
+                Some(ClientJsonRpcMessage::Request(_))
+            ));
+            transport.send(response(4)).await.unwrap();
+            assert_eq!(ids(&drain_receiver(request).await), ["0/0", "1/0"]);
+
+            let cancelled = handle
+                .establish_request_stream(ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(5),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                transport.receive().await,
+                Some(ClientJsonRpcMessage::Request(_))
+            ));
+            let cancellation = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 5 }
+            }))
+            .unwrap();
+            handle.push_message(cancellation, None).await.unwrap();
+            assert!(matches!(
+                transport.receive().await,
+                Some(ClientJsonRpcMessage::Notification(_))
+            ));
+            assert_eq!(ids(&drain_receiver(cancelled).await), ["0/1"]);
+
+            assert_eq!(ids(&drain_receiver(slow).await), ["1", "2"]);
+            let mut resumed = handle.resume("2".parse().unwrap()).await.unwrap();
+            assert_eq!(
+                resumed.inner.recv().await.unwrap().event_id.as_deref(),
+                Some("3")
+            );
+            handle.close().await.unwrap();
+            assert!(transport.receive().await.is_none());
+        })
+        .await
+        .expect("session loop must stay responsive");
+    }
+
+    fn response(id: i64) -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::response(
+            ServerResult::EmptyResult(EmptyResult {}),
+            RequestId::Number(id),
+        )
+    }
+
+    fn ids(events: &[ServerSseMessage]) -> Vec<&str> {
+        events
+            .iter()
+            .map(|event| event.event_id.as_deref().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn request_replay_is_exclusive_and_validates_the_retained_window() {
+        let config = SessionConfig {
+            channel_capacity: 3,
+            sse_retry: None,
+            ..SessionConfig::default()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let _receiver = worker.establish_request_wise_channel().await.unwrap();
+        for index in 0..=12 {
+            worker
+                .tx_router
+                .get_mut(&0)
+                .unwrap()
+                .tx
+                .send(response(index))
+                .await
+                .unwrap();
+        }
+        worker.complete_request_wise_channel(0);
+        for (cursor, expected) in [
+            ("9/0", vec!["10/0", "11/0", "12/0"]),
+            ("10/0", vec!["11/0", "12/0"]),
+            ("12/0", vec![]),
+        ] {
+            let resumed = worker.resume(cursor.parse().unwrap()).await.unwrap();
+            assert_eq!(ids(&drain_receiver(resumed).await), expected);
+        }
+        for cursor in ["1/0", "13/0"] {
+            assert!(matches!(
+                worker.resume(cursor.parse().unwrap()).await,
+                Err(SessionError::InvalidEventId)
+            ));
+        }
+
+        let mut live = worker.establish_request_wise_channel().await.unwrap();
+        assert!(matches!(
+            worker.resume("1/1".parse().unwrap()).await,
+            Err(SessionError::InvalidEventId)
+        ));
+        worker.register_resource(ResourceKey::McpRequestId(RequestId::Number(42)), 1);
+        worker.handle_server_message(response(42)).await.unwrap();
+        assert_eq!(
+            live.inner.recv().await.unwrap().event_id.as_deref(),
+            Some("0/1")
+        );
+        assert!(live.inner.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn common_priming_cursor_and_early_attach_replay_use_distinct_positions() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        worker.handle_server_message(response(1)).await.unwrap();
+        let mut first = worker
+            .establish_common_channel(Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let priming = first.common_prelude.take().unwrap().priming.unwrap();
+        assert_eq!(priming.retry, Some(Duration::from_secs(5)));
+        assert_eq!(priming.event_id.as_deref(), Some("0"));
+        drop(first);
+
+        let mut replay = worker
+            .resume(priming.event_id.unwrap().parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.inner.recv().await.unwrap().event_id.as_deref(),
+            Some("1")
+        );
+        drop(replay);
+        let mut after_first = worker.resume("1".parse().unwrap()).await.unwrap();
+        assert!(matches!(
+            after_first.inner.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        worker.handle_server_message(response(2)).await.unwrap();
+        assert_eq!(
+            after_first.inner.recv().await.unwrap().event_id.as_deref(),
+            Some("2")
+        );
+    }
+
+    #[tokio::test]
+    async fn common_shadow_closes_when_the_primary_ends() {
+        use crate::transport::Transport;
+
+        let (handle, mut transport) = spawn_initialized_session(SessionConfig::default()).await;
+        let primary = handle.establish_common_channel().await.unwrap();
+        let mut shadow = handle.establish_common_channel().await.unwrap();
+        drop(primary);
+        // The old primary was not responsible for closing the shadow handle.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), shadow.inner.recv())
+                .await
+                .expect("shadow must EOF so the client can reconnect")
+                .is_none()
+        );
+        transport.send(response(1)).await.unwrap();
+        let mut reconnect = handle.establish_common_channel().await.unwrap();
+        assert_eq!(
+            reconnect.inner.recv().await.unwrap().event_id.as_deref(),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_request_handoff_does_not_leave_unbound_state() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+
+        let (reply, canceled) = oneshot::channel();
+        drop(canceled);
+        assert_eq!(worker.handoff_request_wise_channel(reply).await, None);
+        assert!(worker.tx_router.is_empty());
+
+        let (reply, pending_receiver) = oneshot::channel();
+        let id = worker.handoff_request_wise_channel(reply).await.unwrap();
+        assert!(worker.tx_router.contains_key(&id));
+        drop(pending_receiver);
+        assert_eq!(worker.unbound_watches.next().await, Some(Some(id)));
+        worker.remove_request_wise_channel(id);
+        assert!(worker.tx_router.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_close_removes_request_and_progress_routing() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let request = worker.establish_request_wise_channel().await.unwrap();
+        let id = request.http_request_id.unwrap();
+        worker.register_resource(ResourceKey::McpRequestId(RequestId::Number(2)), id);
+        worker.register_resource(
+            ResourceKey::ProgressToken(ProgressToken(NumberOrString::Number(9))),
+            id,
+        );
+
+        worker.remove_request_wise_channel(id);
+        assert!(worker.tx_router.is_empty());
+        assert!(worker.resource_router.is_empty());
+        assert_eq!(ids(&drain_receiver(request).await), ["0/0"]);
+
+        let mut common = worker.establish_common_channel(None).await.unwrap();
+        worker.handle_server_message(response(2)).await.unwrap();
+        assert_eq!(
+            common.inner.recv().await.unwrap().event_id.as_deref(),
+            Some("1")
+        );
+        assert!(worker.resource_router.is_empty());
+    }
+
+    #[test]
+    fn event_id_parse_errors_identify_the_failing_component() {
+        assert!(matches!(
+            "x/7".parse::<EventId>(),
+            Err(EventIdParseError::InvalidIndex(_))
+        ));
+        for id in ["7/x", "7/18446744073709551616"] {
+            assert!(matches!(
+                id.parse::<EventId>(),
+                Err(EventIdParseError::InvalidNumericRequestId(_))
+            ));
+        }
+    }
+
+    // Store serialized payloads so this test backend cannot hold the local
+    // Arc<ServerJsonRpcMessage> or its non-serialized extensions alive.
+    #[derive(Default)]
+    struct RecordingStore {
+        events: tokio::sync::Mutex<Vec<RecordedEvent>>,
+        live_follow: bool,
+    }
+
+    struct RecordedEvent {
+        id: String,
+        stream: String,
+        session_id: Option<String>,
+        json: Option<String>,
+        retry: Option<Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventStore for RecordingStore {
+        async fn store_event(
+            &self,
+            stream_id: &str,
+            event: &ServerSseMessage,
+        ) -> Result<String, EventStoreError> {
+            self.record(None, stream_id, event).await
+        }
+
+        async fn replay_events_after(
+            &self,
+            last_event_id: &str,
+        ) -> Result<super::super::EventStream, EventStoreError> {
+            self.replay(None, last_event_id).await
+        }
+
+        async fn store_session_event(
+            &self,
+            session_id: &str,
+            stream_id: &str,
+            event: &ServerSseMessage,
+        ) -> Result<String, EventStoreError> {
+            self.record(Some(session_id), stream_id, event).await
+        }
+
+        async fn replay_session_events_after(
+            &self,
+            session_id: &str,
+            last_event_id: &str,
+        ) -> Result<super::super::EventStream, EventStoreError> {
+            self.replay(Some(session_id), last_event_id).await
+        }
+    }
+
+    impl RecordingStore {
+        async fn record(
+            &self,
+            session: Option<&str>,
+            stream_id: &str,
+            event: &ServerSseMessage,
+        ) -> Result<String, EventStoreError> {
+            let mut events = self.events.lock().await;
+            let id = format!("opaque {}", events.len());
+            events.push(RecordedEvent {
+                id: id.clone(),
+                stream: stream_id.to_owned(),
+                session_id: session.map(str::to_owned),
+                json: event
+                    .message
+                    .as_deref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                retry: event.retry,
+            });
+            Ok(id)
+        }
+
+        async fn replay(
+            &self,
+            session: Option<&str>,
+            last_event_id: &str,
+        ) -> Result<super::super::EventStream, EventStoreError> {
+            let events = self.events.lock().await;
+            let cursor = events
+                .iter()
+                .position(|event| {
+                    event.id == last_event_id && event.session_id.as_deref() == session
+                })
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "cursor not found")
+                })?;
+            let stream = &events[cursor].stream;
+            let events = events[cursor + 1..]
+                .iter()
+                .filter(|event| &event.stream == stream && event.session_id.as_deref() == session)
+                .map(|event| {
+                    Ok(ServerSseMessage {
+                        event_id: Some(event.id.clone()),
+                        message: event
+                            .json
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()?
+                            .map(Arc::new),
+                        retry: event.retry,
+                    })
+                })
+                .collect::<Result<Vec<_>, serde_json::Error>>()?;
+            let batch = futures::stream::iter(events);
+            if self.live_follow {
+                Ok(Box::pin(batch.chain(futures::stream::pending())))
+            } else {
+                Ok(Box::pin(batch))
+            }
+        }
+    }
+
+    async fn initialized_manager_with_store(
+        live_follow: bool,
+    ) -> (
+        LocalSessionManager,
+        SessionId,
+        LocalSessionHandle,
+        WorkerTransport<LocalSessionWorker>,
+    ) {
+        let manager = LocalSessionManager::default().with_event_store(Arc::new(RecordingStore {
+            live_follow,
+            ..RecordingStore::default()
+        }));
+        let (id, mut transport) = manager.create_session().await.unwrap();
+        let handle = manager.session_handle(&id).await.unwrap();
+        initialize_worker(&handle, &mut transport).await;
+        (manager, id, handle, transport)
+    }
+
+    #[tokio::test]
+    async fn persisted_common_attachment_replays_prefix_then_live_without_a_gap() {
+        use crate::transport::Transport;
+
+        let (manager, id, _handle, mut transport) = initialized_manager_with_store(true).await;
+        transport.send(response(1)).await.unwrap();
+        let mut initial = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        // Interrupt after priming, before reading the initial buffered event.
+        let cursor = initial.next().await.unwrap().event_id.unwrap();
+        assert_eq!(cursor, "opaque 0");
+        drop(initial);
+
+        let mut replay = Box::pin(manager.resume(&id, cursor).await.unwrap());
+        assert_eq!(
+            replay.next().await.unwrap().event_id.as_deref(),
+            Some("opaque 1")
+        );
+        let mut no_cursor = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        // Send a live event after the attachment snapshot. It must follow the
+        // replay prefix exactly once, including for a cursorless reconnect.
+        transport.send(response(2)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for expected in ["opaque 0", "opaque 1", "opaque 2"] {
+                assert_eq!(
+                    no_cursor.next().await.unwrap().event_id.as_deref(),
+                    Some(expected)
+                );
+            }
+        })
+        .await
+        .expect("historical replay must switch to the local live stream at the snapshot boundary");
+
+        manager.close_session(&id).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), replay.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            manager.resume(&id, "opaque 0".into()).await,
+            Err(LocalSessionManagerError::SessionNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn persisted_request_completion_releases_local_payload_before_ttl() {
+        use crate::{
+            model::{PingRequest, ServerRequest},
+            service::OriginatingRequestId,
+            transport::Transport,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (manager, id, _handle, mut transport) = initialized_manager_with_store(false).await;
+        let request = RequestId::Number(2);
+        let mut delivered = Box::pin(
+            manager
+                .create_stream(
+                    &id,
+                    ClientJsonRpcMessage::request(
+                        ClientRequest::PingRequest(PingRequest::default()),
+                        request.clone(),
+                    ),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            transport.receive().await,
+            Some(ClientJsonRpcMessage::Request(_))
+        ));
+
+        let released = Arc::new(AtomicBool::new(false));
+        #[expect(deprecated, reason = "roots is used as an associated service request")]
+        let mut associated = crate::model::ListRootsRequest {
+            method: Default::default(),
+            extensions: Default::default(),
+        };
+        associated.extensions.insert(OriginatingRequestId(request));
+        associated
+            .extensions
+            .insert(DropFlag(Arc::new(DropDetector(released.clone()))));
+        transport
+            .send(ServerJsonRpcMessage::request(
+                ServerRequest::ListRootsRequest(associated),
+                RequestId::Number(4),
+            ))
+            .await
+            .unwrap();
+        transport.send(response(2)).await.unwrap();
+
+        let first = delivered.next().await.unwrap().event_id.unwrap();
+        assert!(!released.load(Ordering::SeqCst));
+        drop(delivered.next().await.unwrap().message.unwrap());
+        assert!(released.load(Ordering::SeqCst));
+        assert!(delivered.next().await.unwrap().message.is_some());
+        assert!(delivered.next().await.is_none());
+
+        let mut replay = Box::pin(manager.resume(&id, first).await.unwrap());
+        assert_eq!(
+            replay.next().await.unwrap().event_id.as_deref(),
+            Some("opaque 1")
+        );
+        assert_eq!(
+            replay.next().await.unwrap().event_id.as_deref(),
+            Some("opaque 2")
+        );
+        assert!(replay.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -32,24 +32,17 @@ pub trait AsRawSocket {
 pub trait FromRawSocket {
     /// Constructs a new I/O object from the specified raw socket.
     ///
-    /// This function is typically used to **consume ownership** of the socket
-    /// given, passing responsibility for closing the socket to the returned
-    /// object. When used in this way, the returned object
-    /// will take responsibility for closing it when the object goes out of
-    /// scope.
-    ///
-    /// However, consuming ownership is not strictly required. Use a
-    /// `From<OwnedSocket>::from` implementation for an API which strictly
-    /// consumes ownership.
+    /// This transfers ownership and responsibility for closing the socket to
+    /// the returned object.
     ///
     /// # Safety
     ///
-    /// The `socket` passed in must:
-    ///   - be an [owned socket][io-safety]; in particular, it must be open.
-    ///   - be a socket that may be freed via [`closesocket`].
+    /// The socket must be open, owned by the caller, and closeable via
+    /// [`closesocket`]. After transfer, no other owner may close it. A handle
+    /// obtained by borrowing with `as_raw_socket` does not transfer ownership;
+    /// use `into_raw_socket` to take ownership from an existing owner.
     ///
     /// [`closesocket`]: https://docs.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-closesocket
-    /// [io-safety]: io#io-safety
     #[cfg_attr(staged_api, stable(feature = "from_raw_os", since = "1.1.0"))]
     unsafe fn from_raw_socket(sock: RawSocket) -> Self;
 }

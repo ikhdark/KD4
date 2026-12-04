@@ -3,6 +3,9 @@
 //! For more information see [ReadDirectoryChangesW] and [ReadDirectoryChangesExW].
 //!
 //! Extended information is opt-in through [`Config::with_windows_extended_information`].
+//! Verbatim and device namespace paths retain their separators even when slash
+//! formatting is requested. A watcher cannot synchronously control or query
+//! itself from its event handler. An unwinding handler panic stops that watcher.
 //!
 //! [ReadDirectoryChangesW]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw
 //! [ReadDirectoryChangesExW]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesexw
@@ -15,15 +18,17 @@ use crate::{
 use crate::{WatcherKind, event::*};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::raw::c_void;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use windows_sys::Win32::Foundation::{
@@ -38,8 +43,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
     FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_EXTENDED_INFORMATION, FILE_NOTIFY_INFORMATION,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo,
-    GetFileInformationByHandleEx, OPEN_EXISTING, ReadDirectoryChangesW,
-    ReadDirectoryNotifyExtendedInformation,
+    FindClose, FindFirstFileW, GetFileInformationByHandleEx, OPEN_EXISTING, ReadDirectoryChangesW,
+    ReadDirectoryNotifyExtendedInformation, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{CancelIo, LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -151,27 +156,20 @@ fn trim_leading_separators(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
-fn windows_namespace_prefix_len(path: &[u16]) -> usize {
-    let is_separator = |ch: u16| ch == '/' as u16 || ch == '\\' as u16;
-
-    if path.len() >= 4
-        && is_separator(path[0])
-        && is_separator(path[1])
-        && (path[2] == '?' as u16 || path[2] == '.' as u16)
-        && is_separator(path[3])
-    {
-        4
-    } else {
-        0
-    }
-}
-
 fn normalize_path_separators(path: PathBuf, separator_style: SeparatorStyle) -> PathBuf {
+    use std::path::{Component, Prefix};
+
+    // Win32 bypasses ordinary separator normalization in these namespaces.
+    if matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if prefix.kind().is_verbatim() || matches!(prefix.kind(), Prefix::DeviceNS(_)))
+    {
+        return path;
+    }
+
     let separator = separator_style.as_u16();
     let mut encoded_path: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let prefix_len = windows_namespace_prefix_len(&encoded_path);
 
-    for ch in encoded_path.iter_mut().skip(prefix_len) {
+    for ch in &mut encoded_path {
         if *ch == '/' as u16 || *ch == '\\' as u16 {
             *ch = separator;
         }
@@ -180,19 +178,71 @@ fn normalize_path_separators(path: PathBuf, separator_style: SeparatorStyle) -> 
     PathBuf::from(OsString::from_wide(&encoded_path))
 }
 
+struct WatchedFile {
+    reported_path: PathBuf,
+    requested_name: OsString,
+    name: OsString,
+    alternate_name: Option<OsString>,
+}
+
+impl WatchedFile {
+    fn new(path: &WatchPath, separator_style: SeparatorStyle) -> Self {
+        let requested_name = path.absolute.file_name().unwrap_or_default().to_os_string();
+        let mut file = Self {
+            reported_path: normalize_path_separators(path.requested.clone(), separator_style),
+            name: requested_name.clone(),
+            requested_name,
+            alternate_name: None,
+        };
+
+        // Read the actual directory entry's long and short names without following
+        // the final symlink. Compare those native names exactly, so case-sensitive
+        // directories can still distinguish sibling entries. The cached names also
+        // let removals and rename-away events match after the entry disappears.
+        let encoded_path: Vec<u16> = path
+            .absolute
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut found = WIN32_FIND_DATAW::default();
+        let lookup = unsafe { FindFirstFileW(encoded_path.as_ptr(), &mut found) };
+        if lookup != INVALID_HANDLE_VALUE {
+            unsafe { FindClose(lookup) };
+            let from_wide = |name: &[u16]| {
+                let end = name.iter().position(|&ch| ch == 0).unwrap_or(name.len());
+                (end != 0).then(|| OsString::from_wide(&name[..end]))
+            };
+            if let Some(name) = from_wide(&found.cFileName) {
+                file.name = name;
+            }
+            file.alternate_name = from_wide(&found.cAlternateFileName);
+        }
+        file
+    }
+
+    fn matches(&self, name: &OsStr) -> bool {
+        self.name == name
+            || self.requested_name == name
+            || self.alternate_name.as_deref() == Some(name)
+    }
+}
+
 // The server thread owns the watch map and all completion routines, including during
 // an alertable cancellation wait. The request retains this state until its APC runs.
 struct ReadData {
     watch_path: PathBuf,
     dir: PathBuf,
     reported_dir: PathBuf,
-    file: Option<PathBuf>,
+    file: Option<WatchedFile>,
     separator_style: SeparatorStyle,
     user_data: Option<u64>,
     handle: HANDLE,
     complete_sem: HANDLE,
     is_recursive: bool,
     stopping: Cell<bool>,
+    request_pending: Cell<bool>,
+    handler_failed: Arc<AtomicBool>,
     registration: Arc<()>,
     read_directory_changes_ex: Option<ReadDirectoryChangesExFn>,
     event_handler: Arc<Mutex<dyn EventHandler>>,
@@ -208,6 +258,9 @@ struct ReadDirectoryRequest {
 
 impl ReadData {
     fn emit(&self, mut result: Result<Event>) {
+        if self.handler_failed.load(Ordering::Relaxed) {
+            return;
+        }
         if let Ok(event) = &mut result {
             if !event.need_rescan() && !self.event_kinds.matches(&event.kind) {
                 return;
@@ -216,8 +269,13 @@ impl ReadData {
                 event.attrs.set_user_data(user_data);
             }
         }
-        if let Ok(mut handler) = self.event_handler.lock() {
-            handler.handle_event(result);
+        if let Ok(mut handler) = self.event_handler.lock()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler.handle_event(result)))
+        {
+            self.handler_failed.store(true, Ordering::Relaxed);
+            // A custom panic payload may itself panic on drop. Never run its
+            // destructor from the non-unwinding system callback.
+            std::mem::forget(payload);
         }
     }
 
@@ -262,6 +320,7 @@ struct ReadDirectoryChangesServer {
     rx: Receiver<Action>,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     event_kinds: EventKindMask,
+    handler_failed: Arc<AtomicBool>,
     meta_tx: Option<Sender<MetaEvent>>,
     cmd_tx: Sender<Result<PathBuf>>,
     watches: HashMap<PathBuf, WatchState>,
@@ -277,9 +336,10 @@ impl ReadDirectoryChangesServer {
         cmd_tx: Sender<Result<PathBuf>>,
         wakeup_sem: Arc<OwnedHandle>,
         read_directory_changes_ex: Option<ReadDirectoryChangesExFn>,
-    ) -> Result<Sender<Action>> {
+        handler_failed: Arc<AtomicBool>,
+    ) -> Result<(Sender<Action>, thread::ThreadId)> {
         let (action_tx, action_rx) = unbounded();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("notify-rs windows loop".to_string())
             .spawn({
                 let tx = action_tx.clone();
@@ -289,6 +349,7 @@ impl ReadDirectoryChangesServer {
                         rx: action_rx,
                         event_handler,
                         event_kinds,
+                        handler_failed,
                         meta_tx,
                         cmd_tx,
                         watches: HashMap::new(),
@@ -298,15 +359,19 @@ impl ReadDirectoryChangesServer {
                     server.run();
                 }
             })?;
-        Ok(action_tx)
+        Ok((action_tx, worker.thread().id()))
     }
 
     fn run(mut self) {
-        loop {
-            // process all available actions first
-            let mut stopped = false;
-
-            while let Ok(action) = self.rx.try_recv() {
+        'running: loop {
+            // Process available actions first unless a callback failed.
+            loop {
+                if self.handler_failed.load(Ordering::Relaxed) {
+                    break 'running;
+                }
+                let Ok(action) = self.rx.try_recv() else {
+                    break;
+                };
                 match action {
                     Action::Watch(path, recursive_mode, separator_style) => {
                         let res =
@@ -341,21 +406,11 @@ impl ReadDirectoryChangesServer {
                                 .collect(),
                         );
                     }
-                    Action::Stop => {
-                        stopped = true;
-                        for watch in self.watches.values() {
-                            stop_watch(&watch.data, self.meta_tx.as_ref());
-                        }
-                        break;
-                    }
+                    Action::Stop => break 'running,
                     Action::Configure(config, tx) => {
                         self.configure_raw_mode(config, tx);
                     }
                 }
-            }
-
-            if stopped {
-                break;
             }
 
             unsafe {
@@ -370,6 +425,9 @@ impl ReadDirectoryChangesServer {
                     let _ = meta_tx.send(MetaEvent::WatcherAwakened);
                 }
             }
+        }
+        for watch in self.watches.values() {
+            stop_watch(&watch.data, self.meta_tx.as_ref());
         }
     }
 
@@ -429,10 +487,7 @@ impl ReadDirectoryChangesServer {
                 path.requested
                     .parent()
                     .map_or_else(PathBuf::new, Path::to_path_buf),
-                Some(normalize_path_separators(
-                    path.requested.clone(),
-                    separator_style,
-                )),
+                Some(WatchedFile::new(path, separator_style)),
             )
         } else {
             (path.absolute.clone(), path.requested.clone(), None)
@@ -475,6 +530,8 @@ impl ReadDirectoryChangesServer {
             complete_sem: semaphore,
             is_recursive: is_recursive && !watching_file,
             stopping: Cell::new(false),
+            request_pending: Cell::new(false),
+            handler_failed: self.handler_failed.clone(),
             registration: Arc::new(()),
             read_directory_changes_ex: self.read_directory_changes_ex,
             event_handler: self.event_handler.clone(),
@@ -515,15 +572,18 @@ fn stop_watch(ws: &ReadData, meta_tx: Option<&Sender<MetaEvent>>) {
     // first so that callback does not rearm ReadDirectoryChangesW with the handle closed below.
     ws.stopping.set(true);
     unsafe {
-        if CancelIo(ws.handle) == 0 {
+        if ws.request_pending.get() && CancelIo(ws.handle) == 0 {
             // A read may still be in flight, and its completion routine would use the directory
             // handle and release the semaphore. Neither can be closed safely, so leak them
             // (the handle, semaphore, and pending request) instead.
             log::error!("CancelIo failed; leaking the directory handle of a stopped watch");
         } else {
-            // Wait for the completion to reclaim the pending request.
-            while WaitForSingleObjectEx(ws.complete_sem, INFINITE, 1) != WAIT_OBJECT_0 {
-                // drain the apc queue, fix for https://github.com/notify-rs/notify/issues/287#issuecomment-801465550
+            // Wait for the completion to reclaim any pending request. A terminal
+            // completion or failed rearm already owns no outstanding request.
+            if ws.request_pending.get() {
+                while WaitForSingleObjectEx(ws.complete_sem, INFINITE, 1) != WAIT_OBJECT_0 {
+                    // Drain the APC queue before closing the handles (#287).
+                }
             }
             // Close the handles only after the wait, so a queued completion routine never sees
             // a closed handle value, which Windows may already have reused.
@@ -591,10 +651,11 @@ fn start_read(mut request: Box<ReadDirectoryRequest>) -> io::Result<()> {
         if ret == 0 {
             let err = std::io::Error::last_os_error();
             // A failed submission has no completion callback; reclaim its allocation here.
-            let request = Box::from_raw(request);
-            ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut());
+            drop(Box::from_raw(request));
             return Err(err);
         }
+        // The issuing thread cannot receive this APC until its next alertable wait.
+        data.request_pending.set(true);
     }
 
     Ok(())
@@ -627,6 +688,27 @@ struct Notification {
     name: OsString,
 }
 
+struct NotificationHeader<'a> {
+    action: u32,
+    attributes: Option<u32>,
+    name_bytes: &'a [u8],
+}
+
+impl NotificationHeader<'_> {
+    fn into_notification(self) -> Notification {
+        let name: Vec<u16> = self
+            .name_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        Notification {
+            action: self.action,
+            attributes: self.attributes,
+            name: OsString::from_wide(trim_leading_separators(&name)),
+        }
+    }
+}
+
 fn invalid_notification() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -636,7 +718,10 @@ fn invalid_notification() -> io::Error {
 
 // The fixed headers end at FileName; sizeof includes a placeholder WCHAR and padding.
 // Reading integers from bytes also handles the WCHAR-aligned records produced by Wine.
-fn decode_notification(bytes: &[u8], extended: bool) -> io::Result<(Notification, &[u8])> {
+fn decode_notification(
+    bytes: &[u8],
+    extended: bool,
+) -> io::Result<(NotificationHeader<'_>, &[u8])> {
     let name_offset = if extended {
         std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName)
     } else {
@@ -662,11 +747,7 @@ fn decode_notification(bytes: &[u8], extended: bool) -> io::Result<(Notification
         }
         &bytes[next_offset..]
     };
-    let name: Vec<u16> = bytes[name_offset..name_end]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let notification = Notification {
+    let notification = NotificationHeader {
         action: read_u32(4),
         attributes: extended.then(|| {
             read_u32(std::mem::offset_of!(
@@ -674,7 +755,7 @@ fn decode_notification(bytes: &[u8], extended: bool) -> io::Result<(Notification
                 FileAttributes
             ))
         }),
-        name: OsString::from_wide(trim_leading_separators(&name)),
+        name_bytes: &bytes[name_offset..name_end],
     };
     Ok((notification, rest))
 }
@@ -745,7 +826,7 @@ fn collect_notifications(
         {
             continue;
         }
-        pending.push(Ok(notification));
+        pending.push(Ok(notification.into_notification()));
     }
     pending
 }
@@ -759,13 +840,17 @@ fn dispatch_notifications(
         let Some(kind) = notification_kind(&notification) else {
             continue;
         };
-        let path = normalize_path_separators(
-            data.reported_dir.join(&notification.name),
-            data.separator_style,
-        );
-        if data.file.as_ref().is_some_and(|file| file != &path) {
-            continue;
-        }
+        let path = if let Some(file) = &data.file {
+            if !file.matches(&notification.name) {
+                continue;
+            }
+            file.reported_path.clone()
+        } else {
+            normalize_path_separators(
+                data.reported_dir.join(&notification.name),
+                data.separator_style,
+            )
+        };
         log::trace!(
             "Event: path = `{}`, action = {:?}",
             path.display(),
@@ -785,10 +870,11 @@ unsafe extern "system" fn handle_event(
     // lives inside that allocation, and hEvent points back to its owning request.
     let request: Box<ReadDirectoryRequest> = unsafe { Box::from_raw((*overlapped).hEvent.cast()) };
     let data = request.data.clone();
+    data.request_pending.set(false);
 
     // CancelIo does not change a completion that was already queued successfully. Such a callback
     // can run while stop_watch is waiting for completion; it must not rearm a stopped watch.
-    if data.stopping.get() {
+    if data.stopping.get() || data.handler_failed.load(Ordering::Relaxed) {
         unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };
         return;
     }
@@ -815,11 +901,16 @@ unsafe extern "system" fn handle_event(
                     let event = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(path);
                     data.emit(Ok(event));
                 }
-                data.unwatch();
-                unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };
-                return;
+            } else {
+                // A new read can complete with the same denial indefinitely.
+                // Retire this watch and let the caller decide if/when to reattach.
+                let error = Error::io(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32))
+                    .add_path(data.watch_path.clone())
+                    .set_user_data_opt(data.user_data);
+                data.emit(Err(error));
             }
-            // Preserve the existing retry for permission failures; report a failed rearm below.
+            data.unwatch();
+            return;
         }
         ERROR_SUCCESS | ERROR_NOTIFY_ENUM_DIR => {
             // Continue below to rearm the watch before classifying and delivering events.
@@ -830,7 +921,6 @@ unsafe extern "system" fn handle_event(
                 .add_path(data.watch_path.clone())
                 .set_user_data_opt(data.user_data);
             data.emit(Err(error));
-            unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };
             return;
         }
     }
@@ -838,9 +928,7 @@ unsafe extern "system" fn handle_event(
     let rescan = completion_rescan_event(error_code, bytes_written);
     // Own the decoded names before Windows can overwrite the buffer. No handler
     // calls occur until the same request and buffer have been submitted again.
-    // An access-denied completion carries no usable notification payload; the
-    // reused buffer can still contain earlier records.
-    let pending = if rescan.is_some() || error_code != ERROR_SUCCESS {
+    let pending = if rescan.is_some() {
         Vec::new()
     } else {
         collect_notifications(&request, bytes_written)
@@ -859,10 +947,10 @@ unsafe extern "system" fn handle_event(
     // Lost event details and a failed rearm are separate conditions. Keep the
     // path on a rearm error so the caller can reattach the lost watch.
     if let Some(error) = rearm_error {
-        let path = data
-            .file
-            .clone()
-            .unwrap_or_else(|| data.reported_dir.clone());
+        let path = data.file.as_ref().map_or_else(
+            || data.reported_dir.clone(),
+            |file| file.reported_path.clone(),
+        );
         data.emit(Err(Error::io(error)
             .add_path(path)
             .set_user_data_opt(data.user_data)));
@@ -870,12 +958,18 @@ unsafe extern "system" fn handle_event(
     }
 }
 
-/// Watcher implementation based on ReadDirectoryChanges
+/// Watcher implementation based on ReadDirectoryChanges.
+///
+/// Synchronous operations on this watcher return an error if called from its
+/// own event handler. An unwinding handler panic stops delivery and retires all
+/// its watches; later operations return an error.
 #[derive(Debug)]
 pub struct ReadDirectoryChangesWatcher {
     tx: Sender<Action>,
     cmd_rx: Receiver<Result<PathBuf>>,
     wakeup_sem: Arc<OwnedHandle>,
+    worker_thread: thread::ThreadId,
+    handler_failed: Arc<AtomicBool>,
     windows_path_separator_style: WindowsPathSeparatorStyle,
 }
 
@@ -910,21 +1004,37 @@ impl ReadDirectoryChangesWatcher {
         }
         let wakeup_sem = Arc::new(unsafe { OwnedHandle::from_raw_handle(wakeup_sem) });
 
-        let action_tx = ReadDirectoryChangesServer::start(
+        let handler_failed = Arc::new(AtomicBool::new(false));
+        let (action_tx, worker_thread) = ReadDirectoryChangesServer::start(
             event_handler,
             event_kinds,
             meta_tx,
             cmd_tx,
             wakeup_sem.clone(),
             read_directory_changes_ex,
+            handler_failed.clone(),
         )?;
 
         Ok(ReadDirectoryChangesWatcher {
             tx: action_tx,
             cmd_rx,
             wakeup_sem,
+            worker_thread,
+            handler_failed,
             windows_path_separator_style,
         })
+    }
+
+    fn check_available(&self) -> Result<()> {
+        if self.handler_failed.load(Ordering::Relaxed) {
+            return Err(Error::generic("Windows watch event handler panicked"));
+        }
+        if thread::current().id() == self.worker_thread {
+            return Err(Error::generic(
+                "Cannot synchronously operate on a Windows watcher from its own event handler",
+            ));
+        }
+        Ok(())
     }
 
     fn wakeup_server(&self) {
@@ -960,6 +1070,7 @@ impl ReadDirectoryChangesWatcher {
     }
 
     fn watch_inner(&mut self, path: &Path, config: crate::WatchPathConfig) -> Result<()> {
+        self.check_available()?;
         let separator_style = SeparatorStyle::resolve(self.windows_path_separator_style, path);
         let pb = WatchPath::new(path, config.user_data())?;
         self.send_action_require_ack(
@@ -969,11 +1080,13 @@ impl ReadDirectoryChangesWatcher {
     }
 
     fn unwatch_inner(&mut self, path: &Path) -> Result<()> {
+        self.check_available()?;
         let pb = absolute_path(path)?;
         self.send_action_require_ack(Action::UnwatchAck(pb.clone()), &pb)
     }
 
     fn watched_paths_inner(&self) -> Result<Vec<WatchedPath>> {
+        self.check_available()?;
         let (tx, rx) = unbounded();
         self.tx
             .send(Action::GetWatchedPaths(tx))
@@ -1012,6 +1125,7 @@ impl Watcher for ReadDirectoryChangesWatcher {
     }
 
     fn configure(&mut self, config: Config) -> Result<bool> {
+        self.check_available()?;
         let (tx, rx) = bounded(1);
         self.tx.send(Action::Configure(config, tx))?;
         self.wakeup_server();
@@ -1034,5 +1148,469 @@ impl Drop for ReadDirectoryChangesWatcher {
         // sides are done with it.
         let _ = self.tx.send(Action::Stop);
         self.wakeup_server();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering as TestOrdering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "notify-win-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, TestOrdering::Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create test directory: {err}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn next_event(rx: &mpsc::Receiver<Result<Event>>, accept: impl Fn(&Event) -> bool) -> Event {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("expected native notification")
+                .expect("unexpected native watch error");
+            if accept(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn file_watch_matches_native_names_and_reports_requested_spelling() {
+        for (extended, write_through_requested) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let scratch = Scratch::new();
+            let file = scratch.0.join("ReadMe.txt");
+            fs::write(&file, b"before").unwrap();
+            let requested = scratch.0.join("README.TXT");
+            let (tx, rx) = mpsc::channel();
+            let mut watcher = ReadDirectoryChangesWatcher::new(
+                move |event| drop(tx.send(event)),
+                Config::default().with_windows_extended_information(extended),
+            )
+            .unwrap();
+            watcher
+                .watch_with(
+                    &requested,
+                    crate::WatchPathConfig::new(RecursiveMode::NonRecursive).with_user_data(26),
+                )
+                .unwrap();
+            // Each registration exercises one spelling without a queued
+            // modification from the other spelling satisfying the assertion.
+            let spelling = if write_through_requested {
+                &requested
+            } else {
+                &file
+            };
+            fs::write(spelling, b"after registration").unwrap();
+            let event = next_event(&rx, |event| event.kind.is_modify());
+            assert_eq!(event.paths, [requested.clone()]);
+            assert_eq!(event.attrs.user_data(), Some(26));
+            fs::remove_file(&file).unwrap();
+            let event = next_event(&rx, |event| event.kind.is_remove());
+            assert_eq!(event.paths, [requested.clone()]);
+            watcher.unwatch(&requested).unwrap();
+            assert!(watcher.watched_paths().unwrap().is_empty());
+        }
+    }
+
+    fn fsutil(args: &[&OsStr]) -> std::process::Output {
+        let mut program = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows directory"));
+        program.push("System32");
+        program.push("fsutil.exe");
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn short_alias_watch_delivers_long_name_removal_when_available() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("Long Microsoft Windows test name.txt");
+        fs::write(&file, b"data").unwrap();
+        let watch_path = WatchPath::new(&file, None).unwrap();
+        let mut resolved = WatchedFile::new(&watch_path, SeparatorStyle::Backslash);
+        if resolved.alternate_name.is_none() {
+            // On volumes without automatic 8.3 creation, try assigning a
+            // short name to only this disposable file; do not change the volume.
+            let output = fsutil(&[
+                OsStr::new("file"),
+                OsStr::new("setshortname"),
+                file.as_os_str(),
+                OsStr::new("NOTIFY~1.TXT"),
+            ]);
+            if !output.status.success() {
+                eprintln!(
+                    "8.3 alias unavailable: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                return;
+            }
+            resolved = WatchedFile::new(&watch_path, SeparatorStyle::Backslash);
+        }
+        let alias = resolved.alternate_name.expect("expected assigned 8.3 name");
+        let alias = scratch.0.join(alias);
+        let (tx, rx) = mpsc::channel();
+        let mut watcher =
+            ReadDirectoryChangesWatcher::new(move |event| drop(tx.send(event)), Config::default())
+                .unwrap();
+        watcher.watch(&alias, RecursiveMode::NonRecursive).unwrap();
+        fs::remove_file(&file).unwrap();
+        let event = next_event(&rx, |event| event.kind.is_remove());
+        assert_eq!(event.paths, [alias.clone()]);
+        watcher.unwatch(&alias).unwrap();
+    }
+
+    #[test]
+    fn case_sensitive_siblings_do_not_cross_deliver_when_supported() {
+        let scratch = Scratch::new();
+        let output = fsutil(&[
+            OsStr::new("file"),
+            OsStr::new("setCaseSensitiveInfo"),
+            scratch.0.as_os_str(),
+            OsStr::new("enable"),
+        ]);
+        if !output.status.success() {
+            eprintln!(
+                "case-sensitive directory unavailable: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let lower = scratch.0.join("readme.txt");
+        let upper = scratch.0.join("README.TXT");
+        fs::write(&lower, b"lower").unwrap();
+        fs::write(&upper, b"upper").unwrap();
+        assert_eq!(fs::read(&lower).unwrap(), b"lower");
+        assert_eq!(fs::read(&upper).unwrap(), b"upper");
+
+        let (upper_tx, upper_rx) = mpsc::channel();
+        let mut upper_watch = ReadDirectoryChangesWatcher::new(
+            move |event| drop(upper_tx.send(event)),
+            Config::default().with_event_kinds(EventKindMask::REMOVE),
+        )
+        .unwrap();
+        let (lower_tx, lower_rx) = mpsc::channel();
+        let mut lower_watch = ReadDirectoryChangesWatcher::new(
+            move |event| drop(lower_tx.send(event)),
+            Config::default().with_event_kinds(EventKindMask::REMOVE),
+        )
+        .unwrap();
+        upper_watch
+            .watch(&upper, RecursiveMode::NonRecursive)
+            .unwrap();
+        lower_watch
+            .watch(&lower, RecursiveMode::NonRecursive)
+            .unwrap();
+        fs::remove_file(&lower).unwrap();
+        let event = next_event(&lower_rx, |event| event.kind.is_remove());
+        assert_eq!(event.paths, [lower.clone()]);
+        assert!(matches!(
+            upper_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+        ));
+        fs::remove_file(&upper).unwrap();
+        let event = next_event(&upper_rx, |event| event.kind.is_remove());
+        assert_eq!(event.paths, [upper.clone()]);
+        upper_watch.unwatch(&upper).unwrap();
+        lower_watch.unwatch(&lower).unwrap();
+    }
+
+    #[test]
+    fn distinct_native_names_are_compared_exactly() {
+        let file = WatchedFile {
+            requested_name: OsString::from("ReadMe.txt"),
+            name: OsString::from("ReadMe.txt"),
+            reported_path: PathBuf::from("ReadMe.txt"),
+            alternate_name: Some(OsString::from("README~1.TXT")),
+        };
+        assert!(file.matches(OsStr::new("ReadMe.txt")));
+        assert!(file.matches(OsStr::new("README~1.TXT")));
+        assert!(!file.matches(OsStr::new("readme.txt")));
+    }
+
+    #[test]
+    fn forced_slash_keeps_long_verbatim_paths_openable() {
+        let scratch = Scratch::new();
+        let mut dir = scratch.0.canonicalize().unwrap();
+        while dir.as_os_str().encode_wide().count() < 280 {
+            dir.push("long-verbatim-directory-component");
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("created.txt");
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ReadDirectoryChangesWatcher::new(
+            move |event| drop(tx.send(event)),
+            Config::default().with_windows_path_separator_style(WindowsPathSeparatorStyle::Slash),
+        )
+        .unwrap();
+        watcher.watch(&dir, RecursiveMode::NonRecursive).unwrap();
+        fs::write(&file, b"live contents").unwrap();
+        let event = next_event(&rx, |event| event.kind.is_create());
+        assert_eq!(event.paths, [file.clone()]);
+        assert_eq!(fs::read(&event.paths[0]).unwrap(), b"live contents");
+        watcher.unwatch(&dir).unwrap();
+
+        let unc = Path::new(r"\\?\UNC\server\share\directory\file");
+        assert_eq!(
+            normalize_path_separators(unc.to_path_buf(), SeparatorStyle::Slash).as_os_str(),
+            unc.as_os_str(),
+        );
+        assert_eq!(
+            normalize_path_separators(PathBuf::from(r"C:\ordinary\file"), SeparatorStyle::Slash)
+                .as_os_str(),
+            OsStr::new("C:/ordinary/file"),
+        );
+    }
+
+    #[test]
+    fn handler_cannot_synchronously_control_its_own_watcher() {
+        let scratch = Scratch::new();
+        let slot = Arc::new(Mutex::new(None::<ReadDirectoryChangesWatcher>));
+        let weak_slot = Arc::downgrade(&slot);
+        let path = scratch.0.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut watcher = ReadDirectoryChangesWatcher::new(
+            move |event: Result<Event>| {
+                if !event.is_ok_and(|event| event.kind.is_create()) {
+                    return;
+                }
+                let slot = weak_slot.upgrade().unwrap();
+                let mut slot = slot.lock().unwrap();
+                let watcher = slot.as_mut().unwrap();
+                let results = [
+                    watcher.watched_paths().unwrap_err(),
+                    watcher.configure(Config::default()).unwrap_err(),
+                    watcher
+                        .watch(&path, RecursiveMode::NonRecursive)
+                        .unwrap_err(),
+                    watcher.unwatch(&path).unwrap_err(),
+                ];
+                let _ = tx.try_send(results.map(|error| error.to_string()));
+            },
+            Config::default(),
+        )
+        .unwrap();
+        watcher
+            .watch(&scratch.0, RecursiveMode::NonRecursive)
+            .unwrap();
+        *slot.lock().unwrap() = Some(watcher);
+        fs::write(scratch.0.join("created.txt"), b"new").unwrap();
+        let errors = rx.recv_timeout(TIMEOUT).expect("callback blocked");
+        for error in errors {
+            assert!(error.contains("from its own event handler"), "{error}");
+        }
+        let mut watcher = slot.lock().unwrap().take().unwrap();
+        assert_eq!(watcher.watched_paths().unwrap().len(), 1);
+        watcher.unwatch(&scratch.0).unwrap();
+    }
+
+    fn await_retirement(meta_rx: &Receiver<MetaEvent>) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let meta = meta_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("watch was not retired");
+            if meta == MetaEvent::SingleWatchComplete {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn panicking_handler_stops_only_its_watcher() {
+        let scratch = Scratch::new();
+        let (meta_tx, meta_rx) = unbounded();
+        let (healthy_tx, healthy_rx) = mpsc::channel();
+        let mut healthy = ReadDirectoryChangesWatcher::new(
+            move |event| drop(healthy_tx.send(event)),
+            Config::default(),
+        )
+        .unwrap();
+        healthy
+            .watch(&scratch.0, RecursiveMode::NonRecursive)
+            .unwrap();
+        let sibling = scratch.0.join("sibling-directory");
+        fs::create_dir(&sibling).unwrap();
+        let handler: Arc<Mutex<dyn EventHandler>> = Arc::new(Mutex::new(|_: Result<Event>| {
+            panic!("intentional test handler panic");
+        }));
+        let mut watcher =
+            ReadDirectoryChangesWatcher::create(handler, EventKindMask::CREATE, meta_tx).unwrap();
+        watcher
+            .watch(&scratch.0, RecursiveMode::NonRecursive)
+            .unwrap();
+        // Retire two outstanding registrations: the emitting one, and one
+        // that can have an APC queued in the same alertable wait.
+        watcher
+            .watch(&sibling, RecursiveMode::NonRecursive)
+            .unwrap();
+        fs::write(scratch.0.join("trigger.txt"), b"new").unwrap();
+        await_retirement(&meta_rx);
+        await_retirement(&meta_rx);
+        let error = watcher.watched_paths().unwrap_err();
+        assert!(
+            error.to_string().contains("event handler panicked"),
+            "{error}"
+        );
+        let file = scratch.0.join("healthy.txt");
+        fs::write(&file, b"new").unwrap();
+        next_event(&healthy_rx, |event| {
+            event.kind.is_create() && event.paths == [file.clone()]
+        });
+        healthy.unwatch(&scratch.0).unwrap();
+    }
+
+    // Read on a real directory handle, but replace the status in its first APC
+    // to exercise the permission failure without changing filesystem ACLs.
+    unsafe extern "system" fn read_with_denied_completion(
+        handle: HANDLE,
+        buffer: *mut c_void,
+        buffer_size: u32,
+        recursive: windows_sys::core::BOOL,
+        flags: u32,
+        bytes: *mut u32,
+        overlapped: *mut OVERLAPPED,
+        _: LPOVERLAPPED_COMPLETION_ROUTINE,
+        _: i32,
+    ) -> windows_sys::core::BOOL {
+        unsafe extern "system" fn denied(code: u32, bytes: u32, overlapped: *mut OVERLAPPED) {
+            unsafe {
+                handle_event(
+                    if code == ERROR_SUCCESS {
+                        ERROR_ACCESS_DENIED
+                    } else {
+                        code
+                    },
+                    bytes,
+                    overlapped,
+                )
+            }
+        }
+        unsafe {
+            ReadDirectoryChangesW(
+                handle,
+                buffer,
+                buffer_size,
+                recursive,
+                flags,
+                bytes,
+                overlapped,
+                Some(denied),
+            )
+        }
+    }
+
+    #[test]
+    fn access_denied_without_deletion_is_reported_and_retires_watch() {
+        let scratch = Scratch::new();
+        let (meta_tx, meta_rx) = unbounded();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ReadDirectoryChangesWatcher::create_inner(
+            Arc::new(Mutex::new(move |event| drop(tx.send(event)))),
+            EventKindMask::CORE,
+            WindowsPathSeparatorStyle::Auto,
+            Some(meta_tx),
+            Some(read_with_denied_completion),
+        )
+        .unwrap();
+        watcher
+            .watch_with(
+                &scratch.0,
+                crate::WatchPathConfig::new(RecursiveMode::NonRecursive).with_user_data(41),
+            )
+            .unwrap();
+        fs::write(scratch.0.join("created.txt"), b"new").unwrap();
+        let err = rx.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+        assert_eq!(err.user_data(), Some(41));
+        assert_eq!(err.paths, [scratch.0.clone()]);
+        let crate::ErrorKind::Io(io) = err.kind else {
+            panic!("expected IO error")
+        };
+        assert_eq!(io.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        await_retirement(&meta_rx);
+        assert!(watcher.watched_paths().unwrap().is_empty());
+        assert!(scratch.0.is_dir());
+    }
+
+    #[test]
+    fn deletion_of_watched_directory_reports_removal_and_retires_watch() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("directory");
+        fs::create_dir(&dir).unwrap();
+        let (meta_tx, meta_rx) = unbounded();
+        let (tx, rx) = mpsc::channel();
+        let handler: Arc<Mutex<dyn EventHandler>> =
+            Arc::new(Mutex::new(move |event| drop(tx.send(event))));
+        let mut watcher =
+            ReadDirectoryChangesWatcher::create(handler, EventKindMask::REMOVE, meta_tx).unwrap();
+        watcher.watch(&dir, RecursiveMode::NonRecursive).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let event = next_event(&rx, |event| event.kind.is_remove());
+        assert_eq!(event.kind, EventKind::Remove(RemoveKind::Folder));
+        assert_eq!(event.paths, [dir]);
+        await_retirement(&meta_rx);
+        assert!(watcher.watched_paths().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_mask_preserves_create_remove_and_retirement_ack() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("file.txt");
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ReadDirectoryChangesWatcher::new(
+            move |event| drop(tx.send(event)),
+            Config::default().with_event_kinds(EventKindMask::CREATE | EventKindMask::REMOVE),
+        )
+        .unwrap();
+        watcher
+            .watch(&scratch.0, RecursiveMode::NonRecursive)
+            .unwrap();
+        fs::write(&file, b"new").unwrap();
+        let created = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        assert!(created.kind.is_create(), "{created:?}");
+        assert_eq!(created.paths, [file.clone()]);
+        for count in 0u32..24 {
+            fs::write(&file, count.to_le_bytes()).unwrap();
+        }
+        fs::remove_file(&file).unwrap();
+        let removed = rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        assert!(removed.kind.is_remove(), "{removed:?}");
+        assert_eq!(removed.paths, [file.clone()]);
+        watcher.unwatch(&scratch.0).unwrap();
+        fs::write(&file, b"not watched").unwrap();
+        assert!(watcher.watched_paths().unwrap().is_empty());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 }

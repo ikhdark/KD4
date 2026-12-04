@@ -4,15 +4,20 @@ pub(crate) mod connect;
 pub(crate) mod dns;
 mod pool;
 
+pub(crate) use pool::RequestRejected;
+
 use crate::async_impl::body::ResponseBody;
-use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
-use crate::error::{BoxError, Error, Kind};
+use crate::async_impl::h3_client::pool::{Acquire, Key, Pool, PoolClient};
+use crate::error::{BoxError, Error};
+use crate::proxy::Matcher as ProxyMatcher;
 use crate::{error, Body};
 use connect::H3Connector;
 use http::{Request, Response};
-use log::trace;
-use std::future::{self, Future};
+use http_body::Body as _;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use sync_wrapper::SyncWrapper;
@@ -22,69 +27,128 @@ use tower::Service;
 pub(crate) struct H3Client {
     pool: Pool,
     connector: H3Connector,
+    proxies: Arc<Vec<ProxyMatcher>>,
+    connect_budget: Option<Arc<tokio::sync::Semaphore>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct H3PeerAddr(pub(crate) SocketAddr);
+
 impl H3Client {
-    pub fn new(connector: H3Connector, pool_timeout: Option<Duration>) -> Self {
+    pub fn new(
+        connector: H3Connector,
+        pool_timeout: Option<Duration>,
+        reuse: bool,
+        proxies: Arc<Vec<ProxyMatcher>>,
+        max_idle_origins: usize,
+        connect_budget: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Self {
         H3Client {
-            pool: Pool::new(pool_timeout),
+            pool: Pool::new(pool_timeout, reuse, max_idle_origins),
             connector,
+            proxies,
+            connect_budget,
         }
     }
 
-    async fn get_pooled_client(&mut self, key: Key) -> Result<PoolClient, BoxError> {
-        if let Some(client) = self.pool.try_pool(&key) {
-            trace!("getting client from pool with key {key:?}");
-            return Ok(client);
+    async fn get_pooled_client(
+        &mut self,
+        key: &Key,
+        dest: &http::Uri,
+    ) -> Result<PoolClient, BoxError> {
+        loop {
+            match self.pool.acquire(key) {
+                Acquire::Ready(client) => return Ok(client),
+                Acquire::Wait(mut waiter) => {
+                    if let Ok(status) = waiter.wait_for(Option::is_some).await {
+                        if let Some(Err(err)) = &*status {
+                            return Err(err.clone().into());
+                        }
+                    }
+                    // Success means a pool entry was inserted. If the leader
+                    // disappeared, re-enter acquisition instead of failing.
+                }
+                Acquire::Connect(lock) => {
+                    let _permit = match &self.connect_budget {
+                        Some(budget) => Some(budget.acquire().await?),
+                        None => None,
+                    };
+                    match self.connector.connect(dest.clone()).await {
+                        Ok(connection) => return Ok(self.pool.connected(lock, connection)),
+                        Err(err) => {
+                            return Err(match lock {
+                                Some(lock) => {
+                                    let err = pool::SharedConnectError::from(err);
+                                    lock.fail(err.clone());
+                                    err.into()
+                                }
+                                None => err,
+                            });
+                        }
+                    }
+                }
+            }
         }
+    }
 
-        trace!("did not find connection {key:?} in pool so connecting...");
-
+    async fn send_request(mut self, req: Request<Body>) -> Result<Response<ResponseBody>, Error> {
+        let key = pool::extract_domain(req.uri())?;
         let dest = pool::domain_as_uri(key.clone());
-
-        let lock = match self.pool.connecting(&key) {
-            pool::Connecting::InProgress(waiter) => {
-                trace!("connecting to {key:?} is already in progress, subscribing...");
-
-                match waiter.receive().await {
-                    Some(client) => return Ok(client),
-                    None => return Err("failed to establish connection for HTTP/3 request".into()),
-                }
+        // Apply the same proxy origin matching as the TCP path, before even
+        // consulting the pool. Currently no configured proxy can carry H3.
+        let proxy_dest = if key.0.as_str() == "h3" {
+            pool::domain_as_uri((http::uri::Scheme::HTTPS, key.1.clone()))
+        } else {
+            dest.clone()
+        };
+        for proxy in self.proxies.iter() {
+            if proxy.intercept(&proxy_dest)?.is_some() {
+                return Err(error::request(
+                    "HTTP/3 through a configured proxy is not supported",
+                ));
             }
-            pool::Connecting::Acquired(lock) => lock,
-        };
-        trace!("connecting to {key:?}...");
-        let (driver, tx) = self.connector.connect(dest).await?;
-        trace!("saving new pooled connection to {key:?}");
-        Ok(self.pool.new_connection(lock, driver, tx))
-    }
+        }
 
-    async fn send_request(
-        mut self,
-        key: Key,
-        req: Request<Body>,
-    ) -> Result<Response<ResponseBody>, Error> {
-        let mut pooled = match self.get_pooled_client(key).await {
-            Ok(client) => client,
-            Err(e) => return Err(error::request(e)),
-        };
-        pooled
-            .send_request(req)
+        let (head, body) = req.into_parts();
+        let method = head.method.clone();
+        let mut headers = Request::from_parts(head, ());
+        if let Some(size) = body.size_hint().exact().filter(|&size| size > 0) {
+            headers
+                .headers_mut()
+                .insert(http::header::CONTENT_LENGTH, size.into());
+        }
+
+        let mut connection = self
+            .get_pooled_client(&key, &dest)
             .await
-            .map_err(|e| Error::new(Kind::Request, Some(e)))
+            .map_err(error::request)?;
+        let stream = match connection.open(headers.clone()).await {
+            Ok(stream) => stream,
+            Err(h3::error::StreamError::RemoteClosing) => {
+                // h3 0.0.8 checks RemoteClosing before it opens a stream.
+                // Never repeat an attempt if headers might have reached a peer.
+                self.pool.discard(&key, &connection);
+                connection = self
+                    .get_pooled_client(&key, &dest)
+                    .await
+                    .map_err(error::request)?;
+                connection
+                    .open(headers)
+                    .await
+                    .map_err(pool::request_stream_error)
+                    .map_err(error::request)?
+            }
+            Err(err) => return Err(error::request(pool::request_stream_error(err))),
+        };
+        connection
+            .exchange(stream, method, body)
+            .await
+            .map_err(error::request)
     }
 
-    pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
-        let pool_key = match pool::extract_domain(req.uri_mut()) {
-            Ok(s) => s,
-            Err(e) => {
-                return H3ResponseFuture {
-                    inner: SyncWrapper::new(Box::pin(future::ready(Err(e)))),
-                }
-            }
-        };
+    pub fn request(&self, req: Request<Body>) -> H3ResponseFuture {
         H3ResponseFuture {
-            inner: SyncWrapper::new(Box::pin(self.clone().send_request(pool_key, req))),
+            inner: SyncWrapper::new(Box::pin(self.clone().send_request(req))),
         }
     }
 }

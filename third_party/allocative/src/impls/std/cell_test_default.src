@@ -1,0 +1,5 @@
+# Structural snapshot with sizes resolved for the test toolchain.
+{root} {wrapper}
+{root};data;{item} {inline}
+{root};data;{item};ptr {ptr}
+{root};data;{item};ptr;capacity;u8 {buffer}

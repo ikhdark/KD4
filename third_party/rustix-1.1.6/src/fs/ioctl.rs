@@ -23,7 +23,7 @@ use crate::fd::{AsRawFd as _, BorrowedFd};
 #[inline]
 #[doc(alias = "BLKSSZGET")]
 pub fn ioctl_blksszget<Fd: AsFd>(fd: Fd) -> io::Result<u32> {
-    // SAFETY: `BLZSSZGET` is a getter opcode that gets a `u32`.
+    // SAFETY: `BLKSSZGET` is a getter opcode that gets a `u32`.
     unsafe {
         let ctl = ioctl::Getter::<{ c::BLKSSZGET }, c::c_uint>::new();
         ioctl::ioctl(fd, ctl)
@@ -98,10 +98,16 @@ unsafe impl ioctl::Ioctl for Ficlone<'_> {
 bitflags! {
     /// `FS_*` constants for use with [`ioctl_getflags`].
     ///
+    /// Bitwise operations retain inode flags that rustix does not name. The
+    /// kernel and filesystem determine which flags can be set.
+    ///
     /// [`ioctl_getflags`]: crate::fs::ioctl::ioctl_getflags
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
     pub struct IFlags: ffi::c_uint {
+        // The kernel can return flags not named in this declaration.
+        const _ = !0;
+
         /// `FS_APPEND_FL`
         const APPEND = linux_raw_sys::general::FS_APPEND_FL;
         /// `FS_COMPR_FL`
@@ -131,6 +137,19 @@ bitflags! {
         /// `FS_UNRM_FL`
         const UNRM = linux_raw_sys::general::FS_UNRM_FL;
     }
+}
+
+#[cfg(linux_raw_dep)]
+#[test]
+fn iflags_complement_preserves_unnamed_bits() {
+    // FS_DAX_FL and FS_CASEFOLD_FL are not declared in IFlags.
+    for unnamed in [0x0200_0000, 0x4000_0000, 0x4200_0000] {
+        let flags = IFlags::from_bits_retain(unnamed | IFlags::NODUMP.bits());
+        assert_eq!((flags & !IFlags::NODUMP).bits(), unnamed);
+    }
+    let named = IFlags::APPEND | IFlags::NODUMP;
+    assert_eq!((named & !IFlags::NODUMP).bits(), IFlags::APPEND.bits());
+    assert!((IFlags::NODUMP & !IFlags::NODUMP).is_empty());
 }
 
 /// `ioctl(fd, FS_IOC_GETFLAGS)`—Returns the [inode flags] attributes

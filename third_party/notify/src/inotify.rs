@@ -1,4 +1,4 @@
-//! Inotify watcher implementation for Linux, Android, and FreeBSD 14.5+.
+//! Inotify watcher implementation for Android and FreeBSD 14.5+ in this vendored copy.
 //!
 //! The inotify API provides a mechanism for monitoring filesystem events.  Inotify can be used to
 //! monitor individual files, or to monitor directories.  When a directory is monitored, inotify
@@ -479,10 +479,12 @@ impl EventLoop {
         while let Ok(msg) = self.event_loop_rx.try_recv() {
             match msg {
                 EventLoopMsg::AddWatch(path, config, tx) => {
-                    let _ = tx.send(self.add_watch(path, config, true, /*report_created*/ false));
+                    self.reply_then_deliver(tx, |worker| {
+                        worker.add_watch(path, config, true, /*report_created*/ false)
+                    });
                 }
                 EventLoopMsg::RemoveWatch(path, tx) => {
-                    let _ = tx.send(self.unwatch(path));
+                    self.reply_then_deliver(tx, |worker| worker.unwatch(path));
                 }
                 EventLoopMsg::UpdatePaths(ops, tx) => {
                     // Buffer events so a bounded handler cannot block the batch reply.
@@ -557,6 +559,22 @@ impl EventLoop {
                     self.configure_raw_mode(config, tx);
                 }
             }
+        }
+    }
+
+    fn reply_then_deliver(
+        &mut self,
+        reply: Sender<Result<()>>,
+        operation: impl FnOnce(&mut Self) -> Result<()>,
+    ) {
+        // A bounded callback consumer may be waiting for the synchronous reply.
+        let (events_tx, events_rx) = unbounded();
+        let event_handler = std::mem::replace(&mut self.event_handler, Box::new(events_tx));
+        let result = operation(self);
+        self.event_handler = event_handler;
+        let _ = reply.send(result);
+        for event in events_rx.try_iter() {
+            self.event_handler.handle_event(event);
         }
     }
 
@@ -975,7 +993,7 @@ impl EventLoop {
         // a recursive watch has to resolve the path before it can walk it
         let dereference = config.dereference_symlinks() || is_recursive;
         // add_single_watch validates new paths after registration; no preliminary stat is needed.
-        if !is_recursive && !self.watches.contains_key(&path.absolute) {
+        if watch_self && !is_recursive && !self.watches.contains_key(&path.absolute) {
             return self.add_single_watch(
                 path,
                 /*is_recursive*/ false,
@@ -984,9 +1002,18 @@ impl EventLoop {
             );
         }
         let path_is_dir = watch_metadata(&path.absolute, dereference)
-            .map_err(|err| Error::io_watch(err).set_user_data_opt(user_data))?
+            .map_err(|err| {
+                Error::io_watch(err)
+                    .add_path(path.requested.clone())
+                    .set_user_data_opt(user_data)
+            })?
             .is_dir();
         let requested_is_recursive = is_recursive && path_is_dir;
+        if !watch_self && !requested_is_recursive {
+            // This is an automatic directory addition, not an explicit file watch.
+            // The entry may no longer be a directory by the time we process its event.
+            return Ok(());
+        }
         if watch_self {
             if let Some(watch) = self
                 .watches
@@ -1221,11 +1248,12 @@ impl EventLoop {
         };
         let previous_descriptor = existing_watch.map(|watch| watch.watch_descriptor.clone());
 
-        let mut add_mask = watchmask;
         if let Some(watch) = existing_watch {
             watchmask.insert(watch.watch_mask);
-            add_mask = watchmask | WatchMask::MASK_ADD;
         }
+        // A new spelling may resolve to an inode already watched under another path.
+        // Never overwrite that descriptor's mask; each path still has its own mask below.
+        let mut add_mask = watchmask | WatchMask::MASK_ADD;
         if !dereference {
             add_mask.insert(WatchMask::DONT_FOLLOW);
         }
@@ -1270,9 +1298,11 @@ impl EventLoop {
                         match watch_metadata(&path.absolute, dereference) {
                             Ok(metadata) => metadata.is_dir(),
                             Err(e) => {
-                                // Avoid leaking an inotify watch if we can't stat after adding it.
-                                // This can happen due to racy deletions.
-                                let _ = inotify.watches().remove(w.clone());
+                                // A failed stat does not invalidate an existing alias's watch.
+                                // Only roll back a descriptor that has no registered owner.
+                                if !self.paths.contains_key(&w) {
+                                    let _ = inotify.watches().remove(w);
+                                }
                                 return Err(Error::io_watch(e)
                                     .add_path(path.requested)
                                     .set_user_data_opt(user_data));
@@ -1846,9 +1876,10 @@ impl Watcher for INotifyWatcher {
 
 impl Drop for INotifyWatcher {
     fn drop(&mut self) {
-        // we expect the event loop to live => unwrap must not panic
-        self.channel.send(EventLoopMsg::Shutdown).unwrap();
-        self.waker.wake().unwrap();
+        // The worker may have already stopped. Cleanup must not panic.
+        if self.channel.send(EventLoopMsg::Shutdown).is_ok() {
+            let _ = self.waker.wake();
+        }
     }
 }
 

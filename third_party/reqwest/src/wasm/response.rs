@@ -61,15 +61,23 @@ impl Response {
     /// Reasons it may not be known:
     ///
     /// - The server didn't send a `content-length` header.
-    /// - The response is compressed and automatically decoded (thus changing
-    ///   the actual decoded length).
+    /// - Fetch may have decoded a content-encoded response, changing its length.
+    /// - A CORS response can hide whether it had a `content-encoding` header.
     pub fn content_length(&self) -> Option<u64> {
-        self.headers()
-            .get(http::header::CONTENT_LENGTH)?
-            .to_str()
-            .ok()?
-            .parse()
-            .ok()
+        let response = self.http.body();
+        if response.body().is_none() {
+            return Some(0);
+        }
+        if response.type_() == web_sys::ResponseType::Cors {
+            return None;
+        }
+        // Use the actual Fetch headers; mutating the Rust header map cannot
+        // change the response body's encoding or length.
+        let headers = response.headers();
+        if headers.has("content-encoding").ok()? {
+            return None;
+        }
+        headers.get("content-length").ok()??.parse().ok()
     }
 
     /// Get the final `Url` of this `Response`.
@@ -101,9 +109,9 @@ impl Response {
             .http
             .body()
             .text()
-            .map_err(crate::error::wasm)
+            .map_err(|error| self._abort.map_error(error))
             .map_err(crate::error::decode)?;
-        let js_val = super::promise::<wasm_bindgen::JsValue>(p)
+        let js_val = super::promise::<wasm_bindgen::JsValue>(p, &self._abort)
             .await
             .map_err(crate::error::decode)?;
         if let Some(s) = js_val.as_string() {
@@ -119,10 +127,10 @@ impl Response {
             .http
             .body()
             .array_buffer()
-            .map_err(crate::error::wasm)
+            .map_err(|error| self._abort.map_error(error))
             .map_err(crate::error::decode)?;
 
-        let buf_js = super::promise::<wasm_bindgen::JsValue>(p)
+        let buf_js = super::promise::<wasm_bindgen::JsValue>(p, &self._abort)
             .await
             .map_err(crate::error::decode)?;
 
@@ -144,13 +152,11 @@ impl Response {
         if let Some(body) = web_response.body() {
             let body = wasm_streams::ReadableStream::from_raw(body.unchecked_into());
             Box::pin(body.into_stream().map(move |buf_js| {
-                // Keep the abort guard alive as long as this stream is.
-                let _abort = &abort;
-                let buffer = Uint8Array::new(
-                    &buf_js
-                        .map_err(crate::error::wasm)
-                        .map_err(crate::error::decode)?,
-                );
+                let buffer: Uint8Array = buf_js
+                    .map_err(|error| abort.map_error(error))
+                    .map_err(crate::error::decode)?
+                    .dyn_into()
+                    .map_err(|_| crate::error::decode("expected a Uint8Array response chunk"))?;
                 let mut bytes = vec![0; buffer.length() as usize];
                 buffer.copy_to(&mut bytes);
                 Ok(bytes.into())

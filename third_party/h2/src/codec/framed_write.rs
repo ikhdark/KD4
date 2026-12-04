@@ -211,7 +211,7 @@ where
             Some(Next::Continuation(frame)) => {
                 // Buffer the continuation frame, then try to write again
                 let mut buf = limited_write_buf!(self);
-                if let Some(continuation) = frame.encode(&mut buf) {
+                if let Some(continuation) = frame.encode_with_encoder(&mut self.hpack, &mut buf) {
                     self.next = Some(Next::Continuation(continuation));
                 }
                 ControlFlow::Continue
@@ -231,13 +231,13 @@ where
         match item {
             Frame::Data(mut v) => {
                 // Ensure that the payload is not greater than the max frame.
-                let len = v.payload().remaining();
+                let len = v.encoded_len();
 
                 if len > self.max_frame_size() {
                     return Err(PayloadTooBig);
                 }
 
-                if len >= self.chain_threshold {
+                if len >= self.chain_threshold && !v.has_padding() {
                     let head = v.head();
 
                     // Encode the frame head to the buffer
@@ -278,7 +278,7 @@ where
                 tracing::trace!(rem = self.buf.remaining(), "encoded settings");
             }
             Frame::GoAway(v) => {
-                v.encode(self.buf.get_mut());
+                v.encode_with_max(self.max_frame_size(), self.buf.get_mut());
                 tracing::trace!(rem = self.buf.remaining(), "encoded go_away");
             }
             Frame::Ping(v) => {

@@ -10,6 +10,10 @@ use core::ptr::addr_of_mut;
 use core::{fmt, mem};
 
 /// Implements an `ioctl` with no real arguments.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 pub struct NoArg<Opcode> {
     /// The opcode.
     _opcode: PhantomData<Opcode>,
@@ -54,6 +58,10 @@ unsafe impl<Opcode: CompileTimeOpcode> Ioctl for NoArg<Opcode> {
 ///
 /// Some `ioctl`s just read data into the userspace. As this is a popular
 /// pattern this structure implements it.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 pub struct Getter<Opcode, Output> {
     /// The output data.
     output: mem::MaybeUninit<Output>,
@@ -104,6 +112,10 @@ unsafe impl<Opcode: CompileTimeOpcode, Output> Ioctl for Getter<Opcode, Output> 
 /// the `ioctl`.
 ///
 /// The opcode must be read-only.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 pub struct Setter<Opcode, Input> {
     /// The input data.
     input: Input,
@@ -157,6 +169,10 @@ unsafe impl<Opcode: CompileTimeOpcode, Input> Ioctl for Setter<Opcode, Input> {
 ///
 /// The ioctl takes a reference to a struct that it reads its input from,
 /// then writes output to the same struct.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 pub struct Updater<'a, Opcode, Value> {
     /// Reference to input/output data.
     value: &'a mut Value,
@@ -198,6 +214,10 @@ unsafe impl<'a, Opcode: CompileTimeOpcode, T> Ioctl for Updater<'a, Opcode, T> {
 }
 
 /// Implements an `ioctl` that passes an integer into the `ioctl`.
+///
+/// This helper discards the syscall's integer success result. Use it only
+/// when that result can be discarded safely. For a command that returns a
+/// resource or a meaningful value, implement [`Ioctl`] to preserve the result.
 pub struct IntegerSetter<Opcode> {
     /// The value to pass in.
     value: usize,

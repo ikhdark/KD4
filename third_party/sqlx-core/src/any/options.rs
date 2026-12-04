@@ -2,6 +2,7 @@ use crate::any::AnyConnection;
 use crate::connection::{ConnectOptions, LogSettings};
 use crate::error::Error;
 use log::LevelFilter;
+use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,12 +15,22 @@ use url::Url;
 /// postgres://postgres:password@localhost/database
 /// mysql://root:password@localhost/database
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct AnyConnectOptions {
     pub database_url: Url,
     pub log_settings: LogSettings,
 }
+impl fmt::Debug for AnyConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // URL components can carry credentials, including in paths and query strings.
+        f.debug_struct("AnyConnectOptions")
+            .field("scheme", &self.database_url.scheme())
+            .field("log_settings", &self.log_settings)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FromStr for AnyConnectOptions {
     type Err = Error;
 
@@ -65,3 +76,23 @@ impl ConnectOptions for AnyConnectOptions {
 }
 
 impl AnyConnectOptions {}
+
+#[test]
+fn debug_does_not_format_url_components() {
+    let url = "postgres://USER_MARK:PASSWORD_MARK@host/PATH_MARK?password=QUERY_MARK#FRAGMENT_MARK";
+    let options: AnyConnectOptions = url.parse().unwrap();
+    for formatted in [format!("{options:?}"), format!("{options:#?}")] {
+        assert!(formatted.contains("postgres"));
+        assert!(formatted.contains("log_settings"));
+        for secret in [
+            "USER_MARK",
+            "PASSWORD_MARK",
+            "PATH_MARK",
+            "QUERY_MARK",
+            "FRAGMENT_MARK",
+        ] {
+            assert!(!formatted.contains(secret));
+        }
+    }
+    assert_eq!(options.to_url_lossy().as_str(), url);
+}

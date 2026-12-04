@@ -6,7 +6,7 @@ use crate::canonical::ir::{
 
 /// Object leaves merged per required-key set. Inserts are batched; the form is restored before any
 /// read, so the order in which leaves arrive cannot change the result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ObjectLeaves {
     leaves: Vec<ObjectLeaf>,
     canonical: bool,

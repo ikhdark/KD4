@@ -106,6 +106,10 @@ impl fmt::Display for UnifiedHunkHeader {
 
 /// Unified diff formatter.
 ///
+/// Line diffs use LF-delimited patch records for the built-in string and byte
+/// types: a bare CR remains part of the record, even though it separates
+/// lines in the underlying text diff.
+///
 /// ```rust
 /// use similar::TextDiff;
 /// # let old_text = "";
@@ -179,8 +183,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> UnifiedDiff<'diff, 'old, 'new, 
     {
         let diff = self.diff;
         let missing_newline_hint = self.missing_newline_hint;
-        self.diff
-            .grouped_ops(self.context_radius)
+        crate::group_diff_ops(self.diff.unified_ops().to_vec(), self.context_radius)
             .into_iter()
             .filter(|ops| !ops.is_empty())
             .map(move |ops| UnifiedDiffHunk::new(ops, diff, missing_newline_hint))
@@ -198,7 +201,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> UnifiedDiff<'diff, 'old, 'new, 
                 writeln!(w, "--- {}", old_file)?;
                 writeln!(w, "+++ {}", new_file)?;
             }
-            write!(w, "{}", hunk)?;
+            hunk.to_writer(&mut w)?;
         }
         Ok(())
     }
@@ -239,7 +242,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> UnifiedDiffHunk<'diff, 'old, 'n
         UnifiedHunkHeader::new(&self.ops)
     }
 
-    /// Returns all operations in the hunk.
+    /// Returns all operations in the hunk, indexed by patch record.
     pub fn ops(&self) -> &[DiffOp] {
         &self.ops
     }
@@ -251,7 +254,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> UnifiedDiffHunk<'diff, 'old, 'n
 
     /// Iterates over all changes in a hunk.
     pub fn iter_changes(&self) -> impl Iterator<Item = crate::Change<&T>> + '_ {
-        self.ops.iter().flat_map(|op| self.diff.iter_changes(op))
+        self.ops.iter().flat_map(|op| self.diff.iter_unified_changes(op))
     }
 
     /// Write the hunk as bytes to the output stream.
@@ -269,7 +272,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> UnifiedDiffHunk<'diff, 'old, 'n
             if !self.diff.newline_terminated() {
                 writeln!(w)?;
             }
-            if self.diff.newline_terminated() && change.missing_newline() {
+            if self.diff.newline_terminated() && !change.value().as_bytes().ends_with(b"\n") {
                 writeln!(w, "{}", MissingNewlineHint(self.missing_newline_hint))?;
             }
         }
@@ -291,7 +294,7 @@ where
             if !self.diff.newline_terminated() {
                 writeln!(f)?;
             }
-            if self.diff.newline_terminated() && change.missing_newline() {
+            if self.diff.newline_terminated() && !change.value().as_bytes().ends_with(b"\n") {
                 writeln!(f, "{}", MissingNewlineHint(self.missing_newline_hint))?;
             }
         }

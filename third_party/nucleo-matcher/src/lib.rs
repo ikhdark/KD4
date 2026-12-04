@@ -540,8 +540,8 @@ impl Matcher {
         if !needle.last().is_whitespace() {
             trailing_space = haystack.trailing_white_space()
         }
-        // avoid wraparound in size check
-        if trailing_space == haystack.len() {
+        // An all-whitespace haystack can be trimmed from both ends.
+        if leading_space >= haystack.len() - trailing_space {
             return None;
         }
         self.exact_match_impl::<false>(
@@ -575,8 +575,8 @@ impl Matcher {
         if !needle.last().is_whitespace() {
             trailing_space = haystack.trailing_white_space()
         }
-        // avoid wraparound in size check
-        if trailing_space == haystack.len() {
+        // An all-whitespace haystack can be trimmed from both ends.
+        if leading_space >= haystack.len() - trailing_space {
             return None;
         }
         self.exact_match_impl::<true>(

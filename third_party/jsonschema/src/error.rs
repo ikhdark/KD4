@@ -41,6 +41,7 @@ use crate::{
     validator::LazyEvaluationPath,
     LazyInstance,
 };
+use ahash::AHashMap;
 use referencing::Uri;
 use serde_json::Value;
 use std::{
@@ -53,17 +54,112 @@ use std::{
     vec,
 };
 
+fn push_nested_errors<'a>(
+    kind: &'a mut ValidationErrorKind,
+    pending: &mut Vec<&'a mut ValidationError<'static>>,
+) {
+    match kind {
+        ValidationErrorKind::AnyOf { context }
+        | ValidationErrorKind::OneOfNotValid { context }
+        | ValidationErrorKind::OneOfMultipleValid { context } => {
+            pending.extend(context.iter_mut().flatten());
+        }
+        ValidationErrorKind::PropertyNames { error } => pending.push(error),
+        _ => {}
+    }
+}
+
 /// An error that can occur during validation.
 #[derive(Debug)]
 pub struct ValidationError<'a> {
     repr: Box<ValidationErrorRepr<'a>>,
 }
 
+pub(crate) enum ErrorInstance<'a> {
+    Single(LazyInstance<'a>),
+    Shared(Arc<LazyInstance<'a>>),
+    OwnedShared(Arc<Cow<'static, Value>>),
+}
+
+impl<'a> ErrorInstance<'a> {
+    fn get(&self) -> &Cow<'a, Value> {
+        match self {
+            Self::Single(instance) => instance.get(),
+            Self::Shared(instance) => instance.get(),
+            Self::OwnedShared(instance) => instance,
+        }
+    }
+
+    fn into_cow(self) -> Cow<'a, Value> {
+        match self {
+            Self::Single(instance) => instance.into_cow(),
+            Self::Shared(instance) => match Arc::try_unwrap(instance) {
+                Ok(instance) => instance.into_cow(),
+                Err(instance) => instance.get().clone(),
+            },
+            Self::OwnedShared(instance) => Arc::unwrap_or_clone(instance),
+        }
+    }
+
+    fn into_owned(self) -> ErrorInstance<'static> {
+        match self {
+            Self::OwnedShared(instance) => ErrorInstance::OwnedShared(instance),
+            other => ErrorInstance::Single(LazyInstance::Ready(Cow::Owned(
+                other.into_cow().into_owned(),
+            ))),
+        }
+    }
+}
+
+fn own_aggregate_context(
+    context: Vec<Vec<ValidationError<'_>>>,
+) -> Vec<Vec<ValidationError<'static>>> {
+    // Match the identity of a borrowed serde_json value, not its path or equality.
+    // Distinct errors at the same path (e.g. property-name vs. property-value
+    // errors) need not carry the same value.
+    let mut borrowed = AHashMap::<*const Value, Arc<Cow<'static, Value>>>::new();
+    let mut lazy_shared = AHashMap::new();
+    context
+        .into_iter()
+        .map(|branch| {
+            branch
+                .into_iter()
+                .map(|error| {
+                    let repr = *error.repr;
+                    let instance = match repr.instance {
+                        ErrorInstance::Single(LazyInstance::Ready(Cow::Borrowed(value))) => {
+                            let shared = borrowed
+                                .entry(std::ptr::from_ref(value))
+                                .or_insert_with(|| Arc::new(Cow::Owned(value.clone())));
+                            ErrorInstance::OwnedShared(Arc::clone(shared))
+                        }
+                        ErrorInstance::Shared(value) => {
+                            // Keep the source Arc live while deduplicating addresses, so
+                            // two allocations cannot reuse the same key during this pass.
+                            let (_, shared) =
+                                lazy_shared.entry(Arc::as_ptr(&value)).or_insert_with(|| {
+                                    let owned = Arc::new(Cow::Owned(value.get().as_ref().clone()));
+                                    (value, owned)
+                                });
+                            ErrorInstance::OwnedShared(Arc::clone(shared))
+                        }
+                        instance => instance.into_owned(),
+                    };
+                    ValidationError {
+                        repr: Box::new(ValidationErrorRepr { instance, ..repr }),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 struct ValidationErrorRepr<'a> {
-    instance: LazyInstance<'a>,
+    instance: ErrorInstance<'a>,
     kind: ValidationErrorKind,
+    keyword_override: Option<&'static str>,
     instance_path: Location,
-    /// Canonical schema location without $ref traversals (JSON Schema "keywordLocation")
+    /// Canonical schema location without $ref traversals.
     schema_path: Location,
     /// Dynamic path including $ref traversals.
     tracker: LazyEvaluationPath,
@@ -77,7 +173,7 @@ struct ValidationErrorRepr<'a> {
 impl fmt::Debug for ValidationErrorRepr<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ValidationErrorRepr")
-            .field("instance", &self.instance)
+            .field("instance", self.instance.get())
             .field("kind", &self.kind)
             .field("instance_path", &self.instance_path)
             .field("schema_path", &self.schema_path)
@@ -111,7 +207,7 @@ impl<'a, T> ValidationErrorIterator<'a> for T where
 {
 }
 
-/// A lazily-evaluated iterator over validation errors.
+/// An iterator over validation errors.
 ///
 /// Use [`into_errors()`](Self::into_errors) to convert into [`ValidationErrors`],
 /// which implements [`std::error::Error`] for integration with error handling libraries.
@@ -340,6 +436,8 @@ pub enum ValidationErrorKind {
 }
 
 impl ValidationErrorKind {
+    /// Returns the conventional keyword for this error kind. To find the
+    /// concrete keyword at the schema site, use [`ValidationError::keyword`].
     #[must_use]
     pub fn keyword(&self) -> &str {
         match self {
@@ -417,8 +515,9 @@ impl<'a> ValidationError<'a> {
     ) -> Self {
         Self {
             repr: Box::new(ValidationErrorRepr {
-                instance,
+                instance: ErrorInstance::Single(instance),
                 kind,
+                keyword_override: None,
                 instance_path,
                 schema_path,
                 tracker: tracker.into(),
@@ -441,6 +540,17 @@ impl<'a> ValidationError<'a> {
         &self.repr.kind
     }
 
+    /// Returns the keyword at the failing schema site.
+    #[must_use]
+    pub fn keyword(&self) -> &str {
+        self.repr.keyword_override.unwrap_or_else(|| self.kind().keyword())
+    }
+
+    pub(crate) fn with_keyword_override(mut self, keyword: &'static str) -> Self {
+        self.repr.keyword_override = Some(keyword);
+        self
+    }
+
     /// Returns the JSON Pointer to the instance location that failed validation.
     #[inline]
     #[must_use]
@@ -450,8 +560,8 @@ impl<'a> ValidationError<'a> {
 
     /// Returns the canonical schema location without `$ref` traversals.
     ///
-    /// This corresponds to JSON Schema's "keywordLocation" in output formats.
-    /// See JSON Schema 2020-12 Core, Section 12.4.2.
+    /// This is a JSON Pointer to the target in the schema document. It is not
+    /// Draft 2020-12's relative `keywordLocation` output field.
     #[inline]
     #[must_use]
     pub fn schema_path(&self) -> &Location {
@@ -460,9 +570,9 @@ impl<'a> ValidationError<'a> {
 
     /// Returns the dynamic evaluation path including `$ref` traversals.
     ///
-    /// This corresponds to JSON Schema's "evaluationPath" - the actual path taken
-    /// through the schema including by-reference applicators (`$ref`, `$dynamicRef`).
-    /// See JSON Schema 2020-12 Core, Section 12.4.2.
+    /// This is the `evaluationPath` used by [JSON Schema Output v1](crate::Evaluation):
+    /// the actual path taken through the schema, including by-reference applicators
+    /// (`$ref`, `$dynamicRef`).
     #[inline]
     #[must_use]
     pub fn evaluation_path(&self) -> &Location {
@@ -471,8 +581,9 @@ impl<'a> ValidationError<'a> {
 
     /// Returns the absolute keyword location as a full URI including JSON Pointer fragment.
     ///
-    /// This corresponds to JSON Schema's "absoluteKeywordLocation" (e.g.
-    /// `https://example.com/schema.json#/properties/name/type`).
+    /// When available, this URI is the `schemaLocation` used by
+    /// [JSON Schema Output v1](crate::Evaluation), for example
+    /// `https://example.com/schema.json#/properties/name/type`.
     ///
     /// Present when the schema has a real base URI set via `$id` or [`crate::options::ValidationOptions::with_base_uri`].
     /// `None` for schemas without an explicit base URI.
@@ -493,9 +604,67 @@ impl<'a> ValidationError<'a> {
         self
     }
 
+    /// Set the locations that cannot be known by individual generated keyword constructors.
+    #[cfg(feature = "macros")]
+    pub(crate) fn update_generated_locations(
+        errors: &mut [ValidationError<'_>],
+        from: &str,
+        to: &str,
+        resource: Option<(&str, usize)>,
+    ) {
+        use referencing::uri;
+        if errors.is_empty() {
+            return;
+        }
+        let resource = resource.and_then(|(base, offset)| {
+            uri::from_str(base).ok().map(|base| (base, offset))
+        });
+        if from == to && resource.is_none() {
+            return;
+        }
+        let destination = (from != to).then(|| Location::from_escaped(to));
+        let mut buffer = uri::EncodedBuffer::new();
+        let mut children = Vec::new();
+        let mut update = |error: &mut ValidationError<'_>| {
+            if let Some(destination) = &destination {
+                if let Some(suffix) = error.evaluation_path().as_str().strip_prefix(from) {
+                    if suffix.is_empty() || suffix.starts_with('/') {
+                        error.repr.tracker = destination.join_raw_suffix(suffix).into();
+                    }
+                }
+            }
+            if let Some((base, offset)) = &resource {
+                if error.repr.absolute_keyword_location.is_none() {
+                    if let Some(pointer) = error.repr.schema_path.as_str().get(*offset..) {
+                        if pointer.is_empty() || pointer.starts_with('/') {
+                            error.repr.absolute_keyword_location = Some(Arc::new(
+                                crate::compiler::resolve_absolute_location(base, pointer, &mut buffer),
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        for error in errors {
+            update(error);
+            push_nested_errors(&mut error.repr.kind, &mut children);
+            while let Some(inner) = children.pop() {
+                update(inner);
+                push_nested_errors(&mut inner.repr.kind, &mut children);
+            }
+        }
+    }
+
     /// Place the instance location under `prefix`, for an error raised on a part of a document.
     pub(crate) fn with_instance_path_prefix(mut self, prefix: &Location) -> Self {
         self.repr.instance_path = prefix.join_raw_suffix(self.repr.instance_path.as_str());
+        let mut pending = Vec::new();
+        push_nested_errors(&mut self.repr.kind, &mut pending);
+        while let Some(error) = pending.pop() {
+            let repr = &mut error.repr;
+            repr.instance_path = prefix.join_raw_suffix(repr.instance_path.as_str());
+            push_nested_errors(&mut repr.kind, &mut pending);
+        }
         self
     }
 
@@ -552,15 +721,13 @@ impl<'a> ValidationError<'a> {
     /// Converts the `ValidationError` into an owned version with `'static` lifetime.
     #[must_use]
     pub fn to_owned(self) -> ValidationError<'static> {
-        let parts = self.into_parts();
-        ValidationError::new(
-            LazyInstance::Ready(Cow::Owned(parts.instance.into_owned())),
-            parts.kind,
-            parts.instance_path,
-            parts.schema_path,
-            parts.evaluation_path,
-        )
-        .with_absolute_keyword_location(parts.absolute_keyword_location)
+        let repr = *self.repr;
+        ValidationError {
+            repr: Box::new(ValidationErrorRepr {
+                instance: repr.instance.into_owned(),
+                ..repr
+            }),
+        }
     }
 
     /// Restates a compile-time failure as a judgement on the schema: the location that failed
@@ -614,10 +781,7 @@ impl<'a> ValidationError<'a> {
         instance: LazyInstance<'a>,
         context: Vec<Vec<ValidationError<'a>>>,
     ) -> ValidationError<'a> {
-        let context = context
-            .into_iter()
-            .map(|errors| errors.into_iter().map(ValidationError::to_owned).collect())
-            .collect::<Vec<_>>();
+        let context = own_aggregate_context(context);
 
         Self::borrowed(
             instance,
@@ -984,10 +1148,7 @@ impl<'a> ValidationError<'a> {
         instance: LazyInstance<'a>,
         context: Vec<Vec<ValidationError<'a>>>,
     ) -> ValidationError<'a> {
-        let context = context
-            .into_iter()
-            .map(|errors| errors.into_iter().map(ValidationError::to_owned).collect())
-            .collect::<Vec<_>>();
+        let context = own_aggregate_context(context);
 
         Self::borrowed(
             instance,
@@ -1004,10 +1165,7 @@ impl<'a> ValidationError<'a> {
         instance: LazyInstance<'a>,
         context: Vec<Vec<ValidationError<'a>>>,
     ) -> ValidationError<'a> {
-        let context = context
-            .into_iter()
-            .map(|errors| errors.into_iter().map(ValidationError::to_owned).collect())
-            .collect::<Vec<_>>();
+        let context = own_aggregate_context(context);
 
         Self::borrowed(
             instance,
@@ -1033,21 +1191,23 @@ impl<'a> ValidationError<'a> {
         )
     }
     pub(crate) fn property_names(
-        schema_path: Location,
-        tracker: impl Into<LazyEvaluationPath>,
         instance_path: Location,
         instance: LazyInstance<'a>,
-        error: ValidationError<'a>,
+        error: ValidationError<'static>,
     ) -> ValidationError<'a> {
+        let schema_path = error.schema_path().clone();
+        let evaluation_path = error.evaluation_path().clone();
+        let absolute_keyword_location = error.repr.absolute_keyword_location.clone();
         Self::borrowed(
             instance,
             ValidationErrorKind::PropertyNames {
-                error: Box::new(error.to_owned()),
+                error: Box::new(error),
             },
             instance_path,
             schema_path,
-            tracker,
+            evaluation_path,
         )
+        .with_absolute_keyword_location(absolute_keyword_location)
     }
     pub(crate) fn required(
         schema_path: Location,
@@ -1191,14 +1351,12 @@ impl<'a> ValidationError<'a> {
     }
 
     /// Fill in context for a placeholder validation error.
-    ///
-    /// Used by custom keywords, which never involve `$ref` traversal,
-    /// so evaluation path equals schema path.
     pub(crate) fn with_context<'i>(
         self,
-        instance: &'i Value,
+        instance: ErrorInstance<'i>,
         instance_path: &LazyLocation,
         schema_path: &Location,
+        evaluation_path: LazyEvaluationPath,
         keyword: &str,
     ) -> ValidationError<'i> {
         let kind = match self.repr.kind {
@@ -1208,21 +1366,24 @@ impl<'a> ValidationError<'a> {
             },
             other => other,
         };
-        ValidationError::new(
-            LazyInstance::Ready(Cow::Borrowed(instance)),
-            kind,
-            instance_path.into(),
-            schema_path.clone(),
-            // Custom keywords are never reached via $ref, so evaluation path = schema path
-            LazyEvaluationPath::SameAsSchemaPath,
-        )
+        ValidationError {
+            repr: Box::new(ValidationErrorRepr {
+                instance,
+                kind,
+                keyword_override: None,
+                instance_path: instance_path.into(),
+                schema_path: schema_path.clone(),
+                tracker: evaluation_path,
+                absolute_keyword_location: None,
+            }),
+        }
     }
 
     /// [`Self::with_context`] variant for macro-generated code, which tracks the instance path as an owned [`Location`].
     #[cfg(feature = "macros")]
     pub(crate) fn with_generated_context<'i>(
         self,
-        instance: Cow<'i, Value>,
+        instance: ErrorInstance<'i>,
         instance_path: Location,
         schema_path: Location,
         keyword: &str,
@@ -1234,13 +1395,17 @@ impl<'a> ValidationError<'a> {
             },
             other => other,
         };
-        ValidationError::new(
-            LazyInstance::Ready(instance),
-            kind,
-            instance_path,
-            schema_path,
-            LazyEvaluationPath::SameAsSchemaPath,
-        )
+        ValidationError {
+            repr: Box::new(ValidationErrorRepr {
+                instance,
+                kind,
+                keyword_override: None,
+                instance_path,
+                schema_path,
+                tracker: LazyEvaluationPath::SameAsSchemaPath,
+                absolute_keyword_location: None,
+            }),
+        }
     }
 
     /// Fill in context for a placeholder schema error (used in keyword factories).
@@ -1775,6 +1940,72 @@ impl fmt::Display for MaskedValidationError<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_errors_share_owned_payloads() {
+        const BRANCHES: usize = 64;
+        let value = "x".repeat(256 * 1024);
+        let instance = serde_json::json!({"payload": value});
+        // Measure the retained payload count from the previous per-error Cow
+        // conversion on the same input, independent of diagnostic formatting.
+        let baseline: Vec<_> = (0..BRANCHES)
+            .map(|_| Cow::Borrowed(&instance).into_owned())
+            .collect();
+        let baseline_copies: std::collections::HashSet<_> = baseline
+            .iter()
+            .map(|value| value["payload"].as_str().unwrap().as_ptr())
+            .collect();
+        assert_eq!(baseline_copies.len(), BRANCHES);
+        drop(baseline);
+
+        let invalid = vec![serde_json::json!({"type":"string"}); BRANCHES];
+        let mut mixed = vec![serde_json::json!(true); 2];
+        mixed.extend(invalid.iter().cloned());
+        for schema in [
+            serde_json::json!({"anyOf": invalid}),
+            serde_json::json!({"oneOf": invalid}),
+            serde_json::json!({"oneOf": mixed}),
+        ] {
+            let validator = crate::validator_for(&schema).unwrap();
+            assert!(!validator.is_valid(&instance));
+            let owned = validator.validate(&instance).unwrap_err().to_owned();
+            let (ValidationErrorKind::AnyOf { context }
+            | ValidationErrorKind::OneOfNotValid { context }
+            | ValidationErrorKind::OneOfMultipleValid { context }) = owned.kind()
+            else {
+                panic!("expected an aggregate error");
+            };
+            let values = context
+                .iter()
+                .flatten()
+                .map(|error| error.instance().as_ref());
+            let mut unique = std::collections::HashSet::new();
+            let mut count = 0;
+            for value in values {
+                assert_eq!(value, &instance);
+                unique.insert(value["payload"].as_str().unwrap().as_ptr());
+                count += 1;
+            }
+            assert_eq!(count, BRANCHES);
+            assert_eq!(unique.len(), 1);
+            println!(
+                "aggregate failures: {count}; retained copies of 256 KiB payload: {}",
+                unique.len()
+            );
+            let parts = owned.into_parts();
+            let (ValidationErrorKind::AnyOf { context }
+            | ValidationErrorKind::OneOfNotValid { context }
+            | ValidationErrorKind::OneOfMultipleValid { context }) = parts.kind
+            else {
+                unreachable!()
+            };
+            let mut errors = context.into_iter().flatten();
+            let mut first = errors.next().unwrap().into_parts().instance.into_owned();
+            first["payload"] = serde_json::json!("changed");
+            assert_eq!(errors.next().unwrap().instance().as_ref(), &instance);
+        }
+    }
+
     use referencing::{Registry, Resource};
     use serde_json::json;
 

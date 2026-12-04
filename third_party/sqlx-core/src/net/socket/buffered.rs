@@ -24,6 +24,7 @@ pub struct WriteBuffer {
 pub struct ReadBuffer {
     read: BytesMut,
     available: BytesMut,
+    oversized: bool,
 }
 
 impl<S: Socket> BufferedSocket<S> {
@@ -41,6 +42,7 @@ impl<S: Socket> BufferedSocket<S> {
             read_buf: ReadBuffer {
                 read: BytesMut::new(),
                 available: BytesMut::with_capacity(DEFAULT_BUF_SIZE),
+                oversized: false,
             },
         }
     }
@@ -125,6 +127,9 @@ impl<S: Socket> BufferedSocket<S> {
     pub async fn flush(&mut self) -> io::Result<()> {
         while !self.write_buf.is_empty() {
             let written = self.socket.write(self.write_buf.get()).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
             self.write_buf.consume(written);
             self.write_buf.sanity_check();
         }
@@ -226,8 +231,9 @@ impl WriteBuffer {
         self.bytes_flushed >= self.bytes_written
     }
 
+    /// Returns whether the buffer has no spare capacity at the write cursor.
     pub fn is_full(&self) -> bool {
-        self.bytes_written == self.buf.len()
+        self.bytes_written == self.buf.capacity()
     }
 
     pub fn get(&self) -> &[u8] {
@@ -251,7 +257,7 @@ impl WriteBuffer {
         // Drop excess capacity.
         self.buf
             .truncate(cmp::max(self.bytes_written, DEFAULT_BUF_SIZE));
-        self.buf.shrink_to_fit();
+        self.buf.shrink_to(DEFAULT_BUF_SIZE);
     }
 
     fn consume(&mut self, amt: usize) {
@@ -301,29 +307,149 @@ impl ReadBuffer {
     }
 
     fn reserve(&mut self, amt: usize) {
-        if let Some(additional) = amt.checked_sub(self.available.capacity()) {
-            self.available.reserve(additional);
+        if amt > self.available.capacity() {
+            self.available.reserve(amt - self.available.len());
+            self.oversized |= self.available.capacity() > DEFAULT_BUF_SIZE;
         }
     }
 
     fn advance(&mut self, amt: usize) {
         self.read.unsplit(self.available.split_to(amt));
+        self.oversized |= self.read.capacity() > DEFAULT_BUF_SIZE;
     }
 
     fn shrink(&mut self) {
-        if self.available.capacity() > DEFAULT_BUF_SIZE {
-            // `BytesMut` doesn't have a way to shrink its capacity,
-            // but we only use `available` for spare capacity anyway so we can just replace it.
-            //
-            // If `self.read` still contains data on the next call to `advance` then this might
-            // force a memcpy as they'll no longer be pointing to the same allocation,
-            // but that's kind of unavoidable.
-            //
-            // The `async-std` impl of `Socket` will also need to re-zero the buffer,
-            // but that's also kind of unavoidable.
-            //
-            // We should be warning the user not to call this often.
+        if self.oversized {
+            // Both views can retain an oversized allocation even after they have been
+            // split down to small slices. Leave caller-owned views alone, but detach
+            // both of our views, copying only unread data.
+            let mut read = BytesMut::with_capacity(self.read.len());
+            read.extend_from_slice(&self.read);
+            self.read = read;
             self.available = BytesMut::with_capacity(DEFAULT_BUF_SIZE);
+            self.oversized = self.read.capacity() > DEFAULT_BUF_SIZE;
         }
+    }
+}
+
+#[cfg(all(test, feature = "_rt-tokio"))]
+mod tests {
+    use super::*;
+    use crate::io::ReadBuf;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct TestSocket {
+        writes: Vec<u8>,
+        input: &'static [u8],
+        interrupt_write: bool,
+        interrupt_read: bool,
+        zero_write: bool,
+    }
+
+    impl Socket for TestSocket {
+        fn try_read(&mut self, buf: &mut dyn ReadBuf) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt_read) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = self.input.len().min(buf.remaining_mut());
+            buf.put_slice(&self.input[..count]);
+            self.input = &self.input[count..];
+            Ok(count)
+        }
+
+        fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt_write) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if std::mem::take(&mut self.zero_write) {
+                return Ok(0);
+            }
+            self.writes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_write_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn shrink_keeps_empty_and_small_write_buffers_usable() {
+        let mut socket = BufferedSocket::new(TestSocket::default());
+        socket.shrink_buffers();
+        let buf = socket.write_buffer_mut();
+        assert_eq!(buf.buf_mut().capacity(), DEFAULT_BUF_SIZE);
+        assert!(!buf.is_full());
+
+        buf.put_slice(b"hello");
+        buf.consume(2);
+        buf.shrink();
+        assert_eq!(buf.buf_mut().capacity(), DEFAULT_BUF_SIZE);
+        assert_eq!(buf.get(), b"llo");
+        assert!(!buf.is_full());
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let buf = socket.write_buffer_mut();
+                assert_eq!(buf.read_from(&b" world"[..]).await.unwrap(), 6);
+                assert_eq!(buf.get(), b"llo world");
+                socket.flush().await.unwrap();
+            });
+        assert_eq!(socket.into_inner().writes, b"llo world");
+    }
+
+    #[test]
+    fn zero_write_is_an_error_and_interruptions_can_be_retried() {
+        let mut socket = BufferedSocket::new(TestSocket {
+            input: b"pong",
+            interrupt_write: true,
+            interrupt_read: true,
+            zero_write: true,
+            ..TestSocket::default()
+        });
+        socket.write_buffer_mut().put_slice(b"ping");
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert_eq!(
+                    socket.flush().await.unwrap_err().kind(),
+                    io::ErrorKind::WriteZero
+                );
+                assert_eq!(socket.write_buffer().get(), b"ping");
+                socket.flush().await.unwrap();
+                assert_eq!(&socket.read_buffered(4).await.unwrap()[..], b"pong");
+            });
+        assert_eq!(socket.into_inner().writes, b"ping");
+    }
+
+    #[test]
+    fn read_reservation_and_shrink_handle_split_large_allocations() {
+        let mut buf = BufferedSocket::new(TestSocket::default()).read_buf;
+        buf.reserve(DEFAULT_BUF_SIZE + 128);
+        assert!(buf.available.capacity() >= DEFAULT_BUF_SIZE + 128);
+        buf.available.resize(DEFAULT_BUF_SIZE + 128, 0);
+        buf.available[DEFAULT_BUF_SIZE..DEFAULT_BUF_SIZE + 4].copy_from_slice(b"tail");
+        buf.advance(DEFAULT_BUF_SIZE + 4);
+        let owner = buf.read.split_to(DEFAULT_BUF_SIZE);
+        assert!(buf.available.capacity() <= DEFAULT_BUF_SIZE);
+        assert!(buf.read.capacity() <= DEFAULT_BUF_SIZE);
+        assert!(buf.oversized);
+        buf.shrink();
+        assert_eq!(&buf.read[..], b"tail");
+        assert_eq!(buf.available.capacity(), DEFAULT_BUF_SIZE);
+        assert!(!buf.oversized);
+        assert_eq!(owner.len(), DEFAULT_BUF_SIZE);
     }
 }

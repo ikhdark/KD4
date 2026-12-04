@@ -1,4 +1,6 @@
+use super::AuthError;
 use super::super::{ParsingError, SerializeError};
+use std::fmt;
 
 use bytes::{Buf, BufMut, BytesMut};
 use std::net::SocketAddr;
@@ -24,8 +26,14 @@ pub struct NegotiationRes(pub AuthMethod);
 /// +----+------+----------+------+----------+
 /// | 1  |  1   | 1 to 255 |  1   | 1 to 255 |
 /// +----+------+----------+------+----------+
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct AuthenticationReq<'a>(pub &'a str, pub &'a str);
+
+impl fmt::Debug for AuthenticationReq<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticationReq").finish_non_exhaustive()
+    }
+}
 
 /// +----+--------+
 /// |VER | STATUS |
@@ -79,16 +87,10 @@ pub enum Status {
 }
 
 impl NegotiationReq<'_> {
-    pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<usize, SerializeError> {
-        if buf.capacity() - buf.len() < 3 {
-            return Err(SerializeError::WouldOverflow);
-        }
-
+    pub fn write_to_buf(&self, buf: &mut BytesMut) {
         buf.put_u8(0x05); // Version
         buf.put_u8(0x01); // Number of authentication methods
         buf.put_u8(*self.0 as u8); // Authentication method
-
-        Ok(3)
     }
 }
 
@@ -110,20 +112,24 @@ impl TryFrom<&mut &[u8]> for NegotiationRes {
 }
 
 impl AuthenticationReq<'_> {
-    pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<usize, SerializeError> {
-        if buf.capacity() - buf.len() < 3 + self.0.len() + self.1.len() {
-            return Err(SerializeError::WouldOverflow);
-        }
+    pub fn len(&self) -> usize {
+        3 + self.0.len() + self.1.len()
+    }
 
+    pub fn lengths(&self) -> Result<(u8, u8), AuthError> {
+        let username = u8::try_from(self.0.len()).map_err(|_| AuthError::UsernameTooLong)?;
+        let password = u8::try_from(self.1.len()).map_err(|_| AuthError::PasswordTooLong)?;
+        Ok((username, password))
+    }
+
+    pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<(), AuthError> {
+        let (username_len, password_len) = self.lengths()?;
         buf.put_u8(0x01); // Version
-
-        buf.put_u8(self.0.len() as u8); // Username length (guaranteed to be 255 or less)
-        buf.put_slice(self.0.as_bytes()); // Username
-
-        buf.put_u8(self.1.len() as u8); // Password length (guaranteed to be 255 or less)
-        buf.put_slice(self.1.as_bytes()); // Password
-
-        Ok(3 + self.0.len() + self.1.len())
+        buf.put_u8(username_len);
+        buf.put_slice(self.0.as_bytes());
+        buf.put_u8(password_len);
+        buf.put_slice(self.1.as_bytes());
+        Ok(())
     }
 }
 
@@ -148,23 +154,36 @@ impl TryFrom<&mut &[u8]> for AuthenticationRes {
 }
 
 impl ProxyReq<'_> {
-    pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<usize, SerializeError> {
-        let addr_len = match self.0 {
-            Address::Socket(SocketAddr::V4(_)) => 1 + 4 + 2,
-            Address::Socket(SocketAddr::V6(_)) => 1 + 16 + 2,
-            Address::Domain(domain, _) => 1 + 1 + domain.len() + 2,
-        };
-
-        if buf.capacity() - buf.len() < 3 + addr_len {
-            return Err(SerializeError::WouldOverflow);
+    pub fn len(&self) -> usize {
+        match self.0 {
+            Address::Socket(SocketAddr::V4(_)) => 10,
+            Address::Socket(SocketAddr::V6(_)) => 22,
+            Address::Domain(domain, _) => 7 + domain.len(),
         }
+    }
 
-        buf.put_u8(0x05); // Version
-        buf.put_u8(0x01); // TCP tunneling command
-        buf.put_u8(0x00); // Reserved
-        let _ = self.0.write_to_buf(buf); // Address
-
-        Ok(3 + addr_len)
+    pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<(), SerializeError> {
+        buf.put_slice(&[0x05, 0x01, 0x00]); // Version, CONNECT, reserved
+        match self.0 {
+            Address::Socket(SocketAddr::V4(v4)) => {
+                buf.put_u8(0x01);
+                buf.put_slice(&v4.ip().octets());
+                buf.put_u16(v4.port());
+            }
+            Address::Socket(SocketAddr::V6(v6)) => {
+                buf.put_u8(0x04);
+                buf.put_slice(&v6.ip().octets());
+                buf.put_u16(v6.port());
+            }
+            Address::Domain(domain, port) => {
+                let len = u8::try_from(domain.len()).map_err(|_| SerializeError::WouldOverflow)?;
+                buf.put_u8(0x03);
+                buf.put_u8(len);
+                buf.put_slice(domain.as_bytes());
+                buf.put_u16(*port);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -172,7 +191,7 @@ impl TryFrom<&mut &[u8]> for ProxyRes {
     type Error = ParsingError;
 
     fn try_from(buf: &mut &[u8]) -> Result<Self, ParsingError> {
-        if buf.remaining() < 3 {
+        if buf.remaining() < 4 {
             return Err(ParsingError::Incomplete);
         }
 
@@ -189,112 +208,44 @@ impl TryFrom<&mut &[u8]> for ProxyRes {
             return Err(ParsingError::Other);
         }
 
-        // ATYP + ADDR
-        Address::try_from(buf)?;
+        // CONNECT ignores the bound address, but still validates and consumes it.
+        let addr_len = match buf.get_u8() {
+            0x01 => 4,
+            0x04 => 16,
+            0x03 => {
+                if buf.is_empty() {
+                    return Err(ParsingError::Incomplete);
+                }
+                let len = usize::from(buf.get_u8());
+                if len == 0 {
+                    return Err(ParsingError::Other);
+                }
+                if buf.remaining() < len + 2 {
+                    return Err(ParsingError::Incomplete);
+                }
+                std::str::from_utf8(&buf[..len]).map_err(|_| ParsingError::Other)?;
+                len
+            }
+            _ => return Err(ParsingError::Other),
+        };
+        if buf.remaining() < addr_len + 2 {
+            return Err(ParsingError::Incomplete);
+        }
+        buf.advance(addr_len + 2);
 
         Ok(Self(status))
     }
 }
 
-impl Address {
-    pub fn write_to_buf(&self, buf: &mut BytesMut) -> Result<usize, SerializeError> {
-        match self {
-            Self::Socket(SocketAddr::V4(v4)) => {
-                if buf.capacity() - buf.len() < 1 + 4 + 2 {
-                    return Err(SerializeError::WouldOverflow);
-                }
-
-                buf.put_u8(0x01);
-                buf.put_slice(&v4.ip().octets());
-                buf.put_u16(v4.port()); // Network Order/BigEndian for port
-
-                Ok(7)
-            }
-
-            Self::Socket(SocketAddr::V6(v6)) => {
-                if buf.capacity() - buf.len() < 1 + 16 + 2 {
-                    return Err(SerializeError::WouldOverflow);
-                }
-
-                buf.put_u8(0x04);
-                buf.put_slice(&v6.ip().octets());
-                buf.put_u16(v6.port()); // Network Order/BigEndian for port
-
-                Ok(19)
-            }
-
-            Self::Domain(domain, port) => {
-                if buf.capacity() - buf.len() < 1 + 1 + domain.len() + 2 {
-                    return Err(SerializeError::WouldOverflow);
-                }
-
-                buf.put_u8(0x03);
-                buf.put_u8(domain.len() as u8); // Guarenteed to be less than 255
-                buf.put_slice(domain.as_bytes());
-                buf.put_u16(*port);
-
-                Ok(4 + domain.len())
-            }
+impl ProxyRes {
+    pub(super) fn frame_len(buf: &[u8]) -> usize {
+        match buf.get(3) {
+            Some(0x01) => 10,
+            Some(0x04) => 22,
+            Some(0x03) => buf.get(4).map_or(5, |&len| 7 + usize::from(len)),
+            // Four bytes suffice for the parser to reject an invalid address type.
+            _ => 4,
         }
-    }
-}
-
-impl TryFrom<&mut &[u8]> for Address {
-    type Error = ParsingError;
-
-    fn try_from(buf: &mut &[u8]) -> Result<Self, Self::Error> {
-        if buf.remaining() < 2 {
-            return Err(ParsingError::Incomplete);
-        }
-
-        Ok(match buf.get_u8() {
-            // IPv4
-            0x01 => {
-                let mut ip = [0; 4];
-
-                if buf.remaining() < 6 {
-                    return Err(ParsingError::Incomplete);
-                }
-
-                buf.copy_to_slice(&mut ip);
-                let port = buf.get_u16();
-
-                Self::Socket(SocketAddr::new(ip.into(), port))
-            }
-            // Domain
-            0x03 => {
-                let len = buf.get_u8() as usize;
-
-                if len == 0 {
-                    return Err(ParsingError::Other);
-                } else if buf.remaining() < len + 2 {
-                    return Err(ParsingError::Incomplete);
-                }
-
-                let domain = std::str::from_utf8(&buf.chunk()[..len])
-                    .map_err(|_| ParsingError::Other)?
-                    .to_string();
-                buf.advance(len);
-
-                let port = buf.get_u16();
-
-                Self::Domain(domain, port)
-            }
-            // IPv6
-            0x04 => {
-                let mut ip = [0; 16];
-
-                if buf.remaining() < 18 {
-                    return Err(ParsingError::Incomplete);
-                }
-                buf.copy_to_slice(&mut ip);
-                let port = buf.get_u16();
-
-                Self::Socket(SocketAddr::new(ip.into(), port))
-            }
-
-            _ => return Err(ParsingError::Other),
-        })
     }
 }
 

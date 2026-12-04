@@ -9,7 +9,7 @@
 //! | `i32`                                 | INT                                                  |
 //! | `i64`                                 | BIGINT                                               |
 //! | `f32`                                 | FLOAT                                                |
-//! | `f64`                                 | DOUBLE                                               |
+//! | `f64`                                 | FLOAT, DOUBLE                                        |
 //! | `&str`, [`String`]                    | VARCHAR, CHAR, TEXT                                  |
 //!
 //! # Nullable

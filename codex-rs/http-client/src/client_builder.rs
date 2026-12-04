@@ -6,6 +6,7 @@
 
 use http::HeaderMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::BuildCustomCaTransportError;
@@ -21,6 +22,13 @@ use crate::custom_ca::build_reqwest_client_with_custom_ca_policy;
 use crate::custom_ca::validate_reqwest_client_with_custom_ca_policy;
 use crate::route_aware_client_pool::RouteClientCache;
 use crate::with_chatgpt_cloudflare_cookie_store;
+
+pub(crate) const MAX_IDLE_CONNECTIONS_PER_ORIGIN: usize = 8;
+pub(crate) const MAX_IDLE_ORIGINS_PER_CLIENT: usize = 64;
+const MAX_CONNECTING: usize = 32;
+
+pub(crate) static CONNECT_BUDGET: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTING)));
 
 /// Configures an [`HttpClient`] without exposing the underlying HTTP implementation.
 ///
@@ -277,7 +285,11 @@ impl HttpClientBuilder {
     }
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder()
+            .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_ORIGIN)
+            .pool_max_idle_origins(MAX_IDLE_ORIGINS_PER_CLIENT)
+            .connect_budget(Arc::clone(&CONNECT_BUDGET))
+            .dns_resolver(Arc::clone(&crate::system_dns::SYSTEM_RESOLVER));
         if let Some(default_headers) = self.default_headers {
             builder = builder.default_headers(default_headers);
         }

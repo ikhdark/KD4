@@ -1120,7 +1120,16 @@ impl UnifiedExecProcess {
                     .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
             }
         }
-        self.signal_exit(self.exit_code());
+        let native_exit_code = match &self.process_handle {
+            ProcessHandle::Local(process_handle) => process_handle.exit_code(),
+            ProcessHandle::ExecServer(_) => None,
+        };
+        // The collector can publish an exit code while termination is in
+        // flight. Prefer that observation under the same lock as the update.
+        self.state_tx.send_modify(|state| {
+            *state = state.exited(state.exit_code.or(native_exit_code));
+        });
+        self.cancellation_token.cancel();
         self.finish_termination();
         Ok(())
     }

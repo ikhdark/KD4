@@ -7,10 +7,17 @@ use std::{
     sync::Arc,
 };
 
-use email_address::{EmailAddress, Options as EmailAddressOptions};
+use email_address::Options as EmailAddressOptions;
+use icu_properties::{
+    props::{
+        ChangesWhenNfkcCasefolded, DefaultIgnorableCodePoint, GeneralCategory, HangulSyllableType,
+        Script,
+    },
+    CodePointMapData, CodePointSetData,
+};
+use idna::uts46::{AsciiDenyList, ErrorPolicy, Hyphens, ProcessingSuccess, Uts46};
 use serde_json::{Map, Value};
 use strum::VariantArray;
-use unicode_general_category::{get_general_category, GeneralCategory};
 use uuid_simd::{parse_hyphenated, Out};
 
 use crate::{
@@ -73,7 +80,7 @@ pub fn is_valid_uri_template(template: &str) -> bool {
             return false;
         } else {
             // Parse literal
-            if !parse_literal(bytes, &mut i) {
+            if !parse_literal(template, &mut i) {
                 return false;
             }
         }
@@ -208,7 +215,8 @@ fn is_hex_digit(b: u8) -> bool {
 /// Parse a literal character or percent-encoded sequence.
 /// Returns false if invalid character found.
 #[inline]
-fn parse_literal(bytes: &[u8], i: &mut usize) -> bool {
+fn parse_literal(template: &str, i: &mut usize) -> bool {
+    let bytes = template.as_bytes();
     let len = bytes.len();
     let b = bytes[*i];
 
@@ -222,12 +230,28 @@ fn parse_literal(bytes: &[u8], i: &mut usize) -> bool {
         }
         *i += 3;
         true
-    } else if is_literal_char(b) {
+    } else if b.is_ascii() {
+        if !is_literal_char(b) {
+            return false;
+        }
         *i += 1;
         true
     } else {
-        false
+        // Expression, percent-escape and ASCII literal tokens only advance over ASCII.
+        let scalar = template[*i..].chars().next().expect("nonempty literal");
+        if !is_uri_template_unicode_literal(scalar) {
+            return false;
+        }
+        *i += scalar.len_utf8();
+        true
     }
+}
+
+// RFC 6570 literals admit both RFC 3987 ucschar and iprivate scalars.
+fn is_uri_template_unicode_literal(scalar: char) -> bool {
+    matches!(scalar, '\u{A0}'..='\u{D7FF}' | '\u{E000}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFEF}')
+        || (matches!(scalar, '\u{10000}'..='\u{DFFFD}' | '\u{E1000}'..='\u{10FFFD}')
+            && (u32::from(scalar) & 0xFFFF) <= 0xFFFD)
 }
 
 /// Check if byte is a valid literal character per RFC 6570 (with errata 6937, which
@@ -310,50 +334,26 @@ fn is_valid_json_pointer_impl<I: Iterator<Item = char>>(chars: I) -> bool {
 
 #[must_use]
 pub fn is_valid_date(date: &str) -> bool {
-    if date.len() != 10 {
-        return false;
+    parse_date(date.as_bytes()).is_some()
+}
+
+fn parse_date(bytes: &[u8]) -> Option<(u16, u8, u8)> {
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
     }
+    let year = parse_four_digits(&bytes[..4])?;
+    let month = parse_two_digits(&bytes[5..7])?;
+    let day = parse_two_digits(&bytes[8..10])?;
+    (day != 0 && day <= days_in_month(year, month)).then_some((year, month, day))
+}
 
-    let bytes = date.as_bytes();
-
-    // Check format: YYYY-MM-DD
-    if bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-
-    // Parse year (YYYY)
-    let Some(year) = parse_four_digits(&bytes[0..4]) else {
-        return false;
-    };
-
-    // Parse month (MM)
-    let Some(month) = parse_two_digits(&bytes[5..7]) else {
-        return false;
-    };
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-
-    // Parse day (DD)
-    let Some(day) = parse_two_digits(&bytes[8..10]) else {
-        return false;
-    };
-    if day == 0 {
-        return false;
-    }
-
-    // Check day validity
+fn days_in_month(year: u16, month: u8) -> u8 {
     match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => day <= 31,
-        4 | 6 | 9 | 11 => day <= 30,
-        2 => {
-            if is_leap_year(year) {
-                day <= 29
-            } else {
-                day <= 28
-            }
-        }
-        _ => unreachable!("Month value is checked above"),
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
     }
 }
 
@@ -364,155 +364,106 @@ fn is_leap_year(year: u16) -> bool {
 
 #[inline]
 fn parse_four_digits(bytes: &[u8]) -> Option<u16> {
-    // Little-endian layout: bytes[0] lands in the lowest byte of the u32.
-    // Check if all bytes are ASCII digits
-    let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let sub = value.wrapping_sub(0x3030_3030);
-    if sub.wrapping_add(0x0606_0606) & 0xF0F0_F0F0 != 0 {
-        return None;
-    }
-    let val = (sub & 0x0F0F_0F0F).wrapping_mul(2561) >> 8;
-    Some(((val & 0x00FF_00FF).wrapping_mul(6_553_601) >> 16) as u16)
+    Some(
+        u16::from(parse_two_digits(&bytes[..2])?) * 100 + u16::from(parse_two_digits(&bytes[2..])?),
+    )
 }
 
 #[inline]
 fn parse_two_digits(bytes: &[u8]) -> Option<u8> {
-    // Little-endian layout: bytes[0] lands in the low byte of the u16.
-    // Check if all bytes are ASCII digits
-    let value = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let sub = value.wrapping_sub(0x3030);
-    if sub.wrapping_add(0x0606) & 0xF0F0 != 0 {
-        return None;
+    let (first, second) = (bytes[0], bytes[1]);
+    if first.is_ascii_digit() && second.is_ascii_digit() {
+        Some((first - b'0') * 10 + second - b'0')
+    } else {
+        None
     }
-    Some(((sub & 0x0F0F).wrapping_mul(2561) >> 8) as u8)
 }
 
-macro_rules! handle_offset {
-    ($sign:tt, $i:ident, $bytes:expr, $hour:expr, $minute:expr, $second:expr) => {{
-        if $bytes.len() - $i != 6 {
-            return false;
-        }
-        $i += 1;
-        if $bytes[$i + 2] != b':' {
-            return false;
-        }
-        let Some(offset_hh) = parse_two_digits(&$bytes[$i..$i + 2]) else {
-            return false;
-        };
-        let Some(offset_mm) = parse_two_digits(&$bytes[$i + 3..$i + 5]) else {
-            return false;
-        };
-        if offset_hh > 23 || offset_mm > 59 {
-            return false;
-        }
-
-        if $second == 60 {
-            let mut utc_hh = i16::from($hour);
-            let mut utc_mm = i16::from($minute);
-            let offset_hh = i16::from(offset_hh);
-            let offset_mm = i16::from(offset_mm);
-
-            // Apply offset based on the sign (+ or -)
-            utc_hh $sign offset_hh;
-            utc_mm $sign offset_mm;
-
-            // Adjust for minute overflow/underflow
-            utc_hh += utc_mm / 60;
-            utc_mm %= 60;
-            if utc_mm < 0 {
-                utc_mm += 60;
-                utc_hh -= 1;
-            }
-
-            // Adjust for hour overflow/underflow
-            utc_hh = (utc_hh + 24) % 24;
-            utc_hh == 23 && utc_mm == 59
-        } else {
-            true
-        }
-    }};
+enum ParsedTime {
+    Regular,
+    LeapSecond { previous_utc_day: bool },
 }
 
 #[must_use]
 pub fn is_valid_time(time: &str) -> bool {
-    let bytes = time.as_bytes();
-    let len = bytes.len();
+    parse_time(time.as_bytes()).is_some()
+}
 
-    if len < 9 {
-        // Minimum valid time is "HH:MM:SSZ"
-        return false;
+fn parse_time(bytes: &[u8]) -> Option<ParsedTime> {
+    if bytes.len() < 9 || bytes[2] != b':' || bytes[5] != b':' {
+        return None;
     }
-
-    // Check HH:MM:SS format
-    if bytes[2] != b':' || bytes[5] != b':' {
-        return false;
-    }
-
-    // Parse hour (HH)
-    let Some(hour) = parse_two_digits(&bytes[..2]) else {
-        return false;
-    };
-    // Parse minute (MM)
-    let Some(minute) = parse_two_digits(&bytes[3..5]) else {
-        return false;
-    };
-    // Parse second (SS)
-    let Some(second) = parse_two_digits(&bytes[6..8]) else {
-        return false;
-    };
-
+    let hour = parse_two_digits(&bytes[..2])?;
+    let minute = parse_two_digits(&bytes[3..5])?;
+    let second = parse_two_digits(&bytes[6..8])?;
     if hour > 23 || minute > 59 || second > 60 {
-        return false;
+        return None;
     }
 
     let mut i = 8;
-
-    // Check fractional seconds
-    if i < len && bytes[i] == b'.' {
+    if bytes[i] == b'.' {
         i += 1;
-        let mut has_digit = false;
-        while i < len && bytes[i].is_ascii_digit() {
-            has_digit = true;
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
-        if !has_digit {
-            return false;
+        if i == start {
+            return None;
         }
     }
 
-    // Check offset
-    if i == len {
-        return false;
-    }
+    let offset_minutes = match &bytes[i..] {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), hh1, hh2, b':', mm1, mm2] => {
+            let hours = parse_two_digits(&[*hh1, *hh2])?;
+            let minutes = parse_two_digits(&[*mm1, *mm2])?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let offset = i16::from(hours) * 60 + i16::from(minutes);
+            if *sign == b'+' {
+                offset
+            } else {
+                -offset
+            }
+        }
+        _ => return None,
+    };
 
-    match bytes[i] {
-        b'Z' | b'z' => i == len - 1 && (second != 60 || (hour == 23 && minute == 59)),
-        b'+' => handle_offset!(-=, i, bytes, hour, minute, second),
-        b'-' => handle_offset!(+=, i, bytes, hour, minute, second),
-        _ => false,
+    if second == 60 {
+        const MINUTES_PER_DAY: i16 = 24 * 60;
+        let utc = i16::from(hour) * 60 + i16::from(minute) - offset_minutes;
+        // UTC 23:59 can be on the local date or the previous day. The greatest possible
+        // local-minute-plus-offset is 47:58, so it cannot be on the next day.
+        (utc.rem_euclid(MINUTES_PER_DAY) == MINUTES_PER_DAY - 1).then_some(ParsedTime::LeapSecond {
+            previous_utc_day: utc < 0,
+        })
+    } else {
+        Some(ParsedTime::Regular)
     }
 }
 
 #[must_use]
 pub fn is_valid_datetime(datetime: &str) -> bool {
-    // Find the position of 'T' or 't' separator
-    let Some(t_pos) = datetime.bytes().position(|b| b == b'T' || b == b't') else {
+    let bytes = datetime.as_bytes();
+    if bytes.len() < 20 || !matches!(bytes[10], b'T' | b't') {
+        return false;
+    }
+
+    let Some((year, month, day)) = parse_date(&bytes[..10]) else {
         return false;
     };
-
-    // Split the string into date and time parts
-    let (date_part, time_part) = datetime.split_at(t_pos);
-
-    is_valid_date(date_part) && is_valid_time(&time_part[1..])
-}
-
-fn parse_email(email: &str, options: Option<&EmailAddressOptions>) -> Option<EmailAddress> {
-    if let Some(opts) = options {
-        EmailAddress::parse_with_options(email, *opts)
-    } else {
-        EmailAddress::from_str(email)
+    match parse_time(&bytes[11..]) {
+        Some(ParsedTime::Regular) => true,
+        // Enforce RFC 3339's UTC month-end rule without a historical leap-second table.
+        Some(ParsedTime::LeapSecond {
+            previous_utc_day: true,
+        }) => day == 1,
+        Some(ParsedTime::LeapSecond {
+            previous_utc_day: false,
+        }) => day == days_in_month(year, month),
+        None => false,
     }
-    .ok()
 }
 
 const IPV6_TAG: &str = "IPv6:";
@@ -537,58 +488,117 @@ where
     }
 }
 
-fn is_valid_email_impl<F>(
-    email: &str,
-    is_valid_hostname_impl: F,
-    options: Option<&EmailAddressOptions>,
-    allow_non_ascii_local_part: bool,
-) -> bool
-where
-    F: Fn(&str) -> bool,
-{
-    // `email_address` 0.2.9 rejects an empty quoted local part, which RFC 5321 allows.
-    if let Some(domain) = email.strip_prefix("\"\"@") {
-        return is_valid_email_impl(
-            &format!("\"a\"@{domain}"),
-            is_valid_hostname_impl,
-            options,
-            allow_non_ascii_local_part,
-        );
+// RFC 5321 §4.1.2 and RFC 6531 §3.3. Validate the original mailbox, including
+// SMTP's octet limit, before considering the domain. Quotes count toward the limit.
+fn valid_local_part(local: &str, international: bool, header_whitespace: bool) -> bool {
+    if local.is_empty() || local.len() > 64 || (!international && !local.is_ascii()) {
+        return false;
     }
-    if let Some(parsed) = parse_email(email, options) {
-        if !allow_non_ascii_local_part && !parsed.local_part().is_ascii() {
-            return false;
+    if let Some(quoted) = local.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut chars = quoted.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if !chars.next().is_some_and(|escaped| {
+                    matches!(escaped, ' '..='~') || (header_whitespace && escaped == '\t')
+                }) {
+                    return false;
+                }
+            } else if !matches!(ch, ' '..='!' | '#'..='[' | ']'..='~')
+                && !(international && !ch.is_ascii())
+                && !(header_whitespace && ch == '\t')
+            {
+                return false;
+            }
         }
-        return validate_email_domain(parsed.domain(), &is_valid_hostname_impl);
+        true
+    } else {
+        local.split('.').all(|atom| {
+            !atom.is_empty()
+                && atom.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric()
+                        || "!#$%&'*+-/=?^_{|}~".contains(ch)
+                        || ch == char::from(0x60)
+                        || (international && !ch.is_ascii())
+                })
+        })
     }
-    // `email_address` 0.2.9 rejects non-ASCII in quoted local parts, which `idn-email`
-    // must accept. Mask non-ASCII to pass the structural check, then validate the real
-    // domain (after the last `@`, which a local part never holds unquoted).
-    if !allow_non_ascii_local_part || email.is_ascii() {
-        return false;
-    }
-    let masked: String = email
-        .chars()
-        .map(|c| if c.is_ascii() { c } else { 'a' })
-        .collect();
-    if parse_email(&masked, options).is_none() {
-        return false;
-    }
-    let mut parts = email.rsplitn(2, '@');
-    let domain = parts.next().unwrap_or_default();
-    if parts.next().is_none() {
-        return false;
-    }
-    validate_email_domain(domain, &is_valid_hostname_impl)
 }
 
-pub(crate) fn is_valid_email(email: &str, options: Option<&EmailAddressOptions>) -> bool {
-    is_valid_email_impl(email, is_valid_hostname, options, false)
+fn is_valid_email_impl(
+    email: &str,
+    hostname_check: impl Fn(&str) -> bool,
+    options: Option<&EmailAddressOptions>,
+    international: bool,
+    header_whitespace: bool,
+) -> bool {
+    let options = options
+        .copied()
+        .unwrap_or_else(|| EmailAddressOptions::default().without_display_text());
+    let check_domain = |domain: &str| {
+        if domain.len() > 254 {
+            return false;
+        }
+        if domain.starts_with('[') && domain.ends_with(']') {
+            return options.allow_domain_literal && validate_email_domain(domain, &hostname_check);
+        }
+        let is_label_separator =
+            |ch| ch == '.' || (international && matches!(ch, '\u{3002}' | '\u{FF0E}' | '\u{FF61}'));
+        hostname_check(domain)
+            && (options.minimum_sub_domains <= 1
+                || domain.split(is_label_separator).count() >= options.minimum_sub_domains)
+    };
+
+    if let Some((local, domain)) = email.rsplit_once('@') {
+        if valid_local_part(local, international, header_whitespace) && check_domain(domain) {
+            return true;
+        }
+    }
+    if !options.allow_display_text {
+        return false;
+    }
+
+    // The explicitly enabled display extension uses "Name <mailbox>". Strip the
+    // brackets before validating the original mailbox (its quoted local part can
+    // itself contain '@' or " <"). Only openers within the local-part limit can
+    // produce a mailbox.
+    let Some((prefix, domain)) = email
+        .trim_end()
+        .strip_suffix('>')
+        .and_then(|s| s.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let room = prefix.len().saturating_sub(64 + " <".len());
+    let mut start = room;
+    while !prefix.is_char_boundary(start) {
+        start += 1;
+    }
+    prefix[start..]
+        .rmatch_indices(" <")
+        .any(|(relative, separator)| {
+            let opening = start + relative;
+            !prefix[..opening].trim().is_empty()
+                && valid_local_part(
+                    &prefix[opening + separator.len()..],
+                    international,
+                    header_whitespace,
+                )
+                && check_domain(domain)
+        })
+}
+
+fn is_valid_smtp_email(email: &str, options: Option<&EmailAddressOptions>) -> bool {
+    is_valid_email_impl(email, is_valid_hostname, options, false, false)
+}
+
+fn is_valid_legacy_email(email: &str, options: Option<&EmailAddressOptions>) -> bool {
+    // Earlier drafts refer to RFC 5322 addr-spec, whose quoted strings admit WSP.
+    is_valid_email_impl(email, is_valid_hostname, options, false, true)
 }
 
 #[cfg(feature = "idna")]
 pub(crate) fn is_valid_idn_email(email: &str, options: Option<&EmailAddressOptions>) -> bool {
-    is_valid_email_impl(email, is_valid_idn_hostname, options, true)
+    is_valid_email_impl(email, is_valid_idn_hostname, options, true, false)
 }
 
 const VALID_HOSTNAME_CHARS: [bool; 256] = {
@@ -605,7 +615,9 @@ const VALID_HOSTNAME_CHARS: [bool; 256] = {
 
 #[inline]
 fn is_punycode_label(label: &[u8]) -> bool {
-    label.len() >= 4 && label[0] == b'x' && label[1] == b'n' && label[2] == b'-' && label[3] == b'-'
+    label
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"xn--"))
 }
 
 #[inline]
@@ -642,306 +654,156 @@ pub fn is_valid_hostname_rfc1034(hostname: &str) -> bool {
     is_valid_ascii_hostname(hostname)
 }
 
-// RFC 3492 parameters for the Punycode variant used by IDNA:
-// https://www.rfc-editor.org/rfc/rfc3492#section-5
-const PUNYCODE_BASE: u32 = 36;
-const PUNYCODE_TMIN: u32 = 1;
-const PUNYCODE_TMAX: u32 = 26;
-const PUNYCODE_SKEW: u32 = 38;
-const PUNYCODE_DAMP: u32 = 700;
-const PUNYCODE_INITIAL_BIAS: u32 = 72;
-const PUNYCODE_INITIAL_N: u32 = 128;
-
-fn punycode_digit(byte: u8) -> Option<u32> {
-    match byte {
-        b'0'..=b'9' => Some(u32::from(byte) - u32::from(b'0') + 26),
-        b'A'..=b'Z' => Some(u32::from(byte) - u32::from(b'A')),
-        b'a'..=b'z' => Some(u32::from(byte) - u32::from(b'a')),
-        _ => None,
-    }
-}
-
-// RFC 3492, section 6.1: https://www.rfc-editor.org/rfc/rfc3492#section-6.1
-fn punycode_adapt(mut delta: u32, count: u32, first: bool) -> u32 {
-    delta /= if first { PUNYCODE_DAMP } else { 2 };
-    delta += delta / count;
-    let mut k = 0;
-    while delta > ((PUNYCODE_BASE - PUNYCODE_TMIN) * PUNYCODE_TMAX) / 2 {
-        delta /= PUNYCODE_BASE - PUNYCODE_TMIN;
-        k += PUNYCODE_BASE;
-    }
-    k + ((PUNYCODE_BASE - PUNYCODE_TMIN + 1) * delta) / (delta + PUNYCODE_SKEW)
-}
-
-/// Decode a Punycode payload, the part of an A-label after the `xn--` prefix.
-///
-/// RFC 3492, section 6.2: <https://www.rfc-editor.org/rfc/rfc3492#section-6.2>
-fn decode_punycode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    // The delimiter is consumed only when it is preceded by basic code points; a leading
-    // `-` is part of the encoded portion and makes the label invalid.
-    let (basic, encoded) = match bytes.iter().rposition(|&byte| byte == b'-') {
-        Some(position) if position > 0 => (&bytes[..position], &bytes[position + 1..]),
-        _ => (&bytes[..0], bytes),
-    };
-    if !basic.is_ascii() {
-        return None;
-    }
-    let mut output: Vec<char> = basic.iter().map(|&byte| char::from(byte)).collect();
-
-    let mut code_point = PUNYCODE_INITIAL_N;
-    let mut index: u32 = 0;
-    let mut bias = PUNYCODE_INITIAL_BIAS;
-    let mut position = 0;
-
-    while position < encoded.len() {
-        let previous = index;
-        let mut weight: u32 = 1;
-        let mut k = PUNYCODE_BASE;
-        loop {
-            let digit = punycode_digit(*encoded.get(position)?)?;
-            position += 1;
-            index = index.checked_add(digit.checked_mul(weight)?)?;
-            let threshold = if k <= bias {
-                PUNYCODE_TMIN
-            } else if k >= bias + PUNYCODE_TMAX {
-                PUNYCODE_TMAX
-            } else {
-                k - bias
-            };
-            if digit < threshold {
-                break;
-            }
-            weight = weight.checked_mul(PUNYCODE_BASE - threshold)?;
-            k += PUNYCODE_BASE;
-        }
-
-        let count = u32::try_from(output.len()).ok()? + 1;
-        bias = punycode_adapt(index - previous, count, previous == 0);
-        code_point = code_point.checked_add(index / count)?;
-        index %= count;
-        output.insert(index as usize, char::from_u32(code_point)?);
-        index += 1;
-    }
-
-    Some(output.into_iter().collect())
-}
-
-/// # Panics
-///
-/// Panics if a punycode label contains non-UTF-8 bytes, which cannot happen
-/// because the label has already been validated as ASCII.
 #[must_use]
 pub fn is_valid_hostname(hostname: &str) -> bool {
     if !is_valid_ascii_hostname(hostname) {
         return false;
     }
 
+    let mut has_a_label = false;
     for label in hostname.as_bytes().split(|&b| b == b'.') {
-        // Per RFC 5891, labels with hyphens in 3rd & 4th positions must be valid A-labels.
-        if label.len() >= 4 && label[2] == b'-' && label[3] == b'-' && !is_punycode_label(label) {
-            return false;
-        }
-
-        if is_punycode_label(label) {
-            let payload = std::str::from_utf8(&label[4..]).expect("ASCII label already validated");
-            let Some(decoded) = decode_punycode(payload) else {
-                return false;
-            };
-            if !validate_unicode_label(&decoded) {
+        // Per RFC 5891, labels with hyphens in positions 3 and 4 must be valid A-labels.
+        if label.get(2..4) == Some(b"--") {
+            if !is_punycode_label(label) {
                 return false;
             }
+            has_a_label = true;
         }
     }
-
-    true
+    !has_a_label || validate_idna_hostname(hostname, true)
 }
 
-// RFC 5892 derives the PVALID property primarily from these general categories.
-fn is_idna_pvalid_category(category: GeneralCategory) -> bool {
+// RFC 5892 §2-3, using the versioned Unicode properties shipped by ICU4X.
+// The exception code points and the three ignored blocks are fixed by the RFC.
+fn idna_pvalid(ch: char) -> bool {
+    if ch.is_ascii() {
+        // This callback sees an already-checked, lowercased UTS #46 label.
+        return ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-';
+    }
+    match ch {
+        '\u{00DF}' | '\u{03C2}' | '\u{06FD}' | '\u{06FE}' | '\u{0F0B}' | '\u{3007}' => {
+            return true;
+        }
+        '\u{0640}'
+        | '\u{07FA}'
+        | '\u{302E}'
+        | '\u{302F}'
+        | '\u{3031}'..='\u{3035}'
+        | '\u{303B}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{1D100}'..='\u{1D24F}' => return false,
+        _ => {}
+    }
+    let category = CodePointMapData::<GeneralCategory>::new().get(ch);
+    // The remaining candidates are LetterDigits, excluding Unstable, IgnorableProperties
+    // and OldHangulJamo. White-space and noncharacters cannot be LetterDigits.
     matches!(
         category,
-        GeneralCategory::UppercaseLetter
-            | GeneralCategory::LowercaseLetter
-            | GeneralCategory::TitlecaseLetter
-            | GeneralCategory::ModifierLetter
+        GeneralCategory::LowercaseLetter
+            | GeneralCategory::UppercaseLetter
             | GeneralCategory::OtherLetter
+            | GeneralCategory::DecimalNumber
+            | GeneralCategory::ModifierLetter
             | GeneralCategory::NonspacingMark
             | GeneralCategory::SpacingMark
-            | GeneralCategory::DecimalNumber
-    )
+    ) && !CodePointSetData::new::<ChangesWhenNfkcCasefolded>().contains(ch)
+        && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch)
+        && !matches!(
+            CodePointMapData::<HangulSyllableType>::new().get(ch),
+            HangulSyllableType::LeadingJamo
+                | HangulSyllableType::VowelJamo
+                | HangulSyllableType::TrailingJamo
+        )
 }
 
-fn validate_unicode_label(label: &str) -> bool {
-    let mut chars = label.chars().peekable();
-    if let Some(&first) = chars.peek() {
-        let category = get_general_category(first);
-        if matches!(
-            category,
-            GeneralCategory::SpacingMark
-                | GeneralCategory::NonspacingMark
-                | GeneralCategory::EnclosingMark
-        ) {
-            return false;
-        }
-    }
-    let mut previous = None;
-    let mut has_katakana_middle_dot = false;
-    let mut has_hiragana_katakana_han = false;
-    let mut has_arabic_indic_digits = false;
-    let mut has_extended_arabic_indic_digits = false;
-
-    while let Some(current) = chars.next() {
-        match current {
-            // ZERO WIDTH JOINER
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.2
-            '\u{200D}'
-                if !previous.is_some_and(|prev| {
-                    matches!(
-                        prev,
-                        '\u{094D}'
-                            | '\u{09CD}'
-                            | '\u{0A4D}'
-                            | '\u{0ACD}'
-                            | '\u{0B4D}'
-                            | '\u{0BCD}'
-                            | '\u{0C4D}'
-                            | '\u{0CCD}'
-                            | '\u{0D4D}'
-                            | '\u{0DCA}'
-                            | '\u{0E3A}'
-                            | '\u{0F84}'
-                            | '\u{1039}'
-                            | '\u{1714}'
-                            | '\u{1734}'
-                            | '\u{17D2}'
-                            | '\u{1A60}'
-                            | '\u{1B44}'
-                            | '\u{1BAA}'
-                            | '\u{1BF2}'
-                            | '\u{1BF3}'
-                            | '\u{2D7F}'
-                            | '\u{A806}'
-                            | '\u{A8C4}'
-                            | '\u{A953}'
-                            | '\u{ABED}'
-                            | '\u{10A3F}'
-                            | '\u{11046}'
-                            | '\u{1107F}'
-                            | '\u{110B9}'
-                            | '\u{11133}'
-                            | '\u{111C0}'
-                            | '\u{11235}'
-                            | '\u{112EA}'
-                            | '\u{1134D}'
-                            | '\u{11442}'
-                            | '\u{114C2}'
-                            | '\u{115BF}'
-                            | '\u{1163F}'
-                            | '\u{116B6}'
-                            | '\u{1172B}'
-                            | '\u{11839}'
-                            | '\u{119E0}'
-                            | '\u{11A34}'
-                            | '\u{11A47}'
-                            | '\u{11A99}'
-                            | '\u{11C3F}'
-                            | '\u{11D44}'
-                            | '\u{11D45}'
-                            | '\u{11D97}'
-                    )
-                }) =>
-            {
-                return false;
+fn validate_idna_label(label: &[char]) -> bool {
+    let scripts = CodePointMapData::<Script>::new();
+    let mut needs_japanese_script = false;
+    let mut has_arabic_indic = false;
+    let mut has_extended_arabic_indic = false;
+    for (i, ch) in label.iter().copied().enumerate() {
+        match ch {
+            // UTS #46 checks ContextJ (including joining types and combining class).
+            '\u{200C}' | '\u{200D}' => {}
+            // RFC 5892 Appendix A: apply the ContextO rules to the checked Unicode label.
+            '\u{00B7}' => {
+                if i == 0 || label[i - 1] != 'l' || label.get(i + 1) != Some(&'l') {
+                    return false;
+                }
             }
-            // MIDDLE DOT
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.3
-            '\u{00B7}' if previous != Some('l') || chars.peek() != Some(&'l') => return false,
-            // Greek KERAIA
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.4
-            '\u{0375}'
-                if !chars
-                    .peek()
-                    .is_some_and(|next| ('\u{0370}'..='\u{03FF}').contains(next)) =>
-            {
-                return false
+            '\u{0375}' => {
+                if !label
+                    .get(i + 1)
+                    .is_some_and(|&next| scripts.get(next) == Script::Greek)
+                {
+                    return false;
+                }
             }
-            // Hebrew GERESH and GERSHAYIM
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.5
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.6
-            '\u{05F3}' | '\u{05F4}'
-                if !previous.is_some_and(|prev| ('\u{0590}'..='\u{05FF}').contains(&prev)) =>
-            {
-                return false
+            '\u{05F3}' | '\u{05F4}' => {
+                if i == 0 || scripts.get(label[i - 1]) != Script::Hebrew {
+                    return false;
+                }
             }
-            // KATAKANA MIDDLE DOT
-            '\u{30FB}' => has_katakana_middle_dot = true,
-            // Hiragana, Katakana, or Han
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.7
-            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}' => {
-                has_hiragana_katakana_han = true;
-            }
-            // ARABIC-INDIC DIGITS
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.8
-            '\u{0660}'..='\u{0669}' => has_arabic_indic_digits = true,
-            // EXTENDED ARABIC-INDIC DIGITS
-            // https://www.rfc-editor.org/rfc/rfc5892#appendix-A.9
-            '\u{06F0}'..='\u{06F9}' => has_extended_arabic_indic_digits = true,
-            // DISALLOWED
-            '\u{0640}' | '\u{07FA}' | '\u{302E}' | '\u{302F}' | '\u{3031}' | '\u{3032}'
-            | '\u{3033}' | '\u{3034}' | '\u{3035}' | '\u{303B}' => return false,
-            // Contextual joiners/punctuation already validated above, plus the RFC 5892
-            // PVALID exceptions whose general category would otherwise be disallowed.
-            '\u{200C}' | '\u{200D}' | '\u{00B7}' | '\u{0375}' | '\u{05F3}' | '\u{05F4}'
-            | '\u{06FD}' | '\u{06FE}' | '\u{0F0B}' | '\u{3007}' => {}
-            // Per RFC 5892 a code point is PVALID only when it is a letter, a combining
-            // mark, or a decimal digit; any other decoded code point is disallowed.
-            other if !other.is_ascii() && !is_idna_pvalid_category(get_general_category(other)) => {
-                return false;
-            }
-
+            '\u{30FB}' => needs_japanese_script = true,
+            '\u{0660}'..='\u{0669}' => has_arabic_indic = true,
+            '\u{06F0}'..='\u{06F9}' => has_extended_arabic_indic = true,
+            _ if !idna_pvalid(ch) => return false,
             _ => {}
         }
-        previous = Some(current);
     }
+    !(has_arabic_indic && has_extended_arabic_indic)
+        && (!needs_japanese_script
+            || label.iter().any(|&ch| {
+                matches!(
+                    scripts.get(ch),
+                    Script::Han | Script::Hiragana | Script::Katakana
+                )
+            }))
+}
 
-    if (has_katakana_middle_dot && !has_hiragana_katakana_han)
-        || (has_arabic_indic_digits && has_extended_arabic_indic_digits)
-    {
-        return false;
-    }
-
-    true
+fn validate_idna_hostname(hostname: &str, ascii_input: bool) -> bool {
+    let mut ascii = String::new();
+    let mut valid = true;
+    // Validate, decode and obtain the ASCII form in one UTS #46 pass. It checks NFC,
+    // the hyphen and leading-mark rules, Bidi and ContextJ before calling us with
+    // non-ASCII labels. UTS #46 does not enforce IDNA2008 derived properties/ContextO.
+    let converted = Uts46::new().process(
+        hostname.as_bytes(),
+        AsciiDenyList::STD3,
+        Hyphens::Check,
+        ErrorPolicy::FailFast,
+        |label, _, _| {
+            valid = valid && validate_idna_label(label);
+            false // Keep the sink in ASCII for DNS lengths / A-label canonicality.
+        },
+        &mut ascii,
+        None,
+    );
+    let ascii = match converted {
+        Ok(ProcessingSuccess::Passthrough) => hostname,
+        Ok(ProcessingSuccess::WroteToSink) => ascii.as_str(),
+        Err(_) => return false,
+    };
+    valid
+        && if ascii_input {
+            ascii.eq_ignore_ascii_case(hostname)
+        } else {
+            // UTS #46 allows empty labels and doesn't impose DNS lengths in process().
+            ascii.len() <= 253
+                && ascii
+                    .split('.')
+                    .all(|label| !label.is_empty() && label.len() <= 63)
+        }
 }
 
 #[cfg(feature = "idna")]
 #[must_use]
 pub fn is_valid_idn_hostname(hostname: &str) -> bool {
-    use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
-
-    let Ok(ascii_hostname) = Uts46::new().to_ascii(
-        hostname.as_bytes(),
-        AsciiDenyList::STD3,
-        // Prohibit hyphens in the first, third, fourth, and last position in the label
-        Hyphens::Check,
-        DnsLength::Verify,
-    ) else {
-        return false;
-    };
-
-    if !is_valid_hostname(&ascii_hostname) {
-        return false;
+    if hostname.is_ascii() {
+        is_valid_hostname(hostname)
+    } else {
+        validate_idna_hostname(hostname, false)
     }
-
-    let (unicode_hostname, _) = Uts46::new().to_unicode(
-        ascii_hostname.as_bytes(),
-        AsciiDenyList::EMPTY,
-        Hyphens::Allow,
-    );
-
-    unicode_hostname
-        .split('.')
-        .all(|label| !label.is_empty() && validate_unicode_label(label))
 }
 
 #[inline]
@@ -1087,26 +949,37 @@ pub fn is_valid_uuid(uuid: &str) -> bool {
     parse_hyphenated(uuid.as_bytes(), Out::from_mut(&mut out)).is_ok()
 }
 
+const REGEX_CACHE_SIZE: usize = 16;
+// With compact keys, this bounds retained pattern bytes to 16 KiB per thread.
+const REGEX_CACHE_MAX_PATTERN_BYTES: usize = 1024;
+type RegexCache = (Vec<(Box<str>, bool)>, usize);
+
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<RegexCache> =
+        const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
 /// Validate that a string is a valid ECMAScript regular expression.
 #[must_use]
 pub fn is_valid_regex(pattern: &str) -> bool {
-    const CACHE_SIZE: usize = 16;
-    thread_local! {
-        static CACHE: std::cell::RefCell<(Vec<(String, bool)>, usize)> =
-            const { std::cell::RefCell::new((Vec::new(), 0)) };
+    if pattern.len() > REGEX_CACHE_MAX_PATTERN_BYTES {
+        return jsonschema_regex::is_valid_ecma_regex(pattern);
     }
-    CACHE.with(|cache| {
+    REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let (entries, next) = &mut *cache;
-        if let Some((_, valid)) = entries.iter().find(|(candidate, _)| candidate == pattern) {
+        if let Some((_, valid)) = entries
+            .iter()
+            .find(|(candidate, _)| &**candidate == pattern)
+        {
             return *valid;
         }
         let valid = jsonschema_regex::is_valid_ecma_regex(pattern);
-        if entries.len() < CACHE_SIZE {
-            entries.push((pattern.to_owned(), valid));
+        if entries.len() < REGEX_CACHE_SIZE {
+            entries.push((pattern.into(), valid));
         } else {
-            entries[*next] = (pattern.to_owned(), valid);
-            *next = (*next + 1) % CACHE_SIZE;
+            entries[*next] = (pattern.into(), valid);
+            *next = (*next + 1) % REGEX_CACHE_SIZE;
         }
         valid
     })
@@ -1289,10 +1162,14 @@ struct EmailValidator {
     location: Location,
     annotation: Arc<Value>,
     email_options: Option<EmailAddressOptions>,
+    legacy: bool,
 }
 
 impl EmailValidator {
-    pub(crate) fn compile<'a, F: Json>(ctx: &compiler::Context<F>) -> CompilationResult<'a, F> {
+    pub(crate) fn compile<'a, F: Json>(
+        ctx: &compiler::Context<F>,
+        legacy: bool,
+    ) -> CompilationResult<'a, F> {
         let location = ctx.location().join("format");
         let annotation = Arc::new(Value::String("email".to_owned()));
         let email_options = ctx.config().email_options().copied();
@@ -1300,6 +1177,7 @@ impl EmailValidator {
             location,
             annotation,
             email_options,
+            legacy,
         }))
     }
 }
@@ -1307,7 +1185,11 @@ impl EmailValidator {
 impl<F: Json> Validate<F> for EmailValidator {
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
         if let Some(item) = instance.as_string() {
-            is_valid_email(&item, self.email_options.as_ref())
+            if self.legacy {
+                is_valid_legacy_email(&item, self.email_options.as_ref())
+            } else {
+                is_valid_smtp_email(&item, self.email_options.as_ref())
+            }
         } else {
             true
         }
@@ -1451,6 +1333,14 @@ struct AnnotationOnlyFormatValidator {
     annotation: Arc<Value>,
 }
 
+impl AnnotationOnlyFormatValidator {
+    fn compile<F: Json>(format: &str) -> CompilationResult<'_, F> {
+        Ok(Box::new(Self {
+            annotation: Arc::new(Value::String(format.to_owned())),
+        }))
+    }
+}
+
 impl<F: Json> Validate<F> for AnnotationOnlyFormatValidator {
     fn is_valid(&self, _instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
         true
@@ -1512,6 +1402,7 @@ pub(crate) enum BuiltinFormat {
     DateTime,
     Duration,
     Email,
+    EmailLegacy,
     Hostname,
     HostnameDraft4,
     #[cfg(feature = "idna")]
@@ -1537,6 +1428,7 @@ pub(crate) fn builtin_format(draft: Draft, format: &str) -> Option<BuiltinFormat
         "date" => Some(BuiltinFormat::Date),
         "date-time" => Some(BuiltinFormat::DateTime),
         "duration" if draft >= Draft::Draft201909 => Some(BuiltinFormat::Duration),
+        "email" if draft < Draft::Draft202012 => Some(BuiltinFormat::EmailLegacy),
         "email" => Some(BuiltinFormat::Email),
         "hostname" if matches!(draft, Draft::Draft4 | Draft::Draft6) => {
             Some(BuiltinFormat::HostnameDraft4)
@@ -1564,6 +1456,26 @@ pub(crate) fn builtin_format(draft: Draft, format: &str) -> Option<BuiltinFormat
     }
 }
 
+#[cfg(feature = "macros")]
+#[inline]
+pub(crate) fn is_valid_generated_email(
+    value: &str,
+    options: Option<&EmailAddressOptions>,
+    draft: Draft,
+    international: bool,
+) -> bool {
+    let name = if international { "idn-email" } else { "email" };
+    match builtin_format(draft, name) {
+        Some(BuiltinFormat::Email) => is_valid_smtp_email(value, options),
+        Some(BuiltinFormat::EmailLegacy) => is_valid_legacy_email(value, options),
+        #[cfg(feature = "idna")]
+        Some(BuiltinFormat::IdnEmail) => is_valid_idn_email(value, options),
+        // Without `idna`, the generated IDN-email check is an unknown format.
+        None => true,
+        _ => unreachable!("not an email format"),
+    }
+}
+
 impl BuiltinFormat {
     #[must_use]
     pub(crate) const fn as_str(self) -> &'static str {
@@ -1571,7 +1483,7 @@ impl BuiltinFormat {
             Self::Date => "date",
             Self::DateTime => "date-time",
             Self::Duration => "duration",
-            Self::Email => "email",
+            Self::Email | Self::EmailLegacy => "email",
             Self::Hostname | Self::HostnameDraft4 => "hostname",
             #[cfg(feature = "idna")]
             Self::IdnEmail => "idn-email",
@@ -1622,6 +1534,7 @@ impl BuiltinFormat {
             #[cfg(feature = "idna")]
             Self::IdnEmail | Self::IdnHostname => None,
             Self::Email
+            | Self::EmailLegacy
             | Self::Iri
             | Self::IriReference
             | Self::JsonPointer
@@ -1640,7 +1553,7 @@ impl BuiltinFormat {
             Self::Date => "2020-01-01",
             Self::DateTime => "2020-01-01T00:00:00Z",
             Self::Duration => "P1D",
-            Self::Email => "a@b.co",
+            Self::Email | Self::EmailLegacy => "a@b.co",
             #[cfg(feature = "idna")]
             Self::IdnEmail => "a@b.co",
             Self::Hostname | Self::HostnameDraft4 => "example.com",
@@ -1663,7 +1576,8 @@ impl BuiltinFormat {
             Self::Date => is_valid_date(text),
             Self::DateTime => is_valid_datetime(text),
             Self::Duration => is_valid_duration(text),
-            Self::Email => is_valid_email(text, None),
+            Self::Email => is_valid_smtp_email(text, None),
+            Self::EmailLegacy => is_valid_legacy_email(text, None),
             Self::Hostname => is_valid_hostname(text),
             Self::HostnameDraft4 => is_valid_hostname_rfc1034(text),
             #[cfg(feature = "idna")]
@@ -1707,7 +1621,8 @@ pub(crate) fn compile<'a, F: Json>(
                 Some(BuiltinFormat::Date) => Some(DateValidator::compile(ctx)),
                 Some(BuiltinFormat::DateTime) => Some(DateTimeValidator::compile(ctx)),
                 Some(BuiltinFormat::Duration) => Some(DurationValidator::compile(ctx)),
-                Some(BuiltinFormat::Email) => Some(EmailValidator::compile(ctx)),
+                Some(BuiltinFormat::Email) => Some(EmailValidator::compile(ctx, false)),
+                Some(BuiltinFormat::EmailLegacy) => Some(EmailValidator::compile(ctx, true)),
                 Some(BuiltinFormat::Hostname) => Some(HostnameValidator::compile(ctx)),
                 Some(BuiltinFormat::HostnameDraft4) => Some(HostnameValidatorDraft4::compile(ctx)),
                 #[cfg(feature = "idna")]
@@ -1730,7 +1645,7 @@ pub(crate) fn compile<'a, F: Json>(
                 Some(BuiltinFormat::Uuid) => Some(UuidValidator::compile(ctx)),
                 None => {
                     if ctx.are_unknown_formats_ignored() {
-                        None
+                        Some(AnnotationOnlyFormatValidator::compile(format))
                     } else {
                         let message = if ctx.asserts_formats_by_dialect() {
                             format!(
@@ -1754,9 +1669,7 @@ pub(crate) fn compile<'a, F: Json>(
             }
         } else {
             // Format validation disabled: annotation-only per spec §7.2.1
-            Some(Ok(Box::new(AnnotationOnlyFormatValidator {
-                annotation: Arc::new(Value::String(format.clone())),
-            })))
+            Some(AnnotationOnlyFormatValidator::compile(format))
         }
     } else {
         let location = ctx.location().join("format");
@@ -1779,6 +1692,333 @@ mod tests {
     use crate::{tests_util, EmailOptions};
 
     use super::*;
+
+    #[test]
+    fn date_and_time_digit_parsers_require_ascii() {
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                let expected = (first.is_ascii_digit() && second.is_ascii_digit())
+                    .then(|| (first - b'0') * 10 + (second - b'0'));
+                assert_eq!(
+                    parse_two_digits(&[first, second]),
+                    expected,
+                    "{first}, {second}"
+                );
+            }
+        }
+        for position in 0..4 {
+            for byte in 0..=u8::MAX {
+                let mut year = *b"2024";
+                year[position] = byte;
+                assert_eq!(
+                    parse_four_digits(&year).is_some(),
+                    byte.is_ascii_digit(),
+                    "{year:?}"
+                );
+            }
+        }
+        assert!(!is_valid_date("2024-0*-01"));
+        assert!(!is_valid_date("2024-01-0*"));
+        assert!(!is_valid_date("202/-01-01"));
+        assert!(is_valid_date("2024-02-29"));
+        assert!(!is_valid_date("2023-02-29"));
+        for time in ["0*:00:00Z", "00:0*:00Z", "00:00:0*Z", "00:00:00+0*:00"] {
+            assert!(!is_valid_time(time), "{time}");
+        }
+    }
+
+    #[test]
+    fn datetime_leap_seconds_use_the_utc_calendar_day() {
+        for date in [
+            "2016-12-31T23:59:60Z",
+            "2017-01-01t00:29:60+00:30",
+            "2016-12-31T22:29:60-01:30",
+            "2024-03-01T01:59:60+02:00",
+            "2024-02-29T23:59:60.123+00:00",
+        ] {
+            assert!(is_valid_datetime(date), "{date}");
+        }
+        for date in [
+            "2024-01-15T23:59:60Z",
+            "2024-01-15T23:59:60+00:00",
+            "2024-01-15T02:29:60+02:30",
+            "2024-02-28T23:59:60Z",
+            "2024-02-29T23:58:60Z",
+            "😀😀😀T23:59:00Z",
+            "000000000😀23:59:00Z",
+        ] {
+            assert!(!is_valid_datetime(date), "{date}");
+        }
+        assert!(!is_valid_datetime(&"x".repeat(65_536)));
+        assert!(is_valid_datetime(&format!(
+            "2024-01-15t00:00:00.{}z",
+            "1".repeat(4096)
+        )));
+        assert!(is_valid_time("00:29:60+00:30"));
+    }
+
+    #[test]
+    fn uri_template_non_ascii_literals_follow_rfc_3987_ranges() {
+        for ch in [
+            '\u{0080}',
+            '\u{009F}',
+            '\u{FDD0}',
+            '\u{FFFE}',
+            '\u{1FFFF}',
+            '\u{E0001}',
+            '\u{10FFFE}',
+        ] {
+            assert!(!is_valid_uri_template(&format!(
+                "https://example.org/{ch}{{x}}"
+            )));
+        }
+        for ch in [
+            'é',
+            '\u{E000}',
+            '\u{FDCF}',
+            '\u{E1000}',
+            '\u{F0000}',
+            '\u{10FFFD}',
+        ] {
+            assert!(is_valid_uri_template(&format!(
+                "https://example.org/{ch}{{x}}"
+            )));
+        }
+        assert!(is_valid_uri_template("https://example.org/%C2%80{x}"));
+    }
+
+    #[test]
+    fn checked_alabels_require_idna2008_rules() {
+        for label in [
+            "xn----bga",
+            "xn----9fa",
+            "xn--ab---epa",
+            "xn--e-xbb",
+            "xn--a-0hc",
+            "xn--ab-j1t",
+            "xn--a-egb",
+            "xn--a-i89h",
+            "xn--ypd",
+            "xn--ph7c",
+            "xn--dca",
+            "xn--j8j",
+            "xn--a-beu",
+            "xn--e28h", // emoji (accepted by UTS #46 but not in IDNA2008)
+        ] {
+            assert!(!is_valid_hostname(label), "{label}");
+            #[cfg(feature = "idna")]
+            assert!(!is_valid_idn_hostname(label), "{label}");
+        }
+        for label in [
+            "xn--bcher-kva",
+            "XN--BCHER-KVA",
+            "xn--a-dug762j",
+            "xn--wva612l",
+            "xn--vek73g",
+            "xn--w6j21a",
+        ] {
+            assert!(is_valid_hostname(label), "{label}");
+            #[cfg(feature = "idna")]
+            assert!(is_valid_idn_hostname(label), "{label}");
+        }
+        assert!(is_valid_smtp_email("a@XN--BCHER-KVA", None));
+        assert!(!is_valid_smtp_email("a@xn--ab-j1t", None));
+    }
+
+    #[cfg(feature = "idna")]
+    #[test]
+    fn idn_hostnames_validate_mapped_labels_and_dns_lengths() {
+        for label in [
+            "a\u{103A}\u{200D}",
+            "\u{0375}\u{1F00}",
+            "・\u{3400}",
+            "・\u{3007}",
+            "BÜCHER。com",
+        ] {
+            assert!(is_valid_idn_hostname(label), "{label}");
+        }
+        for label in ["・ab", "a\u{200C}b", "bücher..com", "bücher。", "🍕.com"] {
+            assert!(!is_valid_idn_hostname(label), "{label}");
+        }
+        assert!(!is_valid_idn_hostname(&"é".repeat(64)));
+    }
+
+    #[test]
+    fn email_mailbox_defaults_and_canonicalization_agree() {
+        let invalid = ["Simon <simon@example.com>", "\"a\tb\"@example.com"];
+        let valid = [
+            "\"a\\ b\"@example.com",
+            "\"a@b <c\"@example.com",
+            "\"\"@example.com",
+        ];
+        let schema = json!({"format": "email"});
+        let options = crate::options()
+            .with_draft(Draft::Draft202012)
+            .should_validate_formats(true);
+        let validator = options.build(&schema).unwrap();
+        for input in invalid {
+            let instance = json!(input);
+            assert!(!validator.is_valid(&instance), "{input:?}");
+            assert_eq!(
+                validator
+                    .validate(&instance)
+                    .unwrap_err()
+                    .schema_path()
+                    .as_str(),
+                "/format"
+            );
+        }
+        for input in valid {
+            assert!(validator.is_valid(&json!(input)), "{input:?}");
+        }
+
+        let canonical = crate::canonical::options()
+            .with_draft(Draft::Draft202012)
+            .should_validate_formats(true)
+            .canonicalize(
+                &json!({"format": "email", "enum": [invalid[0], invalid[1], valid[0], valid[1]]}),
+            )
+            .unwrap();
+        let emitted = canonical.to_json_schema();
+        let validator = options.build(&emitted).unwrap();
+        assert!(!validator.is_valid(&json!(invalid[0])));
+        assert!(!validator.is_valid(&json!(invalid[1])));
+        assert!(validator.is_valid(&json!(valid[0])));
+        assert!(validator.is_valid(&json!(valid[1])));
+
+        let legacy = crate::options()
+            .with_draft(Draft::Draft7)
+            .build(&schema)
+            .unwrap();
+        assert!(legacy.is_valid(&json!(invalid[1])));
+    }
+
+    #[test]
+    fn email_display_extension_validates_the_original_mailbox() {
+        let options = EmailAddressOptions::default().with_display_text();
+        assert!(is_valid_smtp_email(
+            "Name <\"\"@example.com>",
+            Some(&options)
+        ));
+        assert!(is_valid_smtp_email(
+            "Name <\"a <b\"@example.com>",
+            Some(&options)
+        ));
+        assert!(!is_valid_smtp_email(" <\"\"@example.com>", Some(&options)));
+        assert!(!is_valid_smtp_email(
+            "Name <\"a\tb\"@example.com>",
+            Some(&options)
+        ));
+        assert!(!is_valid_smtp_email("Name <\"\"@example.com>", None));
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn draftless_codegen_email_helper_preserves_legacy_quoted_whitespace() {
+        let check = crate::__private::format::is_valid_email_with_options;
+        assert!(check("\"a\tb\"@example.com", None));
+        assert!(!check("Name <a@example.com>", None));
+    }
+
+    #[cfg(feature = "idna")]
+    #[test]
+    fn idn_email_checks_original_octets_and_quoted_pairs() {
+        let options = EmailAddressOptions::default()
+            .with_display_text()
+            .with_minimum_sub_domains(2);
+        let exact = format!("{}@example.com", "é".repeat(32));
+        let too_long = format!("{}@example.com", "é".repeat(33));
+        assert!(is_valid_idn_email(&exact, None));
+        assert!(!is_valid_idn_email(&too_long, None));
+        assert!(!is_valid_idn_email("\"a\\é\"@example.com", None));
+        assert!(is_valid_idn_email(
+            "Name <\"é <δο@κιμή\"@bücher.de>",
+            Some(&options)
+        ));
+        assert!(!is_valid_idn_email(
+            "Name <\"é <δο@κιμή\"@bücher>",
+            Some(&options)
+        ));
+        assert!(is_valid_idn_email(
+            "Name <\"\"@example.com>",
+            Some(&options)
+        ));
+        assert!(!is_valid_idn_email(
+            &format!("Name <{too_long}>"),
+            Some(&options)
+        ));
+    }
+
+    #[test]
+    fn regex_cache_bounds_retained_pattern_bytes_without_changing_results() {
+        let oversized_valid = "a".repeat(REGEX_CACHE_MAX_PATTERN_BYTES + 1);
+        let oversized_invalid = format!("[{oversized_valid}");
+        for pattern in [&oversized_valid, &oversized_invalid] {
+            assert_eq!(
+                is_valid_regex(pattern),
+                jsonschema_regex::is_valid_ecma_regex(pattern)
+            );
+        }
+        for i in 0..REGEX_CACHE_SIZE + 4 {
+            let pattern = format!("{i:03}{}", "a".repeat(REGEX_CACHE_MAX_PATTERN_BYTES - 3));
+            assert!(is_valid_regex(&pattern));
+        }
+        REGEX_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.0.len(), REGEX_CACHE_SIZE);
+            assert!(cache
+                .0
+                .iter()
+                .all(|(pattern, _)| pattern.len() <= REGEX_CACHE_MAX_PATTERN_BYTES));
+            assert!(
+                cache
+                    .0
+                    .iter()
+                    .map(|(pattern, _)| pattern.len())
+                    .sum::<usize>()
+                    <= 16 * 1024
+            );
+        });
+    }
+
+    #[test]
+    fn ignored_unknown_format_still_annotates_an_embedded_resource() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "embedded": {
+                    "$id": "https://example.org/embedded",
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "format": "x-audit-format"
+                }
+            },
+            "$ref": "https://example.org/embedded"
+        });
+        let options = crate::options().should_validate_formats(true);
+        let validator = options.build(&schema).unwrap();
+        let instance = json!("free");
+        let output = validator.evaluate(&instance);
+        assert!(output.flag().valid);
+        assert!(output.iter_annotations().any(|entry| {
+            entry.schema_location.ends_with("/format")
+                && entry.annotations.value() == &json!("x-audit-format")
+        }));
+        let output = validator.evaluate(&json!(13));
+        assert!(output
+            .iter_annotations()
+            .all(|entry| !entry.schema_location.ends_with("/format")));
+        assert!(options
+            .clone()
+            .should_ignore_unknown_formats(false)
+            .build(&schema)
+            .is_err());
+        let custom = options
+            .with_format("x-audit-format", |s| s == "custom")
+            .build(&schema)
+            .unwrap();
+        assert!(!custom.is_valid(&instance));
+        assert!(custom.is_valid(&json!("custom")));
+    }
 
     // The full `fluent_uri` parse is the oracle for the byte-level recognizer.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1859,63 +2099,20 @@ mod tests {
         parse_four_digits(bytes)
     }
 
-    // Sample strings (A) through (S) of RFC 3492, section 7.1:
-    // https://www.rfc-editor.org/rfc/rfc3492#section-7.1
-    #[test_case("egbpdaj6bu4bxfgehfvwxn" => Some("ليهمابتكلموشعربي؟".to_string()); "rfc a arabic")]
-    #[test_case("ihqwcrb4cv8a8dqg056pqjye" => Some("他们为什么不说中文".to_string()); "rfc b chinese simplified")]
-    #[test_case("ihqwctvzc91f659drss3x8bo0yb" => Some("他們爲什麽不說中文".to_string()); "rfc c chinese traditional")]
-    #[test_case("Proprostnemluvesky-uyb24dma41a" => Some("Pročprostěnemluvíčesky".to_string()); "rfc d czech")]
-    #[test_case("4dbcagdahymbxekheh6e0a7fei0b" => Some("למההםפשוטלאמדבריםעברית".to_string()); "rfc e hebrew")]
-    #[test_case("i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd" => Some("यहलोगहिन्दीक्योंनहींबोलसकतेहैं".to_string()); "rfc f hindi")]
-    #[test_case("n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa" => Some("なぜみんな日本語を話してくれないのか".to_string()); "rfc g japanese")]
-    #[test_case("989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c" => Some("세계의모든사람들이한국어를이해한다면얼마나좋을까".to_string()); "rfc h korean")]
-    #[test_case("b1abfaaepdrnnbgefbaDotcwatmq2g4l" => Some("почемужеонинеговорятпорусски".to_string()); "rfc i russian")]
-    #[test_case("PorqunopuedensimplementehablarenEspaol-fmd56a" => Some("PorquénopuedensimplementehablarenEspañol".to_string()); "rfc j spanish")]
-    #[test_case("TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g" => Some("TạisaohọkhôngthểchỉnóitiếngViệt".to_string()); "rfc k vietnamese")]
-    #[test_case("3B-ww4c5e180e575a65lsy2b" => Some("3年B組金八先生".to_string()); "rfc l")]
-    #[test_case("-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n" => Some("安室奈美恵-with-SUPER-MONKEYS".to_string()); "rfc m leading hyphen in basic part")]
-    #[test_case("Hello-Another-Way--fc4qua05auwb3674vfr0b" => Some("Hello-Another-Way-それぞれの場所".to_string()); "rfc n double hyphen")]
-    #[test_case("2-u9tlzr9756bt3uc0v" => Some("ひとつ屋根の下2".to_string()); "rfc o")]
-    #[test_case("MajiKoi5-783gue6qz075azm5e" => Some("MajiでKoiする5秒前".to_string()); "rfc p")]
-    #[test_case("de-jg4avhby1noc0d" => Some("パフィーdeルンバ".to_string()); "rfc q")]
-    #[test_case("d9juau41awczczp" => Some("そのスピードで".to_string()); "rfc r")]
-    #[test_case("-> $1.00 <--" => Some("-> $1.00 <-".to_string()); "rfc s ascii only")]
-    // Boundaries the sample strings do not reach.
-    #[test_case("abc-" => Some("abc".to_string()); "empty extended part")]
-    #[test_case("" => Some(String::new()); "empty")]
-    #[test_case("a" => Some("\u{80}".to_string()); "no basic code points")]
-    #[test_case("99999999999999999999" => None; "overflow")]
-    #[test_case("-t7g" => None; "leading delimiter is not a separator")]
-    #[test_case("é" => None; "non-ascii")]
-    #[test_case("ss" => None; "incomplete")]
-    fn test_decode_punycode(input: &str) -> Option<String> {
-        decode_punycode(input)
-    }
-
-    #[cfg(feature = "idna")]
-    #[test]
-    #[allow(clippy::cast_possible_truncation)]
-    fn differential_against_idna() {
-        let alphabet: Vec<u8> = (0x20u8..=0x7e).collect();
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut checked = 0u32;
-        for _ in 0..400_000 {
-            let len = (next() % 40) as usize;
-            let candidate: String = (0..len)
-                .map(|_| char::from(alphabet[(next() % alphabet.len() as u64) as usize]))
-                .collect();
-            let ours = decode_punycode(&candidate);
-            let theirs = idna::punycode::decode_to_string(&candidate);
-            assert_eq!(ours, theirs, "diverged on {candidate:?}");
-            checked += 1;
+    // Selected RFC 3492 §7.1 examples that are also legal IDNA labels. Exercise the production
+    // hostname path rather than retesting the dependency's raw Punycode decoder.
+    #[test_case("xn--ihqwcrb4cv8a8dqg056pqjye", "他们为什么不说中文"; "simplified Chinese")]
+    #[test_case("xn--ihqwctvzc91f659drss3x8bo0yb", "他們爲什麽不說中文"; "traditional Chinese")]
+    #[test_case("xn--de-jg4avhby1noc0d", "パフィーdeルンバ"; "Katakana")]
+    #[test_case("xn--4dbcagdahymbxekheh6e0a7fei0b", "למההםפשוטלאמדבריםעברית"; "Hebrew")]
+    fn hostname_accepts_rfc3492_alabels(alabel: &str, ulabel: &str) {
+        assert!(is_valid_hostname(alabel));
+        assert!(!is_valid_hostname(ulabel));
+        #[cfg(feature = "idna")]
+        {
+            assert!(is_valid_idn_hostname(alabel));
+            assert!(is_valid_idn_hostname(ulabel));
         }
-        assert_eq!(checked, 400_000);
     }
 
     #[test]
@@ -2279,7 +2476,7 @@ mod tests {
     #[test_case("xn--hello-zed" ; "punycode beginning with nonspacing mark")]
     #[test_case("xn--hello-txk" ; "punycode beginning with spacing combining mark")]
     #[test_case("xn--hello-6bf" ; "punycode beginning with enclosing mark")]
-    #[test_case("XN--aa---o47jg78q" ; "uppercase punycode prefix rejected")]
+    #[test_case("XN--AB---EPA" ; "uppercase prefix does not bypass invalid U-label")]
     fn test_invalid_punycode_hostnames(input: &str) {
         assert!(!is_valid_hostname(input));
     }
@@ -2309,7 +2506,8 @@ mod tests {
             .build(&schema)
             .expect("Schema should compile");
 
-        assert!(!validator.is_valid(&json!("XN--9krT00a")));
+        assert!(validator.is_valid(&json!("XN--BCHER-KVA")));
+        assert!(!validator.is_valid(&json!("XN--AB---EPA")));
         assert!(!validator.is_valid(&json!("ex--ample.com")));
     }
 
@@ -2434,9 +2632,7 @@ mod tests {
         assert_eq!(validator.is_valid(&json!(input)), expected);
     }
 
-    // `email` keeps `email_address` parsing: it rejects a non-ASCII quoted local part,
-    // unlike `idn-email` which masks it through. (An unquoted non-ASCII local part is
-    // accepted by the crate for both.)
+    // Unlike `idn-email`, `email` permits only ASCII in the original local part.
     #[test_case("\"δοκιμή\"@example.com", false; "non-ASCII quoted local part")]
     #[test_case("user@example.com", true; "ascii local part")]
     fn email_ascii_only_local_part(input: &str, expected: bool) {

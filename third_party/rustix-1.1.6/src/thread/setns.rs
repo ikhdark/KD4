@@ -2,7 +2,7 @@
 //!
 //! # Safety
 //!
-//! The `unshare` function can cause threads to use different file descriptor tables.
+//! The `unshare_unsafe` function can cause threads to use different file descriptor tables.
 #![allow(unsafe_code)]
 
 use bitflags::bitflags;
@@ -136,22 +136,23 @@ pub fn move_into_thread_name_spaces(
 
 /// `unshare(flags)`—Deprecated in favor of [`unshare_unsafe`].
 ///
-/// This function should be unsafe; see the safety comment on `unshare_unsafe`.
+/// Returns `EINVAL` for [`UnshareFlags::FILES`].
 #[deprecated(since = "1.1.0", note = "Use `unshare_unsafe`")]
 pub fn unshare(flags: UnshareFlags) -> io::Result<()> {
-    // SAFETY: This is not actually safe. This function is deprecated and users
-    // should use `unshare_unsafe` instead.
+    if flags.contains(UnshareFlags::FILES) {
+        return Err(io::Errno::INVAL);
+    }
+    // SAFETY: Without FILES this operation does not separate descriptor tables.
     unsafe { syscalls::unshare(flags) }
 }
 
-/// `unshare(flags)`—Disassociate parts of the current thread's execution
-/// context with other threads.
+/// Disassociate parts of the current thread's execution context.
 ///
 /// # Safety
 ///
-/// When using `UnshareFlags::FILES`, this function can cause one thread to be
-/// unable to use file descriptors created on a different thread. Callers must
-/// ensure that threads never observe file descriptors from unshared tables.
+/// When separating the file descriptor table, callers must ensure that no
+/// file descriptor is used or dropped in a thread with a different descriptor
+/// identity for that descriptor number.
 ///
 /// # References
 ///  - [Linux]

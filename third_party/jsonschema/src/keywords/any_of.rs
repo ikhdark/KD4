@@ -62,6 +62,40 @@ impl AnyOfValidator<SerdeJson> {
     }
 }
 
+impl<F: Json, D: Dispatch<F>> AnyOfValidator<F, D> {
+    fn validate_branches<'i>(
+        &self,
+        instance: &F::Node<'i>,
+        location: &LazyLocation,
+        tracker: Option<&RefTracker>,
+        ctx: &mut ValidationContext,
+    ) -> Result<(), ValidationError<'i>> {
+        let check_errors_for_validity = match self.dispatch.candidates(instance) {
+            Candidates::All => true,
+            Candidates::One(idx) if self.schemas[idx].is_valid(instance, ctx) => return Ok(()),
+            _ => false,
+        };
+        // Without dispatch, the branch's errors determine its validity in the same pass.
+        // Prechecking the entire union here would repeat this work at every nested anyOf.
+        let mut branches = Vec::new();
+        for schema in &self.schemas {
+            let mut branch = Vec::new();
+            schema.collect_errors(instance, location, tracker, ctx, &mut branch);
+            if check_errors_for_validity && branch.is_empty() {
+                return Ok(());
+            }
+            branches.push(branch);
+        }
+        Err(ValidationError::any_of(
+            self.location.clone(),
+            crate::paths::capture_evaluation_path(tracker, &self.location),
+            location.into(),
+            instance.lazy_value(),
+            branches,
+        ))
+    }
+}
+
 impl<F: Json, D: Dispatch<F>> Validate<F> for AnyOfValidator<F, D> {
     fn is_valid(&self, instance: &F::Node<'_>, ctx: &mut ValidationContext) -> bool {
         match self.dispatch.candidates(instance) {
@@ -78,50 +112,7 @@ impl<F: Json, D: Dispatch<F>> Validate<F> for AnyOfValidator<F, D> {
         tracker: Option<&RefTracker>,
         ctx: &mut ValidationContext,
     ) -> Result<(), ValidationError<'i>> {
-        if self.is_valid(instance, ctx) {
-            Ok(())
-        } else {
-            Err(ValidationError::any_of(
-                self.location.clone(),
-                crate::paths::capture_evaluation_path(tracker, &self.location),
-                location.into(),
-                instance.lazy_value(),
-                self.schemas
-                    .iter()
-                    .map(|schema| {
-                        let mut branch = Vec::new();
-                        schema.collect_errors(instance, location, tracker, ctx, &mut branch);
-                        branch
-                    })
-                    .collect(),
-            ))
-        }
-    }
-
-    fn collect_errors<'i>(
-        &self,
-        instance: &F::Node<'i>,
-        location: &LazyLocation,
-        tracker: Option<&RefTracker>,
-        ctx: &mut ValidationContext,
-        errors: &mut Vec<ValidationError<'i>>,
-    ) {
-        if self.is_valid(instance, ctx) {
-            return;
-        }
-        let mut branches = Vec::with_capacity(self.schemas.len());
-        for schema in &self.schemas {
-            let mut branch = Vec::new();
-            schema.collect_errors(instance, location, tracker, ctx, &mut branch);
-            branches.push(branch);
-        }
-        errors.push(ValidationError::any_of(
-            self.location.clone(),
-            crate::paths::capture_evaluation_path(tracker, &self.location),
-            location.into(),
-            instance.lazy_value(),
-            branches,
-        ));
+        self.validate_branches(instance, location, tracker, ctx)
     }
 
     fn evaluate(
@@ -142,28 +133,9 @@ impl<F: Json, D: Dispatch<F>> Validate<F> for AnyOfValidator<F, D> {
         tracker: Option<&RefTracker>,
         ctx: &mut ValidationContext,
     ) -> EvaluationResult {
-        // Per spec §10.2.1.2, annotations must be collected from ALL valid branches.
-        // First detect all valid branches cheaply, then evaluate only those branches to avoid
-        // constructing dropped error trees for invalid branches in the common case.
-        let valid_indices: Vec<_> = self
-            .schemas
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, node)| node.is_valid(instance, ctx).then_some(idx))
-            .collect();
-
-        if valid_indices.is_empty() {
-            // No valid schemas - evaluate all for error output.
-            let mut failures = ChildList::default();
-            for node in &self.schemas {
-                let child =
-                    node.evaluate_instance_at(instance, location, instance_location, tracker, ctx);
-                failures.push(&mut ctx.arena, child);
-            }
-            EvaluationResult::from_children(failures)
-        } else {
-            let mut valid_results = ChildList::default();
-            for idx in valid_indices {
+        let mut failed_candidate = None;
+        match self.dispatch.candidates(instance) {
+            Candidates::One(idx) => {
                 let child = self.schemas[idx].evaluate_instance_at(
                     instance,
                     location,
@@ -171,10 +143,50 @@ impl<F: Json, D: Dispatch<F>> Validate<F> for AnyOfValidator<F, D> {
                     tracker,
                     ctx,
                 );
-                valid_results.push(&mut ctx.arena, child);
+                if child.valid {
+                    return EvaluationResult::from_node(&mut ctx.arena, child);
+                }
+                failed_candidate = Some((idx, child));
             }
-            EvaluationResult::from_children(valid_results)
+            Candidates::None => {}
+            Candidates::All => {
+                // All successful branches contribute annotations (spec §10.2.1.2).
+                // The cheap check avoids building output for branches we may discard.
+                let valid: Vec<_> = self
+                    .schemas
+                    .iter()
+                    .filter(|node| node.is_valid(instance, ctx))
+                    .collect();
+                if !valid.is_empty() {
+                    let mut children = ChildList::default();
+                    for node in valid {
+                        let child = node.evaluate_instance_at(
+                            instance,
+                            location,
+                            instance_location,
+                            tracker,
+                            ctx,
+                        );
+                        children.push(&mut ctx.arena, child);
+                    }
+                    return EvaluationResult::from_children(children);
+                }
+            }
         }
+
+        // No valid branch: retain every failure in schema order, including the one already run.
+        let mut failures = ChildList::default();
+        for (idx, node) in self.schemas.iter().enumerate() {
+            let child = match failed_candidate.take() {
+                Some((seen, child)) if idx == seen => child,
+                pending => {
+                    failed_candidate = pending;
+                    node.evaluate_instance_at(instance, location, instance_location, tracker, ctx)
+                }
+            };
+            failures.push(&mut ctx.arena, child);
+        }
+        EvaluationResult::from_children(failures)
     }
 }
 
@@ -212,7 +224,10 @@ impl<F: Json> Validate<F> for SingleAnyOfValidator<F> {
         tracker: Option<&RefTracker>,
         ctx: &mut ValidationContext,
     ) -> Result<(), ValidationError<'i>> {
-        if self.node.is_valid(instance, ctx) {
+        let mut branch = Vec::new();
+        self.node
+            .collect_errors(instance, location, tracker, ctx, &mut branch);
+        if branch.is_empty() {
             Ok(())
         } else {
             Err(ValidationError::any_of(
@@ -220,37 +235,9 @@ impl<F: Json> Validate<F> for SingleAnyOfValidator<F> {
                 crate::paths::capture_evaluation_path(tracker, &self.location),
                 location.into(),
                 instance.lazy_value(),
-                vec![{
-                    let mut branch = Vec::new();
-                    self.node
-                        .collect_errors(instance, location, tracker, ctx, &mut branch);
-                    branch
-                }],
+                vec![branch],
             ))
         }
-    }
-
-    fn collect_errors<'i>(
-        &self,
-        instance: &F::Node<'i>,
-        location: &LazyLocation,
-        tracker: Option<&RefTracker>,
-        ctx: &mut ValidationContext,
-        errors: &mut Vec<ValidationError<'i>>,
-    ) {
-        if self.node.is_valid(instance, ctx) {
-            return;
-        }
-        let mut branch = Vec::new();
-        self.node
-            .collect_errors(instance, location, tracker, ctx, &mut branch);
-        errors.push(ValidationError::any_of(
-            self.location.clone(),
-            crate::paths::capture_evaluation_path(tracker, &self.location),
-            location.into(),
-            instance.lazy_value(),
-            vec![branch],
-        ));
     }
 
     fn evaluate(
@@ -319,6 +306,82 @@ mod tests {
             &json!({"anyOf": 5}),
             "5 is not of type \"array\"",
             "/anyOf",
+        );
+    }
+
+    #[test_case(false; "multi branch")]
+    #[test_case(true; "single branch")]
+    fn failed_nested_any_of_visits_leaves_once_per_diagnostic_traversal(single: bool) {
+        use crate::{error::ValidationErrorKind, Keyword, ValidationError};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct Probe(Arc<AtomicUsize>);
+        impl<'i> Keyword<'i> for Probe {
+            fn validate(&self, _: &'i Value) -> Result<(), ValidationError<'i>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ValidationError::custom("expected rejection"))
+            }
+
+            fn is_valid(&self, _: &'i Value) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+
+        let leaf = json!({"probe": true});
+        let mut schema = leaf.clone();
+        for _ in 0..3 {
+            schema = if single {
+                json!({"anyOf": [schema]})
+            } else {
+                json!({"anyOf": [schema, leaf]})
+            };
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let validator = crate::draft202012::options()
+            .with_keyword("probe", move |_: &serde_json::Map<String, Value>, _, _| {
+                Ok(Box::new(Probe(Arc::clone(&counter))) as Box<dyn for<'i> Keyword<'i>>)
+            })
+            .build(&schema)
+            .expect("schema builds");
+        let instance = json!(0);
+        let error = validator.validate(&instance).expect_err("union fails");
+        let ValidationErrorKind::AnyOf { context } = error.kind() else {
+            panic!("expected anyOf errors")
+        };
+        assert_eq!(context.len(), if single { 1 } else { 2 });
+        assert_eq!(calls.swap(0, Ordering::Relaxed), if single { 1 } else { 4 });
+        assert_eq!(validator.iter_errors(&instance).count(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), if single { 1 } else { 4 });
+    }
+
+    #[test]
+    fn evaluation_without_a_unique_candidate_keeps_all_successful_annotations() {
+        let validator = crate::draft202012::new(&json!({
+            "anyOf": [
+                {"title": "first"},
+                {"title": "second"},
+                {"type": "integer", "title": "not selected"}
+            ]
+        }))
+        .expect("schema builds");
+        let instance = json!("value");
+        let evaluation = validator.evaluate(&instance);
+        assert!(evaluation.is_valid());
+        let annotations: Vec<_> = evaluation
+            .iter_annotations()
+            .map(|entry| (entry.schema_location, entry.annotations.value().clone()))
+            .collect();
+        assert_eq!(
+            annotations,
+            [
+                ("/anyOf/0", json!({"title": "first"})),
+                ("/anyOf/1", json!({"title": "second"}))
+            ]
         );
     }
 }

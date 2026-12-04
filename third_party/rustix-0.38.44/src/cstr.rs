@@ -25,18 +25,17 @@
 #[macro_export]
 macro_rules! cstr {
     ($str:literal) => {{
-        // Check for NUL manually, to ensure safety.
-        //
-        // In release builds, with strings that don't contain NULs, this
-        // constant-folds away.
-        //
-        // We don't use std's `CStr::from_bytes_with_nul`; as of this writing,
-        // that function isn't defined as `#[inline]` in std and doesn't
-        // constant-fold away.
-        assert!(
-            !$str.bytes().any(|b| b == b'\0'),
-            "cstr argument contains embedded NUL bytes",
-        );
+        // Evaluate the literal scan at compile time; keep the runtime panic
+        // for literals containing NULs.
+        const NO_NUL: bool = {
+            let bytes = ::core::primitive::str::as_bytes($str);
+            let mut idx = 0;
+            while idx < bytes.len() && bytes[idx] != 0 {
+                idx += 1;
+            }
+            idx == bytes.len()
+        };
+        ::core::assert!(NO_NUL, "cstr argument contains embedded NUL bytes");
 
         #[allow(unsafe_code, unused_unsafe)]
         {
@@ -56,11 +55,16 @@ macro_rules! cstr {
 
 #[test]
 fn test_cstr() {
+    assert_eq!(cstr!("").to_bytes_with_nul(), b"\0");
+    assert_eq!(cstr!("hello").to_bytes_with_nul(), b"hello\0");
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn test_cstr_owned() {
     use crate::ffi::CString;
-    use alloc::borrow::ToOwned;
-    assert_eq!(cstr!(""), &*CString::new("").unwrap());
+    use alloc::borrow::ToOwned as _;
     assert_eq!(cstr!("").to_owned(), CString::new("").unwrap());
-    assert_eq!(cstr!("hello"), &*CString::new("hello").unwrap());
     assert_eq!(cstr!("hello").to_owned(), CString::new("hello").unwrap());
 }
 

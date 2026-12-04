@@ -2,7 +2,7 @@
 mod tests;
 
 use std::borrow::Cow;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::{fmt, slice};
 
 use memchr::memmem;
@@ -19,6 +19,27 @@ use crate::chars;
 #[inline]
 fn has_ascii_graphemes(string: &str) -> bool {
     string.is_ascii() && memmem::find(string.as_bytes(), b"\r\n").is_none()
+}
+
+#[inline]
+fn checked_range<T: Copy + TryInto<usize>>(range: impl RangeBounds<T>, len: usize) -> Range<usize> {
+    let index = |value: &T| (*value).try_into().ok().expect("slice index exceeds usize");
+    let after = |value: &T| {
+        index(value)
+            .checked_add(1)
+            .expect("slice bound exceeds usize")
+    };
+    let start = match range.start_bound() {
+        Bound::Included(value) => index(value),
+        Bound::Excluded(value) => after(value),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(value) => after(value),
+        Bound::Excluded(value) => index(value),
+        Bound::Unbounded => len,
+    };
+    start..end
 }
 
 /// A UTF-32 encoded (char array) string that is used as an input to (fuzzy) matching.
@@ -133,22 +154,12 @@ impl<'a> Utf32Str<'a> {
 
     /// Creates a slice with a string that contains the characters in
     /// the specified **character range**.
+    ///
+    /// # Panics
+    /// Panics if the range is inverted, overflows, or is out of bounds.
     #[inline]
     pub fn slice(self, range: impl RangeBounds<usize>) -> Utf32Str<'a> {
-        let start = match range.start_bound() {
-            Bound::Included(&start) => start,
-            Bound::Excluded(&start) => start + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&end) => end + 1,
-            Bound::Excluded(&end) => end,
-            Bound::Unbounded => self.len(),
-        };
-        match self {
-            Utf32Str::Ascii(bytes) => Utf32Str::Ascii(&bytes[start..end]),
-            Utf32Str::Unicode(codepoints) => Utf32Str::Unicode(&codepoints[start..end]),
-        }
+        self.slice_range(checked_range(range, self.len()))
     }
 
     /// Returns the number of leading whitespaces in this string
@@ -157,12 +168,12 @@ impl<'a> Utf32Str<'a> {
         match self {
             Utf32Str::Ascii(bytes) => bytes
                 .iter()
-                .position(|b| !b.is_ascii_whitespace())
-                .unwrap_or(0),
+                .position(|&b| !chars::is_ascii_whitespace(b))
+                .unwrap_or(bytes.len()),
             Utf32Str::Unicode(codepoints) => codepoints
                 .iter()
                 .position(|c| !c.is_whitespace())
-                .unwrap_or(0),
+                .unwrap_or(codepoints.len()),
         }
     }
 
@@ -173,33 +184,31 @@ impl<'a> Utf32Str<'a> {
             Utf32Str::Ascii(bytes) => bytes
                 .iter()
                 .rev()
-                .position(|b| !b.is_ascii_whitespace())
-                .unwrap_or(0),
+                .position(|&b| !chars::is_ascii_whitespace(b))
+                .unwrap_or(bytes.len()),
             Utf32Str::Unicode(codepoints) => codepoints
                 .iter()
                 .rev()
                 .position(|c| !c.is_whitespace())
-                .unwrap_or(0),
+                .unwrap_or(codepoints.len()),
         }
     }
 
     /// Same as `slice` but accepts a u32 range for convenience since
     /// those are the indices returned by the matcher.
+    ///
+    /// # Panics
+    /// Panics if the range is inverted, overflows, or is out of bounds.
     #[inline]
     pub fn slice_u32(self, range: impl RangeBounds<u32>) -> Utf32Str<'a> {
-        let start = match range.start_bound() {
-            Bound::Included(&start) => start as usize,
-            Bound::Excluded(&start) => start as usize + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&end) => end as usize + 1,
-            Bound::Excluded(&end) => end as usize,
-            Bound::Unbounded => self.len(),
-        };
+        self.slice_range(checked_range(range, self.len()))
+    }
+
+    #[inline]
+    fn slice_range(self, range: Range<usize>) -> Self {
         match self {
-            Utf32Str::Ascii(bytes) => Utf32Str::Ascii(&bytes[start..end]),
-            Utf32Str::Unicode(codepoints) => Utf32Str::Unicode(&codepoints[start..end]),
+            Self::Ascii(bytes) => Self::Ascii(&bytes[range]),
+            Self::Unicode(codepoints) => Self::Unicode(&codepoints[range]),
         }
     }
 
@@ -278,6 +287,13 @@ pub enum Chars<'a> {
 impl Iterator for Chars<'_> {
     type Item = char;
 
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Chars::Ascii(iter) => iter.size_hint(),
+            Chars::Unicode(iter) => iter.size_hint(),
+        }
+    }
+
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Chars::Ascii(iter) => iter.next().map(|&c| c as char),
@@ -285,6 +301,8 @@ impl Iterator for Chars<'_> {
         }
     }
 }
+
+impl ExactSizeIterator for Chars<'_> {}
 
 impl DoubleEndedIterator for Chars<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -334,45 +352,29 @@ impl Utf32String {
 
     /// Creates a slice with a string that contains the characters in
     /// the specified **character range**.
+    ///
+    /// # Panics
+    /// Panics if the range is inverted, overflows, or is out of bounds.
     #[inline]
-    pub fn slice(&self, range: impl RangeBounds<usize>) -> Utf32Str {
-        let start = match range.start_bound() {
-            Bound::Included(&start) => start,
-            Bound::Excluded(&start) => start + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&end) => end + 1,
-            Bound::Excluded(&end) => end,
-            Bound::Unbounded => self.len(),
-        };
-        match self {
-            Utf32String::Ascii(bytes) => Utf32Str::Ascii(&bytes.as_bytes()[start..end]),
-            Utf32String::Unicode(codepoints) => Utf32Str::Unicode(&codepoints[start..end]),
-        }
+    pub fn slice(&self, range: impl RangeBounds<usize>) -> Utf32Str<'_> {
+        self.as_slice().slice(range)
     }
 
     /// Same as `slice` but accepts a u32 range for convenience since
     /// those are the indices returned by the matcher.
+    ///
+    /// # Panics
+    /// Panics if the range is inverted, overflows, or is out of bounds.
     #[inline]
-    pub fn slice_u32(&self, range: impl RangeBounds<u32>) -> Utf32Str {
-        let start = match range.start_bound() {
-            Bound::Included(&start) => start,
-            Bound::Excluded(&start) => start + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&end) => end + 1,
-            Bound::Excluded(&end) => end,
-            Bound::Unbounded => self.len() as u32,
-        };
+    pub fn slice_u32(&self, range: impl RangeBounds<u32>) -> Utf32Str<'_> {
+        self.as_slice().slice_u32(range)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> Utf32Str<'_> {
         match self {
-            Utf32String::Ascii(bytes) => {
-                Utf32Str::Ascii(&bytes.as_bytes()[start as usize..end as usize])
-            }
-            Utf32String::Unicode(codepoints) => {
-                Utf32Str::Unicode(&codepoints[start as usize..end as usize])
-            }
+            Self::Ascii(bytes) => Utf32Str::Ascii(bytes.as_bytes()),
+            Self::Unicode(codepoints) => Utf32Str::Unicode(codepoints),
         }
     }
 }
@@ -401,7 +403,11 @@ impl From<Box<str>> for Utf32String {
 impl From<String> for Utf32String {
     #[inline]
     fn from(value: String) -> Self {
-        value.into_boxed_str().into()
+        if has_ascii_graphemes(&value) {
+            Self::Ascii(value.into_boxed_str())
+        } else {
+            Self::Unicode(chars::graphemes(&value).collect())
+        }
     }
 }
 

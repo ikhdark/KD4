@@ -4,17 +4,18 @@ use crate::win::procthreadattr::ProcThreadAttributeList;
 use anyhow::{bail, ensure, Error};
 use filedescriptor::{FileDescriptor, OwnedHandle};
 use lazy_static::lazy_static;
-use shared_library::shared_library;
 use std::ffi::OsString;
 use std::io::Error as IoError;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::Path;
-use std::sync::Mutex;
 use std::{mem, ptr};
-use winapi::shared::minwindef::DWORD;
+use winapi::shared::minwindef::{DWORD, HMODULE};
 use winapi::shared::winerror::{HRESULT, S_OK};
 use winapi::um::handleapi::*;
+use winapi::um::libloaderapi::{
+    FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use winapi::um::processthreadsapi::*;
 use winapi::um::winbase::{
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -24,47 +25,90 @@ use winapi::um::winnt::HANDLE;
 
 pub type HPCON = HANDLE;
 
-pub const PSUEDOCONSOLE_INHERIT_CURSOR: DWORD = 0x1;
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
 #[allow(dead_code)]
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 
-shared_library!(ConPtyFuncs,
-    pub fn CreatePseudoConsole(
-        size: COORD,
-        hInput: HANDLE,
-        hOutput: HANDLE,
-        flags: DWORD,
-        hpc: *mut HPCON
-    ) -> HRESULT,
-    pub fn ResizePseudoConsole(hpc: HPCON, size: COORD) -> HRESULT,
-    pub fn ClosePseudoConsole(hpc: HPCON),
-);
+type CreatePseudoConsole =
+    unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
+type ResizePseudoConsole = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
+type ClosePseudoConsole = unsafe extern "system" fn(HPCON);
 
-fn load_conpty() -> ConPtyFuncs {
-    // If the kernel doesn't export these functions then their system is
-    // too old and we cannot run.
-    let kernel = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
-        "this system does not support conpty.  Windows 10 October 2018 or newer is required",
-    );
+struct ConPtyFuncs {
+    create: CreatePseudoConsole,
+    resize: ResizePseudoConsole,
+    close: ClosePseudoConsole,
+}
 
-    // We prefer to use a sideloaded conpty.dll and openconsole.exe host deployed
-    // alongside the application.  We check for this after checking for kernel
-    // support so that we don't try to proceed and do something crazy.
-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
-        sideloaded
-    } else {
-        kernel
+impl ConPtyFuncs {
+    fn from_module(module: HMODULE) -> Option<Self> {
+        let create = unsafe { GetProcAddress(module, b"CreatePseudoConsole\0".as_ptr().cast()) };
+        let resize = unsafe { GetProcAddress(module, b"ResizePseudoConsole\0".as_ptr().cast()) };
+        let close = unsafe { GetProcAddress(module, b"ClosePseudoConsole\0".as_ptr().cast()) };
+        if create.is_null() || resize.is_null() || close.is_null() {
+            return None;
+        }
+        // These named exports match the WINAPI signatures; "system" is
+        // required on 32-bit x86 even though it coincides with "C" on x64.
+        Some(Self {
+            create: unsafe { mem::transmute::<_, CreatePseudoConsole>(create) },
+            resize: unsafe { mem::transmute::<_, ResizePseudoConsole>(resize) },
+            close: unsafe { mem::transmute::<_, ClosePseudoConsole>(close) },
+        })
     }
 }
 
+fn load_conpty() -> Option<ConPtyFuncs> {
+    // Kernel32 is already loaded. Require system support even when a bundled
+    // ConPTY is present, consistent with the backend's minimum Windows version.
+    let kernel_name = std::ffi::OsStr::new("kernel32.dll")
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let kernel = unsafe { GetModuleHandleW(kernel_name.as_ptr()) };
+    if kernel.is_null() {
+        return None;
+    }
+    let kernel = ConPtyFuncs::from_module(kernel)?;
+
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("conpty.dll");
+        if sibling.is_absolute() {
+            let dll = sibling
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>();
+            // The optional provider must come from the executable directory;
+            // neither the working directory nor PATH is a dependency directory.
+            let module = unsafe {
+                LoadLibraryExW(
+                    dll.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if !module.is_null() {
+                if let Some(functions) = ConPtyFuncs::from_module(module) {
+                    // The process-wide cache must keep this module loaded for
+                    // as long as its exports (and any of its HPCONs) can be used.
+                    return Some(functions);
+                }
+                unsafe { FreeLibrary(module) };
+            }
+        }
+    }
+    Some(kernel)
+}
+
 lazy_static! {
-    static ref CONPTY: ConPtyFuncs = load_conpty();
+    static ref CONPTY: Option<ConPtyFuncs> = load_conpty();
 }
 
 pub struct PsuedoCon {
     con: HPCON,
+    functions: &'static ConPtyFuncs,
 }
 
 unsafe impl Send for PsuedoCon {}
@@ -72,21 +116,27 @@ unsafe impl Sync for PsuedoCon {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
-        unsafe { (CONPTY.ClosePseudoConsole)(self.con) };
+        unsafe { (self.functions.close)(self.con) };
     }
 }
 
 impl PsuedoCon {
     pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
+        let functions = CONPTY.as_ref().ok_or_else(|| {
+            IoError::new(
+                std::io::ErrorKind::Unsupported,
+                "ConPTY is unavailable; Windows 10 October 2018 or newer is required",
+            )
+        })?;
         let mut con: HPCON = INVALID_HANDLE_VALUE;
         let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+            (functions.create)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
-                PSUEDOCONSOLE_INHERIT_CURSOR
-                    | PSEUDOCONSOLE_RESIZE_QUIRK
-                    | PSEUDOCONSOLE_WIN32_INPUT_MODE,
+                // The byte-stream interface does not implement the cursor
+                // inheritance handshake, so do not request cursor inheritance.
+                PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE,
                 &mut con,
             )
         };
@@ -95,11 +145,11 @@ impl PsuedoCon {
             "failed to create psuedo console: HRESULT {}",
             result
         );
-        Ok(Self { con })
+        Ok(Self { con, functions })
     }
 
     pub fn resize(&self, size: COORD) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.ResizePseudoConsole)(self.con, size) };
+        let result = unsafe { (self.functions.resize)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -130,23 +180,23 @@ impl PsuedoCon {
 
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
-        let (mut exe, mut cmdline) = cmd.cmdline()?;
-        let cmd_os = OsString::from_wide(&cmdline);
-
-        let cwd = cmd.current_directory();
+        let crate::cmdbuilder::WindowsSpawn {
+            exe,
+            mut cmdline,
+            cwd,
+            mut environment,
+        } = cmd.prepare_windows_spawn()?;
 
         let res = unsafe {
             CreateProcessW(
-                exe.as_mut_slice().as_mut_ptr(),
-                cmdline.as_mut_slice().as_mut_ptr(),
+                exe.as_ptr(),
+                cmdline.as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                cmd.environment_block().as_mut_slice().as_mut_ptr() as *mut _,
-                cwd.as_ref()
-                    .map(|c| c.as_slice().as_ptr())
-                    .unwrap_or(ptr::null()),
+                environment.as_mut_ptr().cast(),
+                cwd.as_ptr(),
                 &mut si.StartupInfo,
                 &mut pi,
             )
@@ -155,8 +205,10 @@ impl PsuedoCon {
             let err = IoError::last_os_error();
             let msg = format!(
                 "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
-                cmd_os,
-                cwd.as_ref().map(|c| OsString::from_wide(c)),
+                // CreateProcessW may modify the command line. Use the
+                // immutable executable path as the failure diagnostic.
+                OsString::from_wide(exe.strip_suffix(&[0]).unwrap_or(&exe)),
+                OsString::from_wide(cwd.strip_suffix(&[0]).unwrap_or(&cwd)),
                 err
             );
             log::error!("{}", msg);
@@ -168,8 +220,6 @@ impl PsuedoCon {
         let _main_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
         let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
 
-        Ok(WinChild {
-            proc: Mutex::new(proc),
-        })
+        Ok(WinChild::new(proc))
     }
 }

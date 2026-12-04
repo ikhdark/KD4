@@ -6,8 +6,9 @@ use bytes::buf::{Chain, Take};
 use bytes::{Buf, Bytes};
 use http::{
     header::{
-        AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, HOST, MAX_FORWARDS, SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING,
+        AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+        CONTENT_TYPE, HOST, MAX_FORWARDS, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SET_COOKIE, TE,
+        TRAILER, TRANSFER_ENCODING, UPGRADE, WWW_AUTHENTICATE,
     },
     HeaderMap, HeaderName,
 };
@@ -173,33 +174,31 @@ impl Encoder {
         trace!("encoding trailers");
         match &self.kind {
             Kind::Chunked(Some(allowed_trailer_fields)) => {
-                let allowed_set: HashSet<&HeaderName> = allowed_trailer_fields.iter().collect();
-
-                let mut cur_name = None;
-                let mut allowed_trailers = HeaderMap::new();
-
-                for (opt_name, value) in trailers {
-                    if let Some(n) = opt_name {
-                        cur_name = Some(n);
+                // The common short declaration doesn't need a temporary set.
+                // Larger declarations still get constant-time lookups.
+                let allowed_set = (allowed_trailer_fields.len() > 8)
+                    .then(|| allowed_trailer_fields.iter().collect::<HashSet<_>>());
+                let allowed_trailers = trailers.iter().filter(|(name, _)| {
+                    let declared = match &allowed_set {
+                        Some(set) => set.contains(name),
+                        None => allowed_trailer_fields.contains(name),
+                    };
+                    if !declared {
+                        debug!("trailer header name not found in trailer header: {}", name);
+                        return false;
                     }
-                    let name = cur_name.as_ref().expect("current header name");
-
-                    if allowed_set.contains(name) {
-                        if is_valid_trailer_field(name) {
-                            allowed_trailers.append(name, value);
-                        } else {
-                            debug!("trailer field is not valid: {}", &name);
-                        }
-                    } else {
-                        debug!("trailer header name not found in trailer header: {}", &name);
+                    if !is_valid_trailer_field(name) {
+                        debug!("trailer field is not valid: {}", name);
+                        return false;
                     }
-                }
+                    true
+                });
 
                 let mut buf = Vec::new();
                 if title_case_headers {
-                    write_headers_title_case(&allowed_trailers, &mut buf);
+                    write_headers_title_case(allowed_trailers, &mut buf);
                 } else {
-                    write_headers(&allowed_trailers, &mut buf);
+                    write_headers(allowed_trailers, &mut buf);
                 }
 
                 if buf.is_empty() {
@@ -271,22 +270,40 @@ impl Encoder {
     }
 }
 
+// Custom trailer fields still need to be suitable for use after the body,
+// as specified by their individual definitions.
 fn is_valid_trailer_field(name: &HeaderName) -> bool {
     !matches!(
         *name,
         AUTHORIZATION
             | CACHE_CONTROL
+            | CONNECTION
             | CONTENT_ENCODING
             | CONTENT_LENGTH
             | CONTENT_RANGE
             | CONTENT_TYPE
             | HOST
             | MAX_FORWARDS
+            | PROXY_AUTHENTICATE
+            | PROXY_AUTHORIZATION
             | SET_COOKIE
             | TRAILER
             | TRANSFER_ENCODING
             | TE
-    )
+            | UPGRADE
+            | WWW_AUTHENTICATE
+    ) && name.as_str() != "keep-alive"
+}
+
+#[cfg(test)]
+#[test]
+fn audit_http1_trailer_field_policy() {
+    for name in [CONNECTION, UPGRADE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
+        assert!(!is_valid_trailer_field(&name));
+    }
+    assert!(is_valid_trailer_field(&HeaderName::from_static(
+        "x-checksum"
+    )));
 }
 
 impl<B> Buf for EncodedBuf<B>
@@ -544,6 +561,29 @@ mod tests {
         let mut dst = Vec::new();
         dst.put(buf1);
         assert_eq!(dst, b"0\r\nchunky-trailer: header data\r\n\r\n");
+    }
+
+    #[test]
+    fn audit_filtered_trailers_preserve_value_order_and_title_case() {
+        let tags = HeaderName::from_static("x-tags");
+        let stats = HeaderName::from_static("x-stats");
+        let mut declared = vec![stats.clone(), tags.clone()];
+        for i in 0..8 {
+            declared.push(HeaderName::from_bytes(format!("x-unused-{i}").as_bytes()).unwrap());
+        }
+        let encoder = Encoder::chunked().into_chunked_with_trailing_fields(declared);
+        let mut headers = HeaderMap::new();
+        headers.append(&tags, HeaderValue::from_static("first"));
+        headers.append("x-not-declared", HeaderValue::from_static("ignored"));
+        headers.append(&stats, HeaderValue::from_static("sample"));
+        headers.append(&tags, HeaderValue::from_static("second"));
+
+        let mut output = Vec::new();
+        output.put(encoder.encode_trailers::<&[u8]>(headers, true).unwrap());
+        assert_eq!(
+            output,
+            b"0\r\nX-Tags: first\r\nX-Tags: second\r\nX-Stats: sample\r\n\r\n"
+        );
     }
 
     #[test]

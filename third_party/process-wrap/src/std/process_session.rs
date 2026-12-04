@@ -26,6 +26,9 @@ use super::{CommandWrap, CommandWrapper};
 /// This wrapper uses [the same child wrapper as `ProcessGroup`](super::ProcessGroupChild) and does
 /// the same setup (plus the session setup); using both together is unnecessary and may misbehave.
 ///
+/// A custom spawner must return or wrap a native child and honor the session setup on the
+/// supplied command. Synthetic or already-reaped child IDs are not supported.
+///
 /// # Example
 ///
 /// ```rust

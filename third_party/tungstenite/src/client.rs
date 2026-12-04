@@ -2,12 +2,13 @@
 //! Methods to connect to a WebSocket as a client.
 
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    fmt,
+    io::{self, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     result::Result as StdResult,
 };
 
-use http::{request::Parts, HeaderName, Uri};
+use http::{header::HOST, uri::Authority, HeaderName, Uri};
 use log::*;
 
 use crate::{
@@ -35,11 +36,16 @@ use crate::{
 /// project's [README][readme] for more information on available features.
 ///
 /// When the `proxy` feature is enabled, this function honors `HTTP_PROXY`, `HTTPS_PROXY`,
-/// `ALL_PROXY`, and `NO_PROXY` (case-insensitive) for client connections.
+/// `ALL_PROXY`, and `NO_PROXY` (uppercase and lowercase spellings) for client connections.
+///
+/// Redirects to an unencrypted endpoint from TLS are refused. Same-origin redirects retain
+/// request headers except for Host and the handshake key, which are regenerated. Cross-origin
+/// redirects only send the required WebSocket handshake headers, not application headers.
 ///
 /// This function "just works" for those who wants a simple blocking solution
 /// similar to `std::net::TcpStream`. If you want a non-blocking or other
-/// custom stream, call `client` instead.
+/// custom stream, call `client` instead. This convenience API does not set an overall
+/// deadline for resolution, dialing, proxy negotiation, TLS, and the WebSocket handshake.
 ///
 /// This function uses `native_tls` or `rustls` to do TLS depending on the feature flags enabled. If
 /// you want to use other TLS libraries, use `client` instead. There is no need to enable any of
@@ -56,21 +62,14 @@ pub fn connect_with_config<Req: IntoClientRequest>(
         config: Option<WebSocketConfig>,
     ) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, Response)> {
         let uri = request.uri();
-        let mode = uri_mode(uri)?;
-
         #[cfg(not(any(feature = "native-tls", feature = "__rustls-tls")))]
-        if let Mode::Tls = mode {
+        if let Mode::Tls = uri_mode(uri)? {
             return Err(Error::Url(UrlError::TlsFeatureNotEnabled));
         }
 
-        let host = request.uri().host().ok_or(Error::Url(UrlError::NoHostName))?;
-        let host = if host.starts_with('[') { &host[1..host.len() - 1] } else { host };
-        let port = uri.port_u16().unwrap_or(match mode {
-            Mode::Plain => 80,
-            Mode::Tls => 443,
-        });
-        let mut stream = connect_stream(request.uri(), host, port)?;
-        NoDelay::set_nodelay(&mut stream, true)?;
+        let host = bare_host(uri.host().ok_or(Error::Url(UrlError::NoHostName))?);
+        let port = uri_port(uri)?;
+        let stream = connect_stream(uri, host, port)?;
 
         #[cfg(not(any(feature = "native-tls", feature = "__rustls-tls")))]
         let client = client_with_config(request, MaybeTlsStream::Plain(stream), config);
@@ -79,39 +78,25 @@ pub fn connect_with_config<Req: IntoClientRequest>(
 
         client.map_err(|e| match e {
             HandshakeError::Failure(f) => f,
-            HandshakeError::Interrupted(_) => panic!("Bug: blocking handshake not blocked"),
+            HandshakeError::Interrupted(_) => io::Error::from(io::ErrorKind::WouldBlock).into(),
         })
     }
 
-    fn create_request(parts: &Parts, uri: &Uri) -> Request {
-        let mut builder =
-            Request::builder().uri(uri.clone()).method(parts.method.clone()).version(parts.version);
-        *builder.headers_mut().expect("Failed to create `Request`") = parts.headers.clone();
-        builder.body(()).expect("Failed to create `Request`")
-    }
-
-    let (parts, _) = request.into_client_request()?.into_parts();
-    let mut uri = parts.uri.clone();
-
-    for attempt in 0..=max_redirects {
-        let request = create_request(&parts, &uri);
-
-        match try_client_handshake(request, config) {
-            Err(Error::Http(res)) if res.status().is_redirection() && attempt < max_redirects => {
-                if let Some(location) = res.headers().get("Location") {
-                    uri = location.to_str()?.parse::<Uri>()?;
-                    debug!("Redirecting to {uri:?}");
-                    continue;
-                } else {
+    let mut request = request.into_client_request()?;
+    for _ in 0..max_redirects {
+        match try_client_handshake(request.clone(), config) {
+            Err(Error::Http(res)) if res.status().is_redirection() => {
+                let Some(location) = res.headers().get("Location") else {
                     warn!("No `Location` found in redirect");
                     return Err(Error::Http(res));
-                }
+                };
+                request = redirected_request(request, location.to_str()?)?;
+                debug!("Redirecting to {}", endpoint_label(request.uri()));
             }
             other => return other,
         }
     }
-
-    unreachable!("Bug in a redirect handling logic")
+    try_client_handshake(request, config)
 }
 
 /// Connect to the given WebSocket in blocking mode.
@@ -121,7 +106,8 @@ pub fn connect_with_config<Req: IntoClientRequest>(
 ///
 /// This function "just works" for those who wants a simple blocking solution
 /// similar to `std::net::TcpStream`. If you want a non-blocking or other
-/// custom stream, call `client` instead.
+/// custom stream, call `client` instead. This convenience API does not set an overall
+/// deadline for resolution, dialing, proxy negotiation, TLS, and the WebSocket handshake.
 ///
 /// This function uses `native_tls` or `rustls` to do TLS depending on the feature flags enabled. If
 /// you want to use other TLS libraries, use `client` instead. There is no need to enable any of
@@ -132,14 +118,154 @@ pub fn connect<Req: IntoClientRequest>(
     connect_with_config(request, None, 3)
 }
 
-fn connect_to_some(addrs: &[SocketAddr], uri: &Uri) -> Result<TcpStream> {
+fn endpoint_label(uri: &Uri) -> String {
+    let scheme = uri.scheme_str().unwrap_or("websocket");
+    let host = uri.host().unwrap_or("<unknown host>");
+    match uri.port_u16() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+pub(crate) fn tcp_connect(addrs: impl IntoIterator<Item = SocketAddr>) -> io::Result<TcpStream> {
+    let mut last_error = None;
     for addr in addrs {
-        debug!("Trying to contact {uri} at {addr}...");
-        if let Ok(stream) = TcpStream::connect(addr) {
-            return Ok(stream);
+        match TcpStream::connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
         }
     }
-    Err(Error::Url(UrlError::UnableToConnect(uri.to_string())))
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses")
+    }))
+}
+
+fn redirected_request(mut request: Request, location: &str) -> Result<Request> {
+    let base = request.uri();
+    let target = resolve_redirect(base, location)?;
+    if matches!(uri_mode(base)?, Mode::Tls) && matches!(uri_mode(&target)?, Mode::Plain) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TLS WebSocket redirect to a plain endpoint was refused",
+        )
+        .into());
+    }
+
+    if !same_origin(base, &target)? {
+        // All application-defined headers, including subprotocol values, may carry credentials.
+        return target.into_client_request();
+    }
+    let host = host_header(&target)?.parse()?;
+    *request.uri_mut() = target;
+    request.headers_mut().insert(HOST, host);
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Key", generate_key().parse()?);
+    Ok(request)
+}
+
+/// Build the default Rustls config without implicitly installing a process-wide provider.
+#[cfg(feature = "__rustls-tls")]
+#[doc(hidden)]
+pub fn rustls_client_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig> {
+    // Honor a process-selected provider, otherwise use the provider shipped with KD4.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(crate::error::TlsError::from)?;
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+fn same_origin(a: &Uri, b: &Uri) -> Result<bool> {
+    let host_a = a
+        .host()
+        .map(bare_host)
+        .ok_or(Error::Url(UrlError::NoHostName))?;
+    let host_b = b
+        .host()
+        .map(bare_host)
+        .ok_or(Error::Url(UrlError::NoHostName))?;
+    let ports_match = uri_port(a)? == uri_port(b)?;
+    let modes_match = matches!(
+        (uri_mode(a)?, uri_mode(b)?),
+        (Mode::Plain, Mode::Plain) | (Mode::Tls, Mode::Tls)
+    );
+    let hosts_match = match (host_a.parse::<IpAddr>(), host_b.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => host_a.eq_ignore_ascii_case(host_b),
+    };
+    Ok(ports_match && modes_match && hosts_match)
+}
+
+fn resolve_redirect(base: &Uri, location: &str) -> Result<Uri> {
+    // URI-reference resolution follows RFC 3986 section 5.2. Do not decode path segments,
+    // change slash runs, or treat percent-encoded dots as literal dot segments.
+    let location = location.split_once('#').map_or(location, |(uri, _)| uri);
+    let first_segment = location.split(['/', '?']).next().unwrap_or_default();
+    let (scheme, authority, reference, has_authority) =
+        if let Some((scheme, _)) = first_segment.split_once(':') {
+            let rest = location[scheme.len() + 1..]
+                .strip_prefix("//")
+                .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
+            let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+            (scheme, authority, path, true)
+        } else {
+            let scheme = base
+                .scheme_str()
+                .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
+            if let Some(rest) = location.strip_prefix("//") {
+                let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+                (scheme, authority, path, true)
+            } else {
+                let authority = base.authority().ok_or(Error::Url(UrlError::NoHostName))?;
+                (scheme, authority.as_str(), location, false)
+            }
+        };
+    let (path, mut query) = reference
+        .split_once('?')
+        .map_or((reference, None), |(path, q)| (path, Some(q)));
+    let path = if path.is_empty() && !has_authority {
+        query = query.or_else(|| base.query());
+        base.path().to_owned()
+    } else if path.starts_with('/') || has_authority {
+        remove_dot_segments(path)
+    } else {
+        let parent = base
+            .path()
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent);
+        remove_dot_segments(&format!("{parent}/{path}"))
+    };
+    if authority.is_empty() {
+        return Err(Error::Url(UrlError::NoHostName));
+    }
+    let mut resolved = format!("{scheme}://{authority}{path}");
+    if let Some(query) = query {
+        resolved.push('?');
+        resolved.push_str(query);
+    }
+    Ok(resolved.parse()?)
+}
+
+fn remove_dot_segments(path: &str) -> String {
+    let mut segments = Vec::new();
+    let mut remaining = path.split('/').skip(1).peekable();
+    while let Some(segment) = remaining.next() {
+        match segment {
+            "." | ".." => {
+                if segment == ".." {
+                    segments.pop();
+                }
+                if remaining.peek().is_none() {
+                    segments.push("");
+                }
+            }
+            segment => segments.push(segment),
+        }
+    }
+    format!("/{}", segments.join("/"))
 }
 
 fn connect_stream(uri: &Uri, host: &str, port: u16) -> Result<TcpStream> {
@@ -148,8 +274,10 @@ fn connect_stream(uri: &Uri, host: &str, port: u16) -> Result<TcpStream> {
         return Ok(stream);
     }
 
-    let addrs = (host, port).to_socket_addrs()?;
-    connect_to_some(addrs.as_slice(), uri)
+    debug!("Connecting to {}", endpoint_label(uri));
+    let mut stream = tcp_connect((host, port).to_socket_addrs()?)?;
+    NoDelay::set_nodelay(&mut stream, true)?;
+    Ok(stream)
 }
 
 /// Get the mode of the given URL.
@@ -158,10 +286,67 @@ fn connect_stream(uri: &Uri, host: &str, port: u16) -> Result<TcpStream> {
 /// in non-blocking algorithms or for use with TLS libraries other than `native_tls` or `rustls`.
 pub fn uri_mode(uri: &Uri) -> Result<Mode> {
     match uri.scheme_str() {
-        Some("ws") => Ok(Mode::Plain),
-        Some("wss") => Ok(Mode::Tls),
+        Some(s) if s.eq_ignore_ascii_case("ws") => Ok(Mode::Plain),
+        Some(s) if s.eq_ignore_ascii_case("wss") => Ok(Mode::Tls),
         _ => Err(Error::Url(UrlError::UnsupportedUrlScheme)),
     }
+}
+
+/// Resolve a WebSocket URI port, rejecting invalid explicit ports instead of defaulting them.
+#[doc(hidden)]
+pub fn uri_port(uri: &Uri) -> Result<u16> {
+    let default = match uri_mode(uri)? {
+        Mode::Plain => 80,
+        Mode::Tls => 443,
+    };
+    let authority = uri.authority().ok_or(Error::Url(UrlError::NoHostName))?;
+    authority_port(authority)
+        .map(|port| port.unwrap_or(default))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid explicit WebSocket port",
+            )
+            .into()
+        })
+}
+
+pub(crate) fn authority_port(authority: &Authority) -> Option<Option<u16>> {
+    let hostport = authority_hostport(authority);
+    let suffix = hostport.strip_prefix(authority.host())?;
+    if suffix.is_empty() {
+        Some(None)
+    } else {
+        decimal_port(suffix.strip_prefix(':')?).map(Some)
+    }
+}
+
+pub(crate) fn decimal_port(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    port.parse().ok()
+}
+
+pub(crate) fn bare_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn authority_hostport(authority: &Authority) -> &str {
+    let authority = authority.as_str();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hostport)| hostport)
+}
+
+fn host_header(uri: &Uri) -> Result<&str> {
+    let authority = uri.authority().ok_or(Error::Url(UrlError::NoHostName))?;
+    if authority.host().is_empty() {
+        return Err(Error::Url(UrlError::EmptyHostName));
+    }
+    Ok(authority_hostport(authority))
 }
 
 /// Do the client handshake over the given stream given a web socket configuration. Passing `None`
@@ -237,15 +422,7 @@ impl IntoClientRequest for &Uri {
 
 impl IntoClientRequest for Uri {
     fn into_client_request(self) -> Result<Request> {
-        let authority = self.authority().ok_or(Error::Url(UrlError::NoHostName))?.as_str();
-        let host = authority
-            .find('@')
-            .map(|idx| authority.split_at(idx + 1).1)
-            .unwrap_or_else(|| authority);
-
-        if host.is_empty() {
-            return Err(Error::Url(UrlError::EmptyHostName));
-        }
+        let host = host_header(&self)?;
 
         let req = Request::builder()
             .method("GET")
@@ -292,13 +469,23 @@ impl IntoClientRequest for httparse::Request<'_, '_> {
 ///
 /// # Example
 ///
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientRequestBuilder {
     uri: Uri,
     /// Additional [`Request`] handshake headers
     additional_headers: Vec<(String, String)>,
     /// Handsake subprotocols
     subprotocols: Vec<String>,
+}
+
+impl fmt::Debug for ClientRequestBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientRequestBuilder")
+            .field("endpoint", &endpoint_label(&self.uri))
+            .field("additional_header_count", &self.additional_headers.len())
+            .field("subprotocol_count", &self.subprotocols.len())
+            .finish()
+    }
 }
 
 impl ClientRequestBuilder {
@@ -342,5 +529,35 @@ impl IntoClientRequest for ClientRequestBuilder {
             headers.append("Sec-WebSocket-Protocol", protocols);
         }
         Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_redirect_preserves_same_origin_headers_and_refreshes_nonce() {
+        let mut request = "ws://localhost:8080/a/path?q=old".into_client_request().unwrap();
+        request.headers_mut().insert("X-Test-Identifier", "benign".parse().unwrap());
+        let first_key = request.headers()["Sec-WebSocket-Key"].clone();
+        let redirected = redirected_request(request, "../second?fresh").unwrap();
+        assert_eq!(redirected.uri(), "ws://localhost:8080/second?fresh");
+        assert_eq!(redirected.headers()[HOST], "localhost:8080");
+        assert_eq!(redirected.headers()["X-Test-Identifier"], "benign");
+        assert_ne!(redirected.headers()["Sec-WebSocket-Key"], first_key);
+    }
+
+    #[cfg(feature = "__rustls-tls")]
+    #[test]
+    fn kd4_default_rustls_connector_builds_without_installing_a_provider() {
+        let provider_before = rustls::crypto::CryptoProvider::get_default();
+        rustls_client_config(rustls::RootCertStore::empty()).unwrap();
+        let provider_after = rustls::crypto::CryptoProvider::get_default();
+        match (provider_before, provider_after) {
+            (None, None) => {}
+            (Some(before), Some(after)) => assert!(std::sync::Arc::ptr_eq(before, after)),
+            _ => panic!("connector changed the process provider"),
+        }
     }
 }

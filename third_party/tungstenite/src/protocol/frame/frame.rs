@@ -7,7 +7,6 @@ use std::{
     mem,
     result::Result as StdResult,
     str::Utf8Error,
-    string::String,
 };
 
 use super::{
@@ -91,8 +90,11 @@ impl FrameHeader {
         2 + LengthFormat::for_length(length).extra_bytes() + if self.mask.is_some() { 4 } else { 0 }
     }
 
-    /// Format a header for given payload size.
+    /// Format a header for a given payload size.
     pub fn format(&self, length: u64, output: &mut impl Write) -> Result<()> {
+        if length > i64::MAX as u64 {
+            return Err(invalid_frame_length());
+        }
         let mut buf = [0; Self::MAX_SIZE];
         self.format_buf(length, &mut &mut buf[..]);
         output.write_all(&buf[..self.len(length)])?;
@@ -177,8 +179,15 @@ impl FrameHeader {
                 match cursor.read_exact(&mut buffer[start..]) {
                     Err(ref err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
                     Err(err) => return Err(err.into()),
-                    Ok(()) => u64::from_be_bytes(buffer),
+                    Ok(()) => {}
                 }
+                let length = u64::from_be_bytes(buffer);
+                if length > i64::MAX as u64
+                    || LengthFormat::for_length(length).length_byte() != length_byte
+                {
+                    return Err(invalid_frame_length());
+                }
+                length
             } else {
                 u64::from(length_byte)
             }
@@ -209,6 +218,10 @@ impl FrameHeader {
     }
 }
 
+fn invalid_frame_length() -> Error {
+    std::io::Error::new(ErrorKind::InvalidData, "invalid WebSocket frame length encoding").into()
+}
+
 /// Whether this frame ends the current WebSocket message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fragment {
@@ -219,7 +232,7 @@ pub enum Fragment {
 }
 
 /// A struct representing a WebSocket frame.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Frame {
     encode_extensions: bool,
     header: FrameHeader,
@@ -263,12 +276,6 @@ impl Frame {
     #[inline]
     pub(crate) fn should_encode_extensions(&self) -> bool {
         self.encode_extensions
-    }
-
-    /// Test whether the frame is masked.
-    #[inline]
-    pub(crate) fn is_masked(&self) -> bool {
-        self.header.mask.is_some()
     }
 
     /// Generate a random mask for the frame.
@@ -402,7 +409,8 @@ impl Frame {
         Frame { encode_extensions: false, header: FrameHeader::default(), payload: payload.into() }
     }
 
-    /// Create a frame from given header and data.
+    /// Create a raw frame from a header and decoded (unmasked) data.
+    /// The caller is responsible for using protocol-valid flags, opcode, and payload.
     pub fn from_payload(header: FrameHeader, payload: Bytes) -> Self {
         Frame { encode_extensions: false, header, payload }
     }
@@ -434,34 +442,19 @@ impl Frame {
     }
 }
 
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("opcode", &self.header.opcode)
+            .field("is_final", &self.header.is_final)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
 impl fmt::Display for Frame {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        use std::fmt::Write;
-
-        write!(
-            f,
-            "
-<FRAME>
-final: {}
-reserved: {} {} {}
-opcode: {}
-length: {}
-payload length: {}
-payload: 0x{}
-            ",
-            self.header.is_final,
-            self.header.rsv1,
-            self.header.rsv2,
-            self.header.rsv3,
-            self.header.opcode,
-            // self.mask.map(|mask| format!("{:?}", mask)).unwrap_or("NONE".into()),
-            self.len(),
-            self.payload.len(),
-            self.payload.iter().fold(String::new(), |mut output, byte| {
-                _ = write!(output, "{byte:02x}");
-                output
-            })
-        )
+        fmt::Debug::fmt(self, f)
     }
 }
 

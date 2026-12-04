@@ -2,30 +2,38 @@
 //!
 //! # Example
 //!
+//! This example uses the `mm` feature.
+//!
 //! ```
+//! # #[cfg(feature = "mm")]
+//! # fn main() -> rustix::io::Result<()> {
 //! use rustix::fs::{ftruncate, Mode};
-//! use rustix::mm::{mmap, MapFlags, ProtFlags};
-//! use rustix::{io, shm};
+//! use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
+//! use rustix::shm;
 //! use std::mem::size_of;
 //! use std::ptr::null_mut;
 //!
-//! # fn example() -> io::Result<()> {
 //! // A type describing the data to be shared.
 //! #[repr(C)]
 //! struct MyBufferType {
-//!     // …
+//!     counter: u32,
 //! }
 //!
 //! // Create the shared memory object.
-//! let shm_path = "/rustix-shm-example";
+//! let shm_path = format!("/rustix-shm-example-{}", std::process::id());
 //! let fd = shm::open(
-//!     shm_path,
+//!     shm_path.as_str(),
 //!     shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
 //!     Mode::RUSR | Mode::WUSR,
 //! )?;
 //!
-//! // Resize the shared memory object to the size of our data.
-//! ftruncate(&fd, size_of::<MyBufferType>() as u64)?;
+//! // No other process needs to open this example object by name. Remove the
+//! // name now so later errors cannot leave it behind; the fd keeps the object
+//! // alive. If peers need to open it by name, coordinate unlinking with them.
+//! shm::unlink(shm_path.as_str())?;
+//!
+//! let size = size_of::<MyBufferType>();
+//! ftruncate(&fd, size as u64)?;
 //!
 //! // Map the shared memory object into our address space.
 //! //
@@ -35,7 +43,7 @@
 //! let ptr = unsafe {
 //!     mmap(
 //!         null_mut(),
-//!         size_of::<MyBufferType>(),
+//!         size,
 //!         ProtFlags::READ | ProtFlags::WRITE,
 //!         MapFlags::SHARED,
 //!         &fd,
@@ -43,12 +51,15 @@
 //!     )?
 //! };
 //!
-//! // Use `ptr`…
+//! // SAFETY: This mapping is writable and large enough for MyBufferType.
+//! // No other code accesses the mapping or has a descriptor to the object.
+//! unsafe { ptr.cast::<MyBufferType>().write(MyBufferType { counter: 0 }) };
 //!
-//! // Remove the shared memory object name.
-//! shm::unlink(shm_path)?;
-//! # Ok(())
+//! // SAFETY: The mapping is still live, and nothing will use it after this.
+//! unsafe { munmap(ptr, size) }
 //! # }
+//! # #[cfg(not(feature = "mm"))]
+//! # fn main() {}
 //! ```
 
 #![allow(unused_qualifications)]

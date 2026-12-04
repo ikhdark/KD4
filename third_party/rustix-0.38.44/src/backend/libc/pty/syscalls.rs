@@ -64,7 +64,14 @@ pub(crate) fn ptsname(fd: BorrowedFd<'_>, mut buffer: Vec<u8>) -> io::Result<CSt
                 ) -> c::c_int
             }
             if let Some(func) = ptsname_r.get() {
-                func(borrowed_fd(fd), buffer.as_mut_ptr().cast(), buffer.len())
+                let r = func(borrowed_fd(fd), buffer.as_mut_ptr().cast(), buffer.len());
+                // Older FreeBSD versions return -1 and set errno; newer
+                // versions may return the error number directly.
+                if r == -1 {
+                    libc_errno::errno().0
+                } else {
+                    r
+                }
             } else {
                 libc::ENOSYS
             }
@@ -85,7 +92,7 @@ pub(crate) fn ptsname(fd: BorrowedFd<'_>, mut buffer: Vec<u8>) -> io::Result<CSt
                 match c::ioctl(borrowed_fd(fd), c::TIOCPTYGNAME as _, &mut name) {
                     0 => {
                         let len = CStr::from_ptr(name.as_ptr().cast()).to_bytes().len();
-                        std::ptr::copy_nonoverlapping(name.as_ptr(), buffer.as_mut_ptr(), len + 1);
+                        core::ptr::copy_nonoverlapping(name.as_ptr(), buffer.as_mut_ptr(), len + 1);
                         0
                     }
                     _ => libc_errno::errno().0,

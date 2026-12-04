@@ -98,7 +98,7 @@ pub unsafe fn arm_set_tls(data: *mut c_void) -> io::Result<()> {
     backend::runtime::syscalls::tls::arm_set_tls(data)
 }
 
-/// `prctl(PR_SET_FS, data)`—Set the x86-64 `fs` register.
+/// `arch_prctl(ARCH_SET_FS, data)`—Set the calling thread's x86-64 FS base.
 ///
 /// # Safety
 ///
@@ -240,8 +240,8 @@ pub use backend::runtime::tls::StartupTlsInfo;
 
 /// `fork()`—Creates a new process by duplicating the calling process.
 ///
-/// On success, the pid of the child process is returned in the parent, and
-/// `None` is returned in the child.
+/// On success, the parent gets [`Fork::Parent`] and the child gets
+/// [`Fork::Child`]. Both variants contain the child's PID.
 ///
 /// Unlike its POSIX and libc counterparts, this `fork` does not invoke any
 /// handlers (such as those registered with `pthread_atfork`).
@@ -434,7 +434,7 @@ pub unsafe fn tkill(tid: Pid, sig: Signal) -> io::Result<()> {
     backend::runtime::syscalls::tkill(tid, sig)
 }
 
-/// `rt_sigprocmask(how, set, oldset)`—Adjust the process signal mask.
+/// `rt_sigprocmask(how, set, oldset)`—Adjust the calling thread's signal mask.
 ///
 /// # Safety
 ///
@@ -478,6 +478,10 @@ pub fn sigsuspend(set: &Sigset) -> io::Result<()> {
 }
 
 /// `sigwait(set)`—Wait for signals.
+///
+/// The return type [`Signal`] cannot represent real-time signals. To wait
+/// for real-time signals, use [`sigwaitinfo`] and inspect the returned signal
+/// information instead.
 ///
 /// # Safety
 ///
@@ -593,7 +597,8 @@ pub const SIGRTMAX: u32 = {
         linux_raw_sys::general::SIGRTMAX
     }
 
-    // On platforms that don't, derive it from `_NSIG`.
+    // In the Linux kernel headers, `_NSIG` is the inclusive maximum signal
+    // number on these architectures. libc's similarly named bound is exclusive.
     #[cfg(any(
         target_arch = "arm",
         target_arch = "s390x",
@@ -601,6 +606,6 @@ pub const SIGRTMAX: u32 = {
         target_arch = "x86_64",
     ))]
     {
-        linux_raw_sys::general::_NSIG - 1
+        linux_raw_sys::general::_NSIG
     }
 };

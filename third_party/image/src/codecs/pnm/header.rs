@@ -26,12 +26,10 @@ pub enum PnmSubtype {
     ArbitraryMap,
 }
 
-/// Stores the complete header data of a file.
+/// Stores the structured PNM header fields.
 ///
-/// Internally, provides mechanisms for lossless reencoding. After reading a file with the decoder
-/// it is possible to recover the header and construct an encoder. Using the encoder on the just
-/// loaded image should result in a byte copy of the original file (for single image pnms without
-/// additional trailing data).
+/// The decoder does not retain original comments or formatting. Writing back a
+/// parsed header serializes its fields but does not reproduce the original bytes.
 #[derive(Clone)]
 pub struct PnmHeader {
     pub(crate) decoded: HeaderRecord,

@@ -165,34 +165,46 @@ impl Jar {
 
 impl CookieStore for Jar {
     fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &url::Url) {
-        let iter =
-            cookie_headers.filter_map(|val| Cookie::parse(val).map(|c| c.0.into_owned()).ok());
+        let cookies: Vec<_> = cookie_headers
+            .filter_map(|value| {
+                Cookie::parse(value)
+                    .ok()
+                    .map(|cookie| cookie.0.into_owned())
+            })
+            .collect();
 
-        self.0.write().unwrap().store_response_cookies(iter, url);
+        if !cookies.is_empty() {
+            self.0
+                .write()
+                .unwrap()
+                .store_response_cookies(cookies.into_iter(), url);
+        }
     }
 
     fn cookies(&self, url: &url::Url) -> Option<HeaderValue> {
-        let s = self
-            .0
-            .read()
-            .unwrap()
-            .get_request_values(url)
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let mut header = String::new();
+        for (name, value) in self.0.read().unwrap().get_request_values(url) {
+            if !header.is_empty() {
+                header.push_str("; ");
+            }
+            header.push_str(name);
+            header.push('=');
+            header.push_str(value);
+        }
 
-        if s.is_empty() {
+        if header.is_empty() {
             return None;
         }
 
-        HeaderValue::from_maybe_shared(Bytes::from(s)).ok()
+        let mut header = HeaderValue::from_maybe_shared(Bytes::from(header)).ok()?;
+        header.set_sensitive(true);
+        Some(header)
     }
 }
 
 pub(crate) mod service {
     use crate::cookie;
     use http::{Request, Response};
-    use http_body::Body;
     use pin_project_lite::pin_project;
     use std::future::Future;
     use std::pin::Pin;
@@ -222,8 +234,7 @@ pub(crate) mod service {
 
     impl<ReqBody, ResBody, S> Service<Request<ReqBody>> for CookieService<S>
     where
-        S: Service<Request<ReqBody>, Response = Response<ResBody>> + Clone,
-        ReqBody: Body + Default,
+        S: Service<Request<ReqBody>, Response = Response<ResBody>>,
     {
         type Response = Response<ResBody>;
         type Error = S::Error;
@@ -235,21 +246,17 @@ pub(crate) mod service {
         }
 
         fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
-            let clone = self.inner.clone();
-            let mut inner = std::mem::replace(&mut self.inner, clone);
-            let url = Url::parse(req.uri().to_string().as_str()).expect("invalid URL");
-            if let Some(cookie_store) = self.cookie_store.as_ref() {
-                if req.headers().get(crate::header::COOKIE).is_none() {
-                    let headers = req.headers_mut();
-                    crate::util::add_cookie_header(headers, &**cookie_store, &url);
+            let cookies = self.cookie_store.as_ref().map(|store| {
+                let url = Url::parse(&req.uri().to_string()).expect("invalid URL");
+                if !req.headers().contains_key(crate::header::COOKIE) {
+                    crate::util::add_cookie_header(req.headers_mut(), &**store, &url);
                 }
-            }
+                (Arc::clone(store), url)
+            });
 
-            let cookie_store = self.cookie_store.clone();
             ResponseFuture {
-                future: inner.call(req),
-                cookie_store,
-                url,
+                future: self.inner.call(req),
+                cookies,
             }
         }
     }
@@ -264,15 +271,13 @@ pub(crate) mod service {
         {
             #[pin]
             future: S::Future,
-            cookie_store: Option<Arc<dyn cookie::CookieStore>>,
-            url: Url,
+            cookies: Option<(Arc<dyn cookie::CookieStore>, Url)>,
         }
     }
 
     impl<S, ReqBody, ResBody> Future for ResponseFuture<S, ReqBody>
     where
-        S: Service<Request<ReqBody>, Response = Response<ResBody>> + Clone,
-        ReqBody: Body + Default,
+        S: Service<Request<ReqBody>, Response = Response<ResBody>>,
     {
         type Output = Result<Response<ResBody>, S::Error>;
 
@@ -280,13 +285,118 @@ pub(crate) mod service {
             let this = self.project();
             let res = ready!(this.future.poll(cx)?);
 
-            if let Some(cookie_store) = this.cookie_store.as_ref() {
+            if let Some((cookie_store, url)) = this.cookies.as_ref() {
                 let mut cookies = cookie::extract_response_cookie_headers(res.headers()).peekable();
                 if cookies.peek().is_some() {
-                    cookie_store.set_cookies(&mut cookies, this.url);
+                    cookie_store.set_cookies(&mut cookies, url);
                 }
             }
             Poll::Ready(Ok(res))
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use http::{header, Request, Response};
+    use std::future::{ready, Ready};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tower::{service_fn, Service, ServiceExt};
+
+    #[test]
+    fn audit_cookie_wire_values_and_lock_boundary() {
+        let jar = Jar::default();
+        let url = "https://example.test/".parse().unwrap();
+        assert!(jar.cookies(&url).is_none());
+        let input = [
+            HeaderValue::from_static("fixture=example-cookie"),
+            HeaderValue::from_static("empty="),
+            HeaderValue::from_static("not-a-cookie"),
+        ];
+        jar.set_cookies(
+            &mut input.iter().inspect(|_| {
+                assert!(
+                    jar.0.try_read().is_ok(),
+                    "input polled under the write lock"
+                );
+            }),
+            &url,
+        );
+        let store = jar.0.read().unwrap();
+        let expected = store
+            .get_request_values(&url)
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        drop(store);
+        let header = jar.cookies(&url).unwrap();
+        assert_eq!(header.as_bytes(), expected.as_bytes());
+        assert_eq!(expected.split("; ").count(), 2);
+        assert!(header.is_sensitive());
+        assert!(!format!("{header:?}").contains("example-cookie"));
+    }
+
+    #[tokio::test]
+    async fn audit_disabled_cookie_middleware_preserves_readied_nonclone_service() {
+        struct Stateful(u8);
+
+        impl Service<Request<()>> for Stateful {
+            type Response = Response<u8>;
+            type Error = std::convert::Infallible;
+            type Future = Ready<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                self.0 += 1;
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _: Request<()>) -> Self::Future {
+                self.0 += 1;
+                ready(Ok(Response::new(self.0)))
+            }
+        }
+
+        let mut service = service::CookieService::new(Stateful(0), None);
+        for value in [2, 4] {
+            let res = service
+                .ready()
+                .await
+                .unwrap()
+                .call(Request::new(()))
+                .await
+                .unwrap();
+            assert_eq!(*res.body(), value);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_explicit_cookie_does_not_disable_response_store() {
+        let jar = Arc::new(Jar::default());
+        let inner = service_fn(|req: Request<()>| {
+            assert_eq!(req.headers()[header::COOKIE], "manual=1");
+            ready(Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .header(header::SET_COOKIE, "response=2")
+                    .body(())
+                    .unwrap(),
+            ))
+        });
+        service::CookieService::new(inner, Some(jar.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri("https://example.test/")
+                    .header(header::COOKIE, "manual=1")
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            jar.cookies(&"https://example.test/".parse().unwrap())
+                .unwrap(),
+            "response=2"
+        );
     }
 }

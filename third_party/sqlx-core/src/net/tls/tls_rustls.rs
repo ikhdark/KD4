@@ -25,7 +25,14 @@ use crate::net::Socket;
 pub struct RustlsSocket<S: Socket> {
     inner: StdSocket<S>,
     state: ClientConnection,
-    close_notify_sent: bool,
+    closing: CloseState,
+}
+
+#[derive(Clone, Copy)]
+enum CloseState {
+    Open,
+    Sending,
+    ShuttingDown,
 }
 
 impl<S: Socket> RustlsSocket<S> {
@@ -72,25 +79,31 @@ impl<S: Socket> Socket for RustlsSocket<S> {
         // so a close (which flushes first) would hang if the peer has nothing more to say.
         while self.state.wants_write() {
             match self.state.write_tls(&mut self.inner) {
-                // The transport accepts no more; `complete_io()` treats this as EOF too.
-                Ok(0) => break,
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    ready!(self.inner.poll_ready(cx))?;
+                    ready!(self.inner.socket.poll_write_ready(cx))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        Poll::Ready(self.inner.flush())
+        self.inner.socket.poll_flush(cx)
     }
 
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.close_notify_sent {
+        if matches!(self.closing, CloseState::Open) {
             self.state.send_close_notify();
-            self.close_notify_sent = true;
+            self.closing = CloseState::Sending;
         }
 
-        ready!(self.poll_complete_io(cx))?;
+        if matches!(self.closing, CloseState::Sending) {
+            ready!(self.poll_flush(cx))?;
+            self.closing = CloseState::ShuttingDown;
+        }
 
         // Server can close socket as soon as it receives the connection shutdown request.
         // We shouldn't expect it to stick around for the TLS session to close cleanly.
@@ -156,24 +169,32 @@ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Err
                 .with_no_client_auth()
         }
     } else {
+        #[cfg(feature = "rustls-native-certs")]
+        let mut cert_store = crate::rt::spawn_blocking(import_root_certs).await;
+        #[cfg(not(feature = "rustls-native-certs"))]
         let mut cert_store = import_root_certs();
 
         if let Some(ca) = tls_config.root_cert_path {
             let data = ca.data().await?;
 
-            for result in CertificateDer::pem_slice_iter(&data) {
-                let Ok(cert) = result else {
-                    return Err(Error::Tls(format!("Invalid certificate {ca}").into()));
-                };
-
-                cert_store.add(cert).map_err(|err| Error::Tls(err.into()))?;
+            let mut certs = CertificateDer::pem_slice_iter(&data).peekable();
+            if certs.peek().is_none() {
+                return Err(Error::Configuration(
+                    "no certificates in configured TLS root bundle".into(),
+                ));
+            }
+            for cert in certs {
+                cert_store
+                    .add(cert.map_err(Error::tls)?)
+                    .map_err(Error::tls)?;
             }
         }
 
         if tls_config.accept_invalid_hostnames {
-            let verifier = WebPkiServerVerifier::builder(Arc::new(cert_store))
-                .build()
-                .map_err(|err| Error::Tls(err.into()))?;
+            let verifier =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(cert_store), provider)
+                    .build()
+                    .map_err(|err| Error::Tls(err.into()))?;
 
             if let Some(user_auth) = user_auth {
                 config
@@ -217,7 +238,7 @@ where
     let mut socket = RustlsSocket {
         inner: StdSocket::new(socket),
         state: ClientConnection::new(connector.config.clone(), host).map_err(Error::tls)?,
-        close_notify_sent: false,
+        closing: CloseState::Open,
     };
 
     // Performs the TLS handshake or bails
@@ -403,6 +424,11 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
     #[derive(Default)]
     struct SilentPeer {
         received: Vec<u8>,
+        partial_then_pending: bool,
+        block_write: bool,
+        zero_write: bool,
+        shutdown_once_pending: bool,
+        shutdown_polls: usize,
     }
 
     impl Socket for SilentPeer {
@@ -411,8 +437,20 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
         }
 
         fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.received.extend_from_slice(buf);
-            Ok(buf.len())
+            if std::mem::take(&mut self.zero_write) {
+                return Ok(0);
+            }
+            if self.block_write {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = if std::mem::take(&mut self.partial_then_pending) {
+                self.block_write = true;
+                buf.len().min(3)
+            } else {
+                buf.len()
+            };
+            self.received.extend_from_slice(&buf[..count]);
+            Ok(count)
         }
 
         fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -420,11 +458,20 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
         }
 
         fn poll_write_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            if self.block_write {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
         }
 
         fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+            self.shutdown_polls += 1;
+            if std::mem::take(&mut self.shutdown_once_pending) {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
         }
     }
 
@@ -453,10 +500,7 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
         );
     }
 
-    // A flush with nothing left to write used to read and wait for the peer to send something,
-    // so a close, which flushes first, never ended if the peer had nothing more to say (#4449).
-    #[test]
-    fn flush_and_shutdown_do_not_wait_for_a_silent_peer() {
+    fn connected() -> (RustlsSocket<SilentPeer>, ServerConnection) {
         let mut cx = Context::from_waker(Waker::noop());
 
         // The client's config as `sslmode=require` builds it; loading no files, it's ready at once.
@@ -491,11 +535,19 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
             transfer(&mut server, &mut client);
         }
 
-        let mut socket = RustlsSocket {
+        let socket = RustlsSocket {
             inner: StdSocket::new(SilentPeer::default()),
             state: client,
-            close_notify_sent: false,
+            closing: CloseState::Open,
         };
+        (socket, server)
+    }
+
+    // A flush with nothing left to write must not wait for a peer (#4449).
+    #[test]
+    fn flush_and_shutdown_do_not_wait_for_a_silent_peer() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let (mut socket, mut server) = connected();
 
         // A write is flushed out.
         assert_eq!(socket.try_write(b"ping").unwrap(), 4);
@@ -514,5 +566,75 @@ MC4CAQAwBQYDK2VwBCIEID8jex+k7LAgC5JfhRHaleP+dhL1s4NemFDa1CMKvcuu
         server.reader().read_to_end(&mut received).unwrap();
         assert_eq!(received, b"ping");
         assert!(server.process_new_packets().unwrap().peer_has_closed());
+    }
+
+    #[test]
+    fn shutdown_drains_close_notify_before_polling_transport_shutdown() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let (mut socket, mut server) = connected();
+        socket.inner.socket.partial_then_pending = true;
+        socket.inner.socket.shutdown_once_pending = true;
+
+        assert!(socket.poll_shutdown(&mut cx).is_pending());
+        assert_eq!(socket.inner.socket.received.len(), 3);
+        assert_eq!(socket.inner.socket.shutdown_polls, 0);
+        socket.inner.socket.block_write = false;
+
+        assert!(socket.poll_shutdown(&mut cx).is_pending());
+        assert_eq!(socket.inner.socket.shutdown_polls, 1);
+        deliver(&socket.inner.socket.received, &mut server);
+        assert!(server.process_new_packets().unwrap().peer_has_closed());
+
+        let wire_len = socket.inner.socket.received.len();
+        assert_ready_ok(socket.poll_shutdown(&mut cx));
+        assert_eq!(socket.inner.socket.shutdown_polls, 2);
+        assert_eq!(socket.inner.socket.received.len(), wire_len);
+    }
+
+    #[test]
+    fn pending_tls_output_cannot_be_acknowledged_after_a_zero_write() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let (mut socket, mut server) = connected();
+        assert_eq!(socket.try_write(b"ping").unwrap(), 4);
+        socket.inner.socket.zero_write = true;
+
+        let Poll::Ready(Err(err)) = socket.poll_flush(&mut cx) else {
+            panic!("nonempty zero write must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert!(socket.inner.socket.received.is_empty());
+
+        assert_ready_ok(socket.poll_flush(&mut cx));
+        deliver(&socket.inner.socket.received, &mut server);
+        let mut payload = [0; 4];
+        server.reader().read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"ping");
+    }
+
+    #[cfg(feature = "_rt-tokio")]
+    #[test]
+    fn custom_roots_are_validated_by_the_selected_provider() {
+        use crate::net::tls::CertificateInput;
+
+        let empty = CertificateInput::Inline(Vec::new());
+        let cert = CertificateInput::Inline(CERT.as_bytes().to_vec());
+        let config = |root| TlsConfig {
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: true,
+            root_cert_path: Some(root),
+            client_cert_path: None,
+            client_key_path: None,
+        };
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(matches!(
+                    connector(config(&empty)).await,
+                    Err(Error::Configuration(_))
+                ));
+                connector(config(&cert)).await.unwrap();
+            });
     }
 }

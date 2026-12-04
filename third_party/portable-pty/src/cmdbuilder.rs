@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use anyhow::Context;
 #[cfg(feature = "serde_support")]
 use serde_derive::*;
@@ -6,9 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-#[cfg(unix)]
-use std::path::Component;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Used to deal with Windows having case-insensitive environment variables.
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
@@ -25,57 +22,264 @@ struct EnvEntry {
     value: OsString,
 }
 
-impl EnvEntry {
-    fn map_key(k: OsString) -> OsString {
-        if cfg!(windows) {
-            // Best-effort lowercase transformation of an os string
-            match k.to_str() {
-                Some(s) => s.to_lowercase().into(),
-                None => k,
+#[cfg(not(windows))]
+type EnvKey = OsString;
+#[cfg(not(windows))]
+type EnvKeyRef = OsStr;
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct EnvKey(OsString);
+
+#[cfg(windows)]
+impl std::borrow::Borrow<EnvKeyRef> for EnvKey {
+    fn borrow(&self) -> &EnvKeyRef {
+        EnvKeyRef::new(&self.0)
+    }
+}
+
+// Eq and Ord must agree for both owned and borrowed keys. Keep the spelling in
+// EnvEntry, and compare names once under Windows' environment ordering rules.
+#[cfg(windows)]
+#[repr(transparent)]
+struct EnvKeyRef(OsStr);
+
+#[cfg(windows)]
+impl EnvKeyRef {
+    fn new(key: &OsStr) -> &Self {
+        // SAFETY: This transparent wrapper has the layout and metadata of OsStr.
+        unsafe { &*(key as *const OsStr as *const Self) }
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for EnvKeyRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+#[cfg(windows)]
+impl Eq for EnvKeyRef {}
+
+#[cfg(windows)]
+impl PartialOrd for EnvKeyRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(windows)]
+impl Ord for EnvKeyRef {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        use std::convert::TryFrom;
+
+        let a = self.0.as_encoded_bytes();
+        let b = other.0.as_encoded_bytes();
+        if a.is_ascii() && b.is_ascii() {
+            return a
+                .iter()
+                .map(u8::to_ascii_uppercase)
+                .cmp(b.iter().map(u8::to_ascii_uppercase));
+        }
+
+        fn wide<'a>(key: &OsStr, buf: &'a mut [u16; 128]) -> std::borrow::Cow<'a, [u16]> {
+            let mut len = 0;
+            for unit in key.encode_wide() {
+                if len == buf.len() {
+                    return std::borrow::Cow::Owned(key.encode_wide().collect());
+                }
+                buf[len] = unit;
+                len += 1;
             }
+            std::borrow::Cow::Borrowed(&buf[..len])
+        }
+
+        let mut a_buf = [0; 128];
+        let mut b_buf = [0; 128];
+        let a = wide(&self.0, &mut a_buf);
+        let b = wide(&other.0, &mut b_buf);
+        if a.is_empty() || b.is_empty() {
+            return a.len().cmp(&b.len());
+        }
+
+        match (i32::try_from(a.len()), i32::try_from(b.len())) {
+            (Ok(a_len), Ok(b_len)) => {
+                // SAFETY: Each length exactly describes its live UTF-16 buffer.
+                match unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) } {
+                    1 => Ordering::Less,
+                    2 => Ordering::Equal,
+                    3 => Ordering::Greater,
+                    _ => a.cmp(&b),
+                }
+            }
+            // Values too large for the Windows comparison API cannot be used
+            // in a process environment. Still provide a total order for them.
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => a.cmp(&b),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for EnvKey {
+    fn eq(&self, other: &Self) -> bool {
+        EnvKeyRef::new(&self.0) == EnvKeyRef::new(&other.0)
+    }
+}
+
+#[cfg(windows)]
+impl Eq for EnvKey {}
+
+#[cfg(windows)]
+impl PartialOrd for EnvKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(windows)]
+impl Ord for EnvKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        EnvKeyRef::new(&self.0).cmp(EnvKeyRef::new(&other.0))
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CompareStringOrdinal(
+        first: *const u16,
+        first_len: i32,
+        second: *const u16,
+        second_len: i32,
+        ignore_case: i32,
+    ) -> i32;
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+fn env_key(key: OsString) -> EnvKey {
+    #[cfg(windows)]
+    {
+        EnvKey(key)
+    }
+    #[cfg(not(windows))]
+    key
+}
+
+fn env_key_ref(key: &OsStr) -> &EnvKeyRef {
+    #[cfg(windows)]
+    {
+        EnvKeyRef::new(key)
+    }
+    #[cfg(not(windows))]
+    key
+}
+
+type EnvMap = BTreeMap<EnvKey, EnvEntry>;
+
+#[cfg(all(windows, feature = "serde_support"))]
+fn serialize_env<S: serde::Serializer>(env: &EnvMap, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+
+    let mut map = serializer.serialize_map(Some(env.len()))?;
+    for entry in env.values() {
+        // Preserve legacy lowercase wire keys where that spelling denotes the
+        // same Windows name. The preferred_key still holds the exact spelling.
+        let key = &entry.preferred_key;
+        let legacy = key.to_str().map(|s| OsString::from(s.to_lowercase()));
+        let wire_key = legacy
+            .as_deref()
+            .filter(|legacy| env_key_ref(legacy) == env_key_ref(key))
+            .unwrap_or(key);
+        map.serialize_entry(wire_key, entry)?;
+    }
+    map.end()
+}
+
+#[cfg(all(windows, feature = "serde_support"))]
+fn deserialize_env<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<EnvMap, D::Error> {
+    let legacy = <BTreeMap<OsString, EnvEntry> as serde::Deserialize>::deserialize(deserializer)?;
+    let mut map = EnvMap::new();
+    for entry in legacy.into_values() {
+        let key = env_key(entry.preferred_key.clone());
+        if map
+            .get(&key)
+            .is_none_or(|existing| existing.is_from_base_env || !entry.is_from_base_env)
+        {
+            map.insert(key, entry);
+        }
+    }
+    Ok(map)
+}
+
+#[cfg(unix)]
+fn passwd_field(field: impl FnOnce(libc::passwd) -> *const libc::c_char) -> Option<OsString> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf = vec![0u8; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: Both output pointers and the sized caller-owned buffer are
+        // live for the lookup. No pointer into passwd storage escapes this function.
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE {
+            let len = buf.len();
+            buf.try_reserve_exact(len).ok()?;
+            buf.resize(len.checked_mul(2)?, 0);
         } else {
-            k
+            if status != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: Successful getpwuid_r with a non-null result initialized
+            // entry and put its NUL-terminated strings in buf.
+            let ptr = field(unsafe { entry.assume_init() });
+            if ptr.is_null() {
+                return None;
+            }
+            return Some(OsStr::from_bytes(unsafe { CStr::from_ptr(ptr) }.to_bytes()).to_owned());
         }
     }
 }
 
 #[cfg(unix)]
-fn get_shell() -> String {
+fn is_executable_shell(shell: &Path) -> bool {
     use nix::unistd::{access, AccessFlags};
-    use std::ffi::CStr;
-    use std::str;
+    shell.is_file() && access(shell, AccessFlags::X_OK).is_ok()
+}
 
-    let ent = unsafe { libc::getpwuid(libc::getuid()) };
-    if !ent.is_null() {
-        let shell = unsafe { CStr::from_ptr((*ent).pw_shell) };
-        match shell.to_str().map(str::to_owned) {
-            Err(err) => {
-                log::warn!(
-                    "passwd database shell could not be \
-                     represented as utf-8: {err:#}, \
-                     falling back to /bin/sh"
-                );
-            }
-            Ok(shell) => {
-                if let Err(err) = access(Path::new(&shell), AccessFlags::X_OK) {
-                    log::warn!(
-                        "passwd database shell={shell:?} which is \
-                         not executable ({err:#}), falling back to /bin/sh"
-                    );
-                } else {
-                    return shell;
-                }
-            }
+#[cfg(unix)]
+fn passwd_shell(cwd: &Path) -> OsString {
+    if let Some(shell) = passwd_field(|entry| entry.pw_shell) {
+        let path = cwd.join(&shell);
+        if is_executable_shell(&path) {
+            return path.into_os_string();
         }
+        log::warn!("passwd database shell={shell:?} is not executable; falling back to /bin/sh");
     }
     "/bin/sh".into()
 }
 
-fn get_base_env() -> BTreeMap<OsString, EnvEntry> {
-    let mut env: BTreeMap<OsString, EnvEntry> = std::env::vars_os()
+fn get_base_env() -> EnvMap {
+    // Capture the parent environment at construction time, exactly as inherited
+    // by ordinary subprocesses. On Windows registry templates are not the
+    // process environment: reloading them would discard session-local overrides.
+    let env: EnvMap = std::env::vars_os()
         .map(|(key, value)| {
             (
-                EnvEntry::map_key(key.clone()),
+                env_key(key.clone()),
                 EnvEntry {
                     is_from_base_env: true,
                     preferred_key: key,
@@ -86,123 +290,33 @@ fn get_base_env() -> BTreeMap<OsString, EnvEntry> {
         .collect();
 
     #[cfg(unix)]
-    {
-        let key = EnvEntry::map_key("SHELL".into());
-        // Only set the value of SHELL if it isn't already set
-        if !env.contains_key(&key) {
-            env.insert(
-                EnvEntry::map_key("SHELL".into()),
-                EnvEntry {
-                    is_from_base_env: true,
-                    preferred_key: "SHELL".into(),
-                    value: get_shell().into(),
-                },
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        use winapi::um::processenv::ExpandEnvironmentStringsW;
-        use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-        use winreg::types::FromRegValue;
-        use winreg::{RegKey, RegValue};
-
-        fn reg_value_to_string(value: &RegValue) -> anyhow::Result<OsString> {
-            match value.vtype {
-                RegType::REG_EXPAND_SZ => {
-                    let src = unsafe {
-                        std::slice::from_raw_parts(
-                            value.bytes.as_ptr() as *const u16,
-                            value.bytes.len() / 2,
-                        )
-                    };
-                    let size =
-                        unsafe { ExpandEnvironmentStringsW(src.as_ptr(), std::ptr::null_mut(), 0) };
-                    let mut buf = vec![0u16; size as usize + 1];
-                    unsafe {
-                        ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
-                    };
-
-                    let mut buf = buf.as_slice();
-                    while let Some(0) = buf.last() {
-                        buf = &buf[0..buf.len() - 1];
-                    }
-                    Ok(OsString::from_wide(buf))
-                }
-                _ => Ok(OsString::from_reg_value(value)?),
-            }
-        }
-
-        if let Ok(sys_env) = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey("System\\CurrentControlSet\\Control\\Session Manager\\Environment")
-        {
-            for res in sys_env.enum_values() {
-                if let Ok((name, value)) = res {
-                    if name.to_ascii_lowercase() == "username" {
-                        continue;
-                    }
-                    if let Ok(value) = reg_value_to_string(&value) {
-                        log::trace!("adding SYS env: {:?} {:?}", name, value);
-                        env.insert(
-                            EnvEntry::map_key(name.clone().into()),
-                            EnvEntry {
-                                is_from_base_env: true,
-                                preferred_key: name.into(),
-                                value,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Ok(sys_env) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
-            for res in sys_env.enum_values() {
-                if let Ok((name, value)) = res {
-                    if let Ok(value) = reg_value_to_string(&value) {
-                        // Merge the system and user paths together
-                        let value = if name.to_ascii_lowercase() == "path" {
-                            match env.get(&EnvEntry::map_key(name.clone().into())) {
-                                Some(entry) => {
-                                    let mut result = OsString::new();
-                                    result.push(&entry.value);
-                                    result.push(";");
-                                    result.push(&value);
-                                    result
-                                }
-                                None => value,
-                            }
-                        } else {
-                            value
-                        };
-
-                        log::trace!("adding USER env: {:?} {:?}", name, value);
-                        env.insert(
-                            EnvEntry::map_key(name.clone().into()),
-                            EnvEntry {
-                                is_from_base_env: true,
-                                preferred_key: name.into(),
-                                value,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
+    let env = {
+        let mut env = env;
+        env.entry(env_key("SHELL".into()))
+            .or_insert_with(|| EnvEntry {
+                is_from_base_env: true,
+                preferred_key: "SHELL".into(),
+                value: passwd_shell(Path::new("")),
+            });
+        env
+    };
 
     env
 }
 
 /// `CommandBuilder` is used to prepare a command to be spawned into a pty.
 /// The interface is intentionally similar to that of `std::process::Command`.
+/// The environment is captured when the builder is created; explicit changes
+/// to the builder then apply independently of the parent process.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde_support", derive(Serialize, Deserialize))]
 pub struct CommandBuilder {
     args: Vec<OsString>,
-    envs: BTreeMap<OsString, EnvEntry>,
+    #[cfg_attr(
+        all(windows, feature = "serde_support"),
+        serde(serialize_with = "serialize_env", deserialize_with = "deserialize_env")
+    )]
+    envs: EnvMap,
     cwd: Option<OsString>,
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
@@ -304,7 +418,7 @@ impl CommandBuilder {
         let key: OsString = key.as_ref().into();
         let value: OsString = value.as_ref().into();
         self.envs.insert(
-            EnvEntry::map_key(key.clone()),
+            env_key(key.clone()),
             EnvEntry {
                 is_from_base_env: false,
                 preferred_key: key,
@@ -317,8 +431,7 @@ impl CommandBuilder {
     where
         K: AsRef<OsStr>,
     {
-        let key = key.as_ref().into();
-        self.envs.remove(&EnvEntry::map_key(key));
+        self.envs.remove(env_key_ref(key.as_ref()));
     }
 
     pub fn env_clear(&mut self) {
@@ -329,14 +442,9 @@ impl CommandBuilder {
     where
         K: AsRef<OsStr>,
     {
-        let key = key.as_ref().into();
-        self.envs.get(&EnvEntry::map_key(key)).map(
-            |EnvEntry {
-                 is_from_base_env: _,
-                 preferred_key: _,
-                 value,
-             }| value.as_os_str(),
-        )
+        self.envs
+            .get(env_key_ref(key.as_ref()))
+            .map(|entry| entry.value.as_os_str())
     }
 
     pub fn cwd<D>(&mut self, dir: D)
@@ -423,7 +531,7 @@ impl CommandBuilder {
 
             // If the requested executable is explicitly relative to cwd,
             // then check only there.
-            if is_cwd_relative_path(exe_path) {
+            if is_unix_pathname(exe) {
                 let abs_path = cwd.join(exe_path);
 
                 if abs_path.is_dir() {
@@ -448,7 +556,7 @@ impl CommandBuilder {
 
             if let Some(path) = self.resolve_path() {
                 for path in std::env::split_paths(&path) {
-                    let candidate = cwd.join(&path).join(&exe);
+                    let candidate = cwd.join(path).join(exe);
 
                     if candidate.is_dir() {
                         errors.push(format!("{} exists but is a directory", candidate.display()));
@@ -498,25 +606,23 @@ impl CommandBuilder {
     pub(crate) fn as_command(&self) -> anyhow::Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
 
-        let home = self.get_home_dir()?;
-        let dir: &OsStr = self
-            .cwd
-            .as_ref()
-            .map(|dir| dir.as_os_str())
-            .filter(|dir| std::path::Path::new(dir).is_dir())
-            .unwrap_or(home.as_ref());
-        let shell = self.get_shell();
+        let requested_dir = self.cwd.clone().unwrap_or_else(|| self.get_home_dir());
+        let dir = std::path::absolute(Path::new(&requested_dir))
+            .with_context(|| format!("failed to resolve working directory {requested_dir:?}"))?;
+        anyhow::ensure!(dir.is_dir(), "working directory {dir:?} is not a directory");
 
         let mut cmd = if self.is_default_prog() {
+            let shell = self.shell_in(&dir);
             let mut cmd = std::process::Command::new(&shell);
 
-            // Run the shell as a login shell by prefixing the shell's
-            // basename with `-` and setting that as argv0
-            let basename = shell.rsplit('/').next().unwrap_or(&shell);
-            cmd.arg0(&format!("-{}", basename));
+            // Preserve non-UTF-8 shell basenames when constructing login argv0.
+            let basename = Path::new(&shell).file_name().unwrap_or(&shell);
+            let mut login_name = OsString::from("-");
+            login_name.push(basename);
+            cmd.arg0(login_name);
             cmd
         } else {
-            let resolved = self.search_path(&self.args[0], dir)?;
+            let resolved = self.search_path(&self.args[0], dir.as_os_str())?;
             let mut cmd = std::process::Command::new(&resolved);
             cmd.arg0(&self.args[0]);
             cmd.args(&self.args[1..]);
@@ -524,177 +630,306 @@ impl CommandBuilder {
         };
 
         cmd.current_dir(dir);
-
         cmd.env_clear();
-        cmd.env("SHELL", shell);
-        cmd.envs(self.envs.values().map(
-            |EnvEntry {
-                 is_from_base_env: _,
-                 preferred_key,
-                 value,
-             }| (preferred_key.as_os_str(), value.as_os_str()),
-        ));
+        cmd.envs(
+            self.envs
+                .values()
+                .map(|entry| (&entry.preferred_key, &entry.value)),
+        );
 
         Ok(cmd)
     }
 
-    /// Determine which shell to run.
-    /// We take the contents of the $SHELL env var first, then
-    /// fall back to looking it up from the password database.
-    pub fn get_shell(&self) -> String {
-        use nix::unistd::{access, AccessFlags};
-
-        if let Some(shell) = self.get_env("SHELL").and_then(OsStr::to_str) {
-            match access(shell, AccessFlags::X_OK) {
-                Ok(()) => return shell.into(),
-                Err(err) => log::warn!(
-                    "$SHELL -> {shell:?} which is \
-                     not executable ({err:#}), falling back to password db lookup"
-                ),
+    fn shell_in(&self, cwd: &Path) -> OsString {
+        if let Some(shell) = self.get_env("SHELL") {
+            let path = cwd.join(shell);
+            if is_executable_shell(&path) {
+                return path.into_os_string();
             }
+            log::warn!("$SHELL -> {shell:?} is not executable; falling back to password db lookup");
         }
 
-        get_shell().into()
+        passwd_shell(cwd)
     }
 
-    fn get_home_dir(&self) -> anyhow::Result<String> {
-        if let Some(home_dir) = self.get_env("HOME").and_then(OsStr::to_str) {
-            return Ok(home_dir.into());
-        }
+    /// Determine which shell to run, represented lossily for display.
+    /// Use the configured SHELL first, then the password database.
+    pub fn get_shell(&self) -> String {
+        self.shell_in(Path::new("")).to_string_lossy().into_owned()
+    }
 
-        let ent = unsafe { libc::getpwuid(libc::getuid()) };
-        if ent.is_null() {
-            Ok("/".into())
-        } else {
-            use std::ffi::CStr;
-            use std::str;
-            let home = unsafe { CStr::from_ptr((*ent).pw_dir) };
-            home.to_str()
-                .map(str::to_owned)
-                .context("failed to resolve home dir")
+    fn get_home_dir(&self) -> OsString {
+        self.get_env("HOME")
+            .map(OsStr::to_owned)
+            .or_else(|| passwd_field(|entry| entry.pw_dir))
+            .unwrap_or_else(|| "/".into())
+    }
+}
+
+#[cfg(unix)]
+/// POSIX PATH lookup applies only when the executable contains no slash.
+fn is_unix_pathname(exe: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    exe.as_bytes().contains(&b'/')
+}
+
+#[cfg(windows)]
+pub(crate) struct WindowsSpawn {
+    pub(crate) exe: Vec<u16>,
+    pub(crate) cmdline: Vec<u16>,
+    pub(crate) cwd: Vec<u16>,
+    pub(crate) environment: Vec<u16>,
+}
+
+#[cfg(windows)]
+fn windows_system_shell() -> anyhow::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: The buffer is writable for the supplied number of code units.
+        let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if size == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to find Windows system directory");
         }
+        let size = size as usize;
+        if size < buffer.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buffer[..size])).join("cmd.exe"));
+        }
+        buffer.resize(
+            size.checked_add(1)
+                .context("system directory path too long")?,
+            0,
+        );
     }
 }
 
 #[cfg(windows)]
-impl CommandBuilder {
-    fn search_path(&self, exe: &OsStr) -> OsString {
-        if let Some(path) = self.get_env("PATH") {
-            let extensions = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
-            for path in std::env::split_paths(&path) {
-                // Check for exactly the user's string in this path dir
-                let candidate = path.join(&exe);
-                if candidate.exists() {
-                    return candidate.into_os_string();
-                }
+fn windows_path_from(cwd: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+    use std::path::{Component, Prefix};
 
-                // otherwise try tacking on some extensions.
-                // Note that this really replaces the extension in the
-                // user specified path, so this is potentially wrong.
-                for ext in std::env::split_paths(&extensions) {
-                    // PATHEXT includes the leading `.`, but `with_extension`
-                    // doesn't want that
-                    let ext = ext.to_str().expect("PATHEXT entries must be utf8");
-                    let path = path.join(&exe).with_extension(&ext[1..]);
-                    if path.exists() {
-                        return path.into_os_string();
+    // C:program is relative to drive C. If that is the execution drive, use its
+    // chosen directory rather than the process's current directory on C.
+    let mut components = path.components();
+    if !path.has_root() {
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            let base = cwd.components().next();
+            if let Prefix::Disk(drive) = prefix.kind() {
+                if matches!(base, Some(Component::Prefix(p))
+                    if matches!(p.kind(), Prefix::Disk(d) | Prefix::VerbatimDisk(d) if d == drive))
+                {
+                    return Ok(std::path::absolute(cwd.join(components.as_path()))?);
+                }
+            }
+        }
+    }
+    // Path::join retains the base drive for \rooted names, uses fully
+    // qualified paths unchanged, and preserves alternate drive-relative names
+    // for Windows' per-drive GetFullPathName resolution.
+    Ok(std::path::absolute(cwd.join(path))?)
+}
+
+#[cfg(windows)]
+fn is_batch_path(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let mut wide = name.as_encoded_bytes();
+    while let Some((b'.' | b' ', rest)) = wide.split_last() {
+        wide = rest;
+    }
+    wide.get(wide.len().saturating_sub(4)..)
+        .is_some_and(|suffix| {
+            suffix.eq_ignore_ascii_case(b".cmd") || suffix.eq_ignore_ascii_case(b".bat")
+        })
+}
+
+#[cfg(windows)]
+impl CommandBuilder {
+    fn search_path(&self, cwd: &Path, exe: &OsStr) -> anyhow::Result<PathBuf> {
+        let path = Path::new(exe);
+        anyhow::ensure!(!exe.is_empty(), "Windows program name is empty");
+        anyhow::ensure!(
+            !exe.encode_wide().any(|c| c == 0),
+            "Windows program name contains a NUL"
+        );
+        anyhow::ensure!(
+            !is_batch_path(path),
+            "batch files cannot be started directly; invoke cmd.exe explicitly"
+        );
+
+        let pathext = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
+        let extensions = std::env::split_paths(pathext)
+            .filter(|ext| {
+                let Some(ext) = ext.as_os_str().to_str() else {
+                    return false;
+                };
+                let Some(suffix) = ext.strip_prefix('.') else {
+                    return false;
+                };
+                !suffix.is_empty()
+                    && !ext.eq_ignore_ascii_case(".bat")
+                    && !ext.eq_ignore_ascii_case(".cmd")
+                    && suffix.chars().all(|c| {
+                        !c.is_control()
+                            && !matches!(
+                                c,
+                                '.' | ' ' | '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*'
+                            )
+                    })
+            })
+            .collect::<Vec<_>>();
+
+        let probe = |path: PathBuf| -> Option<PathBuf> {
+            if path.is_file() {
+                return Some(path);
+            }
+            // Append to the complete spelling: tool.v1 may name either
+            // that exact file or tool.v1.EXE, never tool.EXE.
+            for ext in &extensions {
+                let mut appended = path.as_os_str().to_owned();
+                appended.push(ext);
+                let appended = PathBuf::from(appended);
+                if appended.is_file() {
+                    return Some(appended);
+                }
+            }
+            None
+        };
+        let qualified = path.file_name().is_none()
+            || path.components().count() != 1
+            || exe
+                .as_encoded_bytes()
+                .iter()
+                .any(|b| matches!(b, b'/' | b'\\'));
+
+        if qualified {
+            return probe(windows_path_from(cwd, path)?)
+                .with_context(|| format!("Windows executable {exe:?} not found in {cwd:?}"));
+        }
+
+        // Keep the builder's PATH order. Relative and empty entries use the
+        // effective child directory, not the ambient parent cwd.
+        if let Some(search_path) = self.get_env("PATH") {
+            for dir in std::env::split_paths(search_path) {
+                if let Ok(dir) = windows_path_from(cwd, &dir) {
+                    if let Some(candidate) = probe(dir.join(path)) {
+                        return Ok(candidate);
                     }
                 }
             }
         }
-
-        exe.to_owned()
+        probe(cwd.join(path))
+            .with_context(|| format!("Windows executable {exe:?} not found in PATH or {cwd:?}"))
     }
 
-    pub(crate) fn current_directory(&self) -> Option<Vec<u16>> {
-        let home: Option<&OsStr> = self
-            .get_env("USERPROFILE")
-            .filter(|path| Path::new(path).is_dir());
-        let cwd: Option<&OsStr> = self.cwd.as_deref().filter(|path| Path::new(path).is_dir());
-        let dir: Option<&OsStr> = cwd.or(home);
-
-        dir.map(|dir| {
-            let mut wide = vec![];
-
-            if Path::new(dir).is_relative() {
-                if let Ok(ccwd) = std::env::current_dir() {
-                    wide.extend(ccwd.join(dir).as_os_str().encode_wide());
-                } else {
-                    wide.extend(dir.encode_wide());
+    fn current_directory(&self) -> anyhow::Result<PathBuf> {
+        if let Some(dir) = self.cwd.as_deref() {
+            anyhow::ensure!(!dir.is_empty(), "Windows working directory is empty");
+            anyhow::ensure!(
+                !dir.encode_wide().any(|c| c == 0),
+                "Windows working directory contains a NUL"
+            );
+            let dir = std::path::absolute(Path::new(dir))
+                .context("failed to resolve Windows working directory")?;
+            anyhow::ensure!(
+                dir.is_dir(),
+                "Windows working directory {dir:?} is not a directory"
+            );
+            return Ok(dir);
+        }
+        if let Some(home) = self.get_env("USERPROFILE") {
+            if let Ok(dir) = std::path::absolute(Path::new(home)) {
+                if dir.is_dir() {
+                    return Ok(dir);
                 }
-            } else {
-                wide.extend(dir.encode_wide());
             }
-
-            wide.push(0);
-            wide
-        })
+        }
+        std::env::current_dir().context("failed to resolve Windows working directory")
     }
 
-    /// Constructs an environment block for this spawn attempt.
-    /// Uses the current process environment as the base and then
-    /// adds/replaces the environment that was specified via the
-    /// `env` methods.
-    pub(crate) fn environment_block(&self) -> Vec<u16> {
-        // encode the environment as wide characters
-        let mut block = vec![];
+    /// Serialize the configured Win32 environment in ordinal UTF-16 order.
+    ///
+    /// The returned block is double-NUL terminated, even when empty, and
+    /// preserves entries that cannot be represented as Rust UTF-8 strings.
+    /// Invalid names or embedded NULs return an error.
+    pub fn windows_environment_block(&self) -> anyhow::Result<Vec<u16>> {
+        let mut block = Vec::new();
 
-        for EnvEntry {
-            is_from_base_env: _,
-            preferred_key,
-            value,
-        } in self.envs.values()
-        {
-            block.extend(preferred_key.encode_wide());
+        for entry in self.envs.values() {
+            let key = &entry.preferred_key;
+            let value = &entry.value;
+            let drive_directory = matches!(
+                key.as_encoded_bytes(),
+                [b'=', drive, b':'] if drive.is_ascii_alphabetic()
+            );
+            anyhow::ensure!(
+                !key.is_empty()
+                    && !key.encode_wide().any(|c| c == 0)
+                    && (drive_directory || !key.encode_wide().any(|c| c == b'=' as u16)),
+                "invalid Windows environment variable name {key:?}"
+            );
+            anyhow::ensure!(
+                !value.encode_wide().any(|c| c == 0),
+                "Windows environment variable {key:?} contains a NUL"
+            );
+            block.extend(key.encode_wide());
             block.push(b'=' as u16);
             block.extend(value.encode_wide());
             block.push(0);
         }
-        // and a final terminator for CreateProcessW
-        block.push(0);
 
-        block
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
     }
 
     pub fn get_shell(&self) -> String {
-        let exe: OsString = self
-            .get_env("ComSpec")
+        self.get_env("ComSpec")
             .unwrap_or(OsStr::new("cmd.exe"))
-            .into();
-        exe.into_string()
+            .to_os_string()
+            .into_string()
             .unwrap_or_else(|_| "%CompSpec%".to_string())
     }
 
-    pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
-        let mut cmdline = Vec::<u16>::new();
-
-        let exe: OsString = if self.is_default_prog() {
-            self.get_env("ComSpec")
-                .unwrap_or(OsStr::new("cmd.exe"))
-                .into()
+    pub(crate) fn prepare_windows_spawn(&self) -> anyhow::Result<WindowsSpawn> {
+        let environment = self.windows_environment_block()?;
+        let cwd = self.current_directory()?;
+        let exe = if self.is_default_prog() {
+            match self.get_env("ComSpec") {
+                Some(shell) => self.search_path(&cwd, shell)?,
+                None => windows_system_shell()?,
+            }
         } else {
-            self.search_path(&self.args[0])
+            self.search_path(&cwd, &self.args[0])?
         };
+        let exe = exe.as_os_str();
+        anyhow::ensure!(
+            !exe.encode_wide().any(|c| c == 0),
+            "resolved Windows executable contains a NUL"
+        );
 
-        Self::append_quoted(&exe, &mut cmdline);
-
-        // Ensure that we nul terminate the module name, otherwise we'll
-        // ask CreateProcessW to start something random!
-        let mut exe: Vec<u16> = exe.encode_wide().collect();
-        exe.push(0);
-
+        let mut cmdline = Vec::new();
+        Self::append_quoted(exe, &mut cmdline);
         for arg in self.args.iter().skip(1) {
-            cmdline.push(' ' as u16);
             anyhow::ensure!(
                 !arg.encode_wide().any(|c| c == 0),
-                "invalid encoding for command line argument {:?}",
-                arg
+                "invalid encoding for command line argument {arg:?}"
             );
+            cmdline.push(b' ' as u16);
             Self::append_quoted(arg, &mut cmdline);
         }
-        // Ensure that the command line is nul terminated too!
         cmdline.push(0);
-        Ok((exe, cmdline))
+
+        Ok(WindowsSpawn {
+            exe: exe.encode_wide().chain([0]).collect(),
+            cmdline,
+            cwd: cwd.as_os_str().encode_wide().chain([0]).collect(),
+            environment,
+        })
     }
 
     // Borrowed from https://github.com/hniksic/rust-subprocess/blob/873dfed165173e52907beb87118b2c0c05d8b8a1/src/popen.rs#L1117
@@ -745,27 +980,17 @@ impl CommandBuilder {
     }
 }
 
-#[cfg(unix)]
-/// Returns true if the path begins with `./` or `../`
-fn is_cwd_relative_path<P: AsRef<Path>>(p: P) -> bool {
-    matches!(
-        p.as_ref().components().next(),
-        Some(Component::CurDir | Component::ParentDir)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(unix)]
     #[test]
-    fn test_cwd_relative() {
-        assert!(is_cwd_relative_path("."));
-        assert!(is_cwd_relative_path("./foo"));
-        assert!(is_cwd_relative_path("../foo"));
-        assert!(!is_cwd_relative_path("foo"));
-        assert!(!is_cwd_relative_path("/foo"));
+    fn test_unix_pathname() {
+        for name in ["./foo", "../foo", "dir/foo", "/foo", "foo/"] {
+            assert!(is_unix_pathname(OsStr::new(name)));
+        }
+        assert!(!is_unix_pathname(OsStr::new("foo")));
     }
 
     #[test]
@@ -819,5 +1044,266 @@ mod tests {
 
         cmd.env_remove("cARGO_pKG_aUTHORS");
         assert!(cmd.get_env("CARGO_PKG_AUTHORS").is_none());
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use std::io;
+        use std::os::windows::ffi::OsStringExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new() -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                loop {
+                    let path = std::env::temp_dir().join(format!(
+                        "portable-pty-command-{}-{}",
+                        std::process::id(),
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => {
+                            panic!("cannot create disposable directory {:?}: {}", path, err)
+                        }
+                    }
+                }
+            }
+
+            fn file(&self, relative: &str) -> PathBuf {
+                let path = self.0.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, []).unwrap();
+                path
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn exe(command: &CommandBuilder) -> PathBuf {
+            let spawn = command.prepare_windows_spawn().unwrap();
+            assert_eq!(spawn.exe.last(), Some(&0));
+            assert_eq!(spawn.cwd.last(), Some(&0));
+            assert_eq!(spawn.cmdline.last(), Some(&0));
+            OsString::from_wide(&spawn.exe[..spawn.exe.len() - 1]).into()
+        }
+
+        #[test]
+        fn windows_qualified_path_uses_child_cwd_not_path() {
+            let root = Scratch::new();
+            let expected = root.file("cwd/tools/probe.EXE");
+            root.file("decoy/tools/probe.EXE");
+            let mut cmd = CommandBuilder::new(r".\tools\probe");
+            cmd.env_clear();
+            cmd.cwd(root.0.join("cwd"));
+            cmd.env("PATH", root.0.join("decoy"));
+            assert_eq!(exe(&cmd), expected);
+
+            let mut cmd = CommandBuilder::new(expected.as_os_str());
+            cmd.cwd(root.0.join("cwd"));
+            assert_eq!(exe(&cmd), expected);
+            cmd.cwd(root.0.join("missing"));
+            assert!(cmd.prepare_windows_spawn().is_err());
+            cmd.cwd(&expected);
+            assert!(cmd.prepare_windows_spawn().is_err());
+        }
+
+        #[test]
+        fn windows_pathext_skips_invalid_entries_directories_and_batch_files() {
+            let root = Scratch::new();
+            let decoy = root.file("first/tool.EXE");
+            root.file("first/tool.v1.CMD");
+            std::fs::create_dir_all(root.0.join("first/tool.v1")).unwrap();
+            std::fs::create_dir_all(root.0.join("first/tool.v1.EXE")).unwrap();
+            let expected = root.file("second/tool.v1.EXE");
+            let cwd = root.0.join("cwd");
+            std::fs::create_dir(&cwd).unwrap();
+
+            let mut cmd = CommandBuilder::new("tool.v1");
+            cmd.env_clear();
+            cmd.cwd(&cwd);
+            cmd.env("PATH", r"..\first;..\second");
+            let mut malformed: Vec<_> = OsStr::new(";EXE;ö;.CMD;;.").encode_wide().collect();
+            malformed.push(0xD800);
+            malformed.extend(OsStr::new(";.EXE;").encode_wide());
+            cmd.env("PATHEXT", OsString::from_wide(&malformed));
+            assert_eq!(exe(&cmd), expected);
+            cmd.get_argv_mut()[0] = decoy.into_os_string();
+            assert!(exe(&cmd).ends_with("first/tool.EXE"));
+            cmd.get_argv_mut()[0] = root.0.join("first/tool.v1.CMD").into_os_string();
+            assert!(cmd.prepare_windows_spawn().is_err());
+        }
+
+        #[test]
+        fn windows_env_block_validates_and_uses_native_order() {
+            let mut cmd = CommandBuilder::new("unused");
+            cmd.env_clear();
+            assert_eq!(cmd.windows_environment_block().unwrap(), [0, 0]);
+
+            let surrogate_upper = OsString::from_wide(&[0xD800, b'X' as u16]);
+            let surrogate_lower = OsString::from_wide(&[0xD800, b'x' as u16]);
+            for (key, value) in [
+                (OsStr::new("Z"), "first"),
+                (OsStr::new("_KEY"), "underscore"),
+                (OsStr::new("z"), "overridden"),
+                (OsStr::new("É"), "accented"),
+                (surrogate_upper.as_os_str(), "wide"),
+                (OsStr::new("=C:"), "C:\\test"),
+            ] {
+                cmd.env(key, value);
+            }
+            assert_eq!(cmd.get_env("Z"), Some(OsStr::new("overridden")));
+            assert_eq!(cmd.get_env("é"), Some(OsStr::new("accented")));
+            assert_eq!(cmd.get_env(&surrogate_lower), Some(OsStr::new("wide")));
+
+            let block = cmd.windows_environment_block().unwrap();
+            let entries: Vec<_> = block.split(|c| *c == 0).take(5).collect();
+            let name = |entry: &[u16]| {
+                let i = entry
+                    .iter()
+                    .skip(1)
+                    .position(|c| *c == b'=' as u16)
+                    .unwrap()
+                    + 1;
+                i
+            };
+            assert_eq!(
+                entries[0],
+                &"=C:=C:\\test".encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                entries[1],
+                &"z=overridden".encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                entries[2],
+                &"_KEY=underscore".encode_utf16().collect::<Vec<_>>()
+            );
+            for pair in entries.windows(2) {
+                // SAFETY: Explicit lengths bound each comparison to the initialized key.
+                assert_eq!(
+                    unsafe {
+                        CompareStringOrdinal(
+                            pair[0].as_ptr(),
+                            name(pair[0]) as i32,
+                            pair[1].as_ptr(),
+                            name(pair[1]) as i32,
+                            1,
+                        )
+                    },
+                    1
+                );
+            }
+            cmd.env_remove(&surrogate_lower);
+            assert!(cmd.get_env(&surrogate_upper).is_none());
+
+            for name in ["", "BAD=KEY", "BAD\0KEY", "=XY:"] {
+                let mut bad = cmd.clone();
+                bad.env(name, "value");
+                assert!(bad.windows_environment_block().is_err());
+            }
+            cmd.env("STRING", "a\0b");
+            assert!(cmd.windows_environment_block().is_err());
+
+            // The process-side comparison must also handle arbitrary OsString
+            // input when lookup happens before spawn validation.
+            assert_eq!(cmd.get_env(""), None);
+        }
+
+        #[test]
+        fn windows_rejects_nuls_in_program_shell_argument_and_directory() {
+            let mut cmd = CommandBuilder::new("cmd.exe\0unused");
+            cmd.env_clear();
+            assert!(cmd.prepare_windows_spawn().is_err());
+            let mut cmd = CommandBuilder::new_default_prog();
+            cmd.env_clear();
+            assert_eq!(exe(&cmd), windows_system_shell().unwrap());
+            cmd.env("ComSpec", "cmd.exe\0unused");
+            assert!(cmd.prepare_windows_spawn().is_err());
+            cmd.env_remove("ComSpec");
+            cmd.get_argv_mut()
+                .push(windows_system_shell().unwrap().into_os_string());
+            cmd.arg("a\0b");
+            assert!(cmd.prepare_windows_spawn().is_err());
+            cmd.get_argv_mut().pop();
+            cmd.cwd("C:\\\0unused");
+            assert!(cmd.prepare_windows_spawn().is_err());
+        }
+
+        #[test]
+        fn windows_snapshot_retains_inherited_values() {
+            let cmd = CommandBuilder::new("unused");
+            for key in ["PATH", "USERNAME", "ComSpec"] {
+                assert_eq!(cmd.get_env(key), std::env::var_os(key).as_deref(), "{key}");
+            }
+        }
+
+        #[test]
+        fn windows_launches_with_explicitly_empty_environment() {
+            use std::mem::zeroed;
+            use std::ptr::null_mut;
+            use winapi::um::handleapi::CloseHandle;
+            use winapi::um::processthreadsapi::{
+                CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
+            };
+            use winapi::um::synchapi::WaitForSingleObject;
+            use winapi::um::winbase::{CREATE_UNICODE_ENVIRONMENT, WAIT_OBJECT_0};
+
+            let root = Scratch::new();
+            let mut cmd = CommandBuilder::new(windows_system_shell().unwrap());
+            cmd.env_clear();
+            cmd.cwd(&root.0);
+            cmd.args([
+                "/d",
+                "/c",
+                "if defined CARGO_PKG_AUTHORS (exit /b 13) else exit /b 37",
+            ]);
+            let mut spawn = cmd.prepare_windows_spawn().unwrap();
+            // SAFETY: All-zero is a valid initial state for the two Win32 structs.
+            let mut startup: STARTUPINFOW = unsafe { zeroed() };
+            startup.cb = std::mem::size_of_val(&startup) as u32;
+            let mut process: PROCESS_INFORMATION = unsafe { zeroed() };
+
+            // SAFETY: All wide buffers are terminated and retained until the call returns.
+            let created = unsafe {
+                CreateProcessW(
+                    spawn.exe.as_ptr(),
+                    spawn.cmdline.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                    CREATE_UNICODE_ENVIRONMENT,
+                    spawn.environment.as_mut_ptr().cast(),
+                    spawn.cwd.as_ptr(),
+                    &mut startup,
+                    &mut process,
+                )
+            };
+            assert_ne!(created, 0, "{}", io::Error::last_os_error());
+            let mut status = 0u32;
+            // SAFETY: The child and thread handles belong only to this disposable test.
+            let (wait, got_status) = unsafe {
+                CloseHandle(process.hThread);
+                let wait = WaitForSingleObject(process.hProcess, 10_000);
+                if wait != WAIT_OBJECT_0 {
+                    winapi::um::processthreadsapi::TerminateProcess(process.hProcess, 100);
+                    WaitForSingleObject(process.hProcess, 10_000);
+                }
+                let got_status = GetExitCodeProcess(process.hProcess, &mut status);
+                CloseHandle(process.hProcess);
+                (wait, got_status)
+            };
+            assert_eq!(wait, WAIT_OBJECT_0);
+            assert_ne!(got_status, 0);
+            assert_eq!(status, 37);
+        }
     }
 }

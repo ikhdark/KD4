@@ -3092,13 +3092,32 @@ fn compile_code_mode_argument_validator(
     let Some(schema) = schema else {
         return Ok(None);
     };
-    let validator = jsonschema::validator_for(schema).map_err(|err| {
-        format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {}", bounded_preflight_diagnostic(err.masked()))
+    codex_protocol::schema_validation::check_input_schema(schema).map_err(|error| {
+        format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {error}")
     })?;
+    let validator = jsonschema::options()
+        .with_retriever(codex_protocol::schema_validation::DenyExternalSchemaRetrieval)
+        .build(schema)
+        .map_err(|err| {
+            format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {}", bounded_preflight_diagnostic(err.masked()))
+        })?;
     Ok(Some(CompiledArgumentValidator {
         validator,
         schema: schema.clone(),
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn code_mode_argument_input_schema_budget() {
+    let tool = ToolName::plain("ordinary_tool");
+    let schema = serde_json::json!({"type": "object"});
+    assert!(compile_code_mode_argument_validator(&tool, Some(&schema)).is_ok());
+    let oversized = serde_json::json!({"type": "object", "description": "a".repeat(4 * 1024 * 1024)});
+    let error = compile_code_mode_argument_validator(&tool, Some(&oversized))
+        .err()
+        .expect("oversized schema must be rejected");
+    assert!(error.contains("byte limit"));
 }
 
 /// Property names an object schema accepts.

@@ -4,6 +4,7 @@
 //! [RFC 7692 Section 7]: https://tools.ietf.org/html/rfc7692#section-7
 use bytes::Bytes;
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
+use std::{collections::VecDeque, io};
 use thiserror::Error;
 
 use crate::{
@@ -48,7 +49,6 @@ struct DeflateCompress {
     compressor: Compress,
 }
 
-#[derive(Debug)]
 struct DeflateDecompress {
     /// The actual decompressor to run payloads through.
     ///
@@ -59,6 +59,19 @@ struct DeflateDecompress {
     /// version exhibited with certain highly-compressed payloads.
     decompressor: Decompress,
     peer_context_takeover: bool,
+    window_len: usize,
+    history: VecDeque<u8>,
+    failed: bool,
+}
+
+impl std::fmt::Debug for DeflateDecompress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeflateDecompress")
+            .field("peer_context_takeover", &self.peer_context_takeover)
+            .field("window_len", &self.window_len)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeflateContext {
@@ -109,6 +122,9 @@ impl DeflateContext {
             },
             decompress: DeflateDecompress {
                 peer_context_takeover: !peer_no_context_takeover,
+                window_len: 1usize << decompressor_window_bits.get(),
+                history: VecDeque::new(),
+                failed: false,
                 decompressor: Decompress::new_with_window_bits(
                     false,
                     decompressor_window_bits.get(),
@@ -124,9 +140,14 @@ impl DeflateContext {
         fragment: Fragment,
     ) -> Result<Bytes, DeflateError> {
         self.compress.compress(data, fragment).map_err(|e| {
+            self.reset_compressor();
             log::debug!("compression failed: {e}");
             DeflateError::Compress
         })
+    }
+
+    pub(crate) fn reset_compressor(&mut self) {
+        self.compress.compressor.reset();
     }
 
     /// Decompress the payload in a received frame.
@@ -169,105 +190,34 @@ impl DeflateCompress {
         }
 
         let mut output = Vec::new();
-
-        // The amount of space that should be available in `output` before
-        // attempting to compress data into it.
-        const REQUIRED_OUTPUT_SPACE: usize = 4096;
-
-        // Per RFC 7692 Section 7.2.1:
-        //
-        //     An endpoint uses the following algorithm to compress a message.
-        //
-        //     1.  Compress all the octets of the payload of the message using
-        //         DEFLATE.
-        //
-
-        {
-            let mut total_read = self.compressor.total_in();
-            loop {
-                // Make sure there's space for compress_vec to write to.
-                output.reserve(REQUIRED_OUTPUT_SPACE);
-
-                let r = self.compressor.compress_vec(data, &mut output, FlushCompress::None)?;
-
-                let read_before = std::mem::replace(&mut total_read, self.compressor.total_in());
-                let read = (total_read - read_before) as usize;
-
-                data = &data[read..];
-                log::trace!(
-                    "compressed {read} bytes, {} remaining; partial output is {} bytes",
-                    data.len(),
-                    output.len()
-                );
-
-                match r {
-                    Status::Ok => continue,
-                    Status::BufError if read == 0 => {
-                        // We made no progress, so this BufError means that
-                        // we're out of input.
-                        break;
-                    }
-                    Status::BufError => {
-                        // We made some progress, so we can continue after
-                        // making more output space.
-                        continue;
-                    }
-                    Status::StreamEnd => break,
-                }
+        // Separate scratch from the result so a no-progress completion probe doesn't
+        // force growth of the result, and small outputs don't inherit a large allocation.
+        let mut scratch = [0; 4096];
+        while !data.is_empty() {
+            let (before_in, before_out) = (self.compressor.total_in(), self.compressor.total_out());
+            self.compressor.compress(data, &mut scratch, FlushCompress::None)?;
+            let read = (self.compressor.total_in() - before_in) as usize;
+            let written = (self.compressor.total_out() - before_out) as usize;
+            if read == 0 && written == 0 {
+                return Err(io::Error::other("deflate made no progress with pending input"));
             }
+            output.extend_from_slice(&scratch[..written]);
+            data = &data[read..];
         }
 
-        log::trace!("flushing compressed data");
-
-        //     2.  If the resulting data does not end with an empty DEFLATE
-        //         block with no compression (the "BTYPE" bits are set to 00),
-        //         append an empty DEFLATE block with no compression to the tail
-        //         end.
-
-        // Ideally, at this point, we'd be able to just call compress_vec once
-        // with an empty slice, FlushCompress::Sync, and a vector with more than
-        // enough output space, and then we'd get an empty block and be done.
-        // After all, compress_vec is documented to output "as much output as
-        // possible".  Unfortunately, compress_vec does not actually do that for
-        // all backends. See:
-        // - https://github.com/rust-lang/flate2-rs/blob/1.1.2/src/ffi/rust.rs#L169
-        // - https://github.com/Frommi/miniz_oxide/blob/0.8.8/miniz_oxide/src/deflate/stream.rs#L82
-        // - https://github.com/Frommi/miniz_oxide/issues/105
-        //
-        // This causes compress_vec to return Ok as soon as the compressor
-        // writes *any* output when called with an empty slice.
-        //
-        // So, instead, we need to keep calling compress_vec with an empty slice
-        // until we stop making progress.
-        //
-        // Once we have done that properly, we should always have an empty block
-        // at the end of the output, and then we can truncate the output to
-        // remove the empty block, per the RFC.
-        {
-            let mut total_out = self.compressor.total_out();
-            loop {
-                output.reserve(REQUIRED_OUTPUT_SPACE);
-                let output_len_before = output.len();
-                let output_available_before = output.capacity() - output_len_before;
-
-                let _ = self.compressor.compress_vec(&[], &mut output, FlushCompress::Sync)?;
-                log::trace!(
-                    "flushed {} bytes into an available {output_available_before} bytes",
-                    output.len() - output_len_before,
-                );
-                let out_before = std::mem::replace(&mut total_out, self.compressor.total_out());
-                if total_out == out_before {
-                    break;
-                }
+        loop {
+            let before_out = self.compressor.total_out();
+            self.compressor.compress(&[], &mut scratch, FlushCompress::Sync)?;
+            let written = (self.compressor.total_out() - before_out) as usize;
+            if written == 0 {
+                break;
             }
+            output.extend_from_slice(&scratch[..written]);
         }
 
-        //     3.  Remove 4 octets (that are 0x00 0x00 0xff 0xff) from the tail
-        //         end.  After this step, the last octet of the compressed data
-        //         contains (possibly part of) the DEFLATE header bits with the
-        //         "BTYPE" bits set to 00.
-
-        debug_assert!(output.ends_with(ELIDED_TRAILER_BLOCK_CONTENTS), "output is {output:02x?}");
+        if !output.ends_with(ELIDED_TRAILER_BLOCK_CONTENTS) {
+            return Err(io::Error::other("deflate did not complete its sync flush"));
+        }
         if fragment == Fragment::Final {
             output.truncate(output.len() - ELIDED_TRAILER_BLOCK_CONTENTS.len());
             if !self.own_context_takeover {
@@ -281,107 +231,117 @@ impl DeflateCompress {
 }
 
 impl DeflateDecompress {
-    /// Decompress the contents of a single frame.
-    ///
-    /// The `is_final` argument must be `true` if and only if the frame is the
-    /// last one in a message. The `size_limit` argument is the maximum number
-    /// of bytes that can be decompressed. If the input `data` decompresses to
-    /// more than `size_limit` bytes, [`DecompressionError::SizeLimitReached`]
-    /// will be returned.
+    /// Decompress one fragment, never asking the inflater to produce more than the
+    /// remaining message budget plus a single byte to detect overflow.
     fn decompress(
         &mut self,
         data: &[u8],
         is_final: bool,
         size_limit: usize,
-    ) -> Result<Bytes, DecompressionError<std::io::Error>> {
-        // From RFC 7692 Section 7.2.2:
-        //
-        //   An endpoint uses the following algorithm to decompress a message.
-        //
-        //   1.  Append 4 octets of 0x00 0x00 0xff 0xff to the tail end of the
-        //       payload of the message.
-        //
-        //   2.  Decompress the resulting data using DEFLATE.
+    ) -> Result<Bytes, DecompressionError<io::Error>> {
+        if self.failed {
+            return Err(io::Error::other("inflater cannot continue after a failed message").into());
+        }
 
         let mut output = Vec::new();
-
-        log::trace!(
-            "decompressing {} bytes in {} frame",
-            data.len(),
-            if is_final { "final" } else { "intermediate" }
-        );
-        let mut total_read = self.decompressor.total_in();
-
-        let mut decompress_from = |mut data: &[u8]| {
-            loop {
-                // Make sure there's some space to decompress into,
-                // optimistically assuming a 50% compression ratio of the input.
-                // This might put us slightly beyond the requested size limit
-                // but it also might not all be used.
-                output.reserve(2 * data.len());
-
-                let r =
-                    self.decompressor.decompress_vec(data, &mut output, FlushDecompress::None)?;
-
-                if output.len() > size_limit {
-                    return Err(DecompressionError::SizeLimitReached);
+        let result = (|| {
+            self.inflate(data, false, size_limit, &mut output)?;
+            if is_final {
+                // A final payload ends after the stored-block header, not in any
+                // other bitstream state. In the KD4 zlib-rs backend this checks
+                // the decoder position rather than trusting trailer consumption.
+                if self.decompressor.at_sync_point() == Some(false) {
+                    return Err(io::Error::other("invalid permessage-deflate message boundary").into());
                 }
-                let read_before = std::mem::replace(&mut total_read, self.decompressor.total_in());
-
-                let read = (total_read - read_before) as usize;
-
-                data = &data[read..];
-
-                match r {
-                    Status::Ok => continue,
-                    Status::BufError => {
-                        // We've either run out of input data or output space.
-                        // Since we reserve space ahead of time, this must mean
-                        // we're out of input.
-                        break;
-                    }
-                    Status::StreamEnd => {
-                        // Finished a block with BFINAL set. This is legal; from
-                        // RFC 7692 Section 7.2.3.4:
-                        //
-                        //   On platforms on which the flush method using an
-                        //   empty DEFLATE block with no compression is not
-                        //   available, implementors can choose to flush data
-                        //   using DEFLATE blocks with "BFINAL" set to 1.
-                        //
-                        // On the decompression end we reset the compressor in
-                        // response. This relies on the assumption that the
-                        // client produced the block with BFINAL set by
-                        // informing their compressor that the stream was
-                        // ending, and so any blocks afterwards won't reference
-                        // any context from this block or earlier. It's
-                        // obviously not a perfect assumption, but it matches
-                        // the behavior of other widely-deployed
-                        // permessage-deflate implementations.
-                        self.decompressor.reset(false);
-                        total_read = 0;
-                    }
+                // The synthetic LEN/NLEN bytes of the empty stored block must
+                // be consumed without producing application data.
+                self.inflate(ELIDED_TRAILER_BLOCK_CONTENTS, true, size_limit, &mut output)?;
+                if !self.peer_context_takeover {
+                    self.decompressor.reset(false);
+                    self.history.clear();
                 }
             }
             Ok(())
-        };
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result.map(|()| Bytes::from(output))
+    }
 
-        decompress_from(data)?;
+    fn inflate(
+        &mut self,
+        mut input: &[u8],
+        trailer: bool,
+        size_limit: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<(), DecompressionError<io::Error>> {
+        let mut scratch = [0; 8192];
+        loop {
+            let remaining = size_limit - output.len();
+            let available = scratch.len().min(remaining.saturating_add(1));
+            let (before_in, before_out) =
+                (self.decompressor.total_in(), self.decompressor.total_out());
+            let status = self.decompressor.decompress(
+                input,
+                &mut scratch[..available],
+                FlushDecompress::None,
+            )?;
+            let read = (self.decompressor.total_in() - before_in) as usize;
+            let written = (self.decompressor.total_out() - before_out) as usize;
+            input = &input[read..];
 
-        if is_final {
-            // Decompress the final block that is part of the logical input to
-            // DEFLATE but is elided from the message payloads. This implicitly
-            // flushes out any pending bytes that were part of the previous
-            // block and doesn't leave any others since the trailer is explicitly
-            // an empty block.
-            decompress_from(ELIDED_TRAILER_BLOCK_CONTENTS)?;
+            if trailer && (written != 0 || status == Status::StreamEnd) {
+                return Err(io::Error::other("invalid permessage-deflate message boundary").into());
+            }
+            if written > remaining {
+                return Err(DecompressionError::SizeLimitReached);
+            }
+            if written != 0 {
+                let needed = output.len() + written;
+                if needed > output.capacity() {
+                    let capacity = output.capacity().saturating_mul(2).max(needed).min(size_limit);
+                    output.try_reserve_exact(capacity - output.len()).map_err(io::Error::other)?;
+                }
+                let written = &scratch[..written];
+                self.remember(written);
+                output.extend_from_slice(written);
+            }
 
-            if !self.peer_context_takeover {
+            if status == Status::StreamEnd {
+                // RFC 7692 permits BFINAL blocks. Start the next byte-aligned
+                // deflate stream with exactly the history the peer can reference.
                 self.decompressor.reset(false);
+                if !self.history.is_empty() {
+                    self.decompressor.set_dictionary(self.history.make_contiguous())?;
+                }
+            } else if read == 0 && written == 0 {
+                if !input.is_empty() {
+                    return Err(
+                        io::Error::other("inflate made no progress with pending input").into()
+                    );
+                }
+                break;
+            }
+
+            // An exactly full output slice can hide pending inflater output, even
+            // after the input ran out. Probe with the newly computed output budget.
+            if input.is_empty() && written < available {
+                break;
             }
         }
+        Ok(())
+    }
 
-        Ok(Bytes::from(output))
+    fn remember(&mut self, data: &[u8]) {
+        if data.len() >= self.window_len {
+            self.history.clear();
+            self.history.extend(&data[data.len() - self.window_len..]);
+        } else {
+            let discard = (self.history.len() + data.len()).saturating_sub(self.window_len);
+            drop(self.history.drain(..discard));
+            self.history.extend(data);
+        }
     }
 }
 
@@ -391,3 +351,27 @@ impl From<DeflateContext> for super::PerMessageCompressionContext {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_fragments_can_fill_the_budget_exactly() {
+        let mut client = DeflateContext::new(Role::Client, DeflateConfig::new());
+        let mut server = DeflateContext::new(Role::Server, DeflateConfig::new());
+        let first = b"hello ".repeat(2048);
+        let last = b"world".repeat(1024);
+        let wire_first = client.compress.compress(&first, Fragment::More).unwrap();
+        let wire_last = client.compress.compress(&last, Fragment::Final).unwrap();
+        let mut decoded = server
+            .decompress(&wire_first, false, first.len() + last.len())
+            .unwrap()
+            .to_vec();
+        let remaining = first.len() + last.len() - decoded.len();
+        decoded.extend_from_slice(&server.decompress(&wire_last, true, remaining).unwrap());
+        assert_eq!(decoded, [first, last].concat());
+
+        let wire_empty = client.compress.compress(b"", Fragment::Final).unwrap();
+        assert!(server.decompress(&wire_empty, true, 0).unwrap().is_empty());
+    }
+}

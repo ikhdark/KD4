@@ -375,8 +375,13 @@ pub(crate) fn capset(
 #[cfg(linux_kernel)]
 #[inline]
 pub(crate) fn setuid_thread(uid: crate::ugid::Uid) -> io::Result<()> {
+    #[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "sparc"))]
+    const SYS: c::c_long = c::SYS_setuid32 as c::c_long;
+    #[cfg(not(any(target_arch = "x86", target_arch = "arm", target_arch = "sparc")))]
+    const SYS: c::c_long = c::SYS_setuid as c::c_long;
+
     syscall! {
-        fn setuid(uid: c::uid_t) via SYS_setuid -> c::c_int
+        fn setuid(uid: c::uid_t) via SYS -> c::c_int
     }
 
     unsafe { ret(setuid(uid.as_raw())) }
@@ -404,8 +409,13 @@ pub(crate) fn setresuid_thread(
 #[cfg(linux_kernel)]
 #[inline]
 pub(crate) fn setgid_thread(gid: crate::ugid::Gid) -> io::Result<()> {
+    #[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "sparc"))]
+    const SYS: c::c_long = c::SYS_setgid32 as c::c_long;
+    #[cfg(not(any(target_arch = "x86", target_arch = "arm", target_arch = "sparc")))]
+    const SYS: c::c_long = c::SYS_setgid as c::c_long;
+
     syscall! {
-        fn setgid(gid: c::gid_t) via SYS_setgid -> c::c_int
+        fn setgid(gid: c::gid_t) via SYS -> c::c_int
     }
 
     unsafe { ret(setgid(gid.as_raw())) }
@@ -443,14 +453,11 @@ pub(crate) unsafe fn futex_val2(
     uaddr2: *const AtomicU32,
     val3: u32,
 ) -> io::Result<usize> {
-    // Pass `val2` in the least-significant bytes of the `timeout` argument.
-    // [“the kernel casts the timeout value first to unsigned long, then to
-    // uint32_t”], so we perform that exact conversion in reverse to create
-    // the pointer.
-    //
-    // [“the kernel casts the timeout value first to unsigned long, then to uint32_t”]: https://man7.org/linux/man-pages/man2/futex.2.html
-    let timeout = val2 as usize as *const Timespec;
-
+    // Operation bits must come only from the typed operation, not retained flag bits.
+    let allowed = futex::Flags::PRIVATE | futex::Flags::CLOCK_REALTIME;
+    if flags.bits() & !allowed.bits() != 0 {
+        return Err(io::Errno::INVAL);
+    }
     #[cfg(all(
         target_pointer_width = "32",
         not(any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -465,20 +472,42 @@ pub(crate) unsafe fn futex_val2(
                 uaddr: *const AtomicU32,
                 futex_op: c::c_int,
                 val: u32,
-                timeout: *const Timespec,
+                val2: u32,
                 uaddr2: *const AtomicU32,
                 val3: u32
             ) via SYS_futex_time64 -> c::ssize_t
         }
 
-        ret_usize(futex_time64(
-            uaddr,
-            op as i32 | flags.bits() as i32,
-            val,
-            timeout,
-            uaddr2,
-            val3,
-        ))
+        let futex_op = op as i32 | flags.bits() as i32;
+        let result = ret_usize(futex_time64(uaddr, futex_op, val, val2, uaddr2, val3));
+
+        // 32-bit RISC-V has no legacy futex syscall.
+        #[cfg(not(target_arch = "riscv32"))]
+        let result = result.or_else(|err| {
+            if err != io::Errno::NOSYS {
+                return Err(err);
+            }
+
+            // Use the legacy number explicitly: libc's SYS_futex may name the
+            // time64 syscall instead.
+            #[allow(non_upper_case_globals)]
+            const SYS_futex_legacy: c::c_long = linux_raw_sys::general::__NR_futex as c::c_long;
+            syscall! {
+                fn futex_legacy(
+                    uaddr: *const AtomicU32,
+                    futex_op: c::c_int,
+                    val: u32,
+                    val2: u32,
+                    uaddr2: *const AtomicU32,
+                    val3: u32
+                ) via SYS_futex_legacy -> c::c_long
+            }
+
+            // Pass the numeric value unchanged; it is not a timespec pointer.
+            ret_usize(futex_legacy(uaddr, futex_op, val, val2, uaddr2, val3) as isize)
+        });
+
+        result
     }
 
     #[cfg(any(
@@ -487,6 +516,14 @@ pub(crate) unsafe fn futex_val2(
         target_arch = "x86_64"
     ))]
     {
+        // Pass `val2` in the least-significant bytes of the `timeout` argument.
+        // [“the kernel casts the timeout value first to unsigned long, then to
+        // uint32_t”], so we perform that exact conversion in reverse to create
+        // the pointer.
+        //
+        // [“the kernel casts the timeout value first to unsigned long, then to uint32_t”]: https://man7.org/linux/man-pages/man2/futex.2.html
+        let timeout = val2 as usize as *const Timespec;
+
         syscall! {
             fn futex(
                 uaddr: *const AtomicU32,
@@ -522,6 +559,11 @@ pub(crate) unsafe fn futex_timeout(
     uaddr2: *const AtomicU32,
     val3: u32,
 ) -> io::Result<usize> {
+    // Operation bits must come only from the typed operation, not retained flag bits.
+    let allowed = futex::Flags::PRIVATE | futex::Flags::CLOCK_REALTIME;
+    if flags.bits() & !allowed.bits() != 0 {
+        return Err(io::Errno::INVAL);
+    }
     #[cfg(all(
         target_pointer_width = "32",
         not(any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -641,8 +683,13 @@ unsafe fn futex_old_timespec(
 #[cfg(linux_kernel)]
 #[inline]
 pub(crate) fn setgroups_thread(groups: &[crate::ugid::Gid]) -> io::Result<()> {
+    #[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "sparc"))]
+    const SYS: c::c_long = c::SYS_setgroups32 as c::c_long;
+    #[cfg(not(any(target_arch = "x86", target_arch = "arm", target_arch = "sparc")))]
+    const SYS: c::c_long = c::SYS_setgroups as c::c_long;
+
     syscall! {
-        fn setgroups(size: c::size_t, list: *const c::gid_t) via SYS_setgroups -> c::c_int
+        fn setgroups(size: c::size_t, list: *const c::gid_t) via SYS -> c::c_int
     }
     ret(unsafe { setgroups(groups.len(), groups.as_ptr().cast()) })
 }

@@ -91,6 +91,8 @@ version = "1"
 default-features = false
 
 [dependencies.hyper-util]
+# The KD4 transport timing API is provided by the local fork.
+path = "../hyper-util"
 version = "0.1"
 features = [
     "client-legacy",
@@ -135,6 +137,7 @@ version = "1"
 version = "0.1"
 
 [dev-dependencies.hyper-util]
+path = "../hyper-util"
 version = "0.1"
 features = ["server-auto"]
 default-features = false

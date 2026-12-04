@@ -97,6 +97,7 @@ pub(crate) fn shape_result_for_protocol_version(
             // `resultType: "complete"` and without non-object tool output
             // (SEP-2106).
             if is_2026_07_28_or_later {
+                result.ensure_complete_empty_result();
                 result.fill_missing_cache_hints();
             } else {
                 result.strip_result_type_for_legacy_peer();

@@ -16,10 +16,13 @@
 //! Extensions are stored in the `Extensions` map of a request or response. You can access them using:
 //!
 //! ```rust
+//! # #[cfg(any(feature = "http1", feature = "ffi"))]
+//! # {
 //! # let response = http::Response::new(());
 //! if let Some(ext) = response.extensions().get::<hyper::ext::ReasonPhrase>() {
 //!     // use the extension
 //! }
+//! # }
 //! ```
 //!
 //! # Extension Groups
@@ -43,7 +46,7 @@ use bytes::Bytes;
 ))]
 use http::header::HeaderName;
 #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
-use http::header::{HeaderMap, IntoHeaderName, ValueIter};
+use http::header::{HeaderMap, ValueIter};
 #[cfg(feature = "ffi")]
 use std::collections::HashMap;
 #[cfg(feature = "http2")]
@@ -189,12 +192,27 @@ impl HeaderCaseMap {
         self.0.insert(name, orig);
     }
 
-    #[cfg(any(feature = "client", feature = "server"))]
+    #[cfg(any(test, feature = "ffi"))]
     pub(crate) fn append<N>(&mut self, name: N, orig: Bytes)
     where
-        N: IntoHeaderName,
+        N: http::header::IntoHeaderName,
     {
         self.0.append(name, orig);
+    }
+
+    pub(crate) fn remove(&mut self, name: &HeaderName) {
+        self.0.remove(name);
+    }
+
+    pub(crate) fn try_append(
+        &mut self,
+        name: &HeaderName,
+        orig: Bytes,
+    ) -> Result<(), crate::error::Parse> {
+        self.0
+            .try_append(name, orig)
+            .map(|_| ())
+            .map_err(|_| crate::error::Parse::TooLarge)
     }
 }
 
@@ -223,19 +241,24 @@ impl OriginalHeaderOrder {
     }
 
     pub(crate) fn insert(&mut self, name: HeaderName) {
-        if !self.num_entries.contains_key(&name) {
-            let idx = 0;
-            self.num_entries.insert(name.clone(), 1);
-            self.entry_order.push((name, idx));
+        match self.num_entries.insert(name.clone(), 1) {
+            None => self.entry_order.push((name, 0)),
+            Some(1) => (),
+            Some(_) => self
+                .entry_order
+                .retain(|(key, idx)| key != &name || *idx == 0),
         }
-        // Replacing an already existing element does not
-        // change ordering, so we only care if its the first
-        // header name encountered
+    }
+
+    pub(crate) fn remove(&mut self, name: &HeaderName) {
+        if self.num_entries.remove(name).is_some() {
+            self.entry_order.retain(|(key, _)| key != name);
+        }
     }
 
     pub(crate) fn append<N>(&mut self, name: N)
     where
-        N: IntoHeaderName + Into<HeaderName> + Clone,
+        N: http::header::IntoHeaderName + Into<HeaderName> + Clone,
     {
         let name: HeaderName = name.into();
         let idx = match self.num_entries.entry(name.clone()) {
@@ -260,4 +283,29 @@ impl OriginalHeaderOrder {
     pub(crate) fn get_in_order(&self) -> impl Iterator<Item = &(HeaderName, usize)> {
         self.entry_order.iter()
     }
+}
+
+#[cfg(all(test, feature = "http1", feature = "ffi"))]
+#[test]
+fn audit_http1_original_header_order_matches_current_values() {
+    let mut order = OriginalHeaderOrder::default();
+    let x = HeaderName::from_static("x");
+    let y = HeaderName::from_static("y");
+
+    order.append(x.clone());
+    order.append(x.clone());
+    order.append(y.clone());
+    order.insert(x.clone());
+    order.append(x.clone());
+    assert_eq!(
+        order.get_in_order().cloned().collect::<Vec<_>>(),
+        vec![(x.clone(), 0), (y.clone(), 0), (x.clone(), 1)]
+    );
+
+    order.remove(&x);
+    order.append(x.clone());
+    assert_eq!(
+        order.get_in_order().cloned().collect::<Vec<_>>(),
+        vec![(y, 0), (x, 0)]
+    );
 }

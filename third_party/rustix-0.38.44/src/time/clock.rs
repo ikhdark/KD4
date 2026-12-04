@@ -8,6 +8,11 @@ pub use crate::clockid::{ClockId, DynamicClockId};
 
 /// `clock_getres(id)`—Returns the resolution of a clock.
 ///
+/// # Panics
+///
+/// Panics if the underlying clock query fails. For example, Linux kernels
+/// built without POSIX timers may reject some [`ClockId`] values.
+///
 /// # References
 ///  - [POSIX]
 ///  - [Linux]
@@ -33,10 +38,14 @@ pub fn clock_getres(id: ClockId) -> Timespec {
 
 /// `clock_gettime(id)`—Returns the current value of a clock.
 ///
-/// This function uses `ClockId` which only contains clocks which are known to
-/// always be supported at runtime, allowing this function to be infallible.
-/// For a greater set of clocks and dynamic clock support, see
-/// [`clock_gettime_dynamic`].
+/// For a greater set of clocks or to handle errors from the underlying clock
+/// query, use [`clock_gettime_dynamic`] (including [`DynamicClockId::Known`]
+/// for a [`ClockId`]).
+///
+/// # Panics
+///
+/// Panics if the underlying clock query fails. For example, Linux kernels
+/// built without POSIX timers may reject some [`ClockId`] values.
 ///
 /// # References
 ///  - [POSIX]
@@ -78,7 +87,7 @@ pub fn clock_gettime_dynamic(id: DynamicClockId<'_>) -> io::Result<Timespec> {
 /// `clock_settime(id, timespec)`—Sets the current value of a settable clock.
 ///
 /// This fails with [`io::Errno::INVAL`] if the clock is not settable, and
-/// [`io::Errno::ACCESS`] if the current process does not have permission to
+/// [`io::Errno::PERM`] if the current process does not have permission to
 /// set it.
 ///
 /// # References

@@ -1,5 +1,6 @@
 use core::time::Duration;
 
+// Keep the public Instant alias on bare Wasm even without a supported clock.
 #[cfg(all(feature = "std", not(feature = "wasm32_web_time")))]
 pub use std::time::Instant;
 
@@ -13,33 +14,33 @@ pub use web_time::Instant;
 #[cfg(not(any(feature = "std", feature = "wasm32_web_time")))]
 pub type Instant = ();
 
+#[cfg(any(
+    feature = "wasm32_web_time",
+    all(feature = "std", not(all(target_family = "wasm", target_os = "unknown")))
+))]
+fn now() -> Option<Instant> {
+    Some(Instant::now())
+}
+
+#[cfg(not(any(
+    feature = "wasm32_web_time",
+    all(feature = "std", not(all(target_family = "wasm", target_os = "unknown")))
+)))]
+fn now() -> Option<Instant> {
+    None
+}
+
 /// Checks if a deadline was exceeded.
 pub fn deadline_exceeded(deadline: Option<Instant>) -> bool {
-    match deadline {
-        #[allow(unused)]
-        Some(deadline) => {
-            #[cfg(not(any(feature = "std", feature = "wasm32_web_time")))]
-            {
-                false
-            }
-            #[cfg(any(feature = "std", feature = "wasm32_web_time"))]
-            {
-                Instant::now() > deadline
-            }
-        }
-        None => false,
-    }
+    deadline.is_some_and(|deadline| now().is_some_and(|now| now > deadline))
 }
 
 /// Converts a duration into a deadline.
 #[allow(unused)]
 pub fn duration_to_deadline(add: Duration) -> Option<Instant> {
-    #[cfg(not(any(feature = "std", feature = "wasm32_web_time")))]
-    {
-        None
-    }
     #[cfg(any(feature = "std", feature = "wasm32_web_time"))]
-    {
-        Instant::now().checked_add(add)
-    }
+    return now()?.checked_add(add);
+
+    #[cfg(not(any(feature = "std", feature = "wasm32_web_time")))]
+    None
 }

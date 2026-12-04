@@ -301,11 +301,18 @@ where
             return Poll::Ready(None);
         }
 
+        // Even buffered fragments count toward this poll's work. Yield without
+        // rejecting a valid message, and don't depend on socket readiness to resume.
+        const FRAMES_PER_POLL: std::num::NonZeroUsize =
+            std::num::NonZeroUsize::new(32).unwrap();
         match futures_util::ready!(self.with_context(Some((ContextWaker::Read, cx)), |s| {
-            trace!("{}:{} Stream.with_context poll_next -> read()", file!(), line!());
-            cvt(s.read())
+            cvt(s.read_with_frame_budget(FRAMES_PER_POLL))
         })) {
-            Ok(v) => Poll::Ready(Some(Ok(v))),
+            Ok(Some(message)) => Poll::Ready(Some(Ok(message))),
+            Ok(None) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             Err(e) => {
                 self.ended = true;
                 if matches!(e, WsError::AlreadyClosed | WsError::ConnectionClosed) {
@@ -407,7 +414,6 @@ where
 fn domain(request: &tungstenite::handshake::client::Request) -> Result<String, WsError> {
     match request.uri().host() {
         // rustls expects IPv6 addresses without the surrounding [] brackets
-        #[cfg(feature = "__rustls-tls")]
         Some(d) if d.starts_with('[') && d.ends_with(']') => Ok(d[1..d.len() - 1].to_string()),
         Some(d) => Ok(d.to_string()),
         None => Err(WsError::Url(tungstenite::error::UrlError::NoHostName)),
@@ -444,5 +450,56 @@ mod tests {
         is_unpin::<WebSocketStream<tokio::net::TcpStream>>();
         #[cfg(feature = "connect")]
         is_unpin::<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>();
+    }
+
+    #[tokio::test]
+    async fn a_valid_fragmented_message_yields_and_resumes_without_io_readiness() {
+        use futures_util::{SinkExt, Stream};
+        use std::{
+            pin::Pin,
+            sync::{Arc, atomic::{AtomicBool, Ordering}},
+            task::{Context, Poll, Wake, Waker},
+        };
+        use tungstenite::{
+            Message,
+            protocol::{
+                Role,
+                frame::{Frame, coding::{Data, OpCode}},
+            },
+        };
+
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (tx, rx) = tokio::io::duplex(4096);
+        let mut tx = WebSocketStream::from_raw_socket(tx, Role::Client, None).await;
+        let mut rx = WebSocketStream::from_raw_socket(rx, Role::Server, None).await;
+        for index in 0..80 {
+            let data = if index == 0 { Data::Binary } else { Data::Continue };
+            tx.feed(Message::Frame(Frame::message(
+                vec![index],
+                OpCode::Data(data),
+                index == 79,
+            )))
+            .await
+            .unwrap();
+        }
+        tx.flush().await.unwrap();
+
+        let wake = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..2 {
+            assert!(Pin::new(&mut rx).poll_next(&mut cx).is_pending());
+            assert!(wake.0.swap(false, Ordering::Relaxed));
+        }
+        let Poll::Ready(Some(Ok(Message::Binary(message)))) = Pin::new(&mut rx).poll_next(&mut cx) else {
+            panic!("fragmented message must finish on a later poll");
+        };
+        assert_eq!(&message[..], &(0_u8..80).collect::<Vec<_>>());
     }
 }

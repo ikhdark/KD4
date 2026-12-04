@@ -1,6 +1,6 @@
 //! Functions for altering and converting the color of pixelbufs
 
-use num_traits::NumCast;
+use num_traits::ToPrimitive;
 
 use crate::color::{FromColor, IntoColor, Luma, LumaA};
 use crate::metadata::{CicpColorPrimaries, CicpTransferCharacteristics};
@@ -94,21 +94,10 @@ where
     S: Primitive + 'static,
 {
     let mut out = image.buffer_like();
-
-    let max = S::DEFAULT_MAX_VALUE;
-    let max: f32 = NumCast::from(max).unwrap();
-
-    let percent = ((100.0 + contrast) / 100.0).powi(2);
+    let factor = contrast_factor(contrast);
 
     for (x, y, pixel) in image.pixels() {
-        let f = pixel.map(|b| {
-            let c: f32 = NumCast::from(b).unwrap();
-
-            let d = ((c / max - 0.5) * percent + 0.5) * max;
-            let e = clamp(d, 0.0, max);
-
-            NumCast::from(e).unwrap()
-        });
+        let f = adjust_contrast(pixel, factor);
         out.put_pixel(x, y, f);
     }
 
@@ -124,33 +113,71 @@ pub fn contrast_in_place<I>(image: &mut I, contrast: f32)
 where
     I: GenericImage,
 {
+    if contrast == 0.0 {
+        return;
+    }
     let (width, height) = image.dimensions();
+    let factor = contrast_factor(contrast);
 
-    let max = <I::Pixel as Pixel>::Subpixel::DEFAULT_MAX_VALUE;
-    let max: f32 = NumCast::from(max).unwrap();
-
-    let percent = ((100.0 + contrast) / 100.0).powi(2);
-
-    // TODO find a way to use pixels?
     for y in 0..height {
         for x in 0..width {
-            let f = image.get_pixel(x, y).map(|b| {
-                let c: f32 = NumCast::from(b).unwrap();
-
-                let d = ((c / max - 0.5) * percent + 0.5) * max;
-                let e = clamp(d, 0.0, max);
-
-                NumCast::from(e).unwrap()
-            });
+            let f = adjust_contrast(image.get_pixel(x, y), factor);
 
             image.put_pixel(x, y, f);
         }
     }
 }
+fn contrast_factor(contrast: f32) -> f32 {
+    ((100.0 + contrast.max(-100.0)) / 100.0).powi(2)
+}
+
+fn adjust_contrast<P: Pixel>(pixel: P, factor: f32) -> P {
+    if factor == 1.0 {
+        return pixel;
+    }
+
+    let max = P::Subpixel::DEFAULT_MAX_VALUE.to_f32().unwrap();
+    pixel.map_with_alpha(
+        |b| {
+            let c = b.to_f32().unwrap();
+            let d = ((c / max - 0.5) * factor + 0.5) * max;
+            num_traits::NumCast::from(clamp(d, 0.0, max)).unwrap_or(P::Subpixel::DEFAULT_MAX_VALUE)
+        },
+        |alpha| alpha,
+    )
+}
+
+fn brighten_pixel<P: Pixel>(pixel: P, value: i32) -> P {
+    if value == 0 {
+        return pixel;
+    }
+
+    let min = P::Subpixel::DEFAULT_MIN_VALUE;
+    let max = P::Subpixel::DEFAULT_MAX_VALUE;
+    pixel.map_with_alpha(
+        |b| {
+            if super::is_float_sample::<P::Subpixel>() {
+                let res = b.to_f64().unwrap() + f64::from(value);
+                num_traits::NumCast::from(clamp(res, min.to_f64().unwrap(), max.to_f64().unwrap()))
+                    .unwrap()
+            } else {
+                let res = b.to_i128().unwrap() + i128::from(value);
+                num_traits::NumCast::from(clamp(
+                    res,
+                    min.to_i128().unwrap(),
+                    max.to_i128().unwrap(),
+                ))
+                .unwrap()
+            }
+        },
+        |alpha| alpha,
+    )
+}
 
 /// Brighten the supplied image.
-/// ```value``` is the amount to brighten each pixel by.
+/// `value` is the amount to add to each color channel, in the units of the sample type.
 /// Negative values decrease the brightness and positive values increase it.
+/// Nonzero adjustments are clamped to the sample type's color range; alpha is unchanged.
 ///
 /// *[See also `brighten_in_place`.][brighten_in_place]*
 pub fn brighten<I, P, S>(image: &I, value: i32) -> ImageBuffer<P, Vec<S>>
@@ -161,19 +188,8 @@ where
 {
     let mut out = image.buffer_like();
 
-    let max = S::DEFAULT_MAX_VALUE;
-    let max: i32 = NumCast::from(max).unwrap();
-
     for (x, y, pixel) in image.pixels() {
-        let e = pixel.map_with_alpha(
-            |b| {
-                let c: i32 = NumCast::from(b).unwrap();
-                let d = clamp(c + value, 0, max);
-
-                NumCast::from(d).unwrap()
-            },
-            |alpha| alpha,
-        );
+        let e = brighten_pixel(pixel, value);
         out.put_pixel(x, y, e);
     }
 
@@ -181,31 +197,23 @@ where
 }
 
 /// Brighten the supplied image in place.
-/// ```value``` is the amount to brighten each pixel by.
+/// `value` is the amount to add to each color channel, in the units of the sample type.
 /// Negative values decrease the brightness and positive values increase it.
+/// Nonzero adjustments are clamped to the sample type's color range; alpha is unchanged.
 ///
 /// *[See also `brighten`.][brighten]*
 pub fn brighten_in_place<I>(image: &mut I, value: i32)
 where
     I: GenericImage,
 {
+    if value == 0 {
+        return;
+    }
     let (width, height) = image.dimensions();
 
-    let max = <I::Pixel as Pixel>::Subpixel::DEFAULT_MAX_VALUE;
-    let max: i32 = NumCast::from(max).unwrap(); // TODO what does this do for f32? clamp at 1??
-
-    // TODO find a way to use pixels?
     for y in 0..height {
         for x in 0..width {
-            let e = image.get_pixel(x, y).map_with_alpha(
-                |b| {
-                    let c: i32 = NumCast::from(b).unwrap();
-                    let d = clamp(c + value, 0, max);
-
-                    NumCast::from(d).unwrap()
-                },
-                |alpha| alpha,
-            );
+            let e = brighten_pixel(image.get_pixel(x, y), value);
 
             image.put_pixel(x, y, e);
         }
@@ -225,12 +233,19 @@ where
     S: Primitive + 'static,
 {
     let mut out = image.buffer_like();
+    let matrix = hue_matrix(value);
+    for (x, y, pixel) in out.enumerate_pixels_mut() {
+        *pixel = rotate_hue(image.get_pixel(x, y), &matrix);
+    }
+    out
+}
 
-    let angle: f64 = NumCast::from(value).unwrap();
-
-    let cosv = angle.to_radians().cos();
-    let sinv = angle.to_radians().sin();
-    let matrix: [f64; 9] = [
+fn hue_matrix(value: i32) -> Option<[f64; 9]> {
+    if value % 360 == 0 {
+        return None;
+    }
+    let (sinv, cosv) = f64::from(value % 360).to_radians().sin_cos();
+    Some([
         // Reds
         0.213 + cosv * 0.787 - sinv * 0.213,
         0.715 - cosv * 0.715 - sinv * 0.715,
@@ -243,38 +258,34 @@ where
         0.213 - cosv * 0.213 - sinv * 0.787,
         0.715 - cosv * 0.715 + sinv * 0.715,
         0.072 + cosv * 0.928 + sinv * 0.072,
+    ])
+}
+
+fn rotate_hue<P: Pixel>(mut pixel: P, matrix: &Option<[f64; 9]>) -> P {
+    let Some(matrix) = matrix else {
+        return pixel;
+    };
+    // Luma and luma-alpha have no hue. For RGB(A) only the color channels change.
+    let [r, g, b, ..] = pixel.channels_mut() else {
+        return pixel;
+    };
+    let samples = [
+        r.to_f64().unwrap(),
+        g.to_f64().unwrap(),
+        b.to_f64().unwrap(),
     ];
-    for (x, y, pixel) in out.enumerate_pixels_mut() {
-        let p = image.get_pixel(x, y);
-
-        #[allow(deprecated)]
-        let (k1, k2, k3, k4) = p.channels4();
-        let vec: (f64, f64, f64, f64) = (
-            NumCast::from(k1).unwrap(),
-            NumCast::from(k2).unwrap(),
-            NumCast::from(k3).unwrap(),
-            NumCast::from(k4).unwrap(),
-        );
-
-        let r = vec.0;
-        let g = vec.1;
-        let b = vec.2;
-
-        let new_r = matrix[0] * r + matrix[1] * g + matrix[2] * b;
-        let new_g = matrix[3] * r + matrix[4] * g + matrix[5] * b;
-        let new_b = matrix[6] * r + matrix[7] * g + matrix[8] * b;
-        let max = 255f64;
-
-        #[allow(deprecated)]
-        let outpixel = Pixel::from_channels(
-            NumCast::from(clamp(new_r, 0.0, max)).unwrap(),
-            NumCast::from(clamp(new_g, 0.0, max)).unwrap(),
-            NumCast::from(clamp(new_b, 0.0, max)).unwrap(),
-            NumCast::from(clamp(vec.3, 0.0, max)).unwrap(),
-        );
-        *pixel = outpixel;
+    let min = P::Subpixel::DEFAULT_MIN_VALUE.to_f64().unwrap();
+    let max = P::Subpixel::DEFAULT_MAX_VALUE.to_f64().unwrap();
+    for (target, coeff) in [r, g, b].into_iter().zip(matrix.chunks_exact(3)) {
+        let value = coeff[0] * samples[0] + coeff[1] * samples[1] + coeff[2] * samples[2];
+        let value = if super::is_float_sample::<P::Subpixel>() {
+            value
+        } else {
+            clamp(value, min, max)
+        };
+        *target = num_traits::NumCast::from(value).unwrap_or(P::Subpixel::DEFAULT_MAX_VALUE);
     }
-    out
+    pixel
 }
 
 /// Hue rotate the supplied image in place.
@@ -288,60 +299,14 @@ pub fn huerotate_in_place<I>(image: &mut I, value: i32)
 where
     I: GenericImage,
 {
+    let matrix = hue_matrix(value);
+    if matrix.is_none() || I::Pixel::CHANNEL_COUNT < 3 {
+        return;
+    }
     let (width, height) = image.dimensions();
-
-    let angle: f64 = NumCast::from(value).unwrap();
-
-    let cosv = angle.to_radians().cos();
-    let sinv = angle.to_radians().sin();
-    let matrix: [f64; 9] = [
-        // Reds
-        0.213 + cosv * 0.787 - sinv * 0.213,
-        0.715 - cosv * 0.715 - sinv * 0.715,
-        0.072 - cosv * 0.072 + sinv * 0.928,
-        // Greens
-        0.213 - cosv * 0.213 + sinv * 0.143,
-        0.715 + cosv * 0.285 + sinv * 0.140,
-        0.072 - cosv * 0.072 - sinv * 0.283,
-        // Blues
-        0.213 - cosv * 0.213 - sinv * 0.787,
-        0.715 - cosv * 0.715 + sinv * 0.715,
-        0.072 + cosv * 0.928 + sinv * 0.072,
-    ];
-
-    // TODO find a way to use pixels?
     for y in 0..height {
         for x in 0..width {
-            let pixel = image.get_pixel(x, y);
-
-            #[allow(deprecated)]
-            let (k1, k2, k3, k4) = pixel.channels4();
-
-            let vec: (f64, f64, f64, f64) = (
-                NumCast::from(k1).unwrap(),
-                NumCast::from(k2).unwrap(),
-                NumCast::from(k3).unwrap(),
-                NumCast::from(k4).unwrap(),
-            );
-
-            let r = vec.0;
-            let g = vec.1;
-            let b = vec.2;
-
-            let new_r = matrix[0] * r + matrix[1] * g + matrix[2] * b;
-            let new_g = matrix[3] * r + matrix[4] * g + matrix[5] * b;
-            let new_b = matrix[6] * r + matrix[7] * g + matrix[8] * b;
-            let max = 255f64;
-
-            #[allow(deprecated)]
-            let outpixel = Pixel::from_channels(
-                NumCast::from(clamp(new_r, 0.0, max)).unwrap(),
-                NumCast::from(clamp(new_g, 0.0, max)).unwrap(),
-                NumCast::from(clamp(new_b, 0.0, max)).unwrap(),
-                NumCast::from(clamp(vec.3, 0.0, max)).unwrap(),
-            );
-
-            image.put_pixel(x, y, outpixel);
+            image.put_pixel(x, y, rotate_hue(image.get_pixel(x, y), &matrix));
         }
     }
 }
@@ -495,37 +460,30 @@ where
 {
     let (width, height) = image.dimensions();
     let mut err: [i16; 3] = [0; 3];
-    for y in 0..height - 1 {
-        let x = 0;
-        do_dithering!(color_map, image, err, x, y);
-        diffuse_err(image.get_pixel_mut(x + 1, y), err, 7);
-        diffuse_err(image.get_pixel_mut(x, y + 1), err, 5);
-        diffuse_err(image.get_pixel_mut(x + 1, y + 1), err, 1);
-        for x in 1..width - 1 {
+    for y in 0..height {
+        for x in 0..width {
             do_dithering!(color_map, image, err, x, y);
-            diffuse_err(image.get_pixel_mut(x + 1, y), err, 7);
-            diffuse_err(image.get_pixel_mut(x - 1, y + 1), err, 3);
-            diffuse_err(image.get_pixel_mut(x, y + 1), err, 5);
-            diffuse_err(image.get_pixel_mut(x + 1, y + 1), err, 1);
+            if x + 1 < width {
+                diffuse_err(image.get_pixel_mut(x + 1, y), err, 7);
+            }
+            if y + 1 < height {
+                if x > 0 {
+                    diffuse_err(image.get_pixel_mut(x - 1, y + 1), err, 3);
+                }
+                diffuse_err(image.get_pixel_mut(x, y + 1), err, 5);
+                if x + 1 < width {
+                    diffuse_err(image.get_pixel_mut(x + 1, y + 1), err, 1);
+                }
+            }
         }
-        let x = width - 1;
-        do_dithering!(color_map, image, err, x, y);
-        diffuse_err(image.get_pixel_mut(x - 1, y + 1), err, 3);
-        diffuse_err(image.get_pixel_mut(x, y + 1), err, 5);
     }
-    let y = height - 1;
-    let x = 0;
-    do_dithering!(color_map, image, err, x, y);
-    diffuse_err(image.get_pixel_mut(x + 1, y), err, 7);
-    for x in 1..width - 1 {
-        do_dithering!(color_map, image, err, x, y);
-        diffuse_err(image.get_pixel_mut(x + 1, y), err, 7);
-    }
-    let x = width - 1;
-    do_dithering!(color_map, image, err, x, y);
 }
 
-/// Reduces the colors using the supplied `color_map` and returns an image of the indices
+/// Reduces the colors using the supplied `color_map` and returns an image of the indices.
+///
+/// # Panics
+///
+/// Panics if the color map returns an index outside the range 0..=255.
 pub fn index_colors<Pix, Map>(
     image: &ImageBuffer<Pix, Vec<u8>>,
     color_map: &Map,
@@ -539,7 +497,7 @@ where
     indices.set_rgb_primaries(CicpColorPrimaries::Unspecified);
     indices.set_transfer_function(CicpTransferCharacteristics::Unspecified);
     for (pixel, idx) in image.pixels().zip(indices.pixels_mut()) {
-        *idx = Luma([color_map.index_of(pixel) as u8]);
+        *idx = Luma([u8::try_from(color_map.index_of(pixel)).expect("Palette index exceeds 255")]);
     }
     indices
 }

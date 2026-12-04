@@ -555,6 +555,13 @@
 //! Both blocking and non-blocking retrieval is supported during validator construction. Note that the validation
 //! itself is always synchronous as it operates on in-memory data only.
 //!
+//! File URIs must identify local regular files; on Windows an absolute drive path is required.
+//! Async file retrieval runs on a blocking worker. Cancelling the build does not interrupt a read
+//! that has already started. Default async HTTP retrieval has no total request deadline.
+//! Set a timeout on a custom HTTP retriever if construction must make bounded-time requests.
+//! The default retriever does not limit document size or aggregate retrieval work. For untrusted
+//! inputs, prefer a prepared registry with retrieval disabled or a custom retriever with limits.
+//!
 //! ```rust
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! use serde_json::json;
@@ -1165,10 +1172,13 @@ pub(crate) use jsonschema_value::{
 ///
 /// impl JsonNumber for ToyNumber {
 ///     fn as_u64(&self) -> Option<u64> {
-///         (self.0.fract() == 0.0 && self.0 >= 0.0).then_some(self.0 as u64)
+///         (self.0.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&self.0))
+///             .then_some(self.0 as u64)
 ///     }
 ///     fn as_i64(&self) -> Option<i64> {
-///         (self.0.fract() == 0.0).then_some(self.0 as i64)
+///         (self.0.fract() == 0.0
+///             && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&self.0))
+///             .then_some(self.0 as i64)
 ///     }
 ///     fn as_f64(&self) -> Option<f64> {
 ///         Some(self.0)
@@ -1557,12 +1567,14 @@ pub fn validator_map_for(schema: &Value) -> Result<ValidatorMap, ValidationError
 /// Embed all external `$ref` targets into a draft-appropriate container,
 /// producing a Compound Schema Document that validates identically to the original.
 /// Draft 4/6/7 use `definitions`; Draft 2019-09/2020-12 use `$defs`.
-/// `$ref` values are preserved unchanged.
+/// Original references keep their targets. References inside relocated alias copies
+/// can be rewritten to absolute URIs to preserve their original base.
 /// For mixed-draft bundles, embedded resources may include both `id` and `$id`
 /// to maximize interoperability with downstream validators that differ in draft
 /// handling.
 ///
-/// **Limitation:** `$dynamicRef` is not followed during bundling.
+/// **Limitation:** Bundling follows static `$ref` edges, not `$dynamicRef` or
+/// `$recursiveRef` edges. Expanding or traversing too much structure returns an error.
 ///
 /// For custom resources or retrievers, use [`options()`] and call `.bundle()`.
 ///
@@ -1594,7 +1606,9 @@ pub fn bundle(schema: &Value) -> Result<Value, ReferencingError> {
 /// Dereference a JSON Schema by recursively replacing all `$ref` values
 /// with the schemas they point to.
 ///
-/// Circular references are left in place as `$ref` strings.
+/// Circular and cross-dialect references are retained. The transformation
+/// returns an error if it cannot preserve reference scope or exceeds its
+/// traversal or materialization limits.
 ///
 /// For custom retriever, registry, draft, or base URI, use [`options()`] and call `.dereference()`.
 ///
@@ -1867,6 +1881,12 @@ pub fn async_options<'i>() -> ValidationOptions<'i, std::sync::Arc<dyn AsyncRetr
 
 /// Functionality for validating JSON Schema documents against their meta-schemas.
 pub mod meta {
+    // Use the bundled Draft 4 resource in both the generated and runtime validators.
+    static DRAFT4_SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../metaschemas/draft4.json"))
+            .expect("bundled Draft 4 meta-schema must be valid JSON")
+    });
+
     use crate::{error::ValidationError, Draft, Json, Node, Object, Registry, Validator};
     use ahash::AHashSet;
     use referencing::Retrieve;
@@ -2146,10 +2166,10 @@ pub mod meta {
 
         #[cfg(not(target_family = "wasm"))]
         pub(crate) static DRAFT4_META_VALIDATOR: LazyLock<Validator> =
-            LazyLock::new(|| build_validator(&referencing::meta::DRAFT4));
+            LazyLock::new(|| build_validator(&crate::meta::DRAFT4_SCHEMA));
         #[cfg(target_family = "wasm")]
         pub(crate) fn draft4_meta_validator() -> Validator {
-            build_validator(&referencing::meta::DRAFT4)
+            build_validator(&crate::meta::DRAFT4_SCHEMA)
         }
 
         #[cfg(not(target_family = "wasm"))]
@@ -2251,9 +2271,9 @@ pub mod meta {
     ///
     /// # Note
     ///
-    /// This helper only works with the built-in JSON Schema drafts. For schemas that declare a
-    /// custom `$schema`, construct a registry that contains your meta-schema and use
-    /// [`meta::options().with_registry(...)`](crate::meta::options) to validate it.
+    /// A custom `$schema` is resolved synchronously and may perform file or network I/O
+    /// if those retrieval features are enabled. To supply the resources yourself, use
+    /// [`meta::options().with_registry(...)`](crate::meta::options).
     #[must_use]
     pub fn is_valid(schema: &Value) -> bool {
         match try_meta_validator_for(schema, None) {
@@ -2284,17 +2304,12 @@ pub mod meta {
     ///
     /// # Errors
     ///
-    /// Returns the first [`ValidationError`] describing why the schema violates the detected meta-schema.
+    /// Returns the first [`ValidationError`] if the schema is invalid or its meta-schema
+    /// cannot be resolved or built.
     ///
-    /// # Panics
-    ///
-    /// This function panics if the meta-schema can't be detected.
-    ///
-    /// # Note
-    ///
-    /// Like [`is_valid`], this helper only handles the bundled JSON
-    /// Schema drafts. For custom meta-schemas, use [`meta::options().with_registry(...)`](crate::meta::options)
-    /// so the registry can supply the meta-schema.
+    /// A custom `$schema` is resolved synchronously and may perform file or network I/O.
+    /// To supply the resources yourself, use
+    /// [`meta::options().with_registry(...)`](crate::meta::options).
     pub fn validate(schema: &Value) -> Result<(), ValidationError<'_>> {
         let validator = try_meta_validator_for(schema, None)?;
         validator.validate(schema)
@@ -2328,14 +2343,9 @@ pub mod meta {
     ///
     /// Returns [`ValidationError`] if the meta-schema cannot be resolved or built.
     ///
-    /// # Panics
-    ///
-    /// This function panics if the meta-schema can't be detected.
-    ///
-    /// # Note
-    ///
-    /// This helper only handles the bundled JSON Schema drafts. For custom meta-schemas,
-    /// use [`meta::options().with_registry(...)`](crate::meta::options).
+    /// A custom `$schema` is resolved synchronously and may perform file or network I/O.
+    /// To supply the resources yourself, use
+    /// [`meta::options().with_registry(...)`](crate::meta::options).
     pub fn validator_for(
         schema: &Value,
     ) -> Result<MetaValidator<'static>, ValidationError<'static>> {
@@ -2388,11 +2398,8 @@ pub mod meta {
             .meta_schema_uri(schema)
             .expect("`$schema` must exist when draft is Unknown")
             .into_owned();
-        let (custom_meta_schema, resolved_draft) = resolve_meta_schema_chain(&uri)?;
-        crate::options_for::<F>()
-            .with_draft(resolved_draft)
-            .without_schema_validation()
-            .build(&custom_meta_schema)
+        let registry = prepare_meta_registry(&uri, crate::retriever::DefaultRetriever::default())?;
+        build_custom_meta_validator(&uri, &registry)
     }
 
     /// A `Validator<F>` only accepts nodes of the representation it was built for, so meta-schema
@@ -2413,8 +2420,8 @@ pub mod meta {
         }
 
         fn validator(&self, draft: Draft) -> &Validator<F> {
-            let (index, meta_schema) = match draft {
-                Draft::Draft4 => (0, &referencing::meta::DRAFT4),
+            let (index, meta_schema): (usize, &serde_json::Value) = match draft {
+                Draft::Draft4 => (0, &crate::meta::DRAFT4_SCHEMA),
                 Draft::Draft6 => (1, &referencing::meta::DRAFT6),
                 Draft::Draft7 => (2, &referencing::meta::DRAFT7),
                 Draft::Draft201909 => (3, &referencing::meta::DRAFT201909),
@@ -2449,12 +2456,15 @@ pub mod meta {
         if let Some(cache) = find::<F>(&CACHE.read().expect("Meta-validator cache is poisoned")) {
             return cache;
         }
+        // Preparing or dropping a caller's key can execute user code. Do neither
+        // while holding the global lock, including for a losing insertion race.
+        let schema_key = F::prepare_key("$schema");
         let mut entries = CACHE.write().expect("Meta-validator cache is poisoned");
         if let Some(cache) = find::<F>(&entries) {
             return cache;
         }
         let cache: &'static MetaCache<F> = Box::leak(Box::new(MetaCache {
-            schema_key: F::prepare_key("$schema"),
+            schema_key,
             validators: Default::default(),
         }));
         entries.push((TypeId::of::<F>(), cache));
@@ -2474,26 +2484,15 @@ pub mod meta {
                 .and_then(|obj| obj.get("$schema"))
                 .and_then(|s| s.as_str())
             {
-                // Try registry first if available
-                if let Some(registry) = registry {
-                    let (custom_meta_schema, resolved_draft) =
-                        resolve_meta_schema_with_registry(meta_schema_uri, registry)?;
-                    let validator = crate::options()
-                        .with_draft(resolved_draft)
-                        .with_registry(registry)
-                        .with_base_uri(meta_schema_uri.trim_end_matches('#'))
-                        .without_schema_validation()
-                        .build(&custom_meta_schema)?;
-                    return Ok(MetaValidator::owned(validator));
-                }
-
-                // Use default retriever
-                let (custom_meta_schema, resolved_draft) =
-                    resolve_meta_schema_chain(meta_schema_uri)?;
-                let validator = crate::options()
-                    .with_draft(resolved_draft)
-                    .without_schema_validation()
-                    .build(&custom_meta_schema)?;
+                let validator = if let Some(registry) = registry {
+                    build_custom_meta_validator(meta_schema_uri, registry)?
+                } else {
+                    let registry = prepare_meta_registry(
+                        meta_schema_uri,
+                        crate::retriever::DefaultRetriever::default(),
+                    )?;
+                    build_custom_meta_validator(meta_schema_uri, &registry)?
+                };
                 return Ok(MetaValidator::owned(validator));
             }
         }
@@ -2501,64 +2500,133 @@ pub mod meta {
         Ok(validator_for_draft(draft))
     }
 
-    fn resolve_meta_schema_with_registry(
+    fn prepare_meta_registry(
+        uri: &str,
+        retriever: impl Retrieve + 'static,
+    ) -> Result<Registry<'static>, referencing::Error> {
+        // Let the reference registry retrieve and index each full document, including
+        // resources needed by the meta-schema. The seed itself is never compiled.
+        Registry::new()
+            .retriever(retriever)
+            .add("json-schema:///meta-validation-seed", serde_json::json!({"$ref": uri}))?
+            .prepare()
+    }
+
+    #[test]
+    fn custom_meta_registry_retrieves_each_document_once() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingRetriever(Arc<Mutex<Vec<String>>>);
+        impl Retrieve for RecordingRetriever {
+            fn retrieve(
+                &self,
+                uri: &referencing::Uri<String>,
+            ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+                self.0.lock().unwrap().push(uri.to_string());
+                match uri.as_str() {
+                    "meta-test:///first" => Ok(json!({"$schema": "meta-test:///base", "type": "object"})),
+                    "meta-test:///base" => Ok(json!({"$schema": "http://json-schema.org/draft-07/schema#"})),
+                    _ => Err(format!("Unexpected retrieval: {uri}").into()),
+                }
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let registry = prepare_meta_registry("meta-test:///first", RecordingRetriever(seen.clone())).unwrap();
+        let (resource, draft) = resolve_custom_meta_schema("meta-test:///first", &registry).unwrap();
+        assert_eq!(draft, Draft::Draft7);
+        assert_eq!(resource.contents()["type"], "object");
+        assert_eq!(*seen.lock().unwrap(), ["meta-test:///first", "meta-test:///base"]);
+    }
+
+    fn build_custom_meta_validator<F: Json>(
         uri: &str,
         registry: &Registry<'_>,
-    ) -> Result<(Value, Draft), ValidationError<'static>> {
-        let resolver = registry.resolver(referencing::uri::from_str(uri)?);
-        let first_resolved = resolver.lookup("")?;
-        let first_meta_schema = first_resolved.contents().clone();
-
-        let draft = walk_meta_schema_chain(uri, |current_uri| {
-            let resolver = registry.resolver(referencing::uri::from_str(current_uri)?);
-            let resolved = resolver.lookup("")?;
-            Ok(resolved.contents().clone())
-        })?;
-
-        Ok((first_meta_schema, draft))
+    ) -> Result<Validator<F>, ValidationError<'static>> {
+        let (resolved, draft) = resolve_custom_meta_schema(uri, registry)?;
+        crate::compiler::build_resolved_meta_validator(
+            &crate::options_for::<F>().with_draft(draft).without_schema_validation(),
+            resolved,
+            draft,
+        )
     }
 
-    fn resolve_meta_schema_chain(uri: &str) -> Result<(Value, Draft), ValidationError<'static>> {
-        let retriever = crate::retriever::DefaultRetriever;
-        let first_meta_uri = referencing::uri::from_str(uri)?;
-        let first_meta_schema = retriever
-            .retrieve(&first_meta_uri)
-            .map_err(|e| referencing::Error::unretrievable(uri, e))?;
-
-        let draft = walk_meta_schema_chain(uri, |current_uri| {
-            let meta_uri = referencing::uri::from_str(current_uri)?;
-            retriever
-                .retrieve(&meta_uri)
-                .map_err(|e| referencing::Error::unretrievable(current_uri, e))
-        })?;
-
-        Ok((first_meta_schema, draft))
-    }
-
+    // The compiler can also discover a custom dialect in an embedded resource
+    // while it has a resolver, rather than the registry that created it.
     pub(crate) fn walk_meta_schema_chain(
         start_uri: &str,
         mut fetch: impl FnMut(&str) -> Result<Value, referencing::Error>,
     ) -> Result<Draft, referencing::Error> {
         let mut visited = AHashSet::new();
-        let mut current_uri = start_uri.to_string();
-
+        let mut current_uri = start_uri.to_owned();
         loop {
             if !visited.insert(current_uri.clone()) {
                 return Err(referencing::Error::circular_metaschema(current_uri));
             }
-
-            let meta_schema = fetch(&current_uri)?;
-            let draft = Draft::default().detect(&meta_schema);
-
+            let schema = fetch(&current_uri)?;
+            let draft = Draft::default().detect(&schema);
             if draft != Draft::Unknown {
                 return Ok(draft);
             }
-
-            current_uri = meta_schema
+            current_uri = schema
                 .get("$schema")
-                .and_then(|s| s.as_str())
-                .expect("`$schema` must exist when draft is Unknown")
-                .to_string();
+                .and_then(Value::as_str)
+                .expect("An unknown draft has a declaration")
+                .to_owned();
+        }
+    }
+
+    pub(crate) fn resolve_custom_meta_schema<'r>(
+        uri: &str,
+        registry: &'r Registry<'_>,
+    ) -> Result<(referencing::Resolved<'r>, Draft), referencing::Error> {
+        fn lookup<'r>(
+            uri: &referencing::Uri<String>,
+            registry: &'r Registry<'_>,
+        ) -> Result<(referencing::Resolved<'r>, &'r Value), referencing::Error> {
+            let document_uri = uri.strip_fragment();
+            let root = registry.resolver(document_uri.to_owned()).lookup("")?;
+            let (document, resolver, draft) = root.into_inner();
+            let resolver = resolver.in_subresource(draft.create_resource_ref(document))?;
+            let resolved = if let Some(fragment) = uri.fragment() {
+                resolver.lookup(&format!("#{}", fragment.as_str()))?
+            } else {
+                resolver.lookup("#")?
+            };
+            Ok((resolved, document))
+        }
+
+        let mut uri = referencing::uri::from_str(uri)?;
+        let (first, mut document) = lookup(&uri, registry)?;
+        let mut next = None;
+        let mut visited = AHashSet::new();
+        loop {
+            if !visited.insert(uri.clone()) {
+                return Err(referencing::Error::circular_metaschema(uri.to_string()));
+            }
+            let current = next.as_ref().unwrap_or(&first);
+            // A fragment can declare its own dialect. Otherwise it inherits the
+            // declaration from the containing document, including a custom dialect.
+            let declaration = current.contents().get("$schema").and_then(Value::as_str);
+            let inherits = declaration.is_none();
+            let declaration = declaration.or_else(|| document.get("$schema").and_then(Value::as_str));
+            let draft = declaration.map_or_else(Draft::default, Draft::from_schema_uri);
+            if draft != Draft::Unknown {
+                return Ok((first, draft));
+            }
+            let base = if inherits {
+                uri.strip_fragment().to_owned()
+            } else {
+                (*current.resolver().base_uri()).clone()
+            };
+            uri = referencing::uri::resolve_against(
+                &base.borrow(),
+                declaration.expect("An unknown draft has a declaration"),
+            )?;
+            let (resolved, root) = lookup(&uri, registry)?;
+            next = Some(resolved);
+            document = root;
         }
     }
 }
@@ -3536,10 +3604,11 @@ pub mod __private {
         use std::cell::{Cell, RefCell};
 
         use crate::{
-            paths::LazyLocation,
-            regex::FancyRegexError,
+            paths::{LazyLocation, Location},
+            regex::{FancyRegexError, RegexEngine},
             unfinished_matches::{
-                assume_each_outcome, errors, validity, MatchAssumptions, MatchSite, Outcomes,
+                errors_under_outcomes, materialized_instance_at, native_instance_at,
+                validity_under_outcomes, GeneratedLocations, MatchAssumptions, MatchSite,
             },
             LazyInstance, ValidationError,
         };
@@ -3548,6 +3617,60 @@ pub mod __private {
             static MATCHES: RefCell<Option<Box<MatchAssumptions>>> = const { RefCell::new(None) };
             /// Whether `MATCHES` holds a record, for the one check an entry makes after its run.
             static MET: Cell<bool> = const { Cell::new(false) };
+        }
+
+        std::thread_local! {
+            // Nested diagnostic replays see only frames pushed since they entered.
+            static LOCATION_BASE: Cell<Option<usize>> = const { Cell::new(None) };
+            static LOCATIONS: RefCell<Vec<GeneratedLocations>> = const { RefCell::new(Vec::new()) };
+        }
+
+        struct LocationCapture(Option<usize>);
+
+        impl LocationCapture {
+            fn start() -> Self {
+                let base = LOCATIONS.with_borrow(Vec::len);
+                Self(LOCATION_BASE.replace(Some(base)))
+            }
+        }
+
+        impl Drop for LocationCapture {
+            fn drop(&mut self) {
+                LOCATION_BASE.set(self.0);
+            }
+        }
+
+        /// A generated location update, registered only during diagnostic recovery.
+        #[must_use]
+        pub struct LocationScope(bool, std::marker::PhantomData<*mut ()>);
+
+        #[inline]
+        pub fn track_locations(
+            from: &'static str,
+            to: &'static str,
+            resource: Option<(&'static str, usize)>,
+        ) -> LocationScope {
+            let capturing = LOCATION_BASE.get().is_some();
+            if capturing {
+                push_locations(GeneratedLocations { from, to, resource });
+            }
+            LocationScope(capturing, std::marker::PhantomData)
+        }
+
+        #[cold]
+        fn push_locations(locations: GeneratedLocations) {
+            LOCATIONS.with_borrow_mut(|frames| frames.push(locations));
+        }
+
+        impl Drop for LocationScope {
+            #[inline]
+            fn drop(&mut self) {
+                if self.0 {
+                    LOCATIONS.with_borrow_mut(|frames| {
+                        frames.pop();
+                    });
+                }
+            }
         }
 
         /// Whether a run on this thread met a regex match the engine could not finish.
@@ -3576,9 +3699,24 @@ pub mod __private {
                     return matches;
                 }
             }
-            match regex.is_match(subject) {
+            #[cfg(test)]
+            if INJECT_UNFINISHED.with(|injection| injection.get() == Some(subject)) {
+                return resolve(
+                    subject,
+                    FancyRegexError::Engine {
+                        pattern: regex.as_str().into(),
+                        error: fancy_regex::Error::RuntimeError(
+                            fancy_regex::RuntimeError::BacktrackLimitExceeded,
+                        ),
+                    },
+                    schema_path,
+                    pattern,
+                    instance_path,
+                );
+            }
+            match RegexEngine::is_match(regex, subject) {
                 Ok(matches) => matches,
-                Err(error) => resolve(regex, subject, error, schema_path, pattern, instance_path),
+                Err(error) => resolve(subject, error, schema_path, pattern, instance_path),
             }
         }
 
@@ -3604,17 +3742,12 @@ pub mod __private {
 
         #[cold]
         fn resolve(
-            regex: &fancy_regex::Regex,
             subject: &str,
-            error: fancy_regex::Error,
+            error: FancyRegexError,
             schema_path: &str,
             pattern: Option<&str>,
             instance_path: Option<&LazyLocation>,
         ) -> bool {
-            let error = FancyRegexError::Engine {
-                error,
-                pattern: regex.as_str().into(),
-            };
             MET.set(true);
             MATCHES.with_borrow_mut(|matches| {
                 matches
@@ -3623,12 +3756,670 @@ pub mod __private {
             })
         }
 
+        #[cfg(test)]
+        std::thread_local! {
+            static INJECT_UNFINISHED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use serde_json::json;
+
+            #[crate::validator(
+                schema = r#"{
+                    "$id":"https://example.test/guard",
+                    "if":{
+                        "properties":{"flag":{"pattern":"^[p]lain$"}},
+                        "required":["flag"]
+                    },
+                    "then":{"properties":{"value":true}},
+                    "properties":{"flag":true},
+                    "unevaluatedProperties":false
+                }"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct UnevaluatedLocation;
+
+            #[crate::validator(
+                schema = r##"{
+                    "$id":"https://example.test/coverage-key",
+                    "properties":{"bag":{"$ref":"#/$defs/wrapper","unevaluatedProperties":false}},
+                    "$defs":{
+                        "wrapper":{"$ref":"#/$defs/embedded/$defs/test~1~0%20a"},
+                        "embedded":{
+                            "$id":"https://example.test/coverage-key-target",
+                            "$defs":{"test/~ a":{
+                                "if":{"properties":{"flag":{"pattern":"^[p]lain$"}},"required":["flag"]},
+                                "then":{"properties":{"value":true}},
+                                "properties":{"flag":true}
+                            }}
+                        }
+                    }
+                }"##,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct ReferencedKeyCoverage;
+
+            #[test]
+            fn generated_recovery_reports_reference_coverage_key() {
+                let matched = json!({"bag":{"flag":"plain","value":1}});
+                let unmatched = json!({"bag":{"flag":"other","value":1}});
+
+                assert!(ReferencedKeyCoverage::is_valid(&matched));
+                assert!(ReferencedKeyCoverage::validate(&matched).is_ok());
+                assert!(ReferencedKeyCoverage::iter_errors(&matched).next().is_none());
+                assert!(!ReferencedKeyCoverage::is_valid(&unmatched));
+                assert!(ReferencedKeyCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = ReferencedKeyCoverage::validate(&matched).unwrap_err();
+                let errors = ReferencedKeyCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/$defs/embedded/$defs/test~1~0 a/if/properties/flag/pattern",
+                    "/properties/bag/$ref/$ref/if/properties/flag/pattern",
+                    "https://example.test/coverage-key-target#/$defs/test~1~0%20a/if/properties/flag/pattern",
+                );
+            }
+
+            #[crate::validator(
+                schema = r##"{
+                    "$id":"https://example.test/coverage-item",
+                    "$ref":"#target",
+                    "unevaluatedItems":false,
+                    "$defs":{"target":{
+                        "$anchor":"target",
+                        "if":{"items":{"pattern":"^[p]lain$"}},
+                        "then":{"prefixItems":[true]}
+                    }}
+                }"##,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct ReferencedItemCoverage;
+
+            #[test]
+            fn generated_recovery_reports_reference_coverage_item() {
+                let matched = json!(["plain"]);
+                let unmatched = json!(["other"]);
+
+                assert!(ReferencedItemCoverage::is_valid(&matched));
+                assert!(ReferencedItemCoverage::validate(&matched).is_ok());
+                assert!(ReferencedItemCoverage::iter_errors(&matched).next().is_none());
+                assert!(!ReferencedItemCoverage::is_valid(&unmatched));
+                assert!(ReferencedItemCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = ReferencedItemCoverage::validate(&matched).unwrap_err();
+                let errors = ReferencedItemCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/$defs/target/if/items/pattern",
+                    "/$ref/if/items/pattern",
+                    "https://example.test/coverage-item#/$defs/target/if/items/pattern",
+                );
+            }
+
+            #[crate::validator(
+                schema = r##"{
+                    "$id":"https://example.test/coverage-dynamic",
+                    "properties":{"bag":{
+                        "$dynamicRef":"https://example.test/coverage-dynamic-fallback#target",
+                        "unevaluatedProperties":false
+                    }},
+                    "$defs":{
+                        "selected":{
+                            "$dynamicAnchor":"target",
+                            "if":{"properties":{"flag":{"pattern":"^[p]lain$"}},"required":["flag"]},
+                            "then":{"properties":{"value":true}},
+                            "properties":{"flag":true}
+                        },
+                        "fallback":{
+                            "$id":"https://example.test/coverage-dynamic-fallback",
+                            "$dynamicAnchor":"target",
+                            "properties":{"other":true}
+                        }
+                    }
+                }"##,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct DynamicKeyCoverage;
+
+            #[test]
+            fn generated_recovery_reports_reference_coverage_dynamic() {
+                let matched = json!({"bag":{"flag":"plain","value":1}});
+                let unmatched = json!({"bag":{"flag":"other","value":1}});
+                assert!(DynamicKeyCoverage::is_valid(&matched));
+                assert!(DynamicKeyCoverage::validate(&matched).is_ok());
+                assert!(!DynamicKeyCoverage::is_valid(&unmatched));
+                assert!(DynamicKeyCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = DynamicKeyCoverage::validate(&matched).unwrap_err();
+                let errors = DynamicKeyCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/$defs/selected/if/properties/flag/pattern",
+                    "/properties/bag/$dynamicRef/if/properties/flag/pattern",
+                    "https://example.test/coverage-dynamic#/$defs/selected/if/properties/flag/pattern",
+                );
+            }
+
+            #[crate::validator(
+                schema = r#"{
+                    "$schema":"https://json-schema.org/draft/2019-09/schema",
+                    "$id":"https://example.test/coverage-recursive",
+                    "$recursiveAnchor":true,
+                    "properties":{"bag":{
+                        "$recursiveRef":"https://example.test/coverage-recursive-fallback",
+                        "unevaluatedItems":false
+                    }},
+                    "$defs":{"fallback":{
+                        "$id":"https://example.test/coverage-recursive-fallback",
+                        "$recursiveAnchor":true,
+                        "items":{"type":"null"}
+                    }},
+                    "if":{"items":{"pattern":"^[p]lain$"}},
+                    "then":{"items":[true]}
+                }"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct RecursiveItemCoverage;
+
+            #[test]
+            fn generated_recovery_reports_reference_coverage_recursive() {
+                let matched = json!({"bag":["plain"]});
+                let unmatched = json!({"bag":["other"]});
+                assert!(RecursiveItemCoverage::is_valid(&matched));
+                assert!(RecursiveItemCoverage::validate(&matched).is_ok());
+                assert!(!RecursiveItemCoverage::is_valid(&unmatched));
+                assert!(RecursiveItemCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = RecursiveItemCoverage::validate(&matched).unwrap_err();
+                let errors = RecursiveItemCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/if/items/pattern",
+                    "/properties/bag/$recursiveRef/if/items/pattern",
+                    "https://example.test/coverage-recursive#/if/items/pattern",
+                );
+            }
+
+            #[crate::validator(
+                schema = r#"{
+                    "$id":"https://example.test/dynamic-fallback-root",
+                    "properties":{"bag":{
+                        "$dynamicRef":"https://example.test/dynamic-fallback-target#target",
+                        "unevaluatedProperties":false
+                    }},
+                    "$defs":{"fallback":{
+                        "$id":"https://example.test/dynamic-fallback-target",
+                        "$dynamicAnchor":"target",
+                        "if":{"properties":{"flag":{"pattern":"^[p]lain$"}},"required":["flag"]},
+                        "then":{"properties":{"value":true}},
+                        "properties":{"flag":true}
+                    }}
+                }"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct DynamicFallbackCoverage;
+
+            #[test]
+            fn generated_recovery_reports_dynamic_fallback_coverage() {
+                let matched = json!({"bag":{"flag":"plain","value":1}});
+                let unmatched = json!({"bag":{"flag":"other","value":1}});
+                assert!(DynamicFallbackCoverage::is_valid(&matched));
+                assert!(DynamicFallbackCoverage::validate(&matched).is_ok());
+                assert!(!DynamicFallbackCoverage::is_valid(&unmatched));
+                assert!(DynamicFallbackCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = DynamicFallbackCoverage::validate(&matched).unwrap_err();
+                let errors = DynamicFallbackCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/if/properties/flag/pattern",
+                    "/properties/bag/$dynamicRef/if/properties/flag/pattern",
+                    "https://example.test/dynamic-fallback-target#/if/properties/flag/pattern",
+                );
+            }
+
+            #[crate::validator(
+                schema = r#"{
+                    "$schema":"https://json-schema.org/draft/2019-09/schema",
+                    "$id":"https://example.test/recursive-fallback-root",
+                    "properties":{"bag":{
+                        "$recursiveRef":"https://example.test/recursive-fallback-target",
+                        "unevaluatedItems":false
+                    }},
+                    "$defs":{"fallback":{
+                        "$id":"https://example.test/recursive-fallback-target",
+                        "$recursiveAnchor":true,
+                        "if":{"items":{"pattern":"^[p]lain$"}},
+                        "then":{"items":[true]}
+                    }}
+                }"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct RecursiveFallbackCoverage;
+
+            #[test]
+            fn generated_recovery_reports_recursive_fallback_coverage() {
+                let matched = json!({"bag":["plain"]});
+                let unmatched = json!({"bag":["other"]});
+                assert!(RecursiveFallbackCoverage::is_valid(&matched));
+                assert!(RecursiveFallbackCoverage::validate(&matched).is_ok());
+                assert!(!RecursiveFallbackCoverage::is_valid(&unmatched));
+                assert!(RecursiveFallbackCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = RecursiveFallbackCoverage::validate(&matched).unwrap_err();
+                let errors = RecursiveFallbackCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/if/items/pattern",
+                    "/properties/bag/$recursiveRef/if/items/pattern",
+                    "https://example.test/recursive-fallback-target#/if/items/pattern",
+                );
+            }
+
+            #[cfg(feature = "pyo3")]
+            #[crate::validator(
+                schema = r#"{
+                    "$id":"https://example.test/python-coverage",
+                    "properties":{"bag":{
+                        "$dynamicRef":"https://example.test/python-coverage-target#target",
+                        "unevaluatedProperties":false
+                    }},
+                    "$defs":{"fallback":{
+                        "$id":"https://example.test/python-coverage-target",
+                        "$dynamicAnchor":"target",
+                        "if":{"properties":{"flag":{"pattern":"^[p]lain$"}},"required":["flag"]},
+                        "then":{"properties":{"value":true}},
+                        "properties":{"flag":true}
+                    }}
+                }"#,
+                pattern_options = { engine = fancy_regex },
+                backend = Pyo3
+            )]
+            struct PythonFallbackCoverage;
+
+            #[cfg(feature = "pyo3")]
+            #[test]
+            fn generated_recovery_reports_python_fallback_coverage() {
+                use ::pyo3::{prelude::*, types::PyDict};
+
+                Python::initialize();
+                Python::attach(|py| {
+                    let bag = PyDict::new(py);
+                    bag.set_item("flag", "plain").unwrap();
+                    bag.set_item("value", 1).unwrap();
+                    let instance = PyDict::new(py);
+                    instance.set_item("bag", &bag).unwrap();
+                    let instance = instance.as_any();
+                    assert!(PythonFallbackCoverage::is_valid(instance).unwrap());
+                    assert!(PythonFallbackCoverage::validate(instance).unwrap().is_ok());
+                    bag.set_item("flag", "other").unwrap();
+                    assert!(!PythonFallbackCoverage::is_valid(instance).unwrap());
+                    bag.set_item("flag", "plain").unwrap();
+
+                    INJECT_UNFINISHED.set(Some("plain"));
+                    let first = PythonFallbackCoverage::validate(instance).unwrap().unwrap_err();
+                    let errors = PythonFallbackCoverage::iter_errors(instance)
+                        .unwrap()
+                        .collect::<Vec<_>>();
+                    INJECT_UNFINISHED.set(None);
+
+                    assert_reference_coverage_location(
+                        &first,
+                        &errors,
+                        "/if/properties/flag/pattern",
+                        "/properties/bag/$dynamicRef/if/properties/flag/pattern",
+                        "https://example.test/python-coverage-target#/if/properties/flag/pattern",
+                    );
+                });
+            }
+
+            fn assert_reference_coverage_location(
+                first: &crate::ValidationError<'_>,
+                errors: &[crate::ValidationError<'_>],
+                schema_path: &str,
+                evaluation_path: &str,
+                absolute_keyword_location: &str,
+            ) {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                for error in [first, &errors[0]] {
+                    assert!(matches!(
+                        error.kind(),
+                        crate::error::ValidationErrorKind::BacktrackLimitExceeded { .. }
+                    ));
+                    assert_eq!(error.schema_path().as_str(), schema_path);
+                    assert_eq!(error.evaluation_path().as_str(), evaluation_path);
+                    assert_eq!(
+                        error.absolute_keyword_location().unwrap().as_str(),
+                        absolute_keyword_location,
+                    );
+                }
+            }
+
+            #[test]
+            fn generated_recovery_reports_unevaluated_coverage_location() {
+                let matched = json!({"flag":"plain", "value":1});
+                let unmatched = json!({"flag":"other", "value":1});
+                assert!(UnevaluatedLocation::is_valid(&matched));
+                assert!(!UnevaluatedLocation::is_valid(&unmatched));
+                assert!(UnevaluatedLocation::validate(&matched).is_ok());
+                assert!(UnevaluatedLocation::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = UnevaluatedLocation::validate(&matched).unwrap_err();
+                let errors = UnevaluatedLocation::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                for error in [&first, &errors[0]] {
+                    assert_eq!(error.schema_path().as_str(), "/if/properties/flag/pattern");
+                    assert_eq!(error.evaluation_path().as_str(), "/if/properties/flag/pattern");
+                    assert_eq!(
+                        error.absolute_keyword_location().unwrap().as_str(),
+                        "https://example.test/guard#/if/properties/flag/pattern",
+                    );
+                }
+            }
+
+            #[crate::validator(
+                schema = r#"{
+                    "$id":"https://example.test/contains-guard",
+                    "if":{"contains":{"pattern":"^[p]lain$"}},
+                    "then":{"prefixItems":[true]},
+                    "unevaluatedItems":false
+                }"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct ContainsCoverage;
+
+            #[test]
+            fn generated_recovery_reports_contains_keyword_location() {
+                let matched = json!(["plain"]);
+                let unmatched = json!(["other"]);
+                assert!(ContainsCoverage::is_valid(&matched));
+                assert!(ContainsCoverage::validate(&matched).is_ok());
+                assert!(!ContainsCoverage::is_valid(&unmatched));
+                assert!(ContainsCoverage::validate(&unmatched).is_err());
+
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = ContainsCoverage::validate(&matched).unwrap_err();
+                let errors = ContainsCoverage::iter_errors(&matched).collect::<Vec<_>>();
+                INJECT_UNFINISHED.set(None);
+
+                assert_reference_coverage_location(
+                    &first,
+                    &errors,
+                    "/if/contains/pattern",
+                    "/if/contains/pattern",
+                    "https://example.test/contains-guard#/if/contains/pattern",
+                );
+            }
+
+            #[crate::validator(
+                schema = r#"{"properties":{"value":{"pattern":"^[p]lain$"}}}"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct Generated;
+
+            #[crate::validator(
+                schema = r##"{
+                    "$id":"https://example.test/root",
+                    "$defs":{
+                        "embedded":{
+                            "$id":"https://example.test/embedded",
+                            "$defs":{"test/~ a":{"pattern":"^[p]lain$"}},
+                            "$ref":"#/$defs/test~1~0%20a"
+                        }
+                    },
+                    "properties":{"value":{"$ref":"https://example.test/embedded"}}
+                }"##,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct NestedReference;
+
+            #[crate::validator(
+                schema = r##"{
+                    "$id":"https://example.test/root",
+                    "$defs":{"test":{"pattern":"^[p]lain$"}},
+                    "not":{"$ref":"#/$defs/test"}
+                }"##,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct ReferenceInNot;
+
+            #[test]
+            fn generated_recovery_tracks_reference_locations() {
+                let input = json!({"value":"plain"});
+                INJECT_UNFINISHED.set(Some("plain"));
+                let first = NestedReference::validate(&input).unwrap_err();
+                let all: Vec<_> = NestedReference::iter_errors(&input).collect();
+                assert_eq!(all.len(), 1);
+                for error in [&first, &all[0]] {
+                    assert!(matches!(
+                        error.kind(),
+                        crate::error::ValidationErrorKind::BacktrackLimitExceeded { .. }
+                    ));
+                    assert_eq!(error.instance_path().as_str(), "/value");
+                    assert_eq!(error.instance().as_ref(), "plain");
+                    assert_eq!(error.schema_path().as_str(), "/$defs/test~1~0 a/pattern");
+                    assert_eq!(
+                        error.evaluation_path().as_str(),
+                        "/properties/value/$ref/$ref/pattern"
+                    );
+                    assert_eq!(
+                        error.absolute_keyword_location().unwrap().as_str(),
+                        "https://example.test/embedded#/$defs/test~1~0%20a/pattern"
+                    );
+                }
+                let string = json!("plain");
+                let first = ReferenceInNot::validate(&string).unwrap_err();
+                let all: Vec<_> = ReferenceInNot::iter_errors(&string).collect();
+                assert_eq!(all.len(), 1);
+                for error in [&first, &all[0]] {
+                    assert_eq!(error.schema_path().as_str(), "/$defs/test/pattern");
+                    assert_eq!(error.evaluation_path().as_str(), "/not/$ref/pattern");
+                    assert_eq!(
+                        error.absolute_keyword_location().unwrap().as_str(),
+                        "https://example.test/root#/$defs/test/pattern"
+                    );
+                    assert_eq!(error.instance_path().as_str(), "");
+                    assert_eq!(error.instance().as_ref(), "plain");
+                }
+                INJECT_UNFINISHED.set(None);
+
+                assert!(NestedReference::is_valid(&input));
+                assert!(NestedReference::validate(&input).is_ok());
+                assert!(NestedReference::iter_errors(&input).next().is_none());
+                let ordinary = json!({"value":"other"});
+                assert!(!NestedReference::is_valid(&ordinary));
+                let error = NestedReference::validate(&ordinary).unwrap_err();
+                assert_eq!(
+                    error.evaluation_path().as_str(),
+                    "/properties/value/$ref/$ref/pattern"
+                );
+                assert_eq!(
+                    error.absolute_keyword_location().unwrap().as_str(),
+                    "https://example.test/embedded#/$defs/test~1~0%20a/pattern"
+                );
+                assert!(ReferenceInNot::is_valid(&json!("other")));
+                assert!(!ReferenceInNot::is_valid(&string));
+            }
+
+            #[crate::validator(
+                schema = r#"{
+                    "$id":"https://example.test/root",
+                    "properties":{"a/b~c":{"items":{"patternProperties":{"^[p]lain$":false}}}}
+                }"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct NestedKey;
+
+            #[crate::validator(
+                schema = r#"{"propertyNames":{"pattern":"^[p]lain$"}}"#,
+                pattern_options = { engine = fancy_regex }
+            )]
+            struct PropertyName;
+
+            #[test]
+            fn generated_recovery_reports_native_object_and_synthetic_string() {
+                let nested = json!({"a/b~c":[{"plain":14}],"other":[1,2,3]});
+                let property = json!({"plain":14});
+                INJECT_UNFINISHED.set(Some("plain"));
+
+                let first = NestedKey::validate(&nested).unwrap_err();
+                let all = NestedKey::iter_errors(&nested).collect::<Vec<_>>();
+                assert_eq!(all.len(), 1);
+                for error in [&first, &all[0]] {
+                    assert_eq!(error.instance_path().as_str(), "/a~1b~0c/0");
+                    assert_eq!(
+                        error.evaluation_path().as_str(),
+                        "/properties/a~1b~0c/items/patternProperties/^[p]lain$"
+                    );
+                    assert_eq!(
+                        error.absolute_keyword_location().unwrap().as_str(),
+                        "https://example.test/root#/properties/a~1b~0c/items/patternProperties/%5E%5Bp%5Dlain$"
+                    );
+                    let instance = error.instance();
+                    assert!(std::ptr::eq(instance.as_ref(), &nested["a/b~c"][0]));
+                }
+
+                let first = PropertyName::validate(&property).unwrap_err();
+                let all = PropertyName::iter_errors(&property).collect::<Vec<_>>();
+                assert_eq!(all.len(), 1);
+                for error in [&first, &all[0]] {
+                    assert_eq!(error.instance().as_ref(), "plain");
+                }
+                INJECT_UNFINISHED.set(None);
+            }
+
+            #[test]
+            fn generated_location_capture_isolates_nested_recovery_and_unwinds() {
+                let _outer = LocationCapture::start();
+                let _outer_location = track_locations("", "/outer/$ref", None);
+                let unwind = std::panic::catch_unwind(|| {
+                    let _inner = LocationCapture::start();
+                    let _inner_location = track_locations("", "/inner/$ref", None);
+                    assert_eq!(LOCATION_BASE.get(), Some(1));
+                    LOCATIONS.with_borrow(|frames| assert_eq!(frames[1].to, "/inner/$ref"));
+                    panic!("controlled diagnostic unwind");
+                });
+                assert!(unwind.is_err());
+                assert_eq!(LOCATION_BASE.get(), Some(0));
+                LOCATIONS.with_borrow(|frames| {
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(frames[0].to, "/outer/$ref");
+                });
+            }
+
+            pub(crate) fn interrupt(_: &str) -> bool {
+                panic!("controlled generated format unwind");
+            }
+
+            #[crate::validator(
+                schema = r#"{"allOf":[{"not":{"pattern":"^[p]lain$"}},{"format":"interrupt"}]}"#,
+                validate_formats = true,
+                pattern_options = { engine = fancy_regex },
+                formats = {"interrupt" => crate::__private::unfinished_matches::tests::interrupt}
+            )]
+            struct Panicking;
+
+            #[test]
+            fn generated_entry_drops_recorded_failure_when_a_later_callback_panics() {
+                INJECT_UNFINISHED.set(Some("plain"));
+                let unwind = std::panic::catch_unwind(|| Panicking::is_valid(&json!("plain")));
+                INJECT_UNFINISHED.set(None);
+                let error = unwind.expect_err("later generated callback ran");
+                assert_eq!(
+                    error.downcast_ref::<&str>(),
+                    Some(&"controlled generated format unwind")
+                );
+                assert!(!met());
+                assert!(Generated::is_valid(&json!({"value":"plain"})));
+            }
+
+            #[test]
+            fn generated_entry_recovers_and_clears_recorded_engine_failure() {
+                let input = json!({"value":"plain"});
+                let valid = json!({"value":"plain"});
+                let invalid = json!({"value":"other"});
+                INJECT_UNFINISHED.set(Some("plain"));
+                assert!(!Generated::is_valid(&input));
+                assert!(!met());
+                let first = Generated::validate(&input).unwrap_err();
+                let all = Generated::iter_errors(&input).collect::<Vec<_>>();
+                assert_eq!(all.len(), 1);
+                for error in [&first, &all[0]] {
+                    assert!(matches!(
+                        error.kind(),
+                        crate::error::ValidationErrorKind::BacktrackLimitExceeded { .. }
+                    ));
+                    assert_eq!(error.schema_path().as_str(), "/properties/value/pattern");
+                    assert_eq!(error.instance_path().as_str(), "/value");
+                    assert_eq!(error.instance().as_ref(), "plain");
+                }
+                assert!(!met());
+                INJECT_UNFINISHED.set(None);
+                assert!(Generated::is_valid(&valid));
+                assert!(Generated::validate(&valid).is_ok());
+                assert!(Generated::iter_errors(&valid).next().is_none());
+                assert!(!Generated::is_valid(&invalid));
+                assert!(!met());
+            }
+
+            #[test]
+            fn generated_entries_restore_outer_regex_context_on_unwind() {
+                let regex = fancy_regex::Regex::new("^[p]lain$").unwrap();
+                INJECT_UNFINISHED.set(Some("plain"));
+                let _outer = enter();
+                assert!(!fancy_is_match(&regex, "plain", "/pattern", Some("^[p]lain$"), None));
+                assert!(met());
+                assert!(!Generated::is_valid(&json!({"value":"other", "unrelated": true})));
+                assert!(met());
+                let unwind = std::panic::catch_unwind(|| {
+                    let _inner = enter();
+                    assert!(!met());
+                    fancy_is_match(&regex, "plain", "/inner", Some("^[p]lain$"), None);
+                    panic!("controlled test unwind");
+                });
+                assert!(unwind.is_err());
+                assert!(met());
+                INJECT_UNFINISHED.set(None);
+            }
+        }
+
         fn site(
             schema_path: &str,
             pattern: Option<&str>,
             instance_path: Option<&LazyLocation>,
         ) -> MatchSite {
-            let site = MatchSite::escaped(schema_path, instance_path.map(Into::into));
+            let locations = LOCATION_BASE.get().map_or_else(Box::default, |base| {
+                LOCATIONS.with_borrow(|frames| frames[base..].into())
+            });
+            let site = MatchSite::escaped(schema_path, instance_path.map(Into::into), locations);
             match pattern {
                 Some(pattern) => site.pattern(pattern),
                 None => site,
@@ -3640,23 +4431,47 @@ pub mod __private {
             MET.set(MATCHES.with_borrow(Option::is_some));
         }
 
-        /// Runs `run` under each combination of outcomes for the unfinished matches it meets,
-        /// starting from a state of its own: the record the entry's run left may belong to an
-        /// enclosing run. `Err` carries the result of a run that met none.
-        #[cold]
-        fn under_each_outcome<T>(mut run: impl FnMut() -> T) -> Result<Outcomes<T>, T> {
-            let mut swapped = |matches: &mut Option<Box<MatchAssumptions>>| {
-                swap(matches);
-                let result = run();
-                swap(matches);
-                result
-            };
-            let mut first = None;
-            let result = swapped(&mut first);
-            match first {
-                Some(first) => Ok(assume_each_outcome(swapped, *first)),
-                None => Err(result),
+        /// Isolate the initial generated call from interrupted or nested calls.
+        #[must_use]
+        pub struct EntryScope {
+            saved: Option<Box<MatchAssumptions>>,
+            // Dropping the guard on another thread would overwrite that thread's state.
+            thread: std::marker::PhantomData<*mut ()>,
+        }
+
+        #[inline]
+        pub fn enter() -> EntryScope {
+            let mut saved = None;
+            if MET.get() {
+                swap(&mut saved);
             }
+            EntryScope {
+                saved,
+                thread: std::marker::PhantomData,
+            }
+        }
+
+        impl Drop for EntryScope {
+            #[inline]
+            fn drop(&mut self) {
+                if self.saved.is_some() || MET.get() {
+                    swap(&mut self.saved);
+                }
+            }
+        }
+
+        struct MatchScope<'a>(&'a mut Option<Box<MatchAssumptions>>);
+
+        impl Drop for MatchScope<'_> {
+            fn drop(&mut self) {
+                swap(self.0);
+            }
+        }
+
+        fn run_scoped<T>(matches: &mut Option<Box<MatchAssumptions>>, run: impl FnOnce() -> T) -> T {
+            swap(matches);
+            let _scope = MatchScope(matches);
+            run()
         }
 
         /// `is_valid` for an entry whose run met an unfinished match. `run` is the generated
@@ -3664,9 +4479,11 @@ pub mod __private {
         #[cold]
         #[must_use]
         pub fn is_valid<N: Copy>(run: fn(N) -> bool, node: N) -> bool {
-            match under_each_outcome(|| run(node)) {
-                Ok(outcomes) => validity(outcomes),
-                Err(valid) => valid,
+            let mut first = None;
+            let valid = run_scoped(&mut first, || run(node));
+            match first {
+                Some(first) => validity_under_outcomes(|slot| run_scoped(slot, || run(node)), *first),
+                None => valid,
             }
         }
 
@@ -3681,7 +4498,33 @@ pub mod __private {
             collect_errors(instance, collect, node).into_iter().next()
         }
 
-        /// `collect_errors` for an entry whose run met an unfinished match.
+        /// Recover generated first-error diagnostics using the native value at the failure site.
+        #[cold]
+        #[must_use]
+        pub fn validate_native<'i, F: crate::Json>(
+            collect: fn(F::Node<'i>, &LazyLocation, &mut Vec<ValidationError<'i>>),
+            node: F::Node<'i>,
+        ) -> Option<ValidationError<'i>>
+        where
+            F::Node<'i>: Copy,
+        {
+            collect_errors_native::<F>(collect, node).into_iter().next()
+        }
+
+        /// Recover generated diagnostics without converting the rest of the input tree.
+        #[cold]
+        #[must_use]
+        pub fn collect_errors_native<'i, F: crate::Json>(
+            collect: fn(F::Node<'i>, &LazyLocation, &mut Vec<ValidationError<'i>>),
+            node: F::Node<'i>,
+        ) -> Vec<ValidationError<'i>>
+        where
+            F::Node<'i>: Copy,
+        {
+            collect_with_site(|path| native_instance_at::<F>(&node, path), collect, node)
+        }
+
+        /// `collect_errors` compatibility entry for older generated validators.
         #[cold]
         #[must_use]
         pub fn collect_errors<'i, N: Copy>(
@@ -3689,14 +4532,27 @@ pub mod __private {
             collect: fn(N, &LazyLocation, &mut Vec<ValidationError<'i>>),
             node: N,
         ) -> Vec<ValidationError<'i>> {
+            collect_with_site(|path| materialized_instance_at(path, instance), collect, node)
+        }
+
+        fn collect_with_site<'i, N: Copy>(
+            instance_at: impl FnOnce(&Location) -> LazyInstance<'i>,
+            collect: fn(N, &LazyLocation, &mut Vec<ValidationError<'i>>),
+            node: N,
+        ) -> Vec<ValidationError<'i>> {
+            let _locations = LocationCapture::start();
             let run = || {
                 let mut errors = Vec::new();
                 collect(node, &LazyLocation::new(), &mut errors);
                 errors
             };
-            match under_each_outcome(run) {
-                Ok(outcomes) => errors(outcomes, instance),
-                Err(errors) => errors,
+            let mut first = None;
+            let result = run_scoped(&mut first, run);
+            match first {
+                Some(first) => {
+                    errors_under_outcomes(|slot| run_scoped(slot, run), *first, instance_at)
+                }
+                None => result,
             }
         }
     }
@@ -3708,9 +4564,12 @@ pub mod __private {
     }
     pub mod custom {
         use crate::{
+            error::ErrorInstance,
             json::{Json, Node},
             paths::Location,
+            LazyInstance,
         };
+        use std::{borrow::Cow, sync::Arc};
 
         #[must_use]
         pub fn location(pointer: &str) -> Location {
@@ -3728,7 +4587,7 @@ pub mod __private {
             match keyword.validate(instance.clone()) {
                 Ok(()) => None,
                 Err(error) => Some(error.with_generated_context(
-                    instance.to_value(),
+                    ErrorInstance::Single(LazyInstance::Ready(instance.to_value())),
                     instance_path,
                     Location::from_escaped(schema_path),
                     keyword_name,
@@ -3745,18 +4604,96 @@ pub mod __private {
             keyword_name: &str,
             errors: &mut Vec<crate::ValidationError<'i>>,
         ) {
-            let mut found = keyword.iter_errors(instance.clone()).peekable();
-            if found.peek().is_none() {
+            let mut found = keyword.iter_errors(instance.clone());
+            let Some(first) = found.next() else {
                 return;
-            }
+            };
             let value = instance.to_value();
-            for error in found {
+            let schema_path = Location::from_escaped(schema_path);
+            let mut push = |error: crate::ValidationError<'i>, instance| {
                 errors.push(error.with_generated_context(
-                    value.clone(),
+                    instance,
                     instance_path.clone(),
-                    Location::from_escaped(schema_path),
+                    schema_path.clone(),
                     keyword_name,
                 ));
+            };
+
+            match value {
+                Cow::Borrowed(value) => {
+                    for error in std::iter::once(first).chain(found) {
+                        push(
+                            error,
+                            ErrorInstance::Single(LazyInstance::Ready(Cow::Borrowed(value))),
+                        );
+                    }
+                }
+                Cow::Owned(value) if found.size_hint().1 == Some(0) => {
+                    push(
+                        first,
+                        ErrorInstance::Single(LazyInstance::Ready(Cow::Owned(value))),
+                    );
+                }
+                Cow::Owned(value) => {
+                    let value = Arc::new(Cow::Owned(value));
+                    for error in std::iter::once(first).chain(found) {
+                        push(error, ErrorInstance::OwnedShared(Arc::clone(&value)));
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use crate::{Keyword, SerdeJson, ValidationError};
+            use serde_json::{json, Value};
+
+            struct TwoErrors;
+
+            impl<'i> Keyword<'i> for TwoErrors {
+                fn validate(&self, _: &'i Value) -> Result<(), ValidationError<'i>> {
+                    Err(ValidationError::custom("first"))
+                }
+
+                fn is_valid(&self, _: &'i Value) -> bool {
+                    false
+                }
+
+                fn iter_errors(
+                    &self,
+                    _: &'i Value,
+                ) -> Box<dyn Iterator<Item = ValidationError<'i>> + 'i> {
+                    Box::new(["first", "second"].into_iter().map(|message| {
+                        ValidationError::custom(message)
+                    }))
+                }
+            }
+
+            #[test]
+            fn generated_custom_errors_preserve_order_and_borrowed_instance() {
+                let value = json!({"key": "value"});
+                let instance_path = Location::from_escaped("/item");
+                let mut errors = Vec::new();
+                collect_errors::<SerdeJson>(
+                    &TwoErrors,
+                    &&value,
+                    &instance_path,
+                    "/test",
+                    "test",
+                    &mut errors,
+                );
+                assert_eq!(errors.len(), 2);
+                for (error, message) in errors.iter().zip(["first", "second"]) {
+                    assert_eq!(error.to_string(), message);
+                    assert_eq!(error.kind().keyword(), "test");
+                    assert_eq!(error.instance_path(), &instance_path);
+                    assert_eq!(error.schema_path().as_str(), "/test");
+                    assert!(std::ptr::eq(error.instance().as_ref(), &value));
+                }
+                let first = validate::<SerdeJson>(&TwoErrors, &&value, instance_path, "/test", "test")
+                    .expect("first validation error");
+                assert_eq!(first.to_string(), "first");
+                assert!(std::ptr::eq(first.instance().as_ref(), &value));
             }
         }
     }
@@ -3793,13 +4730,30 @@ pub mod __private {
         /// Per-call memoization cache for URI/IRI `format` checks in generated validators.
         pub type Cache = std::collections::HashMap<Box<str>, bool, ahash::RandomState>;
 
-        /// Validate an email format using configured [`crate::EmailOptions`].
+        /// Validate a generated email format using the schema's draft and configured options.
+        #[inline]
+        #[must_use]
+        pub fn is_valid_email_format_with_options(
+            value: &str,
+            options: Option<&crate::EmailOptions>,
+            draft: crate::Draft,
+            international: bool,
+        ) -> bool {
+            crate::keywords::format::is_valid_generated_email(
+                value,
+                options.map(|opts| &opts.inner),
+                draft,
+                international,
+            )
+        }
+
+        /// Validate a legacy email format from draftless generated code.
         #[must_use]
         pub fn is_valid_email_with_options(
             value: &str,
             options: Option<&crate::EmailOptions>,
         ) -> bool {
-            crate::keywords::format::is_valid_email(value, options.map(|opts| &opts.inner))
+            is_valid_email_format_with_options(value, options, crate::Draft::Draft7, false)
         }
 
         /// Validate an IDN email format using configured [`crate::EmailOptions`].
@@ -3969,7 +4923,7 @@ pub mod __private {
         }
     }
 
-    /// Per-keyword error constructors for generated code; evaluation path always equals schema path.
+    /// Per-keyword constructors and location adapters for generated diagnostics.
     pub mod error {
         use serde_json::Value;
 
@@ -3980,11 +4934,70 @@ pub mod __private {
             ErrorIterator, LazyInstance, ValidationError,
         };
 
+        /// Update generated diagnostic paths at a reference or resource boundary.
+        ///
+        /// The innermost absolute location wins; canonical schema and instance paths are unchanged.
+        pub fn update_locations(
+            errors: &mut [ValidationError<'_>],
+            from: &str,
+            to: &str,
+            resource: Option<(&str, usize)>,
+        ) {
+            ValidationError::update_generated_locations(errors, from, to, resource);
+        }
+
         /// Wrap errors collected by generated `collect_errors` code into an [`ErrorIterator`].
         #[inline]
         #[must_use]
         pub fn iterator_from(errors: Vec<ValidationError<'_>>) -> ErrorIterator<'_> {
             ErrorIterator::from_iterator(errors.into_iter())
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn generated_location_updates_keep_nested_uri_and_pointer_boundaries() {
+            use crate::error::ValidationErrorKind;
+            use serde_json::json;
+
+            let input = json!("x");
+            let resource = "/defs/res";
+            let parent = "/defs/res/anyOf";
+            let child = "/defs/res/anyOf/0/properties/a~1% b/minLength";
+            let leaf = min_length(child, Location::new(), &input, 2);
+            let mut errors = [
+                any_of(parent, Location::new(), &input, vec![vec![leaf]]),
+                min_length("/defs/reserve/minLength", Location::new(), &input, 2),
+            ];
+            update_locations(
+                &mut errors[..1],
+                resource,
+                "/properties/value/$ref",
+                Some(("https://example.test/inner", resource.len())),
+            );
+            update_locations(&mut errors, resource, "/other/$ref", None);
+            update_locations(&mut errors, "", "", Some(("https://example.test/root", 0)));
+
+            let outer = &errors[0];
+            assert_eq!(outer.schema_path().as_str(), parent);
+            assert_eq!(outer.evaluation_path().as_str(), "/properties/value/$ref/anyOf");
+            assert_eq!(
+                outer.absolute_keyword_location().unwrap().as_str(),
+                "https://example.test/inner#/anyOf"
+            );
+            let ValidationErrorKind::AnyOf { context } = outer.kind() else {
+                panic!("expected nested anyOf errors");
+            };
+            let nested = &context[0][0];
+            assert_eq!(nested.schema_path().as_str(), child);
+            assert_eq!(
+                nested.evaluation_path().as_str(),
+                "/properties/value/$ref/anyOf/0/properties/a~1% b/minLength"
+            );
+            assert_eq!(
+                nested.absolute_keyword_location().unwrap().as_str(),
+                "https://example.test/inner#/anyOf/0/properties/a~1%25%20b/minLength"
+            );
+            assert_eq!(errors[1].evaluation_path().as_str(), "/defs/reserve/minLength");
         }
 
         /// `contentEncoding` keyword violation.
@@ -4766,9 +5779,7 @@ pub(crate) mod tests_util {
             .map(|error| error.schema_path().as_str().to_string())
             .collect();
         errors.sort();
-        for (error, location) in errors.into_iter().zip(expected) {
-            assert_eq!(error, *location);
-        }
+        assert_eq!(errors, expected);
     }
 
     #[track_caller]
@@ -5105,10 +6116,11 @@ mod tests {
         &["", "/properties", "https://example.com/tree#", "https://example.com/tree#/type", "https://example.com/tree#/items"];
         "type beside items"
     )]
+    // List output is preorder: the pattern's keyword now owns its subschema details.
     #[test_case(
         &json!({"$id": "https://example.com/tree", "patternProperties": {"^a": {}}, "additionalProperties": false}),
         &json!({"a": 1, "b": 1}),
-        &["", "/properties", "https://example.com/tree#", "https://example.com/tree#/additionalProperties", "https://example.com/tree#/patternProperties/%5Ea", "https://example.com/tree#/patternProperties"];
+        &["", "/properties", "https://example.com/tree#", "https://example.com/tree#/additionalProperties", "https://example.com/tree#/patternProperties", "https://example.com/tree#/patternProperties/%5Ea"];
         "patternProperties beside additionalProperties"
     )]
     fn list_schema_locations_in_nested_resource(tree: &Value, instance: &Value, expected: &[&str]) {
@@ -5852,16 +6864,25 @@ mod tests {
             .contains("htt://json-schema.org/draft-07/schema"));
     }
 
-    #[test_case(Draft::Draft4)]
-    #[test_case(Draft::Draft6)]
-    #[test_case(Draft::Draft7)]
-    fn meta_schemas(draft: Draft) {
-        // See GH-258
+    #[test_case(Draft::Draft4, false)]
+    #[test_case(Draft::Draft6, true)]
+    #[test_case(Draft::Draft7, true)]
+    fn meta_schema_enum_rules(draft: Draft, accepts_empty_or_duplicate: bool) {
+        let options = crate::options().with_draft(draft);
+        let validator = options.build(&json!({"enum": [0, 1]})).unwrap();
+        assert!(validator.is_valid(&json!(0)));
+        assert!(!validator.is_valid(&json!(2)));
+
+        // Draft 4's bundled meta-schema requires a nonempty, unique enum.
+        // The later meta-schemas do not enforce these two constraints (GH-258).
         for schema in [json!({"enum": [0, 0.0]}), json!({"enum": []})] {
-            assert!(crate::options().with_draft(draft).build(&schema).is_ok());
+            assert_eq!(
+                options.build(&schema).is_ok(),
+                accepts_empty_or_duplicate,
+                "{draft:?}: {schema}"
+            );
         }
     }
-
     #[test]
     fn incomplete_escape_in_pattern() {
         // See GH-253
@@ -5972,6 +6993,36 @@ mod tests {
 
         // Should successfully resolve through the chain and detect Draft 2020-12
         assert!(crate::meta::is_valid(&schema));
+    }
+
+    #[test]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "resolve-file"))]
+    fn test_meta_fragment_uses_its_containing_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = dir.path().join("meta.json");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/rules.json"), br#"{"type":"object","required":["title"]}"#).unwrap();
+        std::fs::write(
+            &document,
+            br##"{
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "sub/base.json",
+                "$defs": {
+                    "rule": {"$anchor": "rule", "$ref": "rules.json"},
+                    "selected": {"$ref": "#/$defs/rule"}
+                }
+            }"##,
+        ).unwrap();
+        let uri = crate::retriever::path_to_uri(&document);
+        for fragment in ["#/$defs/selected", "#rule"] {
+            let schema_uri = format!("{uri}{fragment}");
+            let no_title = json!({"$schema": schema_uri});
+            let title = json!({"$schema": schema_uri, "title": "schema"});
+            assert!(crate::meta::validate(&no_title).is_err());
+            assert!(crate::meta::validate(&title).is_ok());
+            assert!(!crate::meta::is_valid_for::<crate::SerdeJson>(&no_title).unwrap());
+            assert!(crate::meta::is_valid_for::<crate::SerdeJson>(&title).unwrap());
+        }
     }
 
     #[test]

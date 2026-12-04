@@ -44,6 +44,13 @@ impl ServiceRole for RoleServer {
     type InitializeError = ServerInitializeError;
     const IS_CLIENT: bool = false;
 
+    fn cancelled_params(notification: &Self::Not) -> Option<&CancelledNotificationParam> {
+        match notification {
+            ServerNotification::CancelledNotification(notification) => Some(&notification.params),
+            _ => None,
+        }
+    }
+
     fn peer_cancelled_params(notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
         match notification {
             ClientNotification::CancelledNotification(notification) => Some(&notification.params),
@@ -228,15 +235,14 @@ impl SubscriptionSink {
                     "notifications/message",
                 ));
             }
-            // SEP-2663 task status notifications are not yet routable through
-            // `subscriptions/listen`: `SubscriptionFilter` has no `taskIds`
-            // field yet (the upstream conformance check for this flow is also
-            // still skipped, pending the subscriptions/listen rewrite).
-            // Clients currently observe task state by polling `tasks/get`.
-            ServerNotification::TaskStatusNotification(_) => {
-                return Err(SubscriptionSendError::UnsupportedNotification(
-                    "notifications/tasks",
-                ));
+            ServerNotification::TaskStatusNotification(update) => {
+                if !self.accepted.task_ids.as_ref().is_some_and(|ids| {
+                    ids.contains(&update.params.task.task.task_id)
+                }) {
+                    return Err(SubscriptionSendError::NotificationNotAccepted(
+                        "notifications/tasks",
+                    ));
+                }
             }
             ServerNotification::CustomNotification(_) => {
                 return Err(SubscriptionSendError::UnsupportedNotification(
@@ -718,6 +724,7 @@ where
     // version in all subsequent request handlers.
     negotiated_peer_info.protocol_version = init_response.protocol_version.clone();
     peer.set_peer_info(negotiated_peer_info);
+    transport.set_peer_protocol_version(&init_response.protocol_version);
     transport
         .send(ServerJsonRpcMessage::response(
             ServerResult::InitializeResult(init_response),

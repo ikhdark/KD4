@@ -90,6 +90,8 @@ impl<W: Write> DeflateEncoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
+    /// This does not call [`Write::flush`] on the underlying writer.
+    ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. Once this function returns `Ok(())`, further
     /// calls to `write` return `Ok(0)` or an error. Call [`reset`](Self::reset) to
@@ -103,10 +105,10 @@ impl<W: Write> DeflateEncoder<W> {
         self.inner.finish()
     }
 
-    /// Consumes this encoder, flushing the output stream.
+    /// Finishes the compressed stream, writes pending output, and returns the writer.
     ///
-    /// This will flush the underlying data stream, close off the compressed
-    /// stream and, if successful, return the contained writer.
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
     ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream
@@ -127,9 +129,9 @@ impl<W: Write> DeflateEncoder<W> {
     ///
     /// This will flush the underlying data stream and then return the contained
     /// writer if the flush succeeded.
-    /// The compressed stream will not closed but only flushed. This
-    /// means that obtained byte array can be extended by another deflated
-    /// stream. To close the stream add the two bytes 0x3 and 0x0.
+    /// Unless already finished, this leaves a byte-aligned, unfinished raw
+    /// DEFLATE stream. A final empty block (`[0x03, 0x00]`) can close it. Use
+    /// [`finish`](Self::finish) if you do not need to append raw DEFLATE blocks.
     ///
     /// # Errors
     ///
@@ -210,6 +212,11 @@ impl<W: Read + Write> Read for DeflateEncoder<W> {
 ///    Ok(return_string)
 /// }
 /// ```
+///
+/// Always call [`finish`](Self::finish) or [`try_finish`](Self::try_finish) to
+/// check stream completion. If a write accepts input before a late decoding error,
+/// it reports the accepted byte count and surfaces the codec error on the next
+/// write, flush, or finish. Output from earlier writes is not rolled back.
 #[derive(Debug)]
 pub struct DeflateDecoder<W: Write> {
     inner: zio::Writer<W, Decompress>,
@@ -259,17 +266,23 @@ impl<W: Write> DeflateDecoder<W> {
     /// stream. Future data written to this decoder will be decompressed into
     /// the output stream `w`.
     ///
+    /// This is not an abort operation. If the codec has failed on corrupt input,
+    /// construct a new decoder. If writing pending output fails, the current
+    /// writer is not replaced.
+    ///
     /// # Errors
     ///
     /// This function will perform I/O to write any pending output, and if that
     /// I/O returns an error then that will be returned from this function.
     pub fn reset(&mut self, w: W) -> io::Result<W> {
         self.inner.drain()?;
-        self.inner.data = Decompress::new(false);
+        self.inner.data.reset_configured();
         Ok(self.inner.replace(w))
     }
 
     /// Attempt to finish this output stream, writing out final chunks of data.
+    ///
+    /// This does not call [`Write::flush`] on the underlying writer.
     ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. After this function is called then further
@@ -288,10 +301,10 @@ impl<W: Write> DeflateDecoder<W> {
         self.inner.finish()
     }
 
-    /// Consumes this encoder, flushing the output stream.
+    /// Finishes decoding, writes pending output, and returns the writer.
     ///
-    /// This will flush the underlying data stream and then return the contained
-    /// writer if the flush succeeded.
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
     ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream

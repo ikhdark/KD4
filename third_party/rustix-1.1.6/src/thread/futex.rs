@@ -101,7 +101,12 @@ pub fn wake(uaddr: &AtomicU32, flags: Flags, val: u32) -> io::Result<usize> {
 /// [Linux `futex` feature]: https://man7.org/linux/man-pages/man7/futex.7.html
 #[inline]
 pub fn fd(uaddr: &AtomicU32, flags: Flags, val: u32) -> io::Result<OwnedFd> {
-    // SAFETY: The raw pointers come from references or null.
+    if !(Flags::PRIVATE | Flags::CLOCK_REALTIME).contains(flags) {
+        return Err(io::Errno::INVAL);
+    }
+
+    // SAFETY: The raw pointers come from references or null. The validated
+    // flags cannot change the operation; a successful FUTEX_FD owns a new fd.
     unsafe {
         futex_val2(uaddr, Operation::Fd, flags, val, 0, ptr::null(), 0).map(|val| {
             let fd = val as RawFd;
@@ -173,15 +178,15 @@ pub enum WakeOp {
     AndN = 3,
     /// `FUTEX_OP_XOR`: `uaddr2 ^= oparg;`
     XOr = 4,
-    /// `FUTEX_OP_SET | FUTEX_OP_ARG_SHIFT`: `uaddr2 = (oparg << 1);`
+    /// `FUTEX_OP_SET | FUTEX_OP_OPARG_SHIFT`: `uaddr2 = (1 << oparg);`
     SetShift = 0 | 8,
-    /// `FUTEX_OP_ADD | FUTEX_OP_ARG_SHIFT`: `uaddr2 += (oparg << 1);`
+    /// `FUTEX_OP_ADD | FUTEX_OP_OPARG_SHIFT`: `uaddr2 += (1 << oparg);`
     AddShift = 1 | 8,
-    /// `FUTEX_OP_OR | FUTEX_OP_ARG_SHIFT`: `uaddr2 |= (oparg << 1);`
+    /// `FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT`: `uaddr2 |= (1 << oparg);`
     OrShift = 2 | 8,
-    /// `FUTEX_OP_ANDN | FUTEX_OP_ARG_SHIFT`: `uaddr2 &= !(oparg << 1);`
+    /// `FUTEX_OP_ANDN | FUTEX_OP_OPARG_SHIFT`: `uaddr2 &= ~(1 << oparg);`
     AndNShift = 3 | 8,
-    /// `FUTEX_OP_XOR | FUTEX_OP_ARG_SHIFT`: `uaddr2 ^= (oparg << 1);`
+    /// `FUTEX_OP_XOR | FUTEX_OP_OPARG_SHIFT`: `uaddr2 ^= (1 << oparg);`
     XOrShift = 4 | 8,
 }
 
@@ -191,19 +196,24 @@ pub enum WakeOp {
 pub enum WakeOpCmp {
     /// `FUTEX_OP_CMP_EQ`: `if oldval == cmparg { wake(); }`
     Eq = 0,
-    /// `FUTEX_OP_CMP_EQ`: `if oldval != cmparg { wake(); }`
+    /// `FUTEX_OP_CMP_NE`: `if oldval != cmparg { wake(); }`
     Ne = 1,
-    /// `FUTEX_OP_CMP_EQ`: `if oldval < cmparg { wake(); }`
+    /// `FUTEX_OP_CMP_LT`: `if oldval < cmparg { wake(); }`
     Lt = 2,
-    /// `FUTEX_OP_CMP_EQ`: `if oldval <= cmparg { wake(); }`
+    /// `FUTEX_OP_CMP_LE`: `if oldval <= cmparg { wake(); }`
     Le = 3,
-    /// `FUTEX_OP_CMP_EQ`: `if oldval > cmparg { wake(); }`
+    /// `FUTEX_OP_CMP_GT`: `if oldval > cmparg { wake(); }`
     Gt = 4,
-    /// `FUTEX_OP_CMP_EQ`: `if oldval >= cmparg { wake(); }`
+    /// `FUTEX_OP_CMP_GE`: `if oldval >= cmparg { wake(); }`
     Ge = 5,
 }
 
 /// `syscall(SYS_futex, uaddr, FUTEX_WAKE_OP, val, val2, uaddr2, val3)`
+///
+/// `oparg` and `cmparg` are raw 12-bit fields, not unsigned operands.
+/// Linux sign-extends both fields (for example, `0x0fff` encodes -1).
+/// For shift operations, supply a shift count from 0 to 31 as `oparg`;
+/// counts 0, 1, and 3 produce operands 1, 2, and 8, respectively.
 ///
 /// This is a very low-level feature for implementing synchronization
 /// primitives. See the references links.
@@ -287,6 +297,9 @@ pub fn unlock_pi(uaddr: &AtomicU32, flags: Flags) -> io::Result<()> {
 }
 
 /// `syscall(SYS_futex, uaddr, FUTEX_TRYLOCK_PI, 0, NULL, NULL, 0)`
+///
+/// Linux returns `Ok(true)` on acquisition. Ordinary contention is reported
+/// as `Err(io::Errno::AGAIN)`, not `Ok(false)`.
 ///
 /// This is a very low-level feature for implementing synchronization
 /// primitives. See the references links.
@@ -556,17 +569,26 @@ impl Default for Wait {
     }
 }
 
-/// `futex_waitv(waiters.as_ptr(), waiters.len(), flags, timeout, clockd)`—
+/// `futex_waitv(waiters.as_ptr(), waiters.len(), flags, timeout, clockid)`—
 /// Wait on an array of futexes, wake on any.
 ///
 /// This requires Linux ≥ 5.16.
+///
+/// # Safety
+///
+/// Each waiter address must satisfy the kernel's alignment, allocation,
+/// lifetime, and access requirements for its flags for the entire call,
+/// including any additional storage those flags require. For example, with
+/// [`WaitFlags::NUMA`], the adjacent node word must be valid for kernel writes
+/// and those writes must not violate Rust's aliasing or synchronization rules,
+/// even if the syscall returns an error.
 ///
 /// # References
 ///  - [Linux]
 ///
 /// [Linux]: https://www.kernel.org/doc/html/latest/userspace-api/futex2.html
 #[inline]
-pub fn waitv(
+pub unsafe fn waitv(
     waiters: &[Wait],
     flags: WaitvFlags,
     timeout: Option<&Timespec>,

@@ -2,55 +2,18 @@ use std::borrow::Cow;
 
 use bstr::ByteSlice;
 
-/// The final component of the path, if it is a normal file.
-///
-/// If the path terminates in `..`, or consists solely of a root of prefix,
-/// file_name will return `None`.
-pub(crate) fn file_name<'a>(path: &Cow<'a, [u8]>) -> Option<Cow<'a, [u8]>> {
-    if path.is_empty() {
-        return None;
-    }
-    let last_slash = path.rfind_byte(b'/').map(|i| i + 1).unwrap_or(0);
-    let got = match *path {
-        Cow::Borrowed(path) => Cow::Borrowed(&path[last_slash..]),
-        Cow::Owned(ref path) => Cow::Owned(path[last_slash..].to_vec()),
-    };
-    if got == &b".."[..] {
-        return None;
-    }
-    Some(got)
+/// Start of the syntactic final component, including `.` and `..`.
+pub(crate) fn file_name_start(path: &[u8]) -> usize {
+    path.rfind_byte(b'/').map_or(0, |i| i + 1)
 }
 
-/// Return a file extension given a path's file name.
+/// Start of the glob-matching extension in a final path component.
 ///
-/// Note that this does NOT match the semantics of std::path::Path::extension.
-/// Namely, the extension includes the `.` and matching is otherwise more
-/// liberal. Specifically, the extension is:
-///
-/// * None, if the file name given is empty;
-/// * None, if there is no embedded `.`;
-/// * Otherwise, the portion of the file name starting with the final `.`.
-///
-/// e.g., A file name of `.rs` has an extension `.rs`.
-///
-/// N.B. This is done to make certain glob match optimizations easier. Namely,
-/// a pattern like `*.rs` is obviously trying to match files with a `rs`
-/// extension, but it also matches files like `.rs`, which doesn't have an
-/// extension according to std::path::Path::extension.
-pub(crate) fn file_name_ext<'a>(
-    name: &Cow<'a, [u8]>,
-) -> Option<Cow<'a, [u8]>> {
-    if name.is_empty() {
-        return None;
-    }
-    let last_dot_at = match name.rfind_byte(b'.') {
-        None => return None,
-        Some(i) => i,
-    };
-    Some(match *name {
-        Cow::Borrowed(name) => Cow::Borrowed(&name[last_dot_at..]),
-        Cow::Owned(ref name) => Cow::Owned(name[last_dot_at..].to_vec()),
-    })
+/// Unlike `Path::extension`, this includes the final dot and permits it to
+/// be the first or last byte of the component. E.g., `.rs` and `..` have
+/// matching extensions of `.rs` and `.` respectively.
+pub(crate) fn file_name_ext_start(name: &[u8]) -> usize {
+    name.rfind_byte(b'.').unwrap_or(name.len())
 }
 
 /// Normalizes a path to use `/` as a separator everywhere, even on platforms
@@ -80,42 +43,42 @@ pub(crate) fn normalize_path(mut path: Cow<[u8]>) -> Cow<[u8]> {
 mod tests {
     use std::borrow::Cow;
 
-    use bstr::{B, ByteVec};
+    use bstr::ByteVec;
 
-    use super::{file_name, file_name_ext, normalize_path};
+    use super::{file_name_start, file_name_ext_start, normalize_path};
 
     macro_rules! name {
         ($name:ident, $path:expr, $expected:expr) => {
             #[test]
             fn $name() {
                 let bs = Vec::from($path);
-                let got = file_name(&Cow::Owned(bs));
-                assert_eq!($expected.map(|s| Cow::Borrowed(B(s))), got);
+                assert_eq!($expected.as_bytes(), &bs[file_name_start(&bs)..]);
             }
         };
     }
 
-    name!(name1, "foo/bar", Some("bar"));
-    name!(name2, "foo", Some("foo"));
-    name!(name3, "foo/..", None::<&str>);
-    name!(name4, "", None::<&str>);
+    name!(name1, "foo/bar", "bar");
+    name!(name2, "foo", "foo");
+    name!(name3, "foo/..", "..");
+    name!(name4, "", "");
+    name!(name5, "foo/", "");
 
     macro_rules! ext {
         ($name:ident, $file_name:expr, $ext:expr) => {
             #[test]
             fn $name() {
                 let bs = Vec::from($file_name);
-                let got = file_name_ext(&Cow::Owned(bs));
-                assert_eq!($ext.map(|s| Cow::Borrowed(B(s))), got);
+                assert_eq!($ext.as_bytes(), &bs[file_name_ext_start(&bs)..]);
             }
         };
     }
 
-    ext!(ext1, "foo.rs", Some(".rs"));
-    ext!(ext2, ".rs", Some(".rs"));
-    ext!(ext3, "..rs", Some(".rs"));
-    ext!(ext4, "", None::<&str>);
-    ext!(ext5, "foo", None::<&str>);
+    ext!(ext1, "foo.rs", ".rs");
+    ext!(ext2, ".rs", ".rs");
+    ext!(ext3, "..rs", ".rs");
+    ext!(ext4, "", "");
+    ext!(ext5, "foo", "");
+    ext!(ext6, "..", ".");
 
     macro_rules! normalize {
         ($name:ident, $path:expr, $expected:expr) => {

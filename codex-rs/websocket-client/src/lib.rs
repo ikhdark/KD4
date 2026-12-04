@@ -25,7 +25,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream as TungsteniteStream;
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::uri_mode;
+use tokio_tungstenite::tungstenite::client::uri_port;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -99,9 +99,9 @@ impl WebSocketConnector {
         config: WebSocketConfig,
         deadline: Instant,
     ) -> Result<(WebSocketConnection, Response), WebSocketError> {
-        // Reject unsupported schemes (including URLs with explicit ports)
-        // before proxy discovery or admission of a physical dispatch.
-        uri_mode(request.uri())?;
+        // Reject unsupported schemes and explicit invalid ports before proxy discovery
+        // or admission of a physical dispatch.
+        uri_port(request.uri())?;
         let (proxy_route, route_decision) = self
             .http_client_factory
             .resolve_proxy_route_with_deadline(request.uri().to_string(), Some(deadline))

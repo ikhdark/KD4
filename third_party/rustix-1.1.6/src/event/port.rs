@@ -47,7 +47,13 @@ impl Event {
         self.0.portev_events
     }
 
-    /// Get the event source associated with this event.
+    /// Get the native event-source discriminator, such as `PORT_SOURCE_FD`.
+    pub fn source(&self) -> u16 {
+        self.0.portev_source
+    }
+
+    /// Get the object associated with this event. Its interpretation depends
+    /// on [`Self::source`].
     pub fn object(&self) -> usize {
         self.0.portev_object
     }
@@ -141,6 +147,9 @@ pub fn get<Fd: AsFd>(port: Fd, timeout: Option<&Timespec>) -> io::Result<Event> 
 /// a port.
 ///
 /// If `events` is empty, this does nothing and returns immediately.
+///
+/// A timeout after receiving some events returns a partial batch. A timeout
+/// before receiving any events returns [`io::Errno::TIME`].
 ///
 /// To query the number of events without retrieving any, use [`getn_query`].
 ///

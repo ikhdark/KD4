@@ -1,27 +1,37 @@
 use crate::async_impl::h3_client::dns::resolve;
+use crate::dns::resolve::{apply_resolver_port, single_batch};
 use crate::dns::DynResolver;
 use crate::error::BoxError;
+use crate::tls::{TlsInfo, Version};
 use bytes::Bytes;
 use h3::client::SendRequest;
 use h3_quinn::{Connection, OpenStreams};
 use http::Uri;
-use hyper_util::client::legacy::connect::dns::Name;
+use hyper_util::client::legacy::connect::dns::{AddressBatches, Name};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint, TransportConfig};
-use std::net::{IpAddr, SocketAddr};
+use std::collections::VecDeque;
+use std::future::{self, Future};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
-type H3Connection = (
-    h3::client::Connection<Connection, Bytes>,
-    SendRequest<OpenStreams, Bytes>,
-);
+pub(super) struct H3Connection {
+    pub(super) driver: h3::client::Connection<Connection, Bytes>,
+    pub(super) sender: SendRequest<OpenStreams, Bytes>,
+    pub(super) quinn: quinn::Connection,
+    pub(super) tls_info: Option<TlsInfo>,
+    pub(super) stream_stops: h3_quinn::StreamStops,
+}
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const MAX_CONCURRENT_ATTEMPTS: usize = 4;
 
 /// H3 Client Config
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct H3ClientConfig {
     /// Set the maximum HTTP/3 header size this client is willing to accept.
     ///
@@ -46,26 +56,87 @@ pub(crate) struct H3ClientConfig {
     ///
     /// [`Builder`]: https://docs.rs/h3/latest/h3/client/struct.Builder.html#method.send_grease
     pub(crate) send_grease: Option<bool>,
-}
-
-impl Default for H3ClientConfig {
-    fn default() -> Self {
-        Self {
-            max_field_section_size: None,
-            send_grease: None,
-        }
-    }
+    pub(crate) connect_timeout: Option<Duration>,
+    pub(crate) tls_info: bool,
 }
 
 #[derive(Clone)]
 pub(crate) struct H3Connector {
     resolver: DynResolver,
-    endpoint: Endpoint,
+    endpoints: Arc<Endpoints>,
     client_config: H3ClientConfig,
-    local_addr: Option<IpAddr>,
+}
+
+enum Endpoints {
+    Bound(IpAddr, Endpoint),
+    Default {
+        ipv6: Option<Endpoint>,
+        ipv4: Mutex<Option<Endpoint>>,
+        config: ClientConfig,
+    },
+}
+
+impl Endpoints {
+    fn new(local_addr: Option<IpAddr>, config: ClientConfig) -> io::Result<Self> {
+        if let Some(addr) = local_addr {
+            return Ok(Self::Bound(addr, Self::bind(addr, &config)?));
+        }
+
+        // Don't depend on the IPv6 socket accepting mapped IPv4 addresses.
+        // Bind IPv4 only on demand, except when it is the only available family.
+        let (ipv6, ipv4) = match Self::bind(Ipv6Addr::UNSPECIFIED.into(), &config) {
+            Ok(endpoint) => (Some(endpoint), None),
+            Err(_) => (
+                None,
+                Some(Self::bind(Ipv4Addr::UNSPECIFIED.into(), &config)?),
+            ),
+        };
+
+        Ok(Self::Default {
+            ipv6,
+            ipv4: Mutex::new(ipv4),
+            config,
+        })
+    }
+
+    fn bind(addr: IpAddr, config: &ClientConfig) -> io::Result<Endpoint> {
+        let mut endpoint = Endpoint::client(SocketAddr::new(addr, 0))?;
+        endpoint.set_default_client_config(config.clone());
+        Ok(endpoint)
+    }
+
+    fn allows(&self, addr: &SocketAddr) -> bool {
+        match self {
+            Self::Bound(local_addr, _) => local_addr.is_ipv6() == addr.is_ipv6(),
+            Self::Default { ipv6, .. } => !addr.is_ipv6() || ipv6.is_some(),
+        }
+    }
+
+    fn for_address(&self, addr: SocketAddr) -> io::Result<Endpoint> {
+        match self {
+            Self::Bound(_, endpoint) => Ok(endpoint.clone()),
+            Self::Default { ipv6, .. } if addr.is_ipv6() => ipv6.clone().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "IPv6 endpoint unavailable")
+            }),
+            Self::Default { ipv4, config, .. } => {
+                let mut endpoint = ipv4.lock().unwrap();
+                if let Some(endpoint) = &*endpoint {
+                    return Ok(endpoint.clone());
+                }
+                let bound = Self::bind(Ipv4Addr::UNSPECIFIED.into(), config)?;
+                *endpoint = Some(bound.clone());
+                Ok(bound)
+            }
+        }
+    }
 }
 
 impl H3Connector {
+    pub(crate) fn validate_tls(tls: rustls::ClientConfig) -> Result<(), BoxError> {
+        QuicClientConfig::try_from(tls)?;
+        Ok(())
+    }
+
     pub fn new(
         resolver: DynResolver,
         tls: rustls::ClientConfig,
@@ -75,202 +146,150 @@ impl H3Connector {
     ) -> Result<H3Connector, BoxError> {
         let quic_client_config = Arc::new(QuicClientConfig::try_from(tls)?);
         let mut config = ClientConfig::new(quic_client_config);
-        // FIXME: Replace this when there is a setter.
         config.transport_config(Arc::new(transport_config));
-
-        // Pipe the local address through to the endpoint creation
-        let socket_addr = match local_addr {
-            Some(ip) => SocketAddr::new(ip, 0),
-            None => "[::]:0".parse::<SocketAddr>().unwrap(),
-        };
-
-        let mut endpoint = Endpoint::client(socket_addr)?;
-        endpoint.set_default_client_config(config);
 
         Ok(Self {
             resolver,
-            endpoint,
+            endpoints: Arc::new(Endpoints::new(local_addr, config)?),
             client_config,
-            local_addr,
         })
     }
 
-    pub async fn connect(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
+    pub(super) async fn connect(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
+        if let Some(timeout) = self.client_config.connect_timeout {
+            match tokio::time::timeout(timeout, self.connect_inner(dest)).await {
+                Ok(result) => result,
+                Err(err) => Err(io::Error::new(io::ErrorKind::TimedOut, err).into()),
+            }
+        } else {
+            self.connect_inner(dest).await
+        }
+    }
+
+    async fn connect_inner(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
         let host = dest
             .host()
             .ok_or("destination must have a host")?
             .trim_start_matches('[')
             .trim_end_matches(']');
-        let port = dest.port_u16().unwrap_or(443);
+        let explicit_port = dest.port_u16();
 
-        let addrs = if let Some(addr) = IpAddr::from_str(host).ok() {
-            // If the host is already an IP address, skip resolving.
-            vec![SocketAddr::new(addr, port)]
+        let addrs = if let Ok(addr) = IpAddr::from_str(host) {
+            single_batch(Box::new(std::iter::once(SocketAddr::new(addr, 0))))
         } else {
-            let addrs = resolve(&mut self.resolver, Name::from_str(host)?).await?;
-            let addrs = addrs.map(|mut addr| {
-                addr.set_port(port);
-                addr
-            });
-            addrs.collect()
+            resolve(&self.resolver, Name::from_str(host)?).await?
         };
 
-        self.remote_connect(addrs, host).await
-    }
-
-    async fn remote_connect(
-        &mut self,
-        addrs: Vec<SocketAddr>,
-        server_name: &str,
-    ) -> Result<H3Connection, BoxError> {
-        if addrs.is_empty() {
-            return Err("no addresses to connect to".into());
-        }
-
-        let (mut ipv6_addrs, mut ipv4_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            addrs.into_iter().partition(|addr| addr.is_ipv6());
-
-        if let Some(local_ip) = self.local_addr {
-            if local_ip.is_ipv6() {
-                ipv4_addrs.clear();
-            } else {
-                ipv6_addrs.clear();
-            }
-        }
-
-        if ipv6_addrs.is_empty() {
-            return Self::try_addresses_static(
-                &self.endpoint,
-                &ipv4_addrs,
-                server_name,
-                &self.client_config,
-            )
-            .await;
-        }
-        if ipv4_addrs.is_empty() {
-            return Self::try_addresses_static(
-                &self.endpoint,
-                &ipv6_addrs,
-                server_name,
-                &self.client_config,
-            )
-            .await;
-        }
-
-        let endpoint = self.endpoint.clone();
-        let client_config = self.client_config.clone();
-
-        if self.local_addr.is_some() {
-            return match Self::try_addresses_static(
-                &endpoint,
-                &ipv6_addrs,
-                server_name,
-                &client_config,
-            )
-            .await
-            {
-                Ok(conn) => Ok(conn),
-                Err(_) => {
-                    Self::try_addresses_static(&endpoint, &ipv4_addrs, server_name, &client_config)
-                        .await
-                }
-            };
-        }
-
-        Self::try_addresses_happy_eyeballs(
-            &endpoint,
-            &ipv6_addrs,
-            &ipv4_addrs,
-            server_name,
-            &client_config,
-        )
+        staggered_connect(addrs, |addr| self.endpoints.allows(addr), |addr| {
+            self.connect_address(apply_resolver_port(addr, explicit_port, 443), host)
+        })
         .await
     }
 
-    async fn try_addresses_static(
-        endpoint: &Endpoint,
-        addrs: &[SocketAddr],
+    async fn connect_address(
+        &self,
+        addr: SocketAddr,
         server_name: &str,
-        client_config: &H3ClientConfig,
     ) -> Result<H3Connection, BoxError> {
-        let mut last_err: Option<BoxError> = None;
-
-        for addr in addrs {
-            match endpoint.connect(*addr, server_name) {
-                Ok(connecting) => match connecting.await {
-                    Ok(new_conn) => {
-                        let quinn_conn = Connection::new(new_conn);
-                        let mut h3_client_builder = h3::client::builder();
-                        if let Some(max_field_section_size) = client_config.max_field_section_size {
-                            h3_client_builder.max_field_section_size(max_field_section_size);
-                        }
-                        if let Some(send_grease) = client_config.send_grease {
-                            h3_client_builder.send_grease(send_grease);
-                        }
-                        return Ok(h3_client_builder.build(quinn_conn).await?);
-                    }
-                    Err(e) => {
-                        last_err = Some(Box::new(e) as BoxError);
-                    }
-                },
-                Err(e) => {
-                    last_err = Some(Box::new(e) as BoxError);
-                }
-            }
+        let endpoint = self.endpoints.for_address(addr)?;
+        let quinn = endpoint.connect(addr, server_name)?.await?;
+        let mut builder = h3::client::builder();
+        if let Some(max_size) = self.client_config.max_field_section_size {
+            builder.max_field_section_size(max_size);
         }
-
-        Err(last_err.unwrap_or_else(|| "no addresses available".into()))
+        if let Some(grease) = self.client_config.send_grease {
+            builder.send_grease(grease);
+        }
+        let (adapter, stream_stops) = Connection::new_with_stream_stops(quinn.clone());
+        let (driver, sender) = builder.build(adapter).await?;
+        let tls_info = self.client_config.tls_info.then(|| TlsInfo {
+            peer_certificate: quinn
+                .peer_identity()
+                .and_then(|identity| {
+                    identity
+                        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                        .ok()
+                })
+                .and_then(|certs| certs.first().map(|cert| cert.as_ref().to_vec())),
+            version: Some(Version::TLS_1_3),
+        });
+        Ok(H3Connection {
+            driver,
+            sender,
+            quinn,
+            tls_info,
+            stream_stops,
+        })
     }
+}
 
-    async fn try_addresses_happy_eyeballs(
-        endpoint: &Endpoint,
-        ipv6_addrs: &[SocketAddr],
-        ipv4_addrs: &[SocketAddr],
-        server_name: &str,
-        client_config: &H3ClientConfig,
-    ) -> Result<H3Connection, BoxError> {
-        let ipv6_connect =
-            Self::try_addresses_static(endpoint, ipv6_addrs, server_name, client_config);
-        tokio::pin!(ipv6_connect);
+async fn staggered_connect<F, C>(
+    mut addrs: AddressBatches,
+    allows: impl Fn(&SocketAddr) -> bool,
+    mut start: impl FnMut(SocketAddr) -> F,
+) -> Result<C, BoxError>
+where
+    F: Future<Output = Result<C, BoxError>>,
+{
+    let mut v6 = VecDeque::new();
+    let mut v4 = VecDeque::new();
+    let mut try_v6 = true;
+    let mut more_dns = true;
+    let mut start_now = true;
+    let mut last_error = None;
+    let mut attempts = Vec::new();
+    let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+    tokio::pin!(delay);
 
-        let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
-        tokio::pin!(delay);
-
-        tokio::select! {
-            result = &mut ipv6_connect => {
-                return match result {
-                    Ok(conn) => Ok(conn),
-                    Err(_) => {
-                        Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config).await
-                    }
-                };
+    loop {
+        if start_now && attempts.len() < MAX_CONCURRENT_ATTEMPTS {
+            let (first, second) = if try_v6 { (&mut v6, &mut v4) } else { (&mut v4, &mut v6) };
+            if let Some(addr) = first.pop_front().or_else(|| second.pop_front()) {
+                try_v6 = !SocketAddr::is_ipv6(&addr);
+                attempts.push(Box::pin(start(addr)));
+                start_now = false;
+                delay.as_mut().reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
             }
-            _ = &mut delay => {}
         }
 
-        let ipv4_connect =
-            Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config);
-        tokio::pin!(ipv4_connect);
+        let active = !attempts.is_empty();
+        let queued = !v6.is_empty() || !v4.is_empty();
+        if !active && !queued && !more_dns {
+            return Err(last_error.unwrap_or_else(|| "no addresses to connect to".into()));
+        }
 
-        let wait_for_ipv6 = tokio::select! {
-            result = &mut ipv6_connect => {
-                match result {
-                    Ok(conn) => return Ok(conn),
-                    Err(_) => false,
+        let can_start = attempts.len() < MAX_CONCURRENT_ATTEMPTS && queued;
+        let completion = future::poll_fn(|cx| {
+            for (index, attempt) in attempts.iter_mut().enumerate() {
+                if let Poll::Ready(result) = attempt.as_mut().poll(cx) {
+                    return Poll::Ready((index, result));
                 }
             }
-            result = &mut ipv4_connect => {
-                match result {
-                    Ok(conn) => return Ok(conn),
-                    Err(_) => true,
+            Poll::Pending
+        });
+        tokio::select! {
+            biased;
+            (index, result) = completion, if active => match result {
+                Ok(connection) => return Ok(connection),
+                Err(error) => {
+                    drop(attempts.swap_remove(index));
+                    last_error = Some(error);
+                    start_now = true;
                 }
-            }
-        };
-
-        if wait_for_ipv6 {
-            ipv6_connect.await
-        } else {
-            ipv4_connect.await
+            },
+            batch = addrs.next(), if more_dns => match batch {
+                Some(batch) => {
+                    for addr in batch?.filter(&allows) {
+                        if addr.is_ipv6() {
+                            v6.push_back(addr);
+                        } else {
+                            v4.push_back(addr);
+                        }
+                    }
+                }
+                None => more_dns = false,
+            },
+            _ = &mut delay, if can_start => start_now = true,
         }
     }
 }

@@ -78,6 +78,10 @@ zstdmt = ["zstd-safe/zstdmt"]
 name = "zstd"
 path = "src/lib.rs"
 
+[[test]]
+name = "audit_regressions"
+path = "tests/audit_regressions.rs"
+
 [dependencies.zstd-safe]
 version = "8.4.0"
 features = ["std"]

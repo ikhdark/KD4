@@ -28,7 +28,6 @@ use anyhow::ensure;
 use filedescriptor::FileDescriptor;
 use filedescriptor::OwnedHandle;
 use portable_pty::cmdbuilder::CommandBuilder;
-use shared_library::shared_library;
 use std::env;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -44,11 +43,14 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use winapi::shared::minwindef::DWORD;
+use winapi::shared::minwindef::FARPROC;
 use winapi::shared::ntdef::NTSTATUS;
 use winapi::shared::ntstatus::STATUS_SUCCESS;
 use winapi::shared::winerror::HRESULT;
 use winapi::shared::winerror::S_OK;
 use winapi::um::handleapi::*;
+use winapi::um::libloaderapi::GetModuleHandleW;
+use winapi::um::libloaderapi::GetProcAddress;
 use winapi::um::processthreadsapi::*;
 use winapi::um::winbase::CREATE_UNICODE_ENVIRONMENT;
 use winapi::um::winbase::EXTENDED_STARTUPINFO_PRESENT;
@@ -65,27 +67,48 @@ pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 // https://learn.microsoft.com/en-gb/windows/release-health/release-information
 const MIN_CONPTY_BUILD: u32 = 17_763;
 
-shared_library!(ConPtyFuncs,
-    pub fn CreatePseudoConsole(
-        size: COORD,
-        hInput: HANDLE,
-        hOutput: HANDLE,
-        flags: DWORD,
-        hpc: *mut HPCON
-    ) -> HRESULT,
-    pub fn ResizePseudoConsole(hpc: HPCON, size: COORD) -> HRESULT,
-    pub fn ClosePseudoConsole(hpc: HPCON),
-);
+type CreatePseudoConsole =
+    unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
+type ResizePseudoConsole = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
+type ClosePseudoConsole = unsafe extern "system" fn(HPCON);
+type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 
-shared_library!(Ntdll,
-    pub fn RtlGetVersion(
-        version_info: *mut OSVERSIONINFOW
-    ) -> NTSTATUS,
-);
+struct ConPtyFuncs {
+    create: CreatePseudoConsole,
+    resize: ResizePseudoConsole,
+    close: ClosePseudoConsole,
+}
+
+// Kernel32 and ntdll are process-lifetime modules. Resolve exports from the
+// loaded system modules without performing a DLL search or loading a library.
+fn system_export(module: &str, name: &'static std::ffi::CStr) -> Option<FARPROC> {
+    let wide: Vec<u16> = module.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: wide is NUL-terminated and name is a C string.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+    (!address.is_null()).then_some(address)
+}
 
 static CONPTY: LazyLock<Result<ConPtyFuncs, String>> = LazyLock::new(|| {
-    ConPtyFuncs::open(Path::new("kernel32.dll")).map_err(|err| {
-        format!("failed to load ConPTY; Windows 10 October 2018 or newer is required: {err:?}")
+    let load = || -> Option<ConPtyFuncs> {
+        let create = system_export("kernel32.dll", c"CreatePseudoConsole")?;
+        let resize = system_export("kernel32.dll", c"ResizePseudoConsole")?;
+        let close = system_export("kernel32.dll", c"ClosePseudoConsole")?;
+        // SAFETY: these named kernel32 exports have the WINAPI signatures
+        // above; the loaded module outlives the cache.
+        Some(unsafe {
+            ConPtyFuncs {
+                create: mem::transmute::<FARPROC, CreatePseudoConsole>(create),
+                resize: mem::transmute::<FARPROC, ResizePseudoConsole>(resize),
+                close: mem::transmute::<FARPROC, ClosePseudoConsole>(close),
+            }
+        })
+    };
+    load().ok_or_else(|| {
+        "failed to load ConPTY; Windows 10 October 2018 or newer is required".to_owned()
     })
 });
 
@@ -94,14 +117,15 @@ pub fn conpty_supported() -> bool {
 }
 
 fn windows_build_number() -> Option<u32> {
-    let ntdll = Ntdll::open(Path::new("ntdll.dll")).ok()?;
+    let export = system_export("ntdll.dll", c"RtlGetVersion")?;
+    // SAFETY: this is the named ntdll export with the declared NTAPI signature.
+    let rtl_get_version = unsafe { mem::transmute::<FARPROC, RtlGetVersion>(export) };
     // SAFETY: OSVERSIONINFOW contains integer and fixed-array fields for which the zero
     // representation is valid.
     let mut info: OSVERSIONINFOW = unsafe { mem::zeroed() };
     info.dwOSVersionInfoSize = mem::size_of::<OSVERSIONINFOW>() as u32;
-    // SAFETY: info is writable OSVERSIONINFOW storage with its size initialized, and ntdll
-    // keeps the function pointer loaded for this call.
-    let status = unsafe { (ntdll.RtlGetVersion)(&mut info) };
+    // SAFETY: info is writable OSVERSIONINFOW storage with its size initialized.
+    let status = unsafe { rtl_get_version(&mut info) };
     if status == STATUS_SUCCESS {
         Some(info.dwBuildNumber)
     } else {
@@ -129,7 +153,7 @@ impl Drop for PsuedoCon {
     fn drop(&mut self) {
         // SAFETY: self owns the successfully created pseudoconsole. Callers must keep
         // draining its output (or close their reader) until teardown completes.
-        unsafe { (self.functions.ClosePseudoConsole)(self.con) };
+        unsafe { (self.functions.close)(self.con) };
     }
 }
 
@@ -144,7 +168,7 @@ impl PsuedoCon {
         // SAFETY: input and output own live pipe handles; con is writable HPCON storage, and
         // both pipes are retained in Self on success.
         let result = unsafe {
-            (functions.CreatePseudoConsole)(
+            (functions.create)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
@@ -166,7 +190,7 @@ impl PsuedoCon {
     pub fn resize(&self, size: COORD) -> Result<(), Error> {
         // SAFETY: self owns the live pseudoconsole for this call; dimensions are scalar values
         // validated by Windows.
-        let result = unsafe { (self.functions.ResizePseudoConsole)(self.con, size) };
+        let result = unsafe { (self.functions.resize)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -328,7 +352,7 @@ impl PreparedConPtyCommand {
             args,
             Some(cwd.as_os_str()),
             |key| crate::pipe::windows_environment_value(env, key).map(OsStr::new),
-            crate::pipe::normalized_windows_environment(env),
+            || build_environment_block(crate::pipe::normalized_windows_environment(env)),
         )
     }
 
@@ -344,7 +368,7 @@ impl PreparedConPtyCommand {
             argv.get(1..).unwrap_or_default(),
             cmd.get_cwd().map(OsString::as_os_str),
             |key| cmd.get_env(key),
-            cmd.iter_full_env_as_str(),
+            || cmd.windows_environment_block(),
         )
     }
 
@@ -353,7 +377,7 @@ impl PreparedConPtyCommand {
         args: &[impl AsRef<OsStr>],
         cwd: Option<&OsStr>,
         lookup: impl Fn(&str) -> Option<&'a OsStr>,
-        environment: impl IntoIterator<Item = (&'a str, &'a str)>,
+        build_environment: impl FnOnce() -> anyhow::Result<Vec<u16>>,
     ) -> anyhow::Result<Self> {
         ensure!(
             !program.encode_wide().any(|c| c == 0),
@@ -368,7 +392,7 @@ impl PreparedConPtyCommand {
         let cmdline = build_cmdline(&exe_os, args)?;
         let exe = exe_os.encode_wide().chain([0]).collect();
         let cwd = cwd.map(|cwd| cwd.as_os_str().encode_wide().chain([0]).collect());
-        let env_block = build_environment_block(environment)?;
+        let env_block = build_environment()?;
         Ok(Self { exe, cmdline, cwd, env_block })
     }
 }
@@ -467,22 +491,35 @@ fn search_path(
         .or(host_extensions.as_deref())
         .unwrap_or(OsStr::new(".EXE"));
     let extensions = env::split_paths(extensions)
-        .filter_map(|ext| {
-            ext.to_str()
-                .map(|ext| ext.trim_start_matches('.').to_owned())
+        .filter(|ext| {
+            let Some(ext) = ext.as_os_str().to_str() else {
+                return false;
+            };
+            let Some(suffix) = ext.strip_prefix('.') else {
+                return false;
+            };
+            !suffix.is_empty()
+                && !ext.eq_ignore_ascii_case(".bat")
+                && !ext.eq_ignore_ascii_case(".cmd")
+                && suffix.chars().all(|ch| {
+                    !ch.is_control()
+                        && !matches!(ch, '.' | ' ' | '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+                })
         })
-        .filter(|ext| !ext.is_empty())
         .collect::<Vec<_>>();
     let probe = |path: std::path::PathBuf| {
         if path.is_file() {
             return Some(path.into_os_string());
         }
-        if path.extension().is_none() {
-            for ext in &extensions {
-                let candidate = path.with_extension(ext);
-                if candidate.is_file() {
-                    return Some(candidate.into_os_string());
-                }
+        // Append a native extension to the whole spelling, including any suffix
+        // the caller supplied. Never replace that suffix with a different one.
+        // An explicitly requested batch path still reaches build_cmdline's
+        // rejection; PATHEXT must not select one ahead of a native image.
+        for ext in &extensions {
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(ext);
+            if Path::new(&candidate).is_file() {
+                return Some(candidate);
             }
         }
         None
@@ -562,3 +599,105 @@ fn append_quoted(arg: &OsStr, cmdline: &mut Vec<u16>) {
     cmdline.push('"' as u16);
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::build_cmdline;
+    use super::search_path;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn conpty_system_exports_query_create_resize_and_close() {
+        use crate::win::conpty::RawConPty;
+        use winapi::um::wincon::COORD;
+
+        assert!(super::conpty_supported());
+        let (con, input, output) = RawConPty::new(80, 24).unwrap().into_handles();
+        con.resize(COORD { X: 100, Y: 40 }).unwrap();
+        drop((input, output));
+        drop(con);
+    }
+
+    #[test]
+    fn conpty_child_waits_for_actual_exit_259() {
+        use crate::win::conpty::RawConPty;
+        use portable_pty::Child;
+        use portable_pty::cmdbuilder::CommandBuilder;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        const RELEASE: &str = "KD4_CONPTY_WAIT_TEST_RELEASE";
+        if let Some(gate) = std::env::var_os(RELEASE) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let expected = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xd800, 0x62]);
+            if std::env::var_os("KD4_CONPTY_WAIT_TEST_WTF16") != Some(expected) {
+                std::process::exit(3);
+            }
+            while !Path::new(&gate).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::process::exit(if Path::new(&gate).exists() { 259 } else { 2 });
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for blocking in [true, false] {
+            let gate = temp.path().join(if blocking { "wait" } else { "future" });
+            let (console, input, output) = RawConPty::new(80, 24).unwrap().into_handles();
+            let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "win::psuedocon::tests::conpty_child_waits_for_actual_exit_259",
+            ]);
+            command.env(RELEASE, &gate);
+            command.env(
+                "KD4_CONPTY_WAIT_TEST_WTF16",
+                <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[
+                    0x61, 0xd800, 0x62,
+                ]),
+            );
+            let mut child = console.spawn_command(command).unwrap();
+            assert!(child.try_wait().unwrap().is_none());
+
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                std::fs::write(gate, []).unwrap();
+            });
+            let exit = if blocking {
+                child.wait().unwrap()
+            } else {
+                runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(6), &mut child)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                })
+            };
+            release.join().unwrap();
+            assert_eq!(exit.exit_code(), 259);
+            assert_eq!(child.try_wait().unwrap().unwrap().exit_code(), 259);
+            drop((input, output));
+            drop(console);
+        }
+    }
+
+    #[test]
+    fn conpty_pathext_preserves_suffix_and_skips_batch_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        for name in ["tool.EXE", "tool.v1.EXE", "tool.v1.cmd", "script.cmd"] {
+            std::fs::write(cwd.join(name), []).unwrap();
+        }
+        let extensions = Some(OsStr::new(".CMD;.invalid/separator;.EXE"));
+        let search = |exe| search_path(cwd, Some(cwd.as_os_str()), extensions, OsStr::new(exe));
+        let selected = search("tool.v1").unwrap();
+        assert_eq!(Path::new(&selected), cwd.join("tool.v1.EXE"));
+        assert!(search("script").is_err());
+        let batch = search("script.cmd").unwrap();
+        assert!(build_cmdline(&batch, &[] as &[&OsStr]).is_err());
+    }
+}

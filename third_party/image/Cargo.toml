@@ -124,6 +124,21 @@ webp = ["dep:image-webp"]
 name = "image"
 path = "src/lib.rs"
 
+[[test]]
+name = "audit_jpeg"
+path = "tests/audit_jpeg.rs"
+required-features = ["jpeg"]
+
+[[test]]
+name = "audit_avif_selected_properties"
+path = "tests/audit_avif_selected_properties.rs"
+required-features = ["avif", "avif-native"]
+
+[[test]]
+name = "audit_hdr_tga"
+path = "tests/audit_hdr_tga.rs"
+required-features = ["hdr", "tga"]
+
 [dependencies.bytemuck]
 version = "1.8.0"
 features = ["extern_crate_alloc"]
@@ -157,6 +172,7 @@ version = "0.8.0"
 
 [dependencies.mp4parse]
 version = "0.17.0"
+path = "../mp4parse"
 optional = true
 
 [dependencies.num-traits]

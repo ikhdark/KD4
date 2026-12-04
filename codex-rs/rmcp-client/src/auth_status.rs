@@ -460,3 +460,63 @@ fn normalize_scopes(scopes_supported: Vec<String>) -> Option<Vec<String>> {
     }
 }
 
+
+#[cfg(test)]
+mod oauth_http_tests {
+    use super::*;
+    use rmcp::transport::auth::OAuthHttpRedirectPolicy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn oauth_resource_probe_returns_at_headers_and_full_response_consumes_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/resource", listener.local_addr().unwrap());
+        let (allow_body, hold_body) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            for (mut hold, body) in [(Some(hold_body), &b"x"[..]), (None, &b"metadata"[..])] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 8_192);
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(b"GET /resource "));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                if let Some(hold) = hold.take() {
+                    hold.await.unwrap();
+                } else {
+                    socket.write_all(body).await.unwrap();
+                }
+            }
+        });
+        let client = DiscoveryHttpClient {
+            follow_redirects: HttpClientBuilder::new().build_direct().unwrap(),
+            stop_redirects: HttpClientBuilder::new()
+                .without_redirects()
+                .build_direct()
+                .unwrap(),
+        };
+        let adapter = OAuthHttpClientAdapter::new(Arc::new(client), &url, HeaderMap::new()).unwrap();
+        let request = || oauth2::http::Request::get(&url).body(Vec::new()).unwrap();
+        let guard = Some(Duration::from_secs(3));
+        let response = adapter
+            .execute_request(request(), OAuthHttpRedirectPolicy::Stop, guard, false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.body().is_empty());
+        allow_body.send(()).unwrap();
+        let response = adapter
+            .execute_request(request(), OAuthHttpRedirectPolicy::Stop, guard, true)
+            .await
+            .unwrap();
+        assert_eq!(response.body(), b"metadata");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await.unwrap().unwrap();
+    }
+}

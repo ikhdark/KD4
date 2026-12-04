@@ -457,3 +457,48 @@ WHERE version = ?
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn state_migrations_initialize_reopen_and_validate_known_checksums() {
+        // The single-connection pool keeps this database private and in memory.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let migrator = runtime_state_migrator();
+        run_state_migrations(&pool, &migrator).await.unwrap();
+        assert_eq!(
+            applied_migration_count(&pool).await.unwrap(),
+            migrator.iter().count() as i64
+        );
+
+        // A newer binary may have already applied a migration unknown to us.
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES (9999, 'future', TRUE, X'00', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_state_migrations(&pool, &migrator).await.unwrap();
+
+        let version = migrator.iter().next().unwrap().version;
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'01' WHERE version = ?")
+            .bind(version)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = run_state_migrations(&pool, &migrator).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<sqlx::migrate::MigrateError>(),
+            Some(sqlx::migrate::MigrateError::VersionMismatch(found)) if *found == version
+        ));
+        pool.close().await;
+    }
+}

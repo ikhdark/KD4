@@ -32,7 +32,7 @@ and raw deflate streams.
 """
 homepage = "https://github.com/rust-lang/flate2-rs"
 documentation = "https://docs.rs/flate2"
-readme = "README.md"
+readme = false
 keywords = [
     "gzip",
     "deflate",
@@ -106,6 +106,10 @@ zlib-rs = [
 name = "flate2"
 path = "src/lib.rs"
 
+[[test]]
+name = "stream_contracts"
+path = "tests/stream_contracts.rs"
+
 [dependencies.crc32fast]
 version = "1.2.0"
 optional = true
@@ -130,7 +134,8 @@ features = ["simd"]
 optional = true
 
 [dependencies.zlib-rs]
-version = "0.6.7"
+version = "0.6.8"
+path = "../zlib-rs"
 features = ["rust-allocator"]
 optional = true
 default-features = false

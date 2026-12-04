@@ -4,10 +4,19 @@ use crate::{
     layer::{self, Context},
     registry::{self, LookupSpan, SpanRef},
 };
-use alloc::{fmt, format, string::String};
+use alloc::{fmt, format, string::String, vec, vec::Vec};
 use core::{any::TypeId, marker::PhantomData, ops::Deref};
 use format::{FmtSpan, TimingDisplay};
-use std::{cell::RefCell, env, eprintln, io, thread_local, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    env, eprintln, io,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread_local,
+    time::Instant,
+};
 use tracing_core::{
     field,
     span::{Attributes, Current, Id, Record},
@@ -71,6 +80,7 @@ pub struct Layer<
     fmt_fields: N,
     fmt_event: E,
     fmt_span: format::FmtSpanConfig,
+    instance: LayerInstance,
     is_ansi: bool,
     ansi_sanitization: bool,
     log_internal_errors: bool,
@@ -121,6 +131,7 @@ where
             fmt_fields: self.fmt_fields,
             fmt_event: e,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -152,6 +163,7 @@ where
             fmt_fields: self.fmt_fields,
             fmt_event: f(self.fmt_event),
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -187,6 +199,7 @@ impl<S, N, E, W> Layer<S, N, E, W> {
             fmt_fields: self.fmt_fields,
             fmt_event: self.fmt_event,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
             log_internal_errors: self.log_internal_errors,
@@ -256,7 +269,9 @@ impl<S, N, E, W> Layer<S, N, E, W> {
     /// Note that using this method modifies the span configuration instantly and does not take into
     /// account any current spans. If the previous configuration was set to capture
     /// `FmtSpan::ALL`, for example, using this method to change to `FmtSpan::NONE` will cause an
-    /// exit event for currently entered events not to be formatted
+    /// exit event for currently entered spans not to be formatted.
+    /// Busy and idle time are tracked only for spans created while timed close
+    /// events were enabled, even if event emission is temporarily disabled.
     ///
     /// [lifecycle]: mod@tracing::span#the-span-lifecycle
     pub fn set_span_events(&mut self, kind: FmtSpan) {
@@ -293,6 +308,7 @@ impl<S, N, E, W> Layer<S, N, E, W> {
             fmt_fields: self.fmt_fields,
             fmt_event: self.fmt_event,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
             log_internal_errors: self.log_internal_errors,
@@ -358,12 +374,12 @@ impl<S, N, E, W> Layer<S, N, E, W> {
         }
     }
 
-    /// Sets whether to write errors from [`FormatEvent`] to the writer.
-    /// Defaults to true.
+    /// Controls reporting of errors during event and span field formatting.
     ///
-    /// By default, `fmt::Layer` will write any `FormatEvent`-internal errors to
-    /// the writer. These errors are unlikely and will only occur if there is a
-    /// bug in the `FormatEvent` implementation or its dependencies.
+    /// By default, standalone layers do not report internal errors. The
+    /// subscriber returned by `fmt()` enables reporting by default.
+    /// When enabled, event formatting errors are written to the writer; span
+    /// field formatting errors are reported to stderr.
     ///
     /// If writing to the writer fails, the error message is printed to stderr
     /// as a fallback.
@@ -403,6 +419,7 @@ impl<S, N, E, W> Layer<S, N, E, W> {
             fmt_fields: self.fmt_fields,
             fmt_event: self.fmt_event,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
             log_internal_errors: self.log_internal_errors,
@@ -435,6 +452,7 @@ where
             fmt_event: self.fmt_event.with_timer(timer),
             fmt_fields: self.fmt_fields,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -449,6 +467,7 @@ where
             fmt_event: self.fmt_event.without_time(),
             fmt_fields: self.fmt_fields,
             fmt_span: self.fmt_span.without_time(),
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -501,6 +520,7 @@ where
     pub fn with_span_events(self, kind: FmtSpan) -> Self {
         Layer {
             fmt_span: self.fmt_span.with_kind(kind),
+            instance: self.instance,
             ..self
         }
     }
@@ -579,6 +599,7 @@ where
             fmt_event: self.fmt_event.compact(),
             fmt_fields: self.fmt_fields,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -595,6 +616,7 @@ where
             fmt_event: self.fmt_event.pretty(),
             fmt_fields: format::Pretty::default(),
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -605,7 +627,7 @@ where
 
     /// Sets the layer being built to use a [JSON formatter][super::format::Json].
     ///
-    /// The full format includes fields from all entered spans.
+    /// The full format includes fields from the event's parent spans.
     ///
     /// # Example Output
     ///
@@ -626,6 +648,7 @@ where
             fmt_event: self.fmt_event.json(),
             fmt_fields: format::JsonFields::new(),
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             // always disable ANSI escapes in JSON mode!
             is_ansi: false,
@@ -669,7 +692,7 @@ impl<S, T, W> Layer<S, format::JsonFields, format::Format<format::Json, T>, W> {
     }
 
     /// Sets whether or not the formatter will include a list (from root to leaf)
-    /// of all currently entered spans in formatted events.
+    /// of the event's parent spans in formatted events.
     ///
     /// See [`format::Json`][super::format::Json]
     pub fn with_span_list(
@@ -695,6 +718,7 @@ impl<S, N, E, W> Layer<S, N, E, W> {
             fmt_event: self.fmt_event,
             fmt_fields,
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -727,6 +751,7 @@ impl<S, N, E, W> Layer<S, N, E, W> {
             fmt_event: self.fmt_event,
             fmt_fields: f(self.fmt_fields),
             fmt_span: self.fmt_span,
+            instance: self.instance,
             make_writer: self.make_writer,
             is_ansi: self.is_ansi,
             ansi_sanitization: self.ansi_sanitization,
@@ -746,6 +771,7 @@ impl<S> Default for Layer<S> {
             fmt_fields: format::DefaultFields::default(),
             fmt_event: format::Format::default(),
             fmt_span: format::FmtSpanConfig::default(),
+            instance: LayerInstance::new(),
             make_writer: io::stdout,
             is_ansi: ansi,
             ansi_sanitization: true,
@@ -762,11 +788,28 @@ where
     E: FormatEvent<S, N> + 'static,
     W: for<'writer> MakeWriter<'writer> + 'static,
 {
+    fn new_fields(&self) -> FormattedFields<N> {
+        let mut fields = FormattedFields::default();
+        fields.was_ansi = self.is_ansi;
+        fields.was_ansi_sanitized = self.ansi_sanitization;
+        fields
+    }
+
+    fn report_span_error(&self, span: &SpanRef<'_, S>) {
+        if self.log_internal_errors {
+            eprintln!(
+                "[tracing-subscriber] Unable to update formatted fields for span '{}'",
+                span.name()
+            );
+        }
+    }
+
     #[inline]
     fn make_ctx<'a>(&'a self, ctx: Context<'a, S>, event: &'a Event<'a>) -> FmtContext<'a, S, N> {
         FmtContext {
             ctx,
             fmt_fields: &self.fmt_fields,
+            instance: self.instance.id,
             event,
         }
     }
@@ -774,11 +817,10 @@ where
 
 /// A formatted representation of a span's fields stored in its [extensions].
 ///
-/// Because `FormattedFields` is generic over the type of the formatter that
-/// produced it, multiple versions of a span's formatted fields can be stored in
-/// the [`Extensions`][extensions] type-map. This means that when multiple
-/// formatters are in use, each can store its own formatted representation
-/// without conflicting.
+/// A `fmt` layer stores a representation for each layer instance. An extension
+/// lookup by formatter type alone returns the first such layer's representation.
+/// Event formatters should use [`FmtContext::with_span_fields`] to select the
+/// representation belonging to the layer that invoked them.
 ///
 /// [extensions]: crate::registry::Extensions
 pub struct FormattedFields<E: ?Sized> {
@@ -787,6 +829,17 @@ pub struct FormattedFields<E: ?Sized> {
     was_ansi_sanitized: bool,
     /// The formatted fields of a span.
     pub fields: String,
+}
+
+impl<E: ?Sized> Clone for FormattedFields<E> {
+    fn clone(&self) -> Self {
+        Self {
+            _format_fields: PhantomData,
+            was_ansi: self.was_ansi,
+            was_ansi_sanitized: self.was_ansi_sanitized,
+            fields: self.fields.clone(),
+        }
+    }
 }
 
 impl<E: ?Sized> Default for FormattedFields<E> {
@@ -873,36 +926,29 @@ where
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let span = ctx.span(id).expect("Span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
+        let timing = if self.fmt_span.fmt_timing && self.fmt_span.trace_close() {
+            self.instance.has_timed_spans.store(true, Ordering::Relaxed);
+            Some(Timings::new())
+        } else {
+            None
+        };
 
-        if extensions.get_mut::<FormattedFields<N>>().is_none() {
-            let mut fields = FormattedFields::<N>::new(String::new());
-            fields.was_ansi = self.is_ansi;
-            fields.was_ansi_sanitized = self.ansi_sanitization;
-            if self
-                .fmt_fields
-                .format_fields(fields.as_writer(), attrs)
-                .is_ok()
-            {
-                extensions.insert(fields);
-            } else {
-                eprintln!(
-                    "[tracing-subscriber] Unable to format the following event, ignoring: {:?}",
-                    attrs
-                );
-            }
-        }
-
-        if self.fmt_span.fmt_timing
-            && self.fmt_span.trace_close()
-            && extensions.get_mut::<Timings>().is_none()
+        let mut fields = self.new_fields();
+        let fields = if self
+            .fmt_fields
+            .format_fields(fields.as_writer(), attrs)
+            .is_ok()
         {
-            extensions.insert(Timings::new());
-        }
+            Some(fields)
+        } else {
+            self.report_span_error(&span);
+            None
+        };
+
+        SpanFieldSlot::<N>::insert(&span, self.instance.id, fields, timing);
 
         if self.fmt_span.trace_new() {
             with_event_from_span!(id, span, "message" = "new", |event| {
-                drop(extensions);
                 drop(span);
                 self.on_event(&event, ctx);
             });
@@ -911,40 +957,96 @@ where
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         let span = ctx.span(id).expect("Span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-        if let Some(fields) = extensions.get_mut::<FormattedFields<N>>() {
-            let _ = self.fmt_fields.add_fields(fields, values);
-            return;
-        }
+        let instance = self.instance.id;
+        let lock = {
+            let extensions = span.extensions();
+            extensions
+                .get::<SpanFieldSlots<N>>()
+                .and_then(|slots| slots.get(instance))
+                .map(|slot| Arc::clone(&slot.update))
+        };
+        let lock = lock.unwrap_or_else(|| SpanFieldSlot::<N>::insert(&span, instance, None, None));
 
-        let mut fields = FormattedFields::<N>::new(String::new());
-        fields.was_ansi = self.is_ansi;
-        fields.was_ansi_sanitized = self.ansi_sanitization;
-        if self
-            .fmt_fields
-            .format_fields(fields.as_writer(), values)
-            .is_ok()
-        {
-            extensions.insert(fields);
+        // Serialize records, but let readers see the last complete fields while
+        // user formatting runs. A synchronous recursive record cannot wait for
+        // itself; avoid waiting in a nested update on any busy slot, including on
+        // another span, since that update may be waiting for this one.
+        let recording = RecordingFields::new();
+        let guard = if recording.nested {
+            match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.report_span_error(&span);
+                    return;
+                }
+            }
+        } else {
+            lock.lock().unwrap_or_else(|err| err.into_inner())
+        };
+
+        let formatter = TypeId::of::<N>();
+        let append_only = formatter == TypeId::of::<format::DefaultFields>();
+        #[cfg(feature = "ansi")]
+        let append_only = append_only
+            || formatter == TypeId::of::<format::Pretty>()
+            || formatter == TypeId::of::<format::PrettyFields>();
+        let fields = SpanFieldSlot::<N>::with_fields(&span, instance, |fields| {
+            fields.map(|fields| {
+                if append_only && !fields.is_empty() {
+                    // Built-in text formatters only use the previous fields to
+                    // decide whether to add a separator. Avoid copying all
+                    // previously recorded text just to append one update.
+                    (
+                        FormattedFields {
+                            fields: String::from("\0"),
+                            was_ansi: fields.was_ansi,
+                            was_ansi_sanitized: fields.was_ansi_sanitized,
+                            _format_fields: PhantomData,
+                        },
+                        true,
+                    )
+                } else {
+                    (fields.clone(), false)
+                }
+            })
+        });
+        let (result, fields, append) = match fields {
+            Some((mut fields, append)) => {
+                let result = self.fmt_fields.add_fields(&mut fields, values);
+                (result, fields, append)
+            }
+            None => {
+                let mut fields = self.new_fields();
+                let result = self.fmt_fields.format_fields(fields.as_writer(), values);
+                (result, fields, false)
+            }
+        };
+        if result.is_ok() {
+            SpanFieldSlot::<N>::commit_fields(&span, instance, fields, append);
+        } else {
+            self.report_span_error(&span);
         }
+        drop(guard);
     }
 
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
-        if self.fmt_span.trace_enter() || self.fmt_span.trace_close() && self.fmt_span.fmt_timing {
+        let track = self.instance.has_timed_spans.load(Ordering::Relaxed);
+        if track || self.fmt_span.trace_enter() {
             let span = ctx.span(id).expect("Span not found, this is a bug");
-            let mut extensions = span.extensions_mut();
-            if let Some(timings) = extensions.get_mut::<Timings>() {
-                if timings.entered_count == 0 {
-                    let now = Instant::now();
-                    timings.idle += (now - timings.last).as_nanos() as u64;
-                    timings.last = now;
-                }
-                timings.entered_count += 1;
+            if track {
+                SpanFieldSlot::<N>::with_timing(&span, self.instance.id, |timing| {
+                    if timing.entered_count == 0 {
+                        let now = Instant::now();
+                        timing.idle += (now - timing.last).as_nanos() as u64;
+                        timing.last = now;
+                    }
+                    timing.entered_count += 1;
+                });
             }
 
             if self.fmt_span.trace_enter() {
                 with_event_from_span!(id, span, "message" = "enter", |event| {
-                    drop(extensions);
                     drop(span);
                     self.on_event(&event, ctx);
                 });
@@ -953,21 +1055,22 @@ where
     }
 
     fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
-        if self.fmt_span.trace_exit() || self.fmt_span.trace_close() && self.fmt_span.fmt_timing {
+        let track = self.instance.has_timed_spans.load(Ordering::Relaxed);
+        if track || self.fmt_span.trace_exit() {
             let span = ctx.span(id).expect("Span not found, this is a bug");
-            let mut extensions = span.extensions_mut();
-            if let Some(timings) = extensions.get_mut::<Timings>() {
-                timings.entered_count -= 1;
-                if timings.entered_count == 0 {
-                    let now = Instant::now();
-                    timings.busy += (now - timings.last).as_nanos() as u64;
-                    timings.last = now;
-                }
+            if track {
+                SpanFieldSlot::<N>::with_timing(&span, self.instance.id, |timing| {
+                    timing.entered_count -= 1;
+                    if timing.entered_count == 0 {
+                        let now = Instant::now();
+                        timing.busy += (now - timing.last).as_nanos() as u64;
+                        timing.last = now;
+                    }
+                });
             }
 
             if self.fmt_span.trace_exit() {
                 with_event_from_span!(id, span, "message" = "exit", |event| {
-                    drop(extensions);
                     drop(span);
                     self.on_event(&event, ctx);
                 });
@@ -978,14 +1081,22 @@ where
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         if self.fmt_span.trace_close() {
             let span = ctx.span(&id).expect("Span not found, this is a bug");
-            let extensions = span.extensions();
-            if let Some(timing) = extensions.get::<Timings>() {
+            let timing = if self.fmt_span.fmt_timing {
+                let extensions = span.extensions();
+                extensions
+                    .get::<SpanFieldSlots<N>>()
+                    .and_then(|slots| slots.get(self.instance.id))
+                    .and_then(|slot| slot.timing)
+            } else {
+                None
+            };
+            if let Some(timing) = timing {
                 let Timings {
                     busy,
                     mut idle,
                     last,
                     entered_count,
-                } = *timing;
+                } = timing;
                 debug_assert_eq!(entered_count, 0);
                 idle += (Instant::now() - last).as_nanos() as u64;
 
@@ -999,14 +1110,12 @@ where
                     "time.busy" = t_busy,
                     "time.idle" = t_idle,
                     |event| {
-                        drop(extensions);
                         drop(span);
                         self.on_event(&event, ctx);
                     }
                 );
             } else {
                 with_event_from_span!(id, span, "message" = "close", |event| {
-                    drop(extensions);
                     drop(span);
                     self.on_event(&event, ctx);
                 });
@@ -1034,6 +1143,8 @@ where
                 }
             };
 
+            // A custom formatter or writer may have panicked during the last event.
+            buf.clear();
             let ctx = self.make_ctx(ctx, event);
             if self
                 .fmt_event
@@ -1086,6 +1197,7 @@ where
 pub struct FmtContext<'a, S, N> {
     pub(crate) ctx: Context<'a, S>,
     pub(crate) fmt_fields: &'a N,
+    instance: usize,
     pub(crate) event: &'a Event<'a>,
 }
 
@@ -1262,6 +1374,19 @@ where
         self.ctx.event_scope(self.event)
     }
 
+    /// Reads this layer's last successfully formatted fields for a span.
+    ///
+    /// The callback runs with the span's extensions read lock held, and should
+    /// not modify those extensions or emit tracing data. This returns the last
+    /// complete representation while any span record is being formatted.
+    pub fn with_span_fields<R>(
+        &self,
+        span: &SpanRef<'_, S>,
+        f: impl FnOnce(Option<&FormattedFields<N>>) -> R,
+    ) -> R {
+        SpanFieldSlot::<N>::with_fields(span, self.instance, f)
+    }
+
     /// Returns the [field formatter] configured by the subscriber invoking
     /// `format_event`.
     ///
@@ -1274,6 +1399,181 @@ where
     }
 }
 
+#[derive(Debug)]
+struct LayerInstance {
+    id: usize,
+    has_timed_spans: AtomicBool,
+}
+
+impl LayerInstance {
+    fn new() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("tracing-subscriber fmt layer IDs exhausted");
+        Self {
+            id,
+            has_timed_spans: AtomicBool::new(false),
+        }
+    }
+}
+
+struct SpanFieldSlots<N> {
+    slots: Vec<SpanFieldSlot<N>>,
+}
+
+impl<N> SpanFieldSlots<N> {
+    fn get(&self, instance: usize) -> Option<&SpanFieldSlot<N>> {
+        self.slots.iter().find(|slot| slot.instance == instance)
+    }
+
+    fn get_mut(&mut self, instance: usize) -> Option<&mut SpanFieldSlot<N>> {
+        self.slots.iter_mut().find(|slot| slot.instance == instance)
+    }
+}
+
+struct SpanFieldSlot<N> {
+    instance: usize,
+    // Preserve direct extension lookup for the first layer of this type.
+    primary: bool,
+    fields: Option<FormattedFields<N>>,
+    update: Arc<Mutex<()>>,
+    timing: Option<Timings>,
+}
+
+impl<N: 'static> SpanFieldSlot<N> {
+    fn insert<S: for<'lookup> LookupSpan<'lookup>>(
+        span: &SpanRef<'_, S>,
+        instance: usize,
+        fields: Option<FormattedFields<N>>,
+        timing: Option<Timings>,
+    ) -> Arc<Mutex<()>> {
+        let mut extensions = span.extensions_mut();
+        let update = Arc::new(Mutex::new(()));
+        if extensions.get_mut::<SpanFieldSlots<N>>().is_none() {
+            let primary = extensions.get_mut::<FormattedFields<N>>().is_none();
+            let fields = if primary {
+                if let Some(fields) = fields {
+                    extensions.insert(fields);
+                }
+                None
+            } else {
+                fields
+            };
+            extensions.insert(SpanFieldSlots {
+                slots: vec![Self {
+                    instance,
+                    primary,
+                    fields,
+                    update: Arc::clone(&update),
+                    timing,
+                }],
+            });
+        } else {
+            let slots = extensions.get_mut::<SpanFieldSlots<N>>().unwrap();
+            if let Some(slot) = slots.get(instance) {
+                return Arc::clone(&slot.update);
+            }
+            slots.slots.push(Self {
+                instance,
+                primary: false,
+                fields,
+                update: Arc::clone(&update),
+                timing,
+            });
+        }
+        update
+    }
+
+    fn with_fields<S: for<'lookup> LookupSpan<'lookup>, R>(
+        span: &SpanRef<'_, S>,
+        instance: usize,
+        f: impl FnOnce(Option<&FormattedFields<N>>) -> R,
+    ) -> R {
+        let extensions = span.extensions();
+        let fields = extensions
+            .get::<SpanFieldSlots<N>>()
+            .and_then(|slots| slots.get(instance))
+            .and_then(|slot| {
+                if slot.primary {
+                    extensions.get::<FormattedFields<N>>()
+                } else {
+                    slot.fields.as_ref()
+                }
+            });
+        f(fields)
+    }
+
+    fn commit_fields<S: for<'lookup> LookupSpan<'lookup>>(
+        span: &SpanRef<'_, S>,
+        instance: usize,
+        mut fields: FormattedFields<N>,
+        append: bool,
+    ) {
+        let mut extensions = span.extensions_mut();
+        let slot = extensions
+            .get_mut::<SpanFieldSlots<N>>()
+            .and_then(|slots| slots.get_mut(instance))
+            .expect("span field update slot disappeared");
+        if slot.primary {
+            if append {
+                if let Some(previous) = extensions.get_mut::<FormattedFields<N>>() {
+                    previous.fields.push_str(&fields.fields[1..]);
+                    return;
+                }
+                fields.fields.remove(0);
+            }
+            extensions.replace(fields);
+        } else if append {
+            slot.fields
+                .as_mut()
+                .expect("missing cached fields for append")
+                .fields
+                .push_str(&fields.fields[1..]);
+        } else {
+            slot.fields = Some(fields);
+        }
+    }
+
+    fn with_timing<S: for<'lookup> LookupSpan<'lookup>>(
+        span: &SpanRef<'_, S>,
+        instance: usize,
+        f: impl FnOnce(&mut Timings),
+    ) {
+        let mut extensions = span.extensions_mut();
+        if let Some(timing) = extensions
+            .get_mut::<SpanFieldSlots<N>>()
+            .and_then(|slots| slots.get_mut(instance))
+            .and_then(|slot| slot.timing.as_mut())
+        {
+            f(timing);
+        }
+    }
+}
+
+thread_local! {
+    static RECORDING_FIELDS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct RecordingFields {
+    nested: bool,
+}
+
+impl RecordingFields {
+    fn new() -> Self {
+        Self {
+            nested: RECORDING_FIELDS.with(|recording| recording.replace(true)),
+        }
+    }
+}
+
+impl Drop for RecordingFields {
+    fn drop(&mut self) {
+        RECORDING_FIELDS.with(|recording| recording.set(self.nested));
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Timings {
     idle: u64,
     busy: u64,
@@ -1308,6 +1608,365 @@ mod test {
     use regex::Regex;
     use tracing::subscriber::with_default;
     use tracing_core::dispatcher::Dispatch;
+
+    #[test]
+    fn fmt_audit_multilayer_timing_is_independent() {
+        use crate::prelude::*;
+
+        for (second_flags, with_time, expect_timing) in [
+            (FmtSpan::CLOSE, true, true),
+            (FmtSpan::EXIT, true, false),
+            (FmtSpan::ENTER, true, false),
+            (FmtSpan::CLOSE, false, false),
+        ] {
+            let first = MockMakeWriter::default();
+            let second = MockMakeWriter::default();
+            let layer = fmt::layer()
+                .with_ansi(false)
+                .with_span_events(FmtSpan::CLOSE)
+                .with_writer(first.clone());
+            let second_layer = fmt::layer()
+                .with_ansi(false)
+                .with_span_events(second_flags)
+                .with_writer(second.clone());
+            let run = || {
+                let span = tracing::info_span!("timed");
+                let worker = span.clone();
+                let both_entered = Arc::new(std::sync::Barrier::new(2));
+                let worker_barrier = both_entered.clone();
+                let _entry = span.enter();
+                let _recursive = span.enter();
+                let other = std::thread::spawn(move || {
+                    let _entry = worker.enter();
+                    worker_barrier.wait();
+                    worker_barrier.wait();
+                });
+                both_entered.wait();
+                both_entered.wait();
+                other.join().unwrap();
+            };
+            if with_time {
+                with_default(Registry::default().with(layer).with(second_layer), run);
+            } else {
+                with_default(
+                    Registry::default()
+                        .with(layer)
+                        .with(second_layer.without_time()),
+                    run,
+                );
+            }
+            let first = first.get_string();
+            let second = second.get_string();
+            assert_eq!(first.matches("time.busy=").count(), 1, "{first}");
+            assert!(!second.is_empty());
+            assert_eq!(second.contains("time.busy="), expect_timing, "{second}");
+        }
+    }
+
+    #[test]
+    fn fmt_audit_timing_survives_live_flag_changes() {
+        use crate::prelude::*;
+
+        let writer = MockMakeWriter::default();
+        let layer = fmt::layer()
+            .with_ansi(false)
+            .with_span_events(FmtSpan::CLOSE)
+            .with_writer(writer.clone());
+        let (layer, handle) = crate::reload::Layer::new(layer);
+        with_default(Registry::default().with(layer), || {
+            let timed = tracing::info_span!("tracked");
+            handle
+                .modify(|layer| layer.set_span_events(FmtSpan::NONE))
+                .unwrap();
+            let untimed = tracing::info_span!("untimed");
+            let first = timed.enter();
+            let untracked = untimed.enter();
+            handle
+                .modify(|layer| layer.set_span_events(FmtSpan::CLOSE))
+                .unwrap();
+            drop(first);
+            drop(untracked);
+            let second = timed.enter();
+            handle
+                .modify(|layer| layer.set_span_events(FmtSpan::NONE))
+                .unwrap();
+            drop(second);
+            handle
+                .modify(|layer| layer.set_span_events(FmtSpan::CLOSE))
+                .unwrap();
+        });
+        let output = writer.get_string();
+        let timed = output
+            .lines()
+            .find(|line| line.contains("tracked:"))
+            .unwrap();
+        let untimed = output
+            .lines()
+            .find(|line| line.contains("untimed:"))
+            .unwrap();
+        assert!(timed.contains("time.busy="), "{timed}");
+        assert!(!untimed.contains("time.busy="), "{untimed}");
+    }
+
+    #[test]
+    fn fmt_audit_same_type_field_formatters_keep_separate_caches() {
+        use crate::prelude::*;
+
+        struct Redact(bool);
+        impl<'writer> FormatFields<'writer> for Redact {
+            fn format_fields<R: RecordFields>(
+                &self,
+                mut writer: format::Writer<'writer>,
+                fields: R,
+            ) -> std::fmt::Result {
+                if self.0 {
+                    writer.write_str("[REDACTED]")
+                } else {
+                    format::DefaultFields::new().format_fields(writer, fields)
+                }
+            }
+        }
+
+        let visible = MockMakeWriter::default();
+        let redacted = MockMakeWriter::default();
+        let subscriber = Registry::default()
+            .with(
+                fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .fmt_fields(Redact(false))
+                    .with_writer(visible.clone()),
+            )
+            .with(
+                fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .fmt_fields(Redact(true))
+                    .with_writer(redacted.clone()),
+            );
+        with_default(subscriber, || {
+            let span = tracing::info_span!("user", secret = "first");
+            let _entered = span.enter();
+            span.record("secret", "second");
+            tracing::info!(secret = "event");
+        });
+
+        let visible = visible.get_string();
+        let redacted = redacted.get_string();
+        assert!(
+            visible.contains("secret=\"first\" secret=\"second\""),
+            "{visible}"
+        );
+        assert_eq!(visible.matches("second").count(), 1);
+        assert!(visible.contains("secret=\"event\""), "{visible}");
+        assert!(
+            redacted.contains("user{[REDACTED] [REDACTED]}"),
+            "{redacted}"
+        );
+        assert!(redacted.trim_end().ends_with("[REDACTED]"), "{redacted}");
+        assert!(!redacted.contains("secret"), "{redacted}");
+    }
+
+    #[test]
+    fn fmt_audit_record_can_log_and_serialize_concurrent_updates() {
+        struct Emits;
+        impl std::fmt::Debug for Emits {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                tracing::info!("during record");
+                f.write_str("emitting-value")
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let writer = MockMakeWriter::default();
+            let subscriber = fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(writer.clone())
+                .with_subscriber(Registry::default());
+            with_default(subscriber, || {
+                let span = tracing::info_span!("recorded", x = 0);
+                let _entered = span.enter();
+                span.record("x", field::debug(Emits));
+                let peers: Vec<_> = (11..21)
+                    .map(|value| {
+                        let span = span.clone();
+                        std::thread::spawn(move || {
+                            span.record("x", value);
+                        })
+                    })
+                    .collect();
+                for peer in peers {
+                    peer.join().unwrap();
+                }
+                tracing::info!("after records");
+            });
+            tx.send(writer.get_string()).unwrap();
+        });
+        let output = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        let (before, after) = output.split_once('\n').unwrap();
+        assert!(before.contains("recorded{x=0}"), "{before}");
+        assert!(before.contains("during record"), "{before}");
+        assert!(after.contains("x=emitting-value"), "{after}");
+        for value in 11..21 {
+            assert_eq!(after.matches(&format!("x={value}")).count(), 1, "{after}");
+        }
+    }
+
+    #[test]
+    fn fmt_audit_formatter_or_writer_panic_does_not_replay_buffer() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct PanicOnce;
+        impl FormatEvent<Registry, format::DefaultFields> for PanicOnce {
+            fn format_event(
+                &self,
+                _: &FmtContext<'_, Registry, format::DefaultFields>,
+                mut out: format::Writer<'_>,
+                event: &Event<'_>,
+            ) -> std::fmt::Result {
+                if event.metadata().name() == "first" {
+                    out.write_str("PARTIAL")?;
+                    panic!("test formatter panic");
+                }
+                out.write_str("next event\n")
+            }
+        }
+
+        let writer = MockMakeWriter::default();
+        let subscriber = fmt::layer()
+            .event_format(PanicOnce)
+            .with_writer(writer.clone())
+            .with_subscriber(Registry::default());
+        with_default(subscriber, || {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| tracing::info!(name: "first", "one"))).is_err()
+            );
+            tracing::info!("two");
+        });
+        assert_eq!(writer.get_string(), "next event\n");
+
+        let writer_flag = AtomicBool::new(true);
+        let captured = writer.clone();
+        let subscriber = fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || {
+                assert!(
+                    !writer_flag.swap(false, Ordering::Relaxed),
+                    "test writer panic"
+                );
+                captured.make_writer()
+            })
+            .with_subscriber(Registry::default());
+        with_default(subscriber, || {
+            assert!(catch_unwind(AssertUnwindSafe(|| tracing::info!("stale"))).is_err());
+            tracing::info!("fresh");
+        });
+        let output = writer.get_string();
+        assert!(!output.contains("stale"), "{output}");
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(output.contains("fresh"), "{output}");
+    }
+
+    fn assert_event_ancestry<E>(format: E)
+    where
+        E: FormatEvent<Registry, format::DefaultFields> + Send + Sync + 'static,
+    {
+        let writer = MockMakeWriter::default();
+        let subscriber = fmt::layer()
+            .event_format(format)
+            .with_ansi(false)
+            .with_writer(writer.clone())
+            .with_subscriber(Registry::default());
+        with_default(subscriber, || {
+            let explicit = tracing::info_span!("explicit", explicit_data = 41);
+            let ambient = tracing::info_span!("ambient", ambient_data = 42);
+            let _entered = ambient.enter();
+            tracing::info!(parent: None, "detached");
+            let detached = writer.get_string();
+            assert!(detached.contains("detached"));
+            assert!(!detached.contains("ambient"), "{detached}");
+            tracing::info!("contextual");
+            let contextual = writer.get_string();
+            assert!(contextual.contains("ambient"), "{contextual}");
+            assert!(contextual.contains("ambient_data"), "{contextual}");
+            tracing::info!(parent: &explicit, "non-current");
+            let noncurrent = writer.get_string();
+            assert!(noncurrent.contains("explicit"), "{noncurrent}");
+            assert!(noncurrent.contains("explicit_data"), "{noncurrent}");
+            assert!(!noncurrent.contains("ambient"), "{noncurrent}");
+        });
+    }
+
+    #[test]
+    fn fmt_audit_text_uses_event_ancestry() {
+        assert_event_ancestry(format::format().without_time());
+        assert_event_ancestry(format::format().compact().without_time());
+        #[cfg(feature = "ansi")]
+        assert_event_ancestry(format::format().pretty().without_time());
+    }
+
+    struct FailSpans;
+
+    impl<'a> FormatFields<'a> for FailSpans {
+        fn format_fields<R: RecordFields>(
+            &self,
+            mut writer: format::Writer<'a>,
+            fields: R,
+        ) -> std::fmt::Result {
+            struct Select(bool);
+            impl field::Visit for Select {
+                fn record_debug(&mut self, field: &field::Field, _: &dyn std::fmt::Debug) {
+                    if field.name() == "span_field" {
+                        self.0 = true;
+                    }
+                }
+            }
+
+            let mut select = Select(false);
+            fields.record(&mut select);
+            if select.0 {
+                Err(std::fmt::Error)
+            } else {
+                writer.write_str("{\"handled\":true}")
+            }
+        }
+    }
+
+    fn assert_missing_span_fields<E>(format: E)
+    where
+        E: FormatEvent<Registry, FailSpans> + Send + Sync + 'static,
+    {
+        let writer = MockMakeWriter::default();
+        let subscriber = fmt::layer()
+            .fmt_fields(FailSpans)
+            .event_format(format)
+            .with_ansi(false)
+            .with_writer(writer.clone())
+            .with_subscriber(Registry::default());
+        with_default(subscriber, || {
+            let span = tracing::info_span!("without_fields", span_field = "bad");
+            let _entered = span.enter();
+            tracing::info!("event");
+        });
+        let output = writer.get_string();
+        assert!(output.contains("without_fields"), "{output}");
+        assert!(output.contains(r#"{"handled":true}"#), "{output}");
+        assert!(!output.contains("bad"), "{output}");
+    }
+
+    #[test]
+    fn fmt_audit_missing_span_fields_and_custom_event_fields() {
+        assert_missing_span_fields(format::format().without_time());
+        assert_missing_span_fields(format::format().compact().without_time());
+        #[cfg(feature = "ansi")]
+        assert_missing_span_fields(format::format().pretty().without_time());
+        #[cfg(feature = "json")]
+        assert_missing_span_fields(format::format().json().without_time());
+    }
 
     #[test]
     fn impls() {

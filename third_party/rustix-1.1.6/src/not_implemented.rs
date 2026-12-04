@@ -338,7 +338,7 @@ pub mod quite_yet {
     not_implemented!(execveat);
     not_implemented!(execve);
 
-    /// For now, use `rustix::process::uname().nodename()` instead.
+    /// For now, use `rustix::system::uname().nodename()` instead (the `system` feature).
     ///
     /// See also the [module comment](self).
     pub fn gethostname() {

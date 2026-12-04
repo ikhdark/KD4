@@ -178,6 +178,7 @@ pub(crate) struct PatternValidator<R> {
     /// ECMA->Rust translated form (e.g. `\S` expanded into a verbose class), which is unreadable.
     pattern: String,
     location: Location,
+    absolute_location: Option<Arc<referencing::Uri<String>>>,
 }
 
 impl<R: RegexEngine, F: Json> Validate<F> for PatternValidator<R> {
@@ -220,7 +221,11 @@ impl<R: RegexEngine> PatternValidator<R> {
         ctx: &mut ValidationContext,
         site: impl FnOnce() -> MatchSite,
     ) -> bool {
-        ctx.is_match(&*self.regex, item, || site().pattern(&self.pattern))
+        ctx.is_match(&*self.regex, item, || {
+            site()
+                .pattern(&self.pattern)
+                .with_absolute_location(self.absolute_location.as_ref())
+        })
     }
 }
 
@@ -263,6 +268,8 @@ pub(crate) fn compile<'a, F: Json>(
             None => {}
         }
         // Fall back to regex compilation
+        let location = ctx.location().join("pattern");
+        let absolute_location = ctx.absolute_location(&location);
         match ctx.config().pattern_options() {
             PatternEngineOptions::FancyRegex { .. } => {
                 let Ok(regex) = ctx.get_or_compile_regex(item) else {
@@ -271,7 +278,8 @@ pub(crate) fn compile<'a, F: Json>(
                 Some(Ok(Box::new(PatternValidator {
                     regex,
                     pattern: item.clone(),
-                    location: ctx.location().join("pattern"),
+                    location,
+                    absolute_location,
                 })))
             }
             PatternEngineOptions::Regex { .. } => {
@@ -281,7 +289,8 @@ pub(crate) fn compile<'a, F: Json>(
                 Some(Ok(Box::new(PatternValidator {
                     regex,
                     pattern: item.clone(),
-                    location: ctx.location().join("pattern"),
+                    location,
+                    absolute_location,
                 })))
             }
         }
@@ -465,12 +474,9 @@ mod tests {
         assert!(!validator.is_valid(&invalid));
     }
 
-    // `catch_unwind` is a no-op under `panic = "abort"` (e.g. the wasm32-wasip1 default), so the
-    // recovery path can't be exercised there.
-    #[cfg(panic = "unwind")]
     #[test]
     fn empty_string_with_large_bounded_quantifier_fancy_regex() {
-        // Recovery for https://github.com/rust-lang/regex/issues/1344.
+        // Matching a nullable pattern must still work with a large repetition bound.
         let schema = json!({"type": "string", "pattern": r"^.{0,404600}$"});
         let validator = crate::options()
             .with_pattern_options(PatternOptions::fancy_regex().size_limit(1_000_000_000))
@@ -478,15 +484,8 @@ mod tests {
             .expect("Schema should be valid");
 
         assert!(validator.is_valid(&json!("x")));
-        assert!(!validator.is_valid(&json!("")));
-        let empty = json!("");
-        let error = validator
-            .validate(&empty)
-            .expect_err("expected a validation error");
-        assert_eq!(
-            error.to_string(),
-            "Regex engine failed to evaluate pattern '^.{0,404600}$'"
-        );
+        assert!(validator.validate(&json!("")).is_ok());
+        assert!(!validator.is_valid(&json!("x\ny")));
     }
 
     #[test]
@@ -515,10 +514,9 @@ mod tests {
         );
     }
 
-    #[cfg(panic = "unwind")]
     #[test]
     fn empty_string_with_large_bounded_quantifier_regex() {
-        // Recovery for https://github.com/rust-lang/regex/issues/1344.
+        // Matching a nullable pattern must still work with a large repetition bound.
         let schema = json!({"type": "string", "pattern": r"^.{0,404600}$"});
         let validator = crate::options()
             .with_pattern_options(PatternOptions::regex().size_limit(1_000_000_000))
@@ -526,15 +524,8 @@ mod tests {
             .expect("Schema should be valid");
 
         assert!(validator.is_valid(&json!("x")));
-        assert!(!validator.is_valid(&json!("")));
-        let empty = json!("");
-        let error = validator
-            .validate(&empty)
-            .expect_err("expected a validation error");
-        assert_eq!(
-            error.to_string(),
-            "Regex engine failed to evaluate pattern '^.{0,404600}$'"
-        );
+        assert!(validator.validate(&json!("")).is_ok());
+        assert!(!validator.is_valid(&json!("x\ny")));
     }
 
     #[test]

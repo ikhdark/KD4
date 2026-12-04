@@ -83,6 +83,7 @@ impl OAuthHttpClientAdapter {
         request: HttpRequest,
         redirect_policy: OAuthHttpRedirectPolicy,
         timeout: Option<Duration>,
+        read_response_body: bool,
     ) -> Result<HttpResponse, OAuthHttpClientError> {
         let follow = match redirect_policy {
             OAuthHttpRedirectPolicy::Follow => true,
@@ -154,7 +155,7 @@ impl OAuthHttpClientAdapter {
                 .body(body.clone())
                 .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
             *request.headers_mut() = parts.headers.clone();
-            let execute = self.execute_once(request, remaining, follow, refresh && hop == 0);
+            let execute = self.execute_once(request, remaining, follow, refresh && hop == 0, read_response_body);
             let response = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, execute)
                     .await
@@ -233,6 +234,7 @@ impl OAuthHttpClientAdapter {
         timeout: Option<Duration>,
         follow: bool,
         reserve_refresh: bool,
+        read_response_body: bool,
     ) -> Result<OAuthHttpResponse, OAuthHttpClientError> {
         let (parts, body) = request.into_parts();
         let target = url::Url::parse(&parts.uri.to_string())
@@ -303,9 +305,14 @@ impl OAuthHttpClientAdapter {
                 location: location.clone(),
             });
         }
-        let body = read_oauth_response_body(body_stream)
-            .await
-            .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
+        let body = if read_response_body {
+            read_oauth_response_body(body_stream)
+                .await
+                .map_err(|error| OAuthHttpClientError::from(error.to_string()))?
+        } else {
+            drop(body_stream);
+            Vec::new()
+        };
         Ok(OAuthHttpResponse::Complete(response.map(|()| body)))
     }
 }
@@ -341,7 +348,12 @@ pub(crate) async fn read_oauth_response_body(
 
 impl OAuthHttpClient for OAuthHttpClientAdapter {
     fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
-        Box::pin(self.execute_request(request.request, request.redirect_policy, request.timeout))
+        Box::pin(self.execute_request(
+            request.request,
+            request.redirect_policy,
+            request.timeout,
+            request.read_response_body,
+        ))
     }
 }
 

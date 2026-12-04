@@ -167,19 +167,16 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
     tracing::trace!(frame.kind = ?kind);
 
     macro_rules! header_block {
-        ($frame:ident, $head:ident, $bytes:ident) => ({
+        ($frame:ident, $load:ident, $head:ident, $bytes:ident) => ({
             // Drop the frame header
             $bytes.advance(frame::HEADER_LEN);
 
             // Parse the header frame w/o parsing the payload
-            let (mut frame, mut payload) = match frame::$frame::load($head, $bytes) {
+            let (mut frame, mut payload) = match frame::$frame::$load($head, $bytes) {
                 Ok(res) => res,
-                Err(frame::Error::InvalidDependencyId) => {
-                    proto_err!(stream: "invalid HEADERS dependency ID");
-                    // A stream cannot depend on itself. An endpoint MUST
-                    // treat this as a stream error (Section 5.4.2) of type
-                    // `PROTOCOL_ERROR`.
-                    return Err(Error::library_reset($head.stream_id(), Reason::PROTOCOL_ERROR));
+                Err(frame::Error::BadFrameSize) => {
+                    proto_err!(conn: "truncated header-bearing frame");
+                    return Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR));
                 },
                 Err(e) => {
                     proto_err!(conn: "failed to load frame; err={:?}", e);
@@ -207,7 +204,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 },
                 Err(e) => {
                     proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
                 }
             }
 
@@ -262,11 +259,15 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             // TODO: Should this always be connection level? Probably not...
             res.map_err(|e| {
                 proto_err!(conn: "failed to load DATA frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
+                Error::library_go_away(if e == frame::Error::BadFrameSize {
+                    Reason::FRAME_SIZE_ERROR
+                } else {
+                    Reason::PROTOCOL_ERROR
+                })
             })?
             .into()
         }
-        Kind::Headers => header_block!(Headers, head, bytes),
+        Kind::Headers => header_block!(Headers, load_for_decode, head, bytes),
         Kind::Reset => {
             let res = frame::Reset::load(head, &bytes[frame::HEADER_LEN..]);
             res.map_err(|e| {
@@ -283,14 +284,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             })?
             .into()
         }
-        Kind::PushPromise => header_block!(PushPromise, head, bytes),
+        Kind::PushPromise => header_block!(PushPromise, load, head, bytes),
         Kind::Priority => {
-            if head.stream_id() == 0 {
-                // Invalid stream identifier
-                proto_err!(conn: "invalid stream ID 0");
-                return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
-            }
-
             match frame::Priority::load(head, &bytes[frame::HEADER_LEN..]) {
                 Ok(frame) => frame.into(),
                 Err(frame::Error::InvalidDependencyId) => {
@@ -373,6 +368,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 &mut partial.buf,
                 decoder.max_header_list_size,
                 &mut decoder.hpack,
+                is_end_headers,
             ) {
                 Ok(_) => {}
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {}
@@ -390,7 +386,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 }
                 Err(e) => {
                     proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
                 }
             }
 
@@ -419,7 +415,9 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let span = tracing::trace_span!("FramedRead::poll_next");
         let _e = span.enter();
-        loop {
+        // A sequence of ignored frames or continuation fragments can make
+        // progress without returning any decoded frame to the connection.
+        for _ in 0..64 {
             tracing::trace!("poll");
             let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(bytes)) => bytes,
@@ -433,6 +431,8 @@ where
                 return Poll::Ready(Some(Ok(frame)));
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -469,10 +469,15 @@ impl Continuable {
         src: &mut BytesMut,
         max_header_list_size: usize,
         decoder: &mut hpack::Decoder,
+        end_headers: bool,
     ) -> Result<(), frame::Error> {
         match *self {
-            Continuable::Headers(ref mut h) => h.load_hpack(src, max_header_list_size, decoder),
-            Continuable::PushPromise(ref mut p) => p.load_hpack(src, max_header_list_size, decoder),
+            Continuable::Headers(ref mut h) => {
+                h.load_hpack_fragment(src, max_header_list_size, decoder, end_headers)
+            }
+            Continuable::PushPromise(ref mut p) => {
+                p.load_hpack_fragment(src, max_header_list_size, decoder, end_headers)
+            }
         }
     }
 }
@@ -488,6 +493,81 @@ impl<T> From<Continuable> for Frame<T> {
                 push.set_end_headers();
                 push.into()
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> BytesMut {
+        let mut bytes = BytesMut::new();
+        frame::Head::new(kind, flags, id.into()).encode(payload.len(), &mut bytes);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn resume_finishes_the_block_before_reporting_a_stream_error() {
+        let mut decoder = FrameDecoder::new(DEFAULT_MAX_FRAME_SIZE as usize);
+        // HEADERS with a self-dependency uses a stream error, but still
+        // owns the next CONTINUATION until the block is finished.
+        assert!(decoder
+            .decode(frame(Kind::Headers, 0x20, 1, &[0, 0, 0, 1, 0]))
+            .unwrap()
+            .is_none());
+        let error = decoder
+            .decode(frame(Kind::Continuation, 4, 1, &[0x88]))
+            .unwrap_err();
+        assert!(matches!(error, Error::Reset(id, Reason::PROTOCOL_ERROR, _) if id == 1));
+
+        assert!(matches!(
+            decoder.decode(frame(Kind::Headers, 4, 3, &[0x88])),
+            Ok(Some(Frame::Headers(_)))
+        ));
+    }
+
+    #[test]
+    fn push_promise_can_put_the_entire_block_in_continuations() {
+        let mut decoder = FrameDecoder::new(DEFAULT_MAX_FRAME_SIZE as usize);
+        assert!(decoder
+            .decode(frame(Kind::PushPromise, 0, 1, &[0, 0, 0, 2]))
+            .unwrap()
+            .is_none());
+        let result = decoder.decode(frame(Kind::Continuation, 4, 1, &[0x82, 0x87, 0x84]));
+        assert!(matches!(result, Ok(Some(Frame::PushPromise(p))) if p.promised_id() == 2));
+    }
+
+    #[test]
+    fn truncated_headers_prefixes_are_connection_frame_size_errors() {
+        let cases = [
+            (Kind::Data, 8, &[][..]),
+            (Kind::Headers, 4 | 8, &[][..]),
+            (Kind::Headers, 4 | 32, &[0][..]),
+            (Kind::PushPromise, 4, &[0, 0, 0][..]),
+        ];
+        for (kind, flags, payload) in cases {
+            let mut decoder = FrameDecoder::new(DEFAULT_MAX_FRAME_SIZE as usize);
+            assert!(matches!(
+                decoder.decode(frame(kind, flags, 1, payload)),
+                Err(Error::GoAway(_, Reason::FRAME_SIZE_ERROR, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn stream_zero_is_rejected_for_priority_and_reset() {
+        for (kind, payload) in [
+            (Kind::Priority, &[0, 0, 0, 0, 0][..]),
+            (Kind::Reset, &[0, 0, 0, 0][..]),
+        ] {
+            let mut decoder = FrameDecoder::new(DEFAULT_MAX_FRAME_SIZE as usize);
+            assert!(matches!(
+                decoder.decode(frame(kind, 0, 0, payload)),
+                Err(Error::GoAway(_, Reason::PROTOCOL_ERROR, _))
+            ));
+            assert!(decoder.decode(frame(kind, 0, 1, payload)).is_ok());
         }
     }
 }

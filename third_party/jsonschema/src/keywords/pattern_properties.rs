@@ -27,7 +27,7 @@ impl<F: Json, R: RegexEngine> Validate<F> for PatternPropertiesValidator<R, F> {
         if let Some(object) = instance.as_object() {
             for (re, node) in &self.patterns {
                 for (key, value) in object.members() {
-                    if ctx.is_match(&**re, key.as_ref(), || MatchSite::schema(node.location()))
+                    if ctx.is_match(&**re, key.as_ref(), || MatchSite::schema_node(node))
                         && !node.is_valid(&value, ctx)
                     {
                         return false;
@@ -51,7 +51,7 @@ impl<F: Json, R: RegexEngine> Validate<F> for PatternPropertiesValidator<R, F> {
             for (key, value) in object.members() {
                 for (re, node) in &self.patterns {
                     if ctx.is_match(&**re, key.as_ref(), || {
-                        MatchSite::located(node.location(), tracker, location)
+                        MatchSite::located_node(node, tracker, location)
                     }) {
                         node.validate(&value, &location.push(key.as_ref()), tracker, ctx)?;
                     }
@@ -75,7 +75,7 @@ impl<F: Json, R: RegexEngine> Validate<F> for PatternPropertiesValidator<R, F> {
         for (re, node) in &self.patterns {
             for (key, value) in object.members() {
                 if ctx.is_match(&**re, key.as_ref(), || {
-                    MatchSite::located(node.location(), tracker, location)
+                    MatchSite::located_node(node, tracker, location)
                 }) {
                     node.collect_errors(&value, &location.push(key.as_ref()), tracker, ctx, errors);
                 }
@@ -91,14 +91,15 @@ impl<F: Json, R: RegexEngine> Validate<F> for PatternPropertiesValidator<R, F> {
         ctx: &mut ValidationContext,
     ) -> EvaluationResult {
         if let Some(object) = instance.as_object() {
-            let mut matched_propnames = Vec::with_capacity(object.len());
+            let mut matched_propnames = Vec::new();
             let mut children = ChildList::default();
-            for (pattern, node) in &self.patterns {
-                for (key, value) in object.members() {
+            for (key, value) in object.members() {
+                let mut matched = false;
+                for (pattern, node) in &self.patterns {
                     if ctx.is_match(&**pattern, key.as_ref(), || {
-                        MatchSite::located(node.location(), tracker, location)
+                        MatchSite::located_node(node, tracker, location)
                     }) {
-                        matched_propnames.push(key.as_ref().to_owned());
+                        matched = true;
                         let child = node.evaluate_instance_below(
                             &value,
                             &location.push(key.as_ref()),
@@ -107,6 +108,9 @@ impl<F: Json, R: RegexEngine> Validate<F> for PatternPropertiesValidator<R, F> {
                         );
                         children.push(&mut ctx.arena, child);
                     }
+                }
+                if matched {
+                    matched_propnames.push(key.as_ref().to_owned());
                 }
             }
             let mut result = EvaluationResult::from_children(children);
@@ -128,7 +132,7 @@ impl<F: Json, R: RegexEngine> Validate<F> for SingleValuePatternPropertiesValida
         if let Some(object) = instance.as_object() {
             for (key, value) in object.members() {
                 if ctx.is_match(&*self.regex, key.as_ref(), || {
-                    MatchSite::schema(self.node.location())
+                    MatchSite::schema_node(&self.node)
                 }) && !self.node.is_valid(&value, ctx)
                 {
                     return false;
@@ -150,7 +154,7 @@ impl<F: Json, R: RegexEngine> Validate<F> for SingleValuePatternPropertiesValida
         if let Some(object) = instance.as_object() {
             for (key, value) in object.members() {
                 if ctx.is_match(&*self.regex, key.as_ref(), || {
-                    MatchSite::located(self.node.location(), tracker, location)
+                    MatchSite::located_node(&self.node, tracker, location)
                 }) {
                     self.node
                         .validate(&value, &location.push(key.as_ref()), tracker, ctx)?;
@@ -173,7 +177,7 @@ impl<F: Json, R: RegexEngine> Validate<F> for SingleValuePatternPropertiesValida
         };
         for (key, value) in object.members() {
             if ctx.is_match(&*self.regex, key.as_ref(), || {
-                MatchSite::located(self.node.location(), tracker, location)
+                MatchSite::located_node(&self.node, tracker, location)
             }) {
                 self.node.collect_errors(
                     &value,
@@ -194,11 +198,11 @@ impl<F: Json, R: RegexEngine> Validate<F> for SingleValuePatternPropertiesValida
         ctx: &mut ValidationContext,
     ) -> EvaluationResult {
         if let Some(object) = instance.as_object() {
-            let mut matched_propnames = Vec::with_capacity(object.len());
+            let mut matched_propnames = Vec::new();
             let mut children = ChildList::default();
             for (key, value) in object.members() {
                 if ctx.is_match(&*self.regex, key.as_ref(), || {
-                    MatchSite::located(self.node.location(), tracker, location)
+                    MatchSite::located_node(&self.node, tracker, location)
                 }) {
                     matched_propnames.push(key.as_ref().to_owned());
                     let child = self.node.evaluate_instance_below(
@@ -287,10 +291,16 @@ fn try_compile_as_literals<'a, F: Json>(
     ctx: &compiler::Context<F>,
     map: &'a Map<String, Value>,
 ) -> Option<CompilationResult<'a, F>> {
+    // Decide whether the optimization applies before compiling any children;
+    // otherwise a later nonliteral pattern can make us compile earlier children twice.
+    let analyzed = map
+        .keys()
+        .map(|pattern| analyze_pattern(pattern))
+        .collect::<Option<Vec<_>>>()?;
     let mut entries = Vec::with_capacity(map.len());
-    for (pattern, subschema) in map {
+    for ((pattern, subschema), optimization) in map.iter().zip(analyzed) {
         let pctx = ctx.new_at_location(pattern.as_str());
-        let matcher = match analyze_pattern(pattern)? {
+        let matcher = match optimization {
             PatternOptimization::Prefix(literal) => LiteralMatcher::Prefix { literal },
             PatternOptimization::Exact(exact) => LiteralMatcher::Exact { exact },
             PatternOptimization::Alternation(alternatives) => {
@@ -586,6 +596,29 @@ mod tests {
         let instance = json!({"x-foo": 42});
         let result = validator.evaluate(&instance);
         assert!(!result.flag().valid);
+    }
+
+    #[test]
+    fn schema_audit_pattern_properties_annotation_is_a_set() {
+        for patterns in [
+            json!({"^x": {"type": "integer"}, "^xy": {"minimum": 0}}),
+            json!({"^x": {"type": "integer"}, "[xy]y": {"minimum": 0}}),
+        ] {
+            for extra in [None, Some(json!(false)), Some(json!({"type": "string"}))] {
+                let mut schema = json!({"patternProperties": patterns});
+                if let Some(extra) = extra {
+                    schema["additionalProperties"] = extra;
+                }
+                let validator = crate::validator_for(&schema).unwrap();
+                let evaluation = validator.evaluate(&json!({"xy": 1}));
+                let entries = evaluation.iter_annotations()
+                    .filter(|entry| entry.schema_location == "/patternProperties")
+                    .map(|entry| entry.annotations.value())
+                    .collect::<Vec<_>>();
+                assert_eq!(entries, vec![&json!(["xy"])], "{schema}");
+                assert_eq!(validator.iter_errors(&json!({"xy": -1})).count(), 1);
+            }
+        }
     }
 
     #[test]

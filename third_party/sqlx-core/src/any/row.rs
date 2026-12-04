@@ -112,21 +112,21 @@ impl AnyRow {
             // Map based on the _value_ type info, not the column type info.
             let type_info =
                 AnyTypeInfo::try_from(&value.type_info()).map_err(|e| Error::ColumnDecode {
-                    index: col.ordinal().to_string(),
+                    index: i.to_string(),
                     source: e.into(),
                 })?;
 
             let value_kind = match type_info.kind {
                 k if value.is_null() => AnyValueKind::Null(k),
                 AnyTypeInfoKind::Null => AnyValueKind::Null(AnyTypeInfoKind::Null),
-                AnyTypeInfoKind::Bool => AnyValueKind::Bool(decode(value)?),
-                AnyTypeInfoKind::SmallInt => AnyValueKind::SmallInt(decode(value)?),
-                AnyTypeInfoKind::Integer => AnyValueKind::Integer(decode(value)?),
-                AnyTypeInfoKind::BigInt => AnyValueKind::BigInt(decode(value)?),
-                AnyTypeInfoKind::Real => AnyValueKind::Real(decode(value)?),
-                AnyTypeInfoKind::Double => AnyValueKind::Double(decode(value)?),
-                AnyTypeInfoKind::Blob => AnyValueKind::Blob(decode::<_, Vec<u8>>(value)?.into()),
-                AnyTypeInfoKind::Text => AnyValueKind::Text(decode::<_, String>(value)?.into()),
+                AnyTypeInfoKind::Bool => AnyValueKind::Bool(decode(value, i)?),
+                AnyTypeInfoKind::SmallInt => AnyValueKind::SmallInt(decode(value, i)?),
+                AnyTypeInfoKind::Integer => AnyValueKind::Integer(decode(value, i)?),
+                AnyTypeInfoKind::BigInt => AnyValueKind::BigInt(decode(value, i)?),
+                AnyTypeInfoKind::Real => AnyValueKind::Real(decode(value, i)?),
+                AnyTypeInfoKind::Double => AnyValueKind::Double(decode(value, i)?),
+                AnyTypeInfoKind::Blob => AnyValueKind::Blob(decode::<_, Vec<u8>>(value, i)?.into()),
+                AnyTypeInfoKind::Text => AnyValueKind::Text(decode::<_, String>(value, i)?.into()),
             };
 
             row_out.columns.push(any_col);
@@ -139,6 +139,10 @@ impl AnyRow {
 
 fn decode<'r, DB: Database, T: Decode<'r, DB>>(
     valueref: <DB as Database>::ValueRef<'r>,
+    ordinal: usize,
 ) -> crate::Result<T> {
-    Decode::decode(valueref).map_err(Error::decode)
+    Decode::decode(valueref).map_err(|source| Error::ColumnDecode {
+        index: ordinal.to_string(),
+        source,
+    })
 }

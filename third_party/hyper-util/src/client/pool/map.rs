@@ -8,6 +8,9 @@
 //! The map implementation allows customization of extracting a key, and how to
 //! construct a MakeService for that key.
 //!
+//! Keys do not expire and the map has no built-in capacity. On long-lived maps
+//! with changing keys, use [`Map::retain`] or [`Map::clear`] to release entries.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -106,6 +109,38 @@ mod target {
 
         fn key(&self, dst: &Dst) -> Self::Key;
         fn service(&self, dst: &Dst) -> Self::Service;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Map;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn caller_pruning_releases_unneeded_entries() {
+        struct Entry(Arc<AtomicUsize>);
+
+        impl Drop for Entry {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut map = Map::builder()
+            .keys(|key: &usize| *key)
+            .values(|_| Entry(Arc::clone(&dropped)))
+            .build();
+        for key in 0..1024 {
+            map.service(&key);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        map.retain(|key, _| *key < 16);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1008);
+        map.clear();
+        assert_eq!(dropped.load(Ordering::Relaxed), 1024);
     }
 }
 

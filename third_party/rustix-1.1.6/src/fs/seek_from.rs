@@ -33,21 +33,24 @@ pub enum SeekFrom {
     #[cfg_attr(staged_api, stable(feature = "rust1", since = "1.0.0"))]
     Current(#[cfg_attr(staged_api, stable(feature = "rust1", since = "1.0.0"))] i64),
 
-    /// Sets the offset to the current position plus the specified number of
-    /// bytes, plus the distance to the next byte which is not in a hole.
+    /// Seeks to the first data byte at or after the given offset, measured
+    /// from the start of the file.
     ///
-    /// If the offset is in a hole at the end of the file, the seek will fail
-    /// with [`Errno::NXIO`].
+    /// If there is no data at or after that offset, the seek fails with
+    /// [`Errno::NXIO`].
     ///
     /// [`Errno::NXIO`]: crate::io::Errno::NXIO
     #[cfg(any(apple, freebsdlike, linux_kernel, solarish))]
     Data(u64),
 
-    /// Sets the offset to the current position plus the specified number of
-    /// bytes, plus the distance to the next byte which is in a hole.
+    /// Seeks to the first hole at or after the given offset, measured from the
+    /// start of the file.
     ///
-    /// If there is no hole past the offset, it will be set to the end of the
-    /// file i.e. there is an implicit hole at the end of any file.
+    /// The end of the file is treated as an implicit hole. A starting offset
+    /// beyond the end of the file fails with [`Errno::NXIO`]. On Linux, a
+    /// starting offset equal to the file size also fails.
+    ///
+    /// [`Errno::NXIO`]: crate::io::Errno::NXIO
     #[cfg(any(apple, freebsdlike, linux_kernel, solarish))]
     Hole(u64),
 }

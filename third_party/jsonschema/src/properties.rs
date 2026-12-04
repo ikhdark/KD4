@@ -201,11 +201,12 @@ pub(crate) fn compile_small_map<'a, F: Json>(
 ) -> Result<SmallValidatorsMap<F>, ValidationError<'a>> {
     let mut properties = Vec::with_capacity(map.len());
     let kctx = ctx.new_at_location("properties");
+    let overridden = ctx.is_keyword_overridden("properties");
     for (key, subschema) in map {
         let pctx = kctx.new_at_location(key.as_str());
         properties.push((
             PropertyName::new(key.clone()),
-            compiler::compile(&pctx, pctx.as_resource_ref(subschema))?,
+            compile_property_subschema(&pctx, subschema, overridden)?,
         ));
     }
     Ok(properties)
@@ -217,14 +218,29 @@ pub(crate) fn compile_big_map<'a, F: Json>(
 ) -> Result<BigValidatorsMap<F>, ValidationError<'a>> {
     let mut properties = AHashMap::with_capacity(map.len());
     let kctx = ctx.new_at_location("properties");
+    let overridden = ctx.is_keyword_overridden("properties");
     for (key, subschema) in map {
         let pctx = kctx.new_at_location(key.as_str());
         properties.insert(
             key.clone(),
-            compiler::compile(&pctx, pctx.as_resource_ref(subschema))?,
+            compile_property_subschema(&pctx, subschema, overridden)?,
         );
     }
     Ok(properties)
+}
+
+// Built-in additionalProperties still uses sibling names/patterns to select
+// members, even when a custom implementation owns the sibling's value checks.
+fn compile_property_subschema<'a, F: Json>(
+    ctx: &compiler::Context<F>,
+    subschema: &'a Value,
+    overridden: bool,
+) -> Result<SchemaNode<F>, ValidationError<'a>> {
+    if overridden {
+        Ok(SchemaNode::from_boolean(ctx, None))
+    } else {
+        compiler::compile(ctx, ctx.as_resource_ref(subschema))
+    }
 }
 
 pub(crate) fn are_properties_valid<'i, F, M, O, C>(
@@ -259,6 +275,7 @@ pub(crate) fn compile_fancy_regex_patterns<'a, F: Json>(
     obj: &'a Map<String, Value>,
 ) -> Result<FancyRegexValidators<F>, ValidationError<'a>> {
     let kctx = ctx.new_at_location("patternProperties");
+    let overridden = ctx.is_keyword_overridden("patternProperties");
     let mut compiled_patterns = Vec::with_capacity(obj.len());
     for (pattern, subschema) in obj {
         let pctx = kctx.new_at_location(pattern.as_str());
@@ -276,7 +293,7 @@ pub(crate) fn compile_fancy_regex_patterns<'a, F: Json>(
                 CompiledPattern::Regex((*regex).clone())
             }
         };
-        let node = compiler::compile(&pctx, pctx.as_resource_ref(subschema))?;
+        let node = compile_property_subschema(&pctx, subschema, overridden)?;
         compiled_patterns.push((compiled_pattern, node));
     }
     Ok(compiled_patterns)
@@ -290,6 +307,7 @@ pub(crate) fn compile_regex_patterns<'a, F: Json>(
     obj: &'a Map<String, Value>,
 ) -> Result<RegexValidators<F>, ValidationError<'a>> {
     let kctx = ctx.new_at_location("patternProperties");
+    let overridden = ctx.is_keyword_overridden("patternProperties");
     let mut compiled_patterns = Vec::with_capacity(obj.len());
     for (pattern, subschema) in obj {
         let pctx = kctx.new_at_location(pattern.as_str());
@@ -307,7 +325,7 @@ pub(crate) fn compile_regex_patterns<'a, F: Json>(
                 CompiledPattern::Regex((*regex).clone())
             }
         };
-        let node = compiler::compile(&pctx, pctx.as_resource_ref(subschema))?;
+        let node = compile_property_subschema(&pctx, subschema, overridden)?;
         compiled_patterns.push((compiled_pattern, node));
     }
     Ok(compiled_patterns)

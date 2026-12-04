@@ -114,10 +114,12 @@ impl Response {
 
     /// Get the remote address used to get this `Response`.
     pub fn remote_addr(&self) -> Option<SocketAddr> {
-        self.res
-            .extensions()
-            .get::<HttpInfo>()
-            .map(|info| info.remote_addr())
+        let extensions = self.res.extensions();
+        #[cfg(feature = "http3")]
+        if let Some(peer) = extensions.get::<super::h3_client::H3PeerAddr>() {
+            return Some(peer.0);
+        }
+        extensions.get::<HttpInfo>().map(|info| info.remote_addr())
     }
 
     /// Returns a reference to the associated extensions.
@@ -169,7 +171,8 @@ impl Response {
         #[cfg(not(feature = "charset"))]
         {
             let full = self.bytes().await?;
-            let text = String::from_utf8_lossy(&full);
+            let bytes = full.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&full);
+            let text = String::from_utf8_lossy(bytes);
             Ok(text.into_owned())
         }
     }
@@ -479,10 +482,49 @@ impl<T: Into<Body>> From<http::Response<T>> for Response {
 // It's supposed to be the inverse of the conversion above.
 impl From<Response> for http::Response<Body> {
     fn from(r: Response) -> http::Response<Body> {
-        let (parts, body) = r.res.into_parts();
+        let (mut parts, body) = r.res.into_parts();
+        parts
+            .extensions
+            .insert(crate::response::ResponseUrl(*r.url));
         let body = Body::wrap(body);
         http::Response::from_parts(parts, body)
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ResponseBuilderExt;
 
+    #[tokio::test]
+    async fn audited_response_round_trips_metadata_url_and_body() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct Marker(u32);
+
+        let url: Url = "https://example.invalid/final".parse().unwrap();
+        let input = http::Response::builder()
+            .status(StatusCode::CREATED)
+            .version(Version::HTTP_2)
+            .header("x-test", "metadata")
+            .extension(Marker(13))
+            .url(url.clone())
+            .body("payload")
+            .unwrap();
+        let original = Response::from(input);
+        assert_eq!(original.url(), &url);
+        let wire: http::Response<Body> = original.into();
+        let response = Response::from(wire);
+        assert_eq!(response.url(), &url);
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.version(), Version::HTTP_2);
+        assert_eq!(response.headers()["x-test"], "metadata");
+        assert_eq!(response.extensions().get::<Marker>(), Some(&Marker(13)));
+        assert_eq!(response.bytes().await.unwrap(), "payload");
+    }
+
+    #[tokio::test]
+    async fn audited_response_text_strips_only_initial_utf8_bom() {
+        let response = Response::from(http::Response::new("\u{feff}hello\u{feff}"));
+        assert_eq!(response.text().await.unwrap(), "hello\u{feff}");
+    }
+}

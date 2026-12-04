@@ -39,6 +39,7 @@ pub struct Compress {
 #[derive(Debug)]
 pub struct Decompress {
     inner: Inflate,
+    zlib_header: bool,
 }
 
 /// Values which indicate the form of flushing to be used when compressing
@@ -91,18 +92,14 @@ pub enum FlushCompress {
 #[non_exhaustive]
 #[allow(clippy::unnecessary_cast)]
 pub enum FlushDecompress {
-    /// A typical parameter for passing to compression/decompression functions,
-    /// this indicates that the underlying stream to decide how much data to
-    /// accumulate before producing output in order to maximize compression.
+    /// Processes input normally without a special flush request.
     None = ffi::MZ_NO_FLUSH as isize,
 
-    /// All pending output is flushed to the output buffer and the output is
-    /// aligned on a byte boundary so that the decompressor can get all input
-    /// data available so far.
+    /// Asks the decoder to make available output from the input received so far.
     ///
-    /// Flushing may degrade compression for some compression algorithms and so
-    /// it should only be used when necessary. This will complete the current
-    /// deflate block and follow it with an empty stored block.
+    /// Progress is still limited by the input and output space available. Some
+    /// backends treat this the same as `None`. This does not change the stream's
+    /// framing or supply missing input.
     Sync = ffi::MZ_SYNC_FLUSH as isize,
 
     /// Pending input is processed and pending output is flushed.
@@ -182,11 +179,12 @@ pub enum Status {
     /// can be called again after fixing both.
     BufError,
 
-    /// Indicates that all input has been consumed and all output bytes have
-    /// been written. Decompression/compression should not be called again.
+    /// The current compressed stream is complete and its output has been written.
     ///
-    /// For decompression with zlib streams the adler-32 of the decompressed
-    /// data has also been verified.
+    /// The supplied input can contain trailing bytes, so use the change in
+    /// `total_in` to determine how much was consumed. For decompression of zlib
+    /// streams the Adler-32 checksum has also been verified. Reset the codec or
+    /// create a new one before processing a different stream.
     StreamEnd,
 }
 
@@ -308,36 +306,16 @@ impl Compress {
     /// kinds of data, or it can be used in conjunction with a call to reset
     /// to reuse the compressor.
     ///
-    /// This may return an error if there wasn't enough output space to complete
-    /// the compression of the available input data before changing the
-    /// compression level. Flushing the stream before calling this method
-    /// ensures that the function will succeed on the first call.
+    /// With C backends, the new level is applied by the next compression call
+    /// with enough output space to finish the pending block. Include any
+    /// output from that call even if it consumes no new input, and retry with
+    /// more output space if necessary.
+    ///
+    /// With the `zlib-rs` backend, this method may return an error if there is
+    /// still a pending block to finish. Flush the stream before retrying.
     #[cfg(feature = "any_zlib")]
     pub fn set_level(&mut self, level: Compression) -> Result<(), CompressError> {
-        #[cfg(all(not(feature = "any_c_zlib"), feature = "zlib-rs"))]
-        {
-            self.inner.set_level(level)
-        }
-
-        #[cfg(feature = "any_c_zlib")]
-        {
-            use core::ffi::c_int;
-            // SAFETY: The field `inner` must always be accessed as a raw pointer,
-            // since it points to a cyclic structure. No copies of `inner` can be
-            // retained for longer than the lifetime of `self.inner.inner.stream_wrapper`.
-            let stream = self.inner.inner.stream_wrapper.inner;
-            unsafe {
-                (*stream).msg = core::ptr::null_mut();
-            }
-            let rc =
-                unsafe { ffi::deflateParams(stream, level.0 as c_int, ffi::MZ_DEFAULT_STRATEGY) };
-
-            match rc {
-                ffi::MZ_OK => Ok(()),
-                ffi::MZ_BUF_ERROR => compress_failed(self.inner.inner.msg()),
-                c => panic!("unknown return code: {}", c),
-            }
-        }
+        self.inner.set_level(level)
     }
 
     /// Compresses the input data into the output, consuming only as much
@@ -358,9 +336,9 @@ impl Compress {
 
     /// Similar to [`Self::compress`] but accepts uninitialized buffer.
     ///
-    /// If you want to avoid the overhead of zero initializing the
-    /// buffer and you don't want to use a [`Vec`], then please use
-    /// this API.
+    /// Backends with native uninitialized output can avoid zeroing unwritten
+    /// space. The `miniz_oxide` backend initializes the whole supplied buffer;
+    /// reuse an initialized buffer with the slice API to avoid repeated zeroing.
     pub fn compress_uninit(
         &mut self,
         input: &[u8],
@@ -377,7 +355,7 @@ impl Compress {
     /// length of `vec` is managed by this function. This will not reallocate
     /// the vector provided or attempt to grow it, so space for the output must
     /// be reserved in the output vector by the caller before calling this
-    /// function.
+    /// function. The `miniz_oxide` backend initializes the entire spare region.
     pub fn compress_vec(
         &mut self,
         input: &[u8],
@@ -404,6 +382,7 @@ impl Decompress {
     pub fn new(zlib_header: bool) -> Decompress {
         Decompress {
             inner: Inflate::make(zlib_header, ffi::MZ_DEFAULT_WINDOW_BITS as u8),
+            zlib_header,
         }
     }
 
@@ -425,6 +404,7 @@ impl Decompress {
         );
         Decompress {
             inner: Inflate::make(zlib_header, window_bits),
+            zlib_header,
         }
     }
 
@@ -445,6 +425,7 @@ impl Decompress {
         );
         Decompress {
             inner: Inflate::make(true, window_bits + 16),
+            zlib_header: true,
         }
     }
 
@@ -493,9 +474,9 @@ impl Decompress {
 
     /// Similar to [`Self::decompress`] but accepts uninitialized buffer
     ///
-    /// If you want to avoid the overhead of zero initializing the
-    /// buffer and you don't want to use a [`Vec`], then please use
-    /// this API.
+    /// Backends with native uninitialized output can avoid zeroing unwritten
+    /// space. The `miniz_oxide` backend initializes the whole supplied buffer;
+    /// reuse an initialized buffer with the slice API to avoid repeated zeroing.
     pub fn decompress_uninit(
         &mut self,
         input: &[u8],
@@ -512,7 +493,7 @@ impl Decompress {
     /// length of `vec` is managed by this function. This will not reallocate
     /// the vector provided or attempt to grow it, so space for the output must
     /// be reserved in the output vector by the caller before calling this
-    /// function.
+    /// function. The `miniz_oxide` backend initializes the entire spare region.
     ///
     /// # Errors
     ///
@@ -564,6 +545,20 @@ impl Decompress {
         self.inner.set_dictionary(dictionary)
     }
 
+    /// Whether the decoder is waiting at a byte-aligned stored block length.
+    ///
+    /// Returns `None` if the selected backend does not expose that state.
+    pub fn at_sync_point(&mut self) -> Option<bool> {
+        #[cfg(all(not(feature = "any_c_zlib"), feature = "zlib-rs"))]
+        {
+            Some(self.inner.at_sync_point())
+        }
+        #[cfg(not(all(not(feature = "any_c_zlib"), feature = "zlib-rs")))]
+        {
+            None
+        }
+    }
+
     /// Performs the equivalent of replacing this decompression state with a
     /// freshly allocated copy.
     ///
@@ -574,6 +569,11 @@ impl Decompress {
     /// attempt to decode a zlib header first or not.
     pub fn reset(&mut self, zlib_header: bool) {
         self.inner.reset(zlib_header);
+        self.zlib_header = zlib_header;
+    }
+
+    pub(crate) fn reset_configured(&mut self) {
+        self.inner.reset(self.zlib_header);
     }
 }
 

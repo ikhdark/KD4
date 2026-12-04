@@ -1,4 +1,6 @@
 use crate::de::ParserNumber;
+#[cfg(feature = "arbitrary_precision")]
+use crate::de::PrivateMapKey;
 use crate::error::Error;
 #[cfg(feature = "arbitrary_precision")]
 use crate::error::ErrorCode;
@@ -487,9 +489,16 @@ impl<'de> de::Deserialize<'de> for NumberKey {
                     Err(de::Error::custom("expected field with custom name"))
                 }
             }
+
+            fn visit_newtype_struct<D>(self, deserializer: D) -> Result<(), D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_str(self)
+            }
         }
 
-        tri!(deserializer.deserialize_identifier(FieldVisitor));
+        tri!(deserializer.deserialize_any(FieldVisitor));
         Ok(NumberKey)
     }
 }
@@ -665,7 +674,7 @@ impl<'de> MapAccess<'de> for NumberDeserializer {
         if self.number.is_none() {
             return Ok(None);
         }
-        seed.deserialize(NumberFieldDeserializer).map(Some)
+        seed.deserialize(PrivateMapKey(TOKEN)).map(Some)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Error>
@@ -673,27 +682,6 @@ impl<'de> MapAccess<'de> for NumberDeserializer {
         V: de::DeserializeSeed<'de>,
     {
         seed.deserialize(self.number.take().unwrap().into_deserializer())
-    }
-}
-
-#[cfg(feature = "arbitrary_precision")]
-struct NumberFieldDeserializer;
-
-#[cfg(feature = "arbitrary_precision")]
-impl<'de> Deserializer<'de> for NumberFieldDeserializer {
-    type Error = Error;
-
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        visitor.visit_borrowed_str(TOKEN)
-    }
-
-    forward_to_deserialize_any! {
-        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char str string seq
-        bytes byte_buf map struct option unit newtype_struct ignored_any
-        unit_struct tuple_struct tuple enum identifier
     }
 }
 

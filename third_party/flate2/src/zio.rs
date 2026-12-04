@@ -11,13 +11,14 @@ use crate::{
 pub struct Writer<W: Write, D: Ops> {
     obj: Option<W>,
     pub data: D,
-    buf: Vec<u8>,
+    buf: WriteBuffer,
     finished: bool,
+    error: Option<D::Error>,
     buf_pos: usize,
 }
 
 pub trait Ops {
-    type Error: Into<io::Error>;
+    type Error: Clone + crate::error::Error + Send + Sync + 'static;
     type Flush: Flush;
     /// Whether running out of input before `Status::StreamEnd` means the
     /// stream is incomplete, as is the case for decompression.
@@ -30,6 +31,7 @@ pub trait Ops {
         output: &mut [u8],
         flush: Self::Flush,
     ) -> Result<Status, Self::Error>;
+    #[cfg(feature = "any_zlib")]
     fn run_vec(
         &mut self,
         input: &[u8],
@@ -63,6 +65,7 @@ impl Ops for Compress {
     ) -> Result<Status, CompressError> {
         self.compress(input, output, flush)
     }
+    #[cfg(feature = "any_zlib")]
     fn run_vec(
         &mut self,
         input: &[u8],
@@ -75,9 +78,7 @@ impl Ops for Compress {
     fn flush<W: Write>(writer: &mut Writer<W, Self>) -> io::Result<()> {
         loop {
             writer.dump()?;
-            writer
-                .data
-                .compress_vec(&[], &mut writer.buf, FlushCompress::Sync)?;
+            writer.run(&[], FlushCompress::Sync)?;
             if writer.buf.len() < writer.buf.capacity() {
                 return writer.dump();
             }
@@ -108,6 +109,7 @@ impl Ops for Decompress {
     ) -> Result<Status, DecompressError> {
         self.decompress(input, output, flush)
     }
+    #[cfg(feature = "any_zlib")]
     fn run_vec(
         &mut self,
         input: &[u8],
@@ -119,18 +121,17 @@ impl Ops for Decompress {
 
     fn flush<W: Write>(writer: &mut Writer<W, Self>) -> io::Result<()> {
         writer.dump()?;
-        writer
-            .data
-            .decompress_vec(&[], &mut writer.buf, FlushDecompress::Sync)?;
+        writer.run(&[], FlushDecompress::Sync)?;
 
         // Decoders can leave pending output even after producing a short chunk.
         loop {
             writer.dump()?;
+            if writer.finished {
+                return Ok(());
+            }
             let before = writer.data.total_out();
-            writer
-                .data
-                .decompress_vec(&[], &mut writer.buf, FlushDecompress::None)?;
-            if before == writer.data.total_out() {
+            writer.run(&[], FlushDecompress::None)?;
+            if before == writer.data.total_out() && !writer.finished {
                 return Ok(());
             }
         }
@@ -162,11 +163,36 @@ impl Flush for FlushDecompress {
     }
 }
 
-pub fn read<R, D>(obj: &mut R, data: &mut D, dst: &mut [u8]) -> io::Result<usize>
+#[derive(Debug)]
+pub enum ReadState<E> {
+    Active,
+    Finished,
+    Failed(E),
+}
+
+fn codec_error(error: impl crate::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error)
+}
+
+pub fn read<R, D>(
+    obj: &mut R,
+    data: &mut D,
+    state: &mut ReadState<D::Error>,
+    dst: &mut [u8],
+) -> io::Result<usize>
 where
     R: BufRead,
     D: Ops,
 {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    match state {
+        ReadState::Active => {}
+        ReadState::Finished => return Ok(0),
+        ReadState::Failed(error) => return Err(codec_error(error.clone())),
+    }
+
     loop {
         let (read, consumed, ret, eof);
         {
@@ -183,30 +209,122 @@ where
             read = (data.total_out() - before_out) as usize;
             consumed = (data.total_in() - before_in) as usize;
         }
-        obj.consume(consumed);
+        if consumed != 0 {
+            obj.consume(consumed);
+        }
 
         match ret {
             // If we haven't read any data and we haven't hit EOF yet,
             // then we need to keep asking for more data because if we
             // return that 0 bytes of data have been read then it will
             // be interpreted as EOF.
-            Ok(Status::Ok | Status::BufError) if read == 0 && !eof && !dst.is_empty() => continue,
+            Ok(Status::Ok | Status::BufError) if read == 0 && !eof => continue,
             // If we haven't read any data and we have hit EOF, then the
             // deflate stream is incomplete.
-            Ok(Status::Ok | Status::BufError) if read == 0 && eof && !dst.is_empty() => {
+            Ok(Status::Ok | Status::BufError) if read == 0 && eof => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "incomplete deflate stream",
                 ));
             }
-            Ok(Status::Ok | Status::BufError | Status::StreamEnd) => return Ok(read),
-
-            Err(..) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "corrupt deflate stream",
-                ))
+            Ok(Status::StreamEnd) => {
+                *state = ReadState::Finished;
+                return Ok(read);
             }
+            Ok(Status::Ok | Status::BufError) => return Ok(read),
+            Err(error) => {
+                // Report bytes already written to the caller's buffer, and
+                // surface the codec failure on the next nonempty read.
+                let result = if read != 0 {
+                    Ok(read)
+                } else {
+                    Err(codec_error(error.clone()))
+                };
+                *state = ReadState::Failed(error);
+                return result;
+            }
+        }
+    }
+}
+
+// Keep an initialized workspace for miniz's slice API. The other backends
+// write directly into spare capacity.
+struct WriteBuffer {
+    bytes: Vec<u8>,
+    #[cfg(not(feature = "any_zlib"))]
+    len: usize,
+}
+
+impl core::fmt::Debug for WriteBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.bytes[..self.len()].fmt(f)
+    }
+}
+
+impl WriteBuffer {
+    fn new() -> Self {
+        const SIZE: usize = 32 * 1024;
+        Self {
+            #[cfg(feature = "any_zlib")]
+            bytes: Vec::with_capacity(SIZE),
+            #[cfg(not(feature = "any_zlib"))]
+            bytes: vec![0; SIZE],
+            #[cfg(not(feature = "any_zlib"))]
+            len: 0,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        #[cfg(feature = "any_zlib")]
+        {
+            self.bytes.capacity()
+        }
+        #[cfg(not(feature = "any_zlib"))]
+        {
+            self.bytes.len()
+        }
+    }
+
+    fn len(&self) -> usize {
+        #[cfg(feature = "any_zlib")]
+        {
+            self.bytes.len()
+        }
+        #[cfg(not(feature = "any_zlib"))]
+        {
+            self.len
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clear(&mut self) {
+        #[cfg(feature = "any_zlib")]
+        self.bytes.clear();
+        #[cfg(not(feature = "any_zlib"))]
+        {
+            self.len = 0;
+        }
+    }
+
+    fn run<D: Ops>(
+        &mut self,
+        data: &mut D,
+        input: &[u8],
+        flush: D::Flush,
+    ) -> Result<Status, D::Error> {
+        #[cfg(feature = "any_zlib")]
+        {
+            data.run_vec(input, &mut self.bytes, flush)
+        }
+        #[cfg(not(feature = "any_zlib"))]
+        {
+            let before = data.total_out();
+            let result = data.run(input, &mut self.bytes, flush);
+            self.len = (data.total_out() - before) as usize;
+            result
         }
     }
 }
@@ -216,8 +334,9 @@ impl<W: Write, D: Ops> Writer<W, D> {
         Writer {
             obj: Some(w),
             data: d,
-            buf: Vec::with_capacity(32 * 1024),
+            buf: WriteBuffer::new(),
             finished: false,
+            error: None,
             buf_pos: 0,
         }
     }
@@ -230,7 +349,12 @@ impl<W: Write, D: Ops> Writer<W, D> {
         self.finish_inner(true)
     }
 
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     fn finish_inner(&mut self, allow_incomplete: bool) -> io::Result<()> {
+        self.check_error()?;
         if self.finished {
             return self.dump();
         }
@@ -239,12 +363,8 @@ impl<W: Write, D: Ops> Writer<W, D> {
             self.dump()?;
 
             let before = self.data.total_out();
-            let status = self
-                .data
-                .run_vec(&[], &mut self.buf, Flush::finish())
-                .map_err(Into::into)?;
+            let status = self.run(&[], Flush::finish())?;
             if status == Status::StreamEnd {
-                self.finished = true;
                 return self.dump();
             }
             if before == self.data.total_out() {
@@ -256,6 +376,9 @@ impl<W: Write, D: Ops> Writer<W, D> {
                         "incomplete deflate stream",
                     ));
                 }
+                if !D::REQUIRES_STREAM_END {
+                    self.finished = true;
+                }
                 return Ok(());
             }
         }
@@ -264,6 +387,7 @@ impl<W: Write, D: Ops> Writer<W, D> {
     pub fn replace(&mut self, w: W) -> W {
         self.buf.clear();
         self.finished = false;
+        self.error = None;
         self.buf_pos = 0;
         mem::replace(self.get_mut(), w)
     }
@@ -290,6 +414,7 @@ impl<W: Write, D: Ops> Writer<W, D> {
 
     // Returns total written bytes and status of underlying codec
     pub(crate) fn write_with_status(&mut self, buf: &[u8]) -> io::Result<(usize, Status)> {
+        self.check_error()?;
         // miniz isn't guaranteed to actually write any of the buffer provided,
         // it may be in a flushing mode where it's just giving us data before
         // we're actually giving it any data. We don't want to spuriously return
@@ -299,8 +424,13 @@ impl<W: Write, D: Ops> Writer<W, D> {
         loop {
             self.dump()?;
 
+            // Gzip still has to accept its trailer after the raw inflater is
+            // done. Do not reenter a finished backend to report StreamEnd.
+            if D::REQUIRES_STREAM_END && self.finished {
+                return Ok((0, Status::StreamEnd));
+            }
             let before_in = self.data.total_in();
-            let ret = self.data.run_vec(buf, &mut self.buf, D::Flush::none());
+            let ret = self.run(buf, D::Flush::none());
             let written = (self.data.total_in() - before_in) as usize;
             let is_stream_end = matches!(ret, Ok(Status::StreamEnd));
 
@@ -313,18 +443,40 @@ impl<W: Write, D: Ops> Writer<W, D> {
             {
                 continue;
             }
-            if is_stream_end {
-                self.finished = true;
-            }
             return match ret {
                 Ok(st) => match st {
                     Status::Ok | Status::BufError | Status::StreamEnd => Ok((written, st)),
                 },
-                Err(..) => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "corrupt deflate stream",
-                )),
+                // Write must report any input already accepted. The next
+                // write, flush, or finish surfaces the sticky codec error.
+                Err(_) if written != 0 => Ok((written, Status::Ok)),
+                Err(error) => Err(error),
             };
+        }
+    }
+
+    fn check_error(&self) -> io::Result<()> {
+        match &self.error {
+            None => Ok(()),
+            Some(error) => Err(codec_error(error.clone())),
+        }
+    }
+
+    fn run(&mut self, input: &[u8], flush: D::Flush) -> io::Result<Status> {
+        debug_assert!(self.buf.is_empty());
+        match self.buf.run(&mut self.data, input, flush) {
+            Ok(status) => {
+                self.finished = status == Status::StreamEnd;
+                Ok(status)
+            }
+            Err(error) => {
+                // Earlier successful output has been drained. Do not send
+                // bytes from the failed codec call to the sink, even on Drop.
+                self.buf.clear();
+                let result = Err(codec_error(error.clone()));
+                self.error = Some(error);
+                result
+            }
         }
     }
 
@@ -334,7 +486,7 @@ impl<W: Write, D: Ops> Writer<W, D> {
             .as_mut()
             .expect("inner writer should only be taken when the outer writer is consumed");
         while self.buf_pos < self.buf.len() {
-            let n = obj.write(&self.buf[self.buf_pos..])?;
+            let n = obj.write(&self.buf.bytes[self.buf_pos..self.buf.len()])?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -352,7 +504,12 @@ impl<W: Write, D: Ops> Write for Writer<W, D> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        D::flush(self)?;
+        self.check_error()?;
+        if self.finished {
+            self.dump()?;
+        } else {
+            D::flush(self)?;
+        }
 
         self.obj
             .as_mut()

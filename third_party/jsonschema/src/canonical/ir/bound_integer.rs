@@ -49,7 +49,7 @@ impl BoundInteger {
     pub(crate) fn span_to(&self, end: &Self) -> Option<u64> {
         #[cfg(not(feature = "arbitrary-precision"))]
         {
-            u64::try_from(end.0.checked_sub(self.0)?.checked_add(1)?).ok()
+            u64::try_from(i128::from(end.0) - i128::from(self.0) + 1).ok()
         }
         #[cfg(feature = "arbitrary-precision")]
         {

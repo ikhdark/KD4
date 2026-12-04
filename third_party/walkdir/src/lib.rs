@@ -2,7 +2,7 @@
 Crate `walkdir` provides an efficient and cross platform implementation
 of recursive directory traversal. Several options are exposed to control
 iteration, such as whether to follow symbolic links (default off), limit the
-maximum number of simultaneous open file descriptors and the ability to
+number of simultaneously open directory streams and the ability to
 efficiently skip descending into directories.
 
 To use this crate, add `walkdir` as a dependency to your project's
@@ -105,9 +105,6 @@ for entry in walker.filter_entry(|e| !is_hidden(e)) {
 
 #![deny(missing_docs)]
 #![allow(unknown_lints)]
-
-#[cfg(doctest)]
-doc_comment::doctest!("../README.md");
 
 use std::cmp::{min, Ordering};
 use std::fmt;
@@ -285,9 +282,9 @@ impl WalkDir {
     /// file path `root`. If `root` is a directory, then it is the first item
     /// yielded by the iterator. If `root` is a file, then it is the first
     /// and only item yielded by the iterator. If `root` is a symlink, then it
-    /// is always followed for the purposes of directory traversal. (A root
-    /// `DirEntry` still obeys its documentation with respect to symlinks and
-    /// the `follow_links` setting.)
+    /// is followed for directory traversal by default. See
+    /// [`follow_root_links`](Self::follow_root_links) for how to disable this
+    /// and how the root entry is represented.
     pub fn new<P: AsRef<Path>>(root: P) -> Self {
         WalkDir {
             opts: WalkDirOptions {
@@ -350,26 +347,22 @@ impl WalkDir {
         self
     }
 
-    /// Follow symbolic links if these are the root of the traversal.
-    /// By default, this is enabled.
+    /// Follow a symbolic link at the root of the traversal, even when
+    /// [`follow_links`](Self::follow_links) is disabled. This is enabled by
+    /// default. A broken root link or a link involved in a loop yields an
+    /// error when followed.
     ///
-    /// When `yes` is `true`, symbolic links on root paths are followed
-    /// which is effective if the symbolic link points to a directory.
-    /// If a symbolic link is broken or is involved in a loop, an error is yielded
-    /// as the first entry of the traversal.
-    ///
-    /// When enabled, the yielded [`DirEntry`] values represent the target of
-    /// the link while the path corresponds to the link. See the [`DirEntry`]
-    /// type for more details, and all future entries will be contained within
-    /// the resolved directory behind the symbolic link of the root path.
-    ///
-    /// [`DirEntry`]: struct.DirEntry.html
+    /// If the link points to a directory, the iterator traverses its contents.
+    /// The root entry's path is still the link's path. Its type and metadata
+    /// describe the link itself unless `follow_links` is enabled, in which
+    /// case they describe the target. To leave a root link unfollowed, disable
+    /// both options.
     pub fn follow_root_links(mut self, yes: bool) -> Self {
         self.opts.follow_root_links = yes;
         self
     }
 
-    /// Set the maximum number of simultaneously open file descriptors used
+    /// Set the maximum number of simultaneously open directory streams used
     /// by the iterator.
     ///
     /// `n` must be greater than or equal to `1`. If `n` is `0`, then it is set
@@ -379,7 +372,7 @@ impl WalkDir {
     /// This setting has no impact on the results yielded by the iterator
     /// (even when `n` is `1`). Instead, this setting represents a trade off
     /// between scarce resources (file descriptors) and memory. Namely, when
-    /// the maximum number of file descriptors is reached and a new directory
+    /// the maximum number of directory streams is reached and a new directory
     /// needs to be opened to continue iteration, then a previous directory
     /// handle is closed and has its unyielded entries stored in memory. In
     /// practice, this is a satisfying trade off because it scales with respect
@@ -391,9 +384,11 @@ impl WalkDir {
     ///
     /// # Platform behavior
     ///
-    /// On Windows, if `follow_links` is enabled, then this limit is not
-    /// respected. In particular, the maximum number of file descriptors opened
-    /// is proportional to the depth of the directory tree traversed.
+    /// This limit does not include temporary handles used to check for symbolic
+    /// link loops or filesystem boundaries. On Unix, a loop check can open
+    /// two extra handles at once. On Windows, following links also caches an
+    /// identity handle for each ancestor, including ancestors above the walk
+    /// root.
     pub fn max_open(mut self, mut n: usize) -> Self {
         if n == 0 {
             n = 1;
@@ -546,8 +541,7 @@ impl IntoIterator for WalkDir {
             stack_list: vec![],
             stack_path: vec![],
             oldest_opened: 0,
-            depth: 0,
-            deferred_dirs: vec![],
+            pending_dir: None,
             root_device: None,
         }
     }
@@ -556,8 +550,8 @@ impl IntoIterator for WalkDir {
 /// An iterator for recursively descending into a directory.
 ///
 /// A value with this type must be constructed with the [`WalkDir`] type, which
-/// uses a builder pattern to set options such as min/max depth, max open file
-/// descriptors and whether the iterator should follow symbolic links. After
+/// uses a builder pattern to set options such as min/max depth, max open
+/// directory streams and whether the iterator should follow symbolic links. After
 /// constructing a `WalkDir`, call [`.into_iter()`] at the end of the chain.
 ///
 /// The order of elements yielded by this iterator is unspecified.
@@ -573,12 +567,8 @@ pub struct IntoIter {
     /// This is only `Some(...)` at the beginning. After the first iteration,
     /// this is always `None`.
     start: Option<PathBuf>,
-    /// A stack of open (up to max fd) or closed handles to directories.
-    /// An open handle is a plain [`fs::ReadDir`] while a closed handle is
-    /// a `Vec<fs::DirEntry>` corresponding to the as-of-yet consumed entries.
-    ///
-    /// [`fs::ReadDir`]: https://doc.rust-lang.org/stable/std/fs/struct.ReadDir.html
-    stack_list: Vec<DirList>,
+    /// A stack of directory frames with open streams or buffered entries.
+    stack_list: Vec<DirFrame>,
     /// A stack of file paths.
     ///
     /// This is *only* used when [`follow_links`] is enabled. In all other
@@ -603,19 +593,11 @@ pub struct IntoIter {
     /// be read, the handle at this index is closed before the new directory is
     /// opened.
     oldest_opened: usize,
-    /// The current depth of iteration (the length of the stack at the
-    /// beginning of each iteration).
-    depth: usize,
-    /// A list of DirEntries corresponding to directories, that are
-    /// yielded after their contents has been fully yielded. This is only
-    /// used when `contents_first` is enabled.
-    deferred_dirs: Vec<DirEntry>,
-    /// The device of the root file path when the first call to `next` was
-    /// made.
-    ///
-    /// If the `same_file_system` option isn't enabled, then this is always
-    /// `None`. Conversely, if it is enabled, this is always `Some(...)` after
-    /// handling the root path.
+    /// The directory to open on the next call to `next`, if the last entry
+    /// was yielded in preorder and its contents remain to be traversed.
+    pending_dir: Option<PathBuf>,
+    /// The device of the root directory, set when starting a traversal with
+    /// `same_file_system` enabled.
     root_device: Option<u64>,
 }
 
@@ -684,6 +666,13 @@ fn root_ancestors(root: &Path) -> Vec<Ancestor> {
     ancestors
 }
 
+#[derive(Debug)]
+struct DirFrame {
+    list: DirList,
+    /// The entry to yield when this exact frame is exhausted in postorder.
+    deferred: Option<DirEntry>,
+}
+
 /// A sequence of unconsumed directory entries.
 ///
 /// This represents the opened or closed state of a directory handle. When
@@ -722,39 +711,33 @@ impl Iterator for IntoIter {
     /// an error value. The error will be wrapped in an Option::Some.
     fn next(&mut self) -> Option<Result<DirEntry>> {
         if let Some(start) = self.start.take() {
+            #[cfg(not(any(unix, windows)))]
             if self.opts.same_file_system {
+                // Report the unsupported option even for a root with no
+                // directory contents to traverse.
                 let result = util::device_num(&start)
-                    .map_err(|e| Error::from_path(0, start.clone(), e));
+                    .map_err(|err| Error::from_path(0, start.clone(), err));
                 self.root_device = Some(itry!(result));
-            }
-            if self.opts.follow_links {
-                self.stack_path = root_ancestors(&start);
             }
             let dent = itry!(DirEntry::from_path(0, start, false));
             if let Some(result) = self.handle_entry(dent) {
                 return Some(result);
             }
         }
-        while !self.stack_list.is_empty() {
-            self.depth = self.stack_list.len();
-            if let Some(dentry) = self.get_deferred_dir() {
-                return Some(Ok(dentry));
-            }
-            if self.depth > self.opts.max_depth {
-                // If we've exceeded the max depth, pop the current dir
-                // so that we don't descend.
-                self.pop();
-                continue;
-            }
-            // Unwrap is safe here because we've verified above that
-            // `self.stack_list` is not empty
-            let next = self
-                .stack_list
-                .last_mut()
-                .expect("BUG: stack should be non-empty")
-                .next();
+        if let Some(path) = self.pending_dir.take() {
+            let list = itry!(self.open_dir(&path, self.stack_list.len()));
+            self.stack_list.push(DirFrame { list, deferred: None });
+        }
+        loop {
+            let next = self.stack_list.last_mut()?.list.next();
             match next {
-                None => self.pop(),
+                None => {
+                    if let Some(dent) = self.pop() {
+                        if self.is_visible(dent.depth()) {
+                            return Some(Ok(dent));
+                        }
+                    }
+                }
                 Some(Err(err)) => return Some(Err(err)),
                 Some(Ok(dent)) => {
                     if let Some(result) = self.handle_entry(dent) {
@@ -763,22 +746,16 @@ impl Iterator for IntoIter {
                 }
             }
         }
-        if self.opts.contents_first {
-            self.depth = self.stack_list.len();
-            if let Some(dentry) = self.get_deferred_dir() {
-                return Some(Ok(dentry));
-            }
-        }
-        None
     }
 }
 
 impl IntoIter {
     /// Skips the current directory.
     ///
-    /// This causes the iterator to stop traversing the contents of the least
-    /// recently yielded directory. This means any remaining entries in that
-    /// directory will be skipped (including sub-directories).
+    /// Skips the contents of the entry just yielded in preorder, if they
+    /// would otherwise be traversed. Has no effect after an error, a leaf,
+    /// a postorder entry, or a directory whose contents are excluded by a
+    /// depth or filesystem boundary.
     ///
     /// Note that the ergonomics of this method are questionable since it
     /// borrows the iterator mutably. Namely, you must write out the looping
@@ -818,9 +795,7 @@ impl IntoIter {
     ///
     /// [`filter_entry`]: #method.filter_entry
     pub fn skip_current_dir(&mut self) {
-        if !self.stack_list.is_empty() {
-            self.pop();
-        }
+        self.pending_dir = None;
     }
 
     /// Yields only entries which satisfy the given predicate and skips
@@ -883,72 +858,65 @@ impl IntoIter {
         if self.opts.follow_links && dent.file_type().is_symlink() {
             dent = itry!(self.follow(dent));
         }
-        let is_normal_dir = !dent.file_type().is_symlink() && dent.is_dir();
-        if is_normal_dir {
-            if self.opts.same_file_system && dent.depth() > 0 {
-                if itry!(self.is_same_file_system(&dent)) {
-                    itry!(self.push(&dent));
-                }
+        let depth = dent.depth();
+        let traversable = if dent.file_type().is_symlink() {
+            if depth == 0 && self.opts.follow_root_links {
+                // Follow the root for traversal without changing the
+                // DirEntry's type or metadata.
+                let md = itry!(fs::metadata(dent.path())
+                    .map_err(|err| Error::from_entry(&dent, err)));
+                md.is_dir()
             } else {
-                itry!(self.push(&dent));
+                false
             }
-        } else if dent.depth() == 0
-            && dent.file_type().is_symlink()
-            && self.opts.follow_root_links
-        {
-            // As a special case, if we are processing a root entry, then we
-            // always follow it even if it's a symlink and follow_links is
-            // false. We are careful to not let this change the semantics of
-            // the DirEntry however. Namely, the DirEntry should still respect
-            // the follow_links setting. When it's disabled, it should report
-            // itself as a symlink. When it's enabled, it should always report
-            // itself as the target.
-            let md = itry!(fs::metadata(dent.path()).map_err(|err| {
-                Error::from_path(dent.depth(), dent.path().to_path_buf(), err)
-            }));
-            if md.file_type().is_dir() {
-                itry!(self.push(&dent));
-            }
-        }
-        if is_normal_dir && self.opts.contents_first {
-            self.deferred_dirs.push(dent);
-            None
-        } else if self.skippable() {
-            None
         } else {
-            Some(Ok(dent))
-        }
-    }
+            dent.is_dir()
+        };
 
-    fn get_deferred_dir(&mut self) -> Option<DirEntry> {
-        if self.opts.contents_first {
-            if self.depth < self.deferred_dirs.len() {
-                // Unwrap is safe here because we've guaranteed that
-                // `self.deferred_dirs.len()` can never be less than 1
-                let deferred: DirEntry = self
-                    .deferred_dirs
-                    .pop()
-                    .expect("BUG: deferred_dirs should be non-empty");
-                if !self.skippable() {
-                    return Some(deferred);
-                }
+        let visible = self.is_visible(depth);
+        if traversable
+            && depth < self.opts.max_depth
+            && (!self.opts.same_file_system
+                || depth == 0
+                || itry!(self.is_same_file_system(&dent)))
+        {
+            if visible && !self.opts.contents_first {
+                // Give the caller or a filter the chance to prune this
+                // specific entry before opening or sorting its children.
+                self.pending_dir = Some(dent.path().to_path_buf());
+            } else {
+                let list = itry!(self.open_dir(dent.path(), depth));
+                let deferred = if visible { Some(dent) } else { None };
+                self.stack_list.push(DirFrame { list, deferred });
+                return None;
             }
         }
-        None
+        if visible { Some(Ok(dent)) } else { None }
     }
 
-    fn push(&mut self, dent: &DirEntry) -> Result<()> {
+    // Open the stream and update bookkeeping for the frame the caller will
+    // push. There is no pending descent left if opening fails.
+    fn open_dir(&mut self, path: &Path, depth: usize) -> Result<DirList> {
+        if depth == 0 {
+            if self.opts.same_file_system {
+                self.root_device = Some(util::device_num(path)
+                    .map_err(|err| Error::from_path(depth, path.to_path_buf(), err))?);
+            }
+            if self.opts.follow_links {
+                self.stack_path = root_ancestors(path);
+            }
+        }
         // Make room for another open file descriptor if we've hit the max.
         let free =
             self.stack_list.len().checked_sub(self.oldest_opened).unwrap();
         if free == self.opts.max_open {
-            self.stack_list[self.oldest_opened].close();
+            self.stack_list[self.oldest_opened].list.close();
         }
         // Open a handle to reading the directory's entries.
-        let rd = fs::read_dir(dent.path()).map_err(|err| {
-            Some(Error::from_path(self.depth, dent.path().to_path_buf(), err))
+        let rd = fs::read_dir(path).map_err(|err| {
+            Some(Error::from_path(depth, path.to_path_buf(), err))
         });
-        let mut list = DirList::Opened { depth: self.depth, it: rd };
+        let mut list = DirList::Opened { depth, it: rd };
         if let Some(ref mut cmp) = self.opts.sorter {
             let mut entries: Vec<_> = list.collect();
             entries.sort_by(|a, b| match (a, b) {
@@ -960,18 +928,12 @@ impl IntoIter {
             list = DirList::Closed(entries.into_iter());
         }
         if self.opts.follow_links {
-            let ancestor = Ancestor::new(dent.path())
-                .map_err(|err| Error::from_io(self.depth, err))?;
+            let ancestor = Ancestor::new(path)
+                .map_err(|err| Error::from_io(depth, err))?;
             self.stack_path.push(ancestor);
         }
-        // We push this after stack_path since creating the Ancestor can fail.
-        // If it fails, then we return the error and won't descend.
-        self.stack_list.push(list);
-        // If we had to close out a previous directory stream, then we need to
-        // increment our index the oldest still-open stream. We do this only
-        // after adding to our stack, in order to ensure that the oldest_opened
-        // index remains valid. The worst that can happen is that an already
-        // closed stream will be closed again, which is a no-op.
+        // Advance the index of the oldest open stream only after fallible
+        // work: the caller adds a frame only when this succeeds.
         //
         // We could move the close of the stream above into this if-body, but
         // then we would have more than the maximum number of file descriptors
@@ -983,11 +945,11 @@ impl IntoIter {
             // never overflow.
             self.oldest_opened = self.oldest_opened.checked_add(1).unwrap();
         }
-        Ok(())
+        Ok(list)
     }
 
-    fn pop(&mut self) {
-        self.stack_list.pop().expect("BUG: cannot pop from empty stack");
+    fn pop(&mut self) -> Option<DirEntry> {
+        let frame = self.stack_list.pop().expect("BUG: cannot pop from empty stack");
         if self.opts.follow_links {
             self.stack_path.pop().expect("BUG: list/path stacks out of sync");
         }
@@ -995,39 +957,41 @@ impl IntoIter {
         // room for at least one more open descriptor and it will
         // always be at the top of the stack.
         self.oldest_opened = min(self.oldest_opened, self.stack_list.len());
+        frame.deferred
     }
 
-    fn follow(&self, mut dent: DirEntry) -> Result<DirEntry> {
-        dent =
-            DirEntry::from_path(self.depth, dent.path().to_path_buf(), true)?;
+    fn follow(&self, dent: DirEntry) -> Result<DirEntry> {
+        let depth = dent.depth();
+        let dent = DirEntry::from_path(depth, dent.into_path(), true)?;
         // The only way a symlink can cause a loop is if it points
         // to a directory. Otherwise, it always points to a leaf
         // and we can omit any loop checks.
         if dent.is_dir() {
-            self.check_loop(dent.path())?;
+            self.check_loop(dent.path(), depth)?;
         }
         Ok(dent)
     }
 
-    fn check_loop<P: AsRef<Path>>(&self, child: P) -> Result<()> {
-        let hchild = Handle::from_path(&child)
-            .map_err(|err| Error::from_io(self.depth, err))?;
+    fn check_loop(&self, child: &Path, depth: usize) -> Result<()> {
+        // The root has no active ancestors. Its canonical ancestors are
+        // seeded when opening the root frame, for links encountered below it.
+        if self.stack_path.is_empty() {
+            return Ok(());
+        }
+        let hchild = Handle::from_path(child)
+            .map_err(|err| Error::from_io(depth, err))?;
         for ancestor in self.stack_path.iter().rev() {
             let is_same = ancestor
                 .is_same(&hchild)
-                .map_err(|err| Error::from_io(self.depth, err))?;
+                .map_err(|err| Error::from_io(depth, err))?;
             if is_same {
-                return Err(Error::from_loop(
-                    self.depth,
-                    &ancestor.path,
-                    child.as_ref(),
-                ));
+                return Err(Error::from_loop(depth, &ancestor.path, child));
             }
         }
         Ok(())
     }
 
-    fn is_same_file_system(&mut self, dent: &DirEntry) -> Result<bool> {
+    fn is_same_file_system(&self, dent: &DirEntry) -> Result<bool> {
         let dent_device = util::device_num(dent.path())
             .map_err(|err| Error::from_entry(dent, err))?;
         Ok(self
@@ -1036,8 +1000,8 @@ impl IntoIter {
             .expect("BUG: called is_same_file_system without root device"))
     }
 
-    fn skippable(&self) -> bool {
-        self.depth < self.opts.min_depth || self.depth > self.opts.max_depth
+    fn is_visible(&self, depth: usize) -> bool {
+        depth >= self.opts.min_depth && depth <= self.opts.max_depth
     }
 }
 
@@ -1072,7 +1036,8 @@ impl Iterator for DirList {
 /// A recursive directory iterator that skips entries.
 ///
 /// Values of this type are created by calling [`.filter_entry()`] on an
-/// `IntoIter`, which is formed by calling [`.into_iter()`] on a `WalkDir`.
+/// `IntoIter` or another `FilterEntry`. Build the initial iterator by calling
+/// [`.into_iter()`] on a `WalkDir`.
 ///
 /// Directories that fail the predicate `P` are skipped. Namely, they are
 /// never yielded and never descended into.
@@ -1080,8 +1045,8 @@ impl Iterator for DirList {
 /// Entries that are skipped with the [`min_depth`] and [`max_depth`] options
 /// are not passed through this filter.
 ///
-/// If opening a handle to a directory resulted in an error, then it is yielded
-/// and no corresponding call to the predicate is made.
+/// Errors encountered while walking are yielded without passing them through
+/// the predicate. Rejected preorder directories are not opened for traversal.
 ///
 /// Type parameter `I` refers to the underlying iterator and `P` refers to the
 /// predicate, which is usually `FnMut(&DirEntry) -> bool`.
@@ -1096,8 +1061,31 @@ pub struct FilterEntry<I, P> {
     predicate: P,
 }
 
-impl<P> Iterator for FilterEntry<IntoIter, P>
+// The adapter iterates only over WalkDir iterators and their filter chains:
+// unlike a generic Iterator, both know how to prune a pending descent.
+trait Prune: Iterator<Item = Result<DirEntry>> {
+    fn prune(&mut self);
+}
+
+impl Prune for IntoIter {
+    fn prune(&mut self) {
+        self.skip_current_dir();
+    }
+}
+
+impl<I, P> Prune for FilterEntry<I, P>
 where
+    I: Prune,
+    P: FnMut(&DirEntry) -> bool,
+{
+    fn prune(&mut self) {
+        self.it.prune();
+    }
+}
+
+impl<I, P> Iterator for FilterEntry<I, P>
+where
+    I: Prune,
     P: FnMut(&DirEntry) -> bool,
 {
     type Item = Result<DirEntry>;
@@ -1115,9 +1103,7 @@ where
                 Some(result) => itry!(result),
             };
             if !(self.predicate)(&dent) {
-                if dent.is_dir() {
-                    self.it.skip_current_dir();
-                }
+                self.it.prune();
                 continue;
             }
             return Some(Ok(dent));
@@ -1125,13 +1111,18 @@ where
     }
 }
 
-impl<P> iter::FusedIterator for FilterEntry<IntoIter, P> where
-    P: FnMut(&DirEntry) -> bool
+impl<I, P> iter::FusedIterator for FilterEntry<I, P>
+where
+    I: Prune + iter::FusedIterator,
+    P: FnMut(&DirEntry) -> bool,
 {
 }
 
-impl<P> FilterEntry<IntoIter, P>
+// Pruning is implemented by the iterator, not by an external extension point.
+#[allow(private_bounds)]
+impl<I, P> FilterEntry<I, P>
 where
+    I: Prune,
     P: FnMut(&DirEntry) -> bool,
 {
     /// Yields only entries which satisfy the given predicate and skips
@@ -1180,15 +1171,19 @@ where
     /// [`skip_current_dir`]: #method.skip_current_dir
     /// [`min_depth`]: struct.WalkDir.html#method.min_depth
     /// [`max_depth`]: struct.WalkDir.html#method.max_depth
-    pub fn filter_entry(self, predicate: P) -> FilterEntry<Self, P> {
+    pub fn filter_entry<Q>(self, predicate: Q) -> FilterEntry<Self, Q>
+    where
+        Q: FnMut(&DirEntry) -> bool,
+    {
         FilterEntry { it: self, predicate }
     }
 
     /// Skips the current directory.
     ///
-    /// This causes the iterator to stop traversing the contents of the least
-    /// recently yielded directory. This means any remaining entries in that
-    /// directory will be skipped (including sub-directories).
+    /// Skips the contents of the entry just yielded in preorder, if they
+    /// would otherwise be traversed. Has no effect after an error, a leaf,
+    /// a postorder entry, or a directory whose contents are excluded by a
+    /// depth or filesystem boundary.
     ///
     /// Note that the ergonomics of this method are questionable since it
     /// borrows the iterator mutably. Namely, you must write out the looping
@@ -1228,6 +1223,6 @@ where
     ///
     /// [`filter_entry`]: #method.filter_entry
     pub fn skip_current_dir(&mut self) {
-        self.it.skip_current_dir();
+        self.it.prune();
     }
 }

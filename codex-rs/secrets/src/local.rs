@@ -426,3 +426,20 @@ fn parse_canonical_key(canonical_key: &str) -> Option<SecretListEntry> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_passphrase_codec_round_trips_and_checks_integrity() {
+        let passphrase = SecretString::from("disposable test passphrase".to_owned());
+        let plaintext = b"synthetic secret-store payload";
+        let mut ciphertext = encrypt_with_passphrase(plaintext, &passphrase).unwrap();
+        assert_eq!(
+            decrypt_with_passphrase(&ciphertext, &passphrase).unwrap(),
+            plaintext
+        );
+        *ciphertext.last_mut().unwrap() ^= 1;
+        assert!(decrypt_with_passphrase(&ciphertext, &passphrase).is_err());
+    }
+}

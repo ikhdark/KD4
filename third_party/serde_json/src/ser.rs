@@ -370,11 +370,18 @@ where
 
     #[inline]
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct> {
-        match name {
+        // The private Number and RawValue representations have exactly one field.
+        match (name, len) {
             #[cfg(feature = "arbitrary_precision")]
-            crate::number::TOKEN => Ok(Compound::Number { ser: self }),
+            (crate::number::TOKEN, 1) => Ok(Compound::Number {
+                ser: self,
+                emitted: false,
+            }),
             #[cfg(feature = "raw_value")]
-            crate::raw::TOKEN => Ok(Compound::RawValue { ser: self }),
+            (crate::raw::TOKEN, 1) => Ok(Compound::RawValue {
+                ser: self,
+                emitted: false,
+            }),
             _ => self.serialize_map(Some(len)),
         }
     }
@@ -474,9 +481,15 @@ pub enum Compound<'a, W: 'a, F: 'a> {
         state: State,
     },
     #[cfg(feature = "arbitrary_precision")]
-    Number { ser: &'a mut Serializer<W, F> },
+    Number {
+        ser: &'a mut Serializer<W, F>,
+        emitted: bool,
+    },
     #[cfg(feature = "raw_value")]
-    RawValue { ser: &'a mut Serializer<W, F> },
+    RawValue {
+        ser: &'a mut Serializer<W, F>,
+        emitted: bool,
+    },
 }
 
 impl<'a, W, F> ser::SerializeSeq for Compound<'a, W, F>
@@ -696,17 +709,21 @@ where
         match self {
             Compound::Map { .. } => ser::SerializeMap::serialize_entry(self, key, value),
             #[cfg(feature = "arbitrary_precision")]
-            Compound::Number { ser, .. } => {
-                if key == crate::number::TOKEN {
-                    value.serialize(NumberStrEmitter(ser))
+            Compound::Number { ser, emitted } => {
+                if key == crate::number::TOKEN && !*emitted {
+                    tri!(value.serialize(NumberStrEmitter(ser)));
+                    *emitted = true;
+                    Ok(())
                 } else {
                     Err(invalid_number())
                 }
             }
             #[cfg(feature = "raw_value")]
-            Compound::RawValue { ser, .. } => {
-                if key == crate::raw::TOKEN {
-                    value.serialize(RawValueStrEmitter(ser))
+            Compound::RawValue { ser, emitted } => {
+                if key == crate::raw::TOKEN && !*emitted {
+                    tri!(value.serialize(RawValueStrEmitter(ser)));
+                    *emitted = true;
+                    Ok(())
                 } else {
                     Err(invalid_raw_value())
                 }
@@ -719,9 +736,13 @@ where
         match self {
             Compound::Map { .. } => ser::SerializeMap::end(self),
             #[cfg(feature = "arbitrary_precision")]
-            Compound::Number { .. } => Ok(()),
+            Compound::Number { emitted: true, .. } => Ok(()),
+            #[cfg(feature = "arbitrary_precision")]
+            Compound::Number { emitted: false, .. } => Err(invalid_number()),
             #[cfg(feature = "raw_value")]
-            Compound::RawValue { .. } => Ok(()),
+            Compound::RawValue { emitted: true, .. } => Ok(()),
+            #[cfg(feature = "raw_value")]
+            Compound::RawValue { emitted: false, .. } => Err(invalid_raw_value()),
         }
     }
 }

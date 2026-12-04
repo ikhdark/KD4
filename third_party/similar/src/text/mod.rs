@@ -18,14 +18,15 @@ pub use self::abstraction::{DiffInput, DiffableStr, DiffableStrRef, IntoDiffInpu
 pub use self::inline::{InlineChange, InlineChangeMode, InlineChangeOptions};
 
 use self::utils::{QuickSeqRatio, upper_seq_ratio};
-use crate::algorithms::utils::{common_prefix_len, common_suffix_len};
+use crate::algorithms::utils::{common_edge_len, emit_unmatched};
 use crate::algorithms::{
-    Capture, Compact, DiffHook, IdentifyDistinct, NoFinishHook, Replace, diff_deadline,
+    Capture, Compact, DiffHook, IdentifyDistinct, NoFinishHook, Replace, diff_deadline_same,
 };
 use crate::deadline_support::{Instant, duration_to_deadline};
 use crate::udiff::UnifiedDiff;
+use crate::common::capture_diff_deadline_same;
 use crate::{
-    Algorithm, Change, ChangeTag, DiffOp, DiffTag, capture_diff_deadline, diff_ratio,
+    Algorithm, Change, ChangeTag, DiffOp, DiffTag, diff_ratio,
     group_diff_ops,
 };
 
@@ -155,8 +156,9 @@ impl Iterator for WhitespaceIter<'_> {
 }
 
 pub(crate) enum TextDiffSide<'a, T: DiffableStr + ?Sized> {
-    BorrowedTokens(Vec<&'a T>),
+    BorrowedTokens(Vec<&'a T>, Option<&'a T>),
     OwnedTokens(Vec<<T as ToOwned>::Owned>),
+    OwnedSource(<T as ToOwned>::Owned, Vec<Range<usize>>),
 }
 
 impl<'a, T: DiffableStr + ?Sized> TextDiffSide<'a, T> {
@@ -165,38 +167,88 @@ impl<'a, T: DiffableStr + ?Sized> TextDiffSide<'a, T> {
         tokenize: impl FnOnce(&T) -> Vec<&T>,
     ) -> Self {
         match input {
-            DiffInput::Borrowed(value) => TextDiffSide::BorrowedTokens(tokenize(value)),
+            DiffInput::Borrowed(value) => Self::BorrowedTokens(tokenize(value), Some(value)),
             DiffInput::Owned(value) => {
-                let tokens = tokenize(value.borrow())
-                    .into_iter()
-                    .map(ToOwned::to_owned)
-                    .collect();
-                TextDiffSide::OwnedTokens(tokens)
+                let source = value.borrow();
+                let slices = tokenize(source);
+                if source.source_slice(0..0).is_some() {
+                    let bytes = source.as_bytes();
+                    let base = bytes.as_ptr().addr();
+                    let mut ranges = Vec::with_capacity(slices.len());
+                    let located = slices.iter().try_for_each(|slice| {
+                        let token = slice.as_bytes();
+                        let start = token.as_ptr().addr().checked_sub(base)?;
+                        let end = start.checked_add(token.len())?;
+                        if end > bytes.len() {
+                            return None;
+                        }
+                        ranges.push(start..end);
+                        Some(())
+                    });
+                    if located.is_some() {
+                        return Self::OwnedSource(value, ranges);
+                    }
+                }
+                // Keep custom tokenizers working when they don't give views
+                // into their input's backing bytes.
+                Self::OwnedTokens(slices.into_iter().map(ToOwned::to_owned).collect())
             }
         }
     }
 
     fn from_slices(slices: &[&'a T]) -> Self {
-        TextDiffSide::BorrowedTokens(slices.to_vec())
+        Self::BorrowedTokens(slices.to_vec(), None)
+    }
+
+    fn source(&self) -> Option<&T> {
+        match self {
+            Self::BorrowedTokens(_, source) => *source,
+            Self::OwnedSource(source, _) => Some(source.borrow()),
+            Self::OwnedTokens(_) => None,
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
-            TextDiffSide::BorrowedTokens(slices) => slices.len(),
-            TextDiffSide::OwnedTokens(slices) => slices.len(),
+            Self::BorrowedTokens(slices, _) => slices.len(),
+            Self::OwnedTokens(slices) => slices.len(),
+            Self::OwnedSource(_, ranges) => ranges.len(),
         }
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
         match self {
-            TextDiffSide::BorrowedTokens(slices) => slices.get(index).copied(),
-            TextDiffSide::OwnedTokens(slices) => slices.get(index).map(Borrow::borrow),
+            Self::BorrowedTokens(slices, _) => slices.get(index).copied(),
+            Self::OwnedTokens(slices) => slices.get(index).map(Borrow::borrow),
+            Self::OwnedSource(source, ranges) => source.borrow().source_slice(ranges.get(index)?.clone()),
         }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         (0..self.len()).map(|idx| self.get(idx).expect("slice out of bounds"))
     }
+}
+
+// A text diff recognizes bare CR as a line separator, whereas a patch
+// counts LF records. Keep the two operation sets only when they differ.
+struct UnifiedRecords {
+    old: Vec<Range<usize>>,
+    new: Vec<Range<usize>>,
+    ops: Vec<DiffOp>,
+}
+
+fn lf_record_ranges<T: DiffableStr + ?Sized>(source: &T) -> Vec<Range<usize>> {
+    let mut start = 0;
+    source
+        .as_bytes()
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|record| {
+            let end = start + record.len();
+            let range = start..end;
+            start = end;
+            range
+        })
+        .collect()
 }
 
 impl<T: DiffableStr + ?Sized> Index<usize> for TextDiffSide<'_, T> {
@@ -210,6 +262,7 @@ impl<T: DiffableStr + ?Sized> Index<usize> for TextDiffSide<'_, T> {
 /// Iterator for [`TextDiff::iter_changes`].
 pub struct TextChangesIter<'diff, 'old, 'new, T: DiffableStr + ?Sized> {
     diff: &'diff TextDiff<'old, 'new, T>,
+    unified_records: bool,
     old_range: Range<usize>,
     new_range: Range<usize>,
     old_index: usize,
@@ -220,7 +273,7 @@ pub struct TextChangesIter<'diff, 'old, 'new, T: DiffableStr + ?Sized> {
 }
 
 impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> TextChangesIter<'diff, 'old, 'new, T> {
-    fn new(diff: &'diff TextDiff<'old, 'new, T>, op: &DiffOp) -> Self {
+    fn new(diff: &'diff TextDiff<'old, 'new, T>, op: &DiffOp, unified_records: bool) -> Self {
         let (tag, old_range, new_range) = op.as_tag_tuple();
         let old_index = old_range.start;
         let new_index = new_range.start;
@@ -228,6 +281,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> TextChangesIter<'diff, 'old, 'n
         let new_i = new_range.start;
         TextChangesIter {
             diff,
+            unified_records,
             old_range,
             new_range,
             old_index,
@@ -250,19 +304,16 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> Iterator
                 if self.old_i < self.old_range.end {
                     let value = if self.diff.whitespace_mode == WhitespaceMode::Exact {
                         self.diff
-                            .old_side()
-                            .get(self.old_i)
+                            .change_slice(self.unified_records, true, self.old_i)
                             .expect("diff operation old range out of bounds")
                     } else {
                         // Validate both sides, but render whitespace-equivalent
                         // context from the new side to match Git's behavior.
                         self.diff
-                            .old_side()
-                            .get(self.old_i)
+                            .change_slice(self.unified_records, true, self.old_i)
                             .expect("diff operation old range out of bounds");
                         self.diff
-                            .new_side()
-                            .get(self.new_i)
+                            .change_slice(self.unified_records, false, self.new_i)
                             .expect("diff operation new range out of bounds")
                     };
                     self.old_i += 1;
@@ -283,8 +334,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> Iterator
                 if self.old_i < self.old_range.end {
                     let value = self
                         .diff
-                        .old_side()
-                        .get(self.old_i)
+                        .change_slice(self.unified_records, true, self.old_i)
                         .expect("diff operation old range out of bounds");
                     self.old_i += 1;
                     self.old_index += 1;
@@ -302,8 +352,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> Iterator
                 if self.new_i < self.new_range.end {
                     let value = self
                         .diff
-                        .new_side()
-                        .get(self.new_i)
+                        .change_slice(self.unified_records, false, self.new_i)
                         .expect("diff operation new range out of bounds");
                     self.new_i += 1;
                     self.new_index += 1;
@@ -321,8 +370,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> Iterator
                 if self.old_i < self.old_range.end {
                     let value = self
                         .diff
-                        .old_side()
-                        .get(self.old_i)
+                        .change_slice(self.unified_records, true, self.old_i)
                         .expect("diff operation old range out of bounds");
                     self.old_i += 1;
                     self.old_index += 1;
@@ -335,8 +383,7 @@ impl<'diff, 'old, 'new, T: DiffableStr + ?Sized> Iterator
                 } else if self.new_i < self.new_range.end {
                     let value = self
                         .diff
-                        .new_side()
-                        .get(self.new_i)
+                        .change_slice(self.unified_records, false, self.new_i)
                         .expect("diff operation new range out of bounds");
                     self.new_i += 1;
                     self.new_index += 1;
@@ -698,36 +745,92 @@ impl TextDiffConfig {
         newline_terminated: bool,
         whitespace_mode: WhitespaceMode,
     ) -> TextDiff<'old, 'new, T> {
-        let ops = if whitespace_mode == WhitespaceMode::Exact {
-            self.capture_ops(&old, old.len(), &new, new.len())
+        let capture = Self {
+            deadline: self.deadline.and_then(Deadline::into_instant).map(Deadline::Absolute),
+            ..*self
+        };
+        let ops = capture.capture_text_ops(&old, old.len(), &new, new.len(), whitespace_mode);
+        let unified_records = if newline_terminated
+            && old.iter().chain(new.iter()).any(|token| token.as_bytes().ends_with(b"\r"))
+        {
+            capture.capture_lf_records(&old, &new, whitespace_mode).map(alloc::boxed::Box::new)
         } else {
-            let old_keys = old
-                .iter()
-                .map(|value| WhitespaceKey {
-                    bytes: value.as_bytes(),
-                    mode: whitespace_mode,
-                })
-                .collect::<Vec<_>>();
-            let new_keys = new
-                .iter()
-                .map(|value| WhitespaceKey {
-                    bytes: value.as_bytes(),
-                    mode: whitespace_mode,
-                })
-                .collect::<Vec<_>>();
-            self.capture_ops(&old_keys, old_keys.len(), &new_keys, new_keys.len())
+            None
         };
         TextDiff {
             old,
             new,
             ops,
+            unified_records,
             newline_terminated: self.newline_terminated.unwrap_or(newline_terminated),
             algorithm: self.algorithm,
             whitespace_mode,
         }
     }
 
-    fn capture_ops<Old, New>(
+    fn capture_lf_records<T: DiffableStr + ?Sized>(
+        &self,
+        old: &TextDiffSide<'_, T>,
+        new: &TextDiffSide<'_, T>,
+        whitespace_mode: WhitespaceMode,
+    ) -> Option<UnifiedRecords> {
+        let old = old.source()?;
+        let new = new.source()?;
+        let old_ranges = lf_record_ranges(old);
+        let new_ranges = lf_record_ranges(new);
+        let old_tokens: Option<Vec<_>> =
+            old_ranges.iter().map(|r| old.source_slice(r.clone())).collect();
+        let new_tokens: Option<Vec<_>> =
+            new_ranges.iter().map(|r| new.source_slice(r.clone())).collect();
+        let (old_tokens, new_tokens) = (
+            TextDiffSide::BorrowedTokens(old_tokens?, None),
+            TextDiffSide::BorrowedTokens(new_tokens?, None),
+        );
+        let ops = self.capture_text_ops(
+            &old_tokens,
+            old_tokens.len(),
+            &new_tokens,
+            new_tokens.len(),
+            whitespace_mode,
+        );
+        Some(UnifiedRecords {
+            old: old_ranges,
+            new: new_ranges,
+            ops,
+        })
+    }
+
+    fn capture_text_ops<T: DiffableStr + ?Sized, Old, New>(
+        &self,
+        old: &Old,
+        old_len: usize,
+        new: &New,
+        new_len: usize,
+        whitespace_mode: WhitespaceMode,
+    ) -> Vec<DiffOp>
+    where
+        Old: Index<usize, Output = T>,
+        New: Index<usize, Output = T>,
+    {
+        if whitespace_mode == WhitespaceMode::Exact {
+            return self.capture_ops(old, old_len, new, new_len);
+        }
+        let old_keys = (0..old_len)
+            .map(|index| WhitespaceKey {
+                bytes: old[index].as_bytes(),
+                mode: whitespace_mode,
+            })
+            .collect::<Vec<_>>();
+        let new_keys = (0..new_len)
+            .map(|index| WhitespaceKey {
+                bytes: new[index].as_bytes(),
+                mode: whitespace_mode,
+            })
+            .collect::<Vec<_>>();
+        self.capture_ops(&old_keys, old_len, &new_keys, new_len)
+    }
+
+    pub(crate) fn capture_ops<Old, New>(
         &self,
         old: &Old,
         old_len: usize,
@@ -736,12 +839,12 @@ impl TextDiffConfig {
     ) -> Vec<DiffOp>
     where
         Old: Index<usize> + ?Sized,
-        New: Index<usize> + ?Sized,
+        New: Index<usize, Output = Old::Output> + ?Sized,
         Old::Output: Hash + Eq,
-        New::Output: PartialEq<Old::Output> + Hash + Eq,
     {
         let deadline = self.deadline.and_then(|x| x.into_instant());
         let remap_to_integers = (old_len > 100 || new_len > 100)
+            && old_len.min(new_len) > 1
             && !matches!(self.algorithm, Algorithm::Hunt | Algorithm::Histogram);
 
         // Myers starts by trimming the common prefix and suffix and only
@@ -772,17 +875,22 @@ impl TextDiffConfig {
                 len: old_len,
             }]
         } else if remap_to_integers {
-            let ih = IdentifyDistinct::<u32>::new(old, 0..old_len, new, 0..new_len);
-            capture_diff_deadline(
-                self.algorithm,
-                ih.old_lookup(),
-                ih.old_range(),
-                ih.new_lookup(),
-                ih.new_range(),
-                deadline,
-            )
+            if let Some(ih) = IdentifyDistinct::<u32>::new_same_at_deadline(
+                old, 0..old_len, new, 0..new_len, deadline,
+            ) {
+                capture_diff_deadline_same(
+                    self.algorithm,
+                    ih.old_lookup(),
+                    ih.old_range(),
+                    ih.new_lookup(),
+                    ih.new_range(),
+                    deadline,
+                )
+            } else {
+                capture_diff_deadline_same(self.algorithm, old, 0..old_len, new, 0..new_len, deadline)
+            }
         } else {
-            capture_diff_deadline(self.algorithm, old, 0..old_len, new, 0..new_len, deadline)
+            capture_diff_deadline_same(self.algorithm, old, 0..old_len, new, 0..new_len, deadline)
         }
     }
 
@@ -801,12 +909,11 @@ impl TextDiffConfig {
     ) -> Vec<DiffOp>
     where
         Old: Index<usize> + ?Sized,
-        New: Index<usize> + ?Sized,
+        New: Index<usize, Output = Old::Output> + ?Sized,
         Old::Output: Hash + Eq,
-        New::Output: PartialEq<Old::Output> + Hash + Eq,
     {
-        let prefix = common_prefix_len(old, 0..old_len, new, 0..new_len);
-        let suffix = common_suffix_len(old, prefix..old_len, new, prefix..new_len);
+        let prefix = common_edge_len(old, 0..old_len, new, 0..new_len, deadline, false);
+        let suffix = common_edge_len(old, prefix..old_len, new, prefix..new_len, deadline, true);
         let old_middle = prefix..old_len - suffix;
         let new_middle = prefix..new_len - suffix;
 
@@ -816,23 +923,29 @@ impl TextDiffConfig {
         }
         if !old_middle.is_empty() && !new_middle.is_empty() {
             let mut middle_d = NoFinishHook::new(&mut d);
-            if old_middle.len() > 100 || new_middle.len() > 100 {
+            if old_middle.len().min(new_middle.len()) > 1
+                && (old_middle.len() > 100 || new_middle.len() > 100)
+            {
                 // Myers only compares old against new, so lines that only
                 // occur in the new side can share one identifier.
-                let ih =
-                    IdentifyDistinct::<u32>::new_matching_old(old, old_middle, new, new_middle);
-                diff_deadline(
-                    self.algorithm,
-                    &mut middle_d,
-                    ih.old_lookup(),
-                    ih.old_range(),
-                    ih.new_lookup(),
-                    ih.new_range(),
-                    deadline,
-                )
-                .unwrap();
+                if let Some(ih) = IdentifyDistinct::<u32>::new_matching_old_same_at_deadline(
+                    old, old_middle.clone(), new, new_middle.clone(), deadline,
+                ) {
+                    diff_deadline_same(
+                        self.algorithm,
+                        &mut middle_d,
+                        ih.old_lookup(),
+                        ih.old_range(),
+                        ih.new_lookup(),
+                        ih.new_range(),
+                        deadline,
+                    )
+                    .unwrap();
+                } else {
+                    emit_unmatched(&mut middle_d, old_middle, new_middle).unwrap();
+                }
             } else {
-                diff_deadline(
+                diff_deadline_same(
                     self.algorithm,
                     &mut middle_d,
                     old,
@@ -870,6 +983,7 @@ pub struct TextDiff<'old, 'new, T: DiffableStr + ?Sized> {
     old: TextDiffSide<'old, T>,
     new: TextDiffSide<'new, T>,
     ops: Vec<DiffOp>,
+    unified_records: Option<alloc::boxed::Box<UnifiedRecords>>,
     newline_terminated: bool,
     algorithm: Algorithm,
     whitespace_mode: WhitespaceMode,
@@ -1014,14 +1128,6 @@ impl<'old, 'new, T: DiffableStr + ?Sized> TextDiff<'old, 'new, T> {
         &self.new
     }
 
-    pub(crate) fn old_side(&self) -> &TextDiffSide<'old, T> {
-        &self.old
-    }
-
-    pub(crate) fn new_side(&self) -> &TextDiffSide<'new, T> {
-        &self.new
-    }
-
     /// Return a measure of the sequences' similarity in the range `0..=1`.
     ///
     /// A ratio of `1.0` means the two sequences are a complete match, a
@@ -1048,7 +1154,28 @@ impl<'old, 'new, T: DiffableStr + ?Sized> TextDiff<'old, 'new, T> {
     /// Panics if the passed [`DiffOp`] contains indexes that are out of bounds
     /// for this diff's old/new side.
     pub fn iter_changes(&self, op: &DiffOp) -> TextChangesIter<'_, 'old, 'new, T> {
-        TextChangesIter::new(self, op)
+        TextChangesIter::new(self, op, false)
+    }
+
+    pub(crate) fn iter_unified_changes(&self, op: &DiffOp) -> TextChangesIter<'_, 'old, 'new, T> {
+        TextChangesIter::new(self, op, self.unified_records.is_some())
+    }
+
+    pub(crate) fn unified_ops(&self) -> &[DiffOp] {
+        self.unified_records.as_ref().map_or(&self.ops, |records| &records.ops)
+    }
+
+    fn change_slice(&self, unified_records: bool, old: bool, index: usize) -> Option<&T> {
+        if unified_records {
+            let records = self.unified_records.as_ref()?;
+            let (source, ranges) = if old {
+                (self.old.source()?, &records.old)
+            } else {
+                (self.new.source()?, &records.new)
+            };
+            return source.source_slice(ranges.get(index)?.clone());
+        }
+        if old { self.old.get(index) } else { self.new.get(index) }
     }
 
     /// Returns the captured diff ops.
@@ -1237,6 +1364,9 @@ pub fn get_close_matches<'a, T: DiffableStr + ?Sized>(
     n: usize,
     cutoff: f32,
 ) -> Vec<&'a T> {
+    if n == 0 || possibilities.is_empty() {
+        return Vec::new();
+    }
     let mut matches = BinaryHeap::new();
     let seq1 = word.tokenize_chars();
     let quick_ratio = QuickSeqRatio::new(&seq1);
@@ -1244,7 +1374,7 @@ pub fn get_close_matches<'a, T: DiffableStr + ?Sized>(
     for &possibility in possibilities {
         let seq2 = possibility.tokenize_chars();
 
-        if upper_seq_ratio(&seq1, &seq2) < cutoff || quick_ratio.calc(&seq2) < cutoff {
+        if upper_seq_ratio(seq1.len(), seq2.len()) < cutoff || quick_ratio.calc(&seq2) < cutoff {
             continue;
         }
 
@@ -1253,20 +1383,22 @@ pub fn get_close_matches<'a, T: DiffableStr + ?Sized>(
         if ratio >= cutoff {
             // we're putting the word itself in reverse in so that matches with
             // the same ratio are ordered lexicographically.
-            matches.push(((ratio * u32::MAX as f32) as u32, Reverse(possibility)));
+            let key = ((ratio * u32::MAX as f32) as u32, Reverse(possibility));
+            if matches.len() < n {
+                matches.push(Reverse(key));
+            } else if let Some(mut weakest) = matches.peek_mut() {
+                if key > weakest.0 {
+                    *weakest = Reverse(key);
+                }
+            }
         }
     }
 
-    let mut rv = vec![];
-    for _ in 0..n {
-        if let Some((_, elt)) = matches.pop() {
-            rv.push(elt.0);
-        } else {
-            break;
-        }
-    }
-
-    rv
+    matches
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((_, Reverse(candidate)))| candidate)
+        .collect()
 }
 
 #[test]
@@ -1545,6 +1677,32 @@ fn test_serde_ops() {
     let changes = diff.ops();
     let json = serde_json::to_string_pretty(&changes).unwrap();
     insta::assert_snapshot!(&json);
+}
+
+#[test]
+#[cfg(feature = "std")]
+fn test_text_capture_skips_expired_remapping() {
+    use core::time::Duration;
+
+    struct Unread;
+    impl Index<usize> for Unread {
+        type Output = usize;
+        fn index(&self, _: usize) -> &usize {
+            panic!("an expired diff must not index values for preprocessing")
+        }
+    }
+
+    let deadline = Instant::now() - Duration::from_secs(1);
+    for algorithm in [Algorithm::Myers, Algorithm::RawMyers, Algorithm::Patience, Algorithm::Lcs] {
+        let ops = TextDiffConfig::default()
+            .algorithm(algorithm)
+            .deadline(deadline)
+            .capture_ops(&Unread, 512, &Unread, 512);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].tag(), DiffTag::Replace);
+        assert_eq!(ops[0].old_range(), 0..512);
+        assert_eq!(ops[0].new_range(), 0..512);
+    }
 }
 
 #[test]

@@ -32,6 +32,10 @@ impl Iterator for Frames<'_> {
     fn next(&mut self) -> Option<ImageResult<Frame>> {
         self.iterator.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iterator.size_hint()
+    }
 }
 
 /// A single animation frame
@@ -183,8 +187,11 @@ impl Delay {
 
         const MILLIS_BOUND: u128 = u32::MAX as u128;
 
-        let millis = duration.as_millis().min(MILLIS_BOUND);
-        let submillis = (duration.as_nanos() % 1_000_000) as u32;
+        let millis = duration.as_millis();
+        if millis >= MILLIS_BOUND {
+            return Self::from_numer_denom_ms(u32::MAX, 1);
+        }
+        let submillis = duration.subsec_nanos() % 1_000_000;
 
         let max_b = if millis > 0 {
             ((MILLIS_BOUND + 1) / (millis + 1)) as u32
@@ -214,96 +221,43 @@ impl Delay {
         self.ratio
     }
 
-    /// Given some fraction, compute an approximation with denominator bounded.
-    ///
-    /// Note that `denom_bound` bounds nominator and denominator of all intermediate
-    /// approximations and the end result.
+    /// Find the nearest fraction with a bounded denominator. Prefer the
+    /// smaller denominator on ties, and prefer zero to one exactly halfway.
     fn closest_bounded_fraction(denom_bound: u32, nom: u32, denom: u32) -> (u32, u32) {
-        use std::cmp::Ordering::*;
-        assert!(0 < denom);
-        assert!(0 < denom_bound);
-        assert!(nom < denom);
-
-        // Avoid a few type troubles. All intermediate results are bounded by `denom_bound` which
-        // is in turn bounded by u32::MAX. Representing with u64 allows multiplication of any two
-        // values without fears of overflow.
-
-        // Compare two fractions whose parts fit into a u32.
-        fn compare_fraction((an, ad): (u64, u64), (bn, bd): (u64, u64)) -> Ordering {
-            (an * bd).cmp(&(bn * ad))
+        assert!(denom_bound > 0 && nom < denom);
+        if nom == 0 {
+            return (0, 1);
         }
 
-        // Computes the nominator of the absolute difference between two such fractions.
-        fn abs_diff_nom((an, ad): (u64, u64), (bn, bd): (u64, u64)) -> u64 {
-            let c0 = an * bd;
-            let c1 = ad * bn;
+        let bound = u64::from(denom_bound);
+        let (nom, denom) = (u64::from(nom), u64::from(denom));
+        let (mut lower, mut upper) = ((0u64, 1u64), (1u64, 1u64));
 
-            let d0 = c0.max(c1);
-            let d1 = c0.min(c1);
-            d0 - d1
-        }
-
-        let exact = (u64::from(nom), u64::from(denom));
-        // The lower bound fraction, numerator and denominator.
-        let mut lower = (0u64, 1u64);
-        // The upper bound fraction, numerator and denominator.
-        let mut upper = (1u64, 1u64);
-        // The closest approximation for now.
-        let mut guess = (u64::from(nom * 2 > denom), 1u64);
-
-        // loop invariant: ad, bd <= denom_bound
-        // iterates the Farey sequence.
-        loop {
-            // Break if we are done.
-            if compare_fraction(guess, exact) == Equal {
-                break;
-            }
-
-            // Break if next Farey number is out-of-range.
-            if u64::from(denom_bound) - lower.1 < upper.1 {
-                break;
-            }
-
-            // Next Farey approximation n between a and b
-            let next = (lower.0 + upper.0, lower.1 + upper.1);
-            // if F < n then replace the upper bound, else replace lower.
-            if compare_fraction(exact, next) == Less {
-                upper = next;
+        // The two bounds are Farey neighbors. Any fraction between them has
+        // denominator at least lower.1 + upper.1. A run of mediants on one
+        // side can be consumed in one step, limited by the target or bound.
+        let (mut below, mut above) = (nom, denom - nom);
+        while below != 0 && above != 0 && lower.1 + upper.1 <= bound {
+            if below >= above {
+                let steps = (below / above).min((bound - lower.1) / upper.1);
+                lower = (lower.0 + steps * upper.0, lower.1 + steps * upper.1);
+                below -= steps * above;
             } else {
-                lower = next;
-            }
-
-            // Now correct the closest guess.
-            // In other words, if |c - f| > |n - f| then replace it with the new guess.
-            // This favors the guess with smaller denominator on equality.
-
-            // |g - f| = |g_diff_nom|/(gd*fd);
-            let g_diff_nom = abs_diff_nom(guess, exact);
-            // |n - f| = |n_diff_nom|/(nd*fd);
-            let n_diff_nom = abs_diff_nom(next, exact);
-
-            // The difference |n - f| is smaller than |g - f| if either the integral part of the
-            // fraction |n_diff_nom|/nd is smaller than the one of |g_diff_nom|/gd or if they are
-            // the same but the fractional part is larger.
-            if match (n_diff_nom / next.1).cmp(&(g_diff_nom / guess.1)) {
-                Less => true,
-                Greater => false,
-                // Note that the nominator for the fractional part is smaller than its denominator
-                // which is smaller than u32 and can't overflow the multiplication with the other
-                // denominator, that is we can compare these fractions by multiplication with the
-                // respective other denominator.
-                Equal => {
-                    compare_fraction(
-                        (n_diff_nom % next.1, next.1),
-                        (g_diff_nom % guess.1, guess.1),
-                    ) == Less
-                }
-            } {
-                guess = next;
+                let steps = (above / below).min((bound - upper.1) / lower.1);
+                upper = (upper.0 + steps * lower.0, upper.1 + steps * lower.1);
+                above -= steps * below;
             }
         }
 
-        (guess.0 as u32, guess.1 as u32)
+        let lower_error = u128::from(below) * u128::from(upper.1);
+        let upper_error = u128::from(above) * u128::from(lower.1);
+        let best =
+            if lower_error < upper_error || (lower_error == upper_error && lower.1 <= upper.1) {
+                lower
+            } else {
+                upper
+            };
+        (best.0 as u32, best.1 as u32)
     }
 }
 
@@ -385,7 +339,81 @@ impl Ord for Ratio {
 
 #[cfg(test)]
 mod tests {
-    use super::{Delay, Duration, Ratio};
+    use super::{Delay, Duration, Frame, Frames, Ratio};
+
+    #[test]
+    fn frames_propagate_remaining_size_hint() {
+        let mut frames = Frames::new(Box::new(
+            vec![Ok(Frame::new(crate::RgbaImage::new(1, 1)))].into_iter(),
+        ));
+        assert_eq!(frames.size_hint(), (1, Some(1)));
+        assert!(frames.next().unwrap().is_ok());
+        assert_eq!(frames.size_hint(), (0, Some(0)));
+    }
+
+    #[test]
+    fn duration_rounds_near_saturation_or_clamps() {
+        let max = u64::from(u32::MAX);
+        let below = Duration::from_millis(max - 1);
+        for (nanos, expected) in [(499_999, max - 1), (500_000, max - 1), (500_001, max)] {
+            assert_eq!(
+                Delay::from_saturating_duration(below + Duration::from_nanos(nanos))
+                    .numer_denom_ms(),
+                (expected as u32, 1)
+            );
+        }
+        for base in [max, max + 1] {
+            for nanos in [0, 499_999, 500_000, 500_001, 999_999] {
+                let duration = Duration::from_millis(base) + Duration::from_nanos(nanos);
+                assert_eq!(
+                    Delay::from_saturating_duration(duration).numer_denom_ms(),
+                    (u32::MAX, 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_fraction_matches_exhaustive_search() {
+        for target_den in 1..=30u32 {
+            for target_num in 0..target_den {
+                for bound in 1..=20u32 {
+                    let (mut best_num, mut best_den) = (0, 1);
+                    let mut best_error = target_num;
+                    for den in 1..=bound {
+                        for num in 0..=den {
+                            let error = (num * target_den).abs_diff(target_num * den);
+                            if error * best_den < best_error * den {
+                                (best_num, best_den, best_error) = (num, den, error);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        Delay::closest_bounded_fraction(bound, target_num, target_den),
+                        (best_num, best_den),
+                        "fraction {target_num}/{target_den} with denominator <= {bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duration_precision_and_bounded_approximation() {
+        for nanos in [1, 16_666_667, 33_333_333] {
+            let duration = Duration::from_nanos(nanos);
+            assert_eq!(
+                Duration::from(Delay::from_saturating_duration(duration)),
+                duration
+            );
+        }
+
+        assert_eq!(
+            Delay::from_saturating_duration(Duration::from_secs(10) + Duration::from_nanos(1))
+                .numer_denom_ms(),
+            (10_000, 1)
+        );
+    }
 
     #[test]
     fn simple() {

@@ -1,5 +1,5 @@
 use super::header::Header;
-use crate::{codecs::tga::header::ImageType, error::EncodingError, utils::vec_try_with_capacity};
+use crate::error::EncodingError;
 use crate::{DynamicImage, ExtendedColorType, ImageEncoder, ImageError, ImageFormat, ImageResult};
 use std::{error, fmt, io::Write};
 
@@ -42,13 +42,7 @@ pub struct TgaEncoder<W: Write> {
     use_rle: bool,
 }
 
-const MAX_RUN_LENGTH: u8 = 128;
-
-#[derive(Debug, Eq, PartialEq)]
-enum PacketType {
-    Raw,
-    Rle,
-}
+const MAX_RUN_LENGTH: usize = 128;
 
 impl<W: Write> TgaEncoder<W> {
     /// Create a new encoder that writes its output to ```w```.
@@ -65,89 +59,75 @@ impl<W: Write> TgaEncoder<W> {
         self
     }
 
-    /// Writes a raw packet to the writer
-    fn write_raw_packet(&mut self, pixels: &[u8], counter: u8) -> ImageResult<()> {
-        // Set high bit = 0 and store counter - 1 (because 0 would be useless)
-        // The counter fills 7 bits max, so the high bit is set to 0 implicitly
-        let header = counter - 1;
-        self.writer.write_all(&[header])?;
-        self.writer.write_all(pixels)?;
+    /// Writes pixels without allocating a second image for the channel swap.
+    fn write_pixels(&mut self, image: &[u8], pixel_bytes: usize, swap: bool) -> ImageResult<()> {
+        if !swap {
+            self.writer.write_all(image)?;
+            return Ok(());
+        }
+
+        let mut converted = [0; 4096];
+        let block_size = converted.len() / pixel_bytes * pixel_bytes;
+        for block in image.chunks(block_size) {
+            let dst = &mut converted[..block.len()];
+            dst.copy_from_slice(block);
+            swap_red_blue(dst, pixel_bytes);
+            self.writer.write_all(dst)?;
+        }
         Ok(())
     }
 
-    /// Writes a run-length encoded packet to the writer
-    fn write_rle_encoded_packet(&mut self, pixel: &[u8], counter: u8) -> ImageResult<()> {
-        // Set high bit = 1 and store counter - 1 (because 0 would be useless)
-        let header = 0x80 | (counter - 1);
-        self.writer.write_all(&[header])?;
-        self.writer.write_all(pixel)?;
-        Ok(())
-    }
-
-    /// Writes the run-length encoded buffer to the writer
+    /// Encode each scanline independently, with at most 128 pixels per packet.
     fn run_length_encode(
         &mut self,
         image: &[u8],
-        color_type: ExtendedColorType,
+        width: usize,
+        pixel_bytes: usize,
+        swap: bool,
     ) -> ImageResult<()> {
-        use PacketType::*;
+        let mut packet = [0; 1 + MAX_RUN_LENGTH * 4];
+        for row in image.chunks_exact(width * pixel_bytes) {
+            let mut rest = row;
+            while !rest.is_empty() {
+                let first = &rest[..pixel_bytes];
+                let count = rest
+                    .chunks_exact(pixel_bytes)
+                    .take(MAX_RUN_LENGTH)
+                    .take_while(|pixel| *pixel == first)
+                    .count();
 
-        let bytes_per_pixel = color_type.bits_per_pixel() / 8;
-        let capacity_in_bytes = usize::from(MAX_RUN_LENGTH) * usize::from(bytes_per_pixel);
-
-        // Buffer to temporarily store pixels
-        // so we can choose whether to use RLE or not when we need to
-        let mut buf = vec_try_with_capacity(capacity_in_bytes)?;
-
-        let mut counter = 0;
-        let mut prev_pixel = None;
-        let mut packet_type = Rle;
-
-        for pixel in image.chunks(usize::from(bytes_per_pixel)) {
-            // Make sure we are not at the first pixel
-            if let Some(prev) = prev_pixel {
-                if pixel == prev {
-                    if packet_type == Raw && counter > 0 {
-                        self.write_raw_packet(&buf, counter)?;
-                        counter = 0;
-                        buf.clear();
+                let (consumed, payload_bytes) = if count > 1 {
+                    packet[0] = 0x80 | (count - 1) as u8;
+                    packet[1..1 + pixel_bytes].copy_from_slice(first);
+                    (count, pixel_bytes)
+                } else {
+                    // End before the first pixel of the next repeat, not after it.
+                    let mut count = 1;
+                    let pixels = rest.len() / pixel_bytes;
+                    while count < MAX_RUN_LENGTH && count < pixels {
+                        let pos = count * pixel_bytes;
+                        if count + 1 < pixels
+                            && rest[pos..pos + pixel_bytes]
+                                == rest[pos + pixel_bytes..pos + 2 * pixel_bytes]
+                        {
+                            break;
+                        }
+                        count += 1;
                     }
+                    let raw_bytes = count * pixel_bytes;
+                    packet[0] = (count - 1) as u8;
+                    packet[1..1 + raw_bytes].copy_from_slice(&rest[..raw_bytes]);
+                    (count, raw_bytes)
+                };
 
-                    packet_type = Rle;
-                } else if packet_type == Rle && counter > 0 {
-                    self.write_rle_encoded_packet(prev, counter)?;
-                    counter = 0;
-                    packet_type = Raw;
-                    buf.clear();
+                let packet = &mut packet[..1 + payload_bytes];
+                if swap {
+                    swap_red_blue(&mut packet[1..], pixel_bytes);
                 }
+                self.writer.write_all(packet)?;
+                rest = &rest[consumed * pixel_bytes..];
             }
-
-            counter += 1;
-            buf.extend_from_slice(pixel);
-
-            debug_assert!(buf.len() <= capacity_in_bytes);
-
-            if counter == MAX_RUN_LENGTH {
-                match packet_type {
-                    Rle => self.write_rle_encoded_packet(prev_pixel.unwrap(), counter),
-                    Raw => self.write_raw_packet(&buf, counter),
-                }?;
-
-                counter = 0;
-                packet_type = Rle;
-                buf.clear();
-            }
-
-            prev_pixel = Some(pixel);
         }
-
-        if counter > 0 {
-            match packet_type {
-                Rle => self.write_rle_encoded_packet(prev_pixel.unwrap(), counter),
-                Raw => self.write_raw_packet(&buf, counter),
-            }?;
-        }
-
         Ok(())
     }
 
@@ -191,51 +171,19 @@ impl<W: Write> TgaEncoder<W> {
         let header = Header::from_pixel_info(color_type, width, height, self.use_rle)?;
         header.write_to(&mut self.writer)?;
 
-        let image_type = ImageType::new(header.image_type);
-
-        match image_type {
-            //TODO: support RunColorMap, and change match to image_type.is_encoded()
-            ImageType::RunTrueColor | ImageType::RunGrayScale => {
-                // Write run-length encoded image data
-
-                match color_type {
-                    ExtendedColorType::Rgb8 | ExtendedColorType::Rgba8 => {
-                        let mut image = Vec::from(buf);
-
-                        for pixel in image.chunks_mut(usize::from(color_type.bits_per_pixel() / 8))
-                        {
-                            pixel.swap(0, 2);
-                        }
-
-                        self.run_length_encode(&image, color_type)?;
-                    }
-                    _ => {
-                        self.run_length_encode(buf, color_type)?;
-                    }
-                }
-            }
-            _ => {
-                // Write uncompressed image data
-
-                match color_type {
-                    ExtendedColorType::Rgb8 | ExtendedColorType::Rgba8 => {
-                        let mut image = Vec::from(buf);
-
-                        for pixel in image.chunks_mut(usize::from(color_type.bits_per_pixel() / 8))
-                        {
-                            pixel.swap(0, 2);
-                        }
-
-                        self.writer.write_all(&image)?;
-                    }
-                    _ => {
-                        self.writer.write_all(buf)?;
-                    }
-                }
-            }
+        let pixel_bytes = usize::from(color_type.bits_per_pixel() / 8);
+        let swap = matches!(color_type, ExtendedColorType::Rgb8 | ExtendedColorType::Rgba8);
+        if self.use_rle {
+            self.run_length_encode(buf, usize::from(width), pixel_bytes, swap)
+        } else {
+            self.write_pixels(buf, pixel_bytes, swap)
         }
+    }
+}
 
-        Ok(())
+fn swap_red_blue(pixels: &mut [u8], pixel_bytes: usize) {
+    for pixel in pixels.chunks_exact_mut(pixel_bytes) {
+        pixel.swap(0, 2);
     }
 }
 

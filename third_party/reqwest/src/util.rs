@@ -83,7 +83,8 @@ pub(crate) fn add_cookie_header(
     cookie_store: &dyn crate::cookie::CookieStore,
     url: &url::Url,
 ) {
-    if let Some(header) = cookie_store.cookies(url) {
+    if let Some(mut header) = cookie_store.cookies(url) {
+        header.set_sensitive(true);
         headers.insert(crate::header::COOKIE, header);
     }
 }

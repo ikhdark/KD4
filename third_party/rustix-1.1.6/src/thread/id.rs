@@ -43,12 +43,9 @@ impl Cpuid {
 /// This returns the OS thread ID, which is not necessarily the same as the
 /// Rust's `std::thread::Thread::id` or the pthread ID.
 ///
-/// This function always does a system call. To avoid this overhead, ask the
-/// thread runtime for the ID instead, for example using [`libc::gettid`] or
-/// [`origin::thread::current_id`].
-///
-/// [`libc::gettid`]: https://docs.rs/libc/*/libc/fn.gettid.html
-/// [`origin::thread::current_id`]: https://docs.rs/origin/*/origin/thread/fn.current_id.html
+/// This does not cache the ID. Switching to glibc's `gettid` does not avoid
+/// the system call. If your thread runtime documents a cached OS thread ID
+/// accessor, use that when appropriate.
 ///
 /// # References
 ///  - [Linux]
@@ -61,6 +58,10 @@ pub fn gettid() -> Pid {
 }
 
 /// `setuid(uid)`—Sets the effective user ID of the calling thread.
+///
+/// If the thread has `CAP_SETUID` in its user namespace, this also sets its
+/// real and saved user IDs. Use [`set_thread_res_uid`] to select which
+/// IDs to change.
 ///
 /// # Warning
 ///
@@ -114,7 +115,11 @@ where
     backend::thread::syscalls::setresuid_thread(ruid.into(), euid.into(), suid.into())
 }
 
-/// `setgid(gid)`—Sets the effective group ID of the current thread.
+/// `setgid(gid)`—Sets the effective group ID of the calling thread.
+///
+/// If the thread has `CAP_SETGID` in its user namespace, this also sets its
+/// real and saved group IDs. Use [`set_thread_res_gid`] to select which
+/// IDs to change.
 ///
 /// # Warning
 ///

@@ -1,14 +1,17 @@
 //! `oneOf` / `anyOf` branches that each require one property and fix it to their own string
 //! `const`. Against an object only the branch holding the instance's value can pass, so that
 //! branch alone decides.
+use std::sync::Arc;
+
 use ahash::{AHashMap, AHashSet};
-use referencing::{Draft, Resolver, Vocabulary};
+use referencing::{Draft, List, Resolver, Uri, Vocabulary};
 use serde_json::{Map, Value};
 
 use crate::{compiler, Json, Node, Object};
 
-// Deep enough for real `$ref` chains; a cycle stops here.
+// Both recursion depth and the total work of this optional analysis are bounded.
 const MAX_DEPTH: usize = 16;
+const MAX_WORK: usize = 4096;
 const MIN_BRANCHES: usize = 3;
 
 pub(crate) struct Discriminator<F: Json> {
@@ -19,7 +22,8 @@ pub(crate) struct Discriminator<F: Json> {
 impl<F: Json> Discriminator<F> {
     pub(crate) fn compile(ctx: &compiler::Context<F>, items: &[Value]) -> Option<Self> {
         // With two branches a dispatch saves at most one branch, about what the analysis costs.
-        if items.len() < MIN_BRANCHES
+        if !(MIN_BRANCHES..=MAX_WORK).contains(&items.len())
+            || ctx.draft() == Draft::Unknown
             || !ctx.has_vocabulary(&Vocabulary::Validation)
             || !ctx.has_vocabulary(&Vocabulary::Applicator)
             || ["required", "properties", "const", "enum", "allOf", "$ref"]
@@ -28,13 +32,15 @@ impl<F: Json> Discriminator<F> {
         {
             return None;
         }
-        let mut branches: Vec<AHashMap<&str, &str>> = Vec::with_capacity(items.len());
+        let mut work = Work::new();
+        let mut branches: Vec<AHashMap<&str, &str>> = Vec::new();
         for item in items {
-            let mut pins = Pins::default();
-            pins.collect(ctx.resolver(), ctx.draft(), item, 0);
+            let mut pins = Pins::new(ctx.draft(), &mut work);
+            let resolver = pins.in_subresource(ctx.resolver(), item)?;
+            pins.collect(&resolver, item, 0)?;
             // Only keys the first branch pins can pin every branch.
             let wanted = branches.first();
-            let values = pins.required_values(wanted);
+            let values = pins.required_values(wanted)?;
             if values.is_empty() {
                 return None;
             }
@@ -43,18 +49,22 @@ impl<F: Json> Discriminator<F> {
         let mut keys: Vec<&str> = branches.first()?.keys().copied().collect();
         keys.sort_unstable();
         'keys: for key in keys {
-            let mut map = AHashMap::with_capacity(items.len());
+            let mut map = AHashMap::new();
             for (idx, values) in branches.iter().enumerate() {
-                let Some(value) = values.get(key) else {
+                work.spend(1)?;
+                let Some(&value) = values.get(key) else {
                     continue 'keys;
                 };
-                if map.insert((*value).to_string(), idx).is_some() {
+                if map.insert(value, idx).is_some() {
                     continue 'keys;
                 }
             }
             return Some(Discriminator {
                 key: F::prepare_key(key),
-                branches: map,
+                branches: map
+                    .into_iter()
+                    .map(|(value, idx)| (value.to_owned(), idx))
+                    .collect(),
             });
         }
         None
@@ -103,108 +113,235 @@ pub(crate) enum Candidates {
     None,
 }
 
-/// What a branch provably requires: only keywords that certainly apply contribute, so anything
-/// left unexamined can only constrain the branch further.
-#[derive(Default)]
-struct Pins<'a> {
-    required: AHashSet<&'a str>,
-    properties: Vec<(&'a Map<String, Value>, Resolver<'a>, Draft)>,
+struct Work(usize);
+
+impl Work {
+    fn new() -> Self {
+        Work(MAX_WORK)
+    }
+
+    fn spend(&mut self, amount: usize) -> Option<()> {
+        self.0 = self.0.checked_sub(amount)?;
+        Some(())
+    }
 }
 
-impl<'a> Pins<'a> {
-    fn collect(&mut self, resolver: &Resolver<'a>, draft: Draft, schema: &'a Value, depth: usize) {
-        let Value::Object(map) = schema else {
-            return;
-        };
-        if depth > MAX_DEPTH {
-            return;
+#[derive(Eq, Hash, PartialEq)]
+struct SearchKey {
+    schema: usize,
+    base: Arc<Uri<String>>,
+    scope: List<Uri<String>>,
+}
+
+impl SearchKey {
+    fn new(schema: &Value, resolver: &Resolver<'_>) -> Self {
+        Self {
+            schema: std::ptr::from_ref(schema) as usize,
+            base: resolver.base_uri(),
+            scope: resolver.dynamic_scope(),
         }
-        if let Some(Value::String(reference)) = map.get("$ref") {
-            if let Some((contents, resolver)) = resolve(resolver, draft, reference) {
-                self.collect(&resolver, draft, contents, depth + 1);
+    }
+}
+
+enum Visit<T> {
+    Active,
+    Done(T),
+}
+
+/// What a branch provably requires. Only known draft and vocabulary semantics contribute,
+/// and every schema is visited with the resource base used by the compiler. The memo tables
+/// are local to one branch and one effective set of keyword semantics.
+struct Pins<'a, 'work> {
+    draft: Draft,
+    work: &'work mut Work,
+    required: AHashSet<&'a str>,
+    properties: Vec<(&'a Map<String, Value>, Resolver<'a>)>,
+    visited: AHashMap<SearchKey, Visit<()>>,
+    values: AHashMap<SearchKey, Visit<Option<&'a str>>>,
+}
+
+impl<'a, 'work> Pins<'a, 'work> {
+    fn new(draft: Draft, work: &'work mut Work) -> Self {
+        Self {
+            draft,
+            work,
+            required: AHashSet::new(),
+            properties: Vec::new(),
+            visited: AHashMap::new(),
+            values: AHashMap::new(),
+        }
+    }
+
+    // The compiler enters inline subschemas, but a lookup already enters its target resource.
+    fn in_subresource(&self, resolver: &Resolver<'a>, schema: &Value) -> Option<Resolver<'a>> {
+        (self.draft.detect(schema) == self.draft)
+            .then(|| resolver.in_subresource(self.draft.create_resource_ref(schema)))?
+            .ok()
+    }
+
+    fn resolve(
+        &self,
+        resolver: &Resolver<'a>,
+        reference: &str,
+    ) -> Option<(&'a Value, Resolver<'a>)> {
+        let (contents, resolver, draft) = resolver.lookup(reference).ok()?.into_inner();
+        if draft != self.draft || draft.detect(contents) != draft {
+            return None;
+        }
+        if draft >= Draft::Draft201909 {
+            let root = resolver.lookup("#").ok()?;
+            // A pointer can reach a subschema which does not repeat its resource's $schema.
+            if draft.detect(root.contents()) != draft {
+                return None;
             }
-            // Drafts 4 to 7 ignore everything next to `$ref`.
-            if matches!(draft, Draft::Draft4 | Draft::Draft6 | Draft::Draft7) {
-                return;
+            let vocabularies = resolver.find_vocabularies(draft, contents);
+            if !vocabularies.contains(&Vocabulary::Validation)
+                || !vocabularies.contains(&Vocabulary::Applicator)
+            {
+                return None;
+            }
+        }
+        Some((contents, resolver))
+    }
+
+    fn ignores_ref_siblings(&self) -> bool {
+        matches!(self.draft, Draft::Draft4 | Draft::Draft6 | Draft::Draft7)
+    }
+
+    fn collect(&mut self, resolver: &Resolver<'a>, schema: &'a Value, depth: usize) -> Option<()> {
+        self.work.spend(1)?;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let Value::Object(map) = schema else {
+            return Some(());
+        };
+        let key = SearchKey::new(schema, resolver);
+        match self.visited.get(&key) {
+            Some(Visit::Active) => return None,
+            Some(Visit::Done(())) => return Some(()),
+            None => self.visited.insert(key, Visit::Active),
+        };
+        self.collect_keywords(resolver, schema, map, depth)?;
+        self.visited
+            .insert(SearchKey::new(schema, resolver), Visit::Done(()));
+        Some(())
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    fn collect_keywords(
+        &mut self,
+        resolver: &Resolver<'a>,
+        schema: &'a Value,
+        map: &'a Map<String, Value>,
+        depth: usize,
+    ) -> Option<()> {
+        if let Some(Value::String(reference)) = map.get("$ref") {
+            let (contents, resolver) = self.resolve(resolver, reference)?;
+            if !std::ptr::eq(contents, schema) {
+                self.collect(&resolver, contents, depth + 1)?;
+            }
+            if self.ignores_ref_siblings() {
+                return Some(());
             }
         }
         if let Some(Value::Array(required)) = map.get("required") {
+            self.work.spend(required.len())?;
             self.required
                 .extend(required.iter().filter_map(Value::as_str));
         }
         if let Some(Value::Object(properties)) = map.get("properties") {
-            self.properties.push((properties, resolver.clone(), draft));
+            self.properties.push((properties, resolver.clone()));
         }
         if let Some(Value::Array(all_of)) = map.get("allOf") {
             for item in all_of {
-                self.collect(resolver, draft, item, depth + 1);
+                let resolver = self.in_subresource(resolver, item)?;
+                self.collect(&resolver, item, depth + 1)?;
             }
         }
+        Some(())
     }
 
-    /// Required names fixed to one string, limited to the keys of `wanted` when given.
-    fn required_values(self, wanted: Option<&AHashMap<&str, &str>>) -> AHashMap<&'a str, &'a str> {
+    /// Visit each properties map once, rather than searching every map for each required key.
+    fn required_values(
+        mut self,
+        wanted: Option<&AHashMap<&str, &str>>,
+    ) -> Option<AHashMap<&'a str, &'a str>> {
         let mut values = AHashMap::new();
-        for name in self.required {
-            if wanted.is_some_and(|wanted| !wanted.contains_key(name)) {
-                continue;
-            }
-            for (properties, resolver, draft) in &self.properties {
-                if let Some(value) = Map::get(properties, name)
-                    .and_then(|subschema| pinned_value(resolver, *draft, subschema, 0))
+        for (properties, resolver) in std::mem::take(&mut self.properties) {
+            self.work.spend(properties.len())?;
+            for (name, schema) in properties {
+                let name = name.as_str();
+                if !self.required.contains(name)
+                    || wanted.is_some_and(|wanted| !wanted.contains_key(name))
+                    || values.contains_key(name)
                 {
+                    continue;
+                }
+                let resolver = self.in_subresource(&resolver, schema)?;
+                if let Some(value) = self.pinned_value(&resolver, schema, 0)? {
                     values.insert(name, value);
-                    break;
                 }
             }
         }
-        values
+        Some(values)
     }
-}
 
-/// The one string a subschema accepts, from `const` or a one-item `enum`.
-fn pinned_value<'a>(
-    resolver: &Resolver<'a>,
-    draft: Draft,
-    schema: &'a Value,
-    depth: usize,
-) -> Option<&'a str> {
-    let Value::Object(map) = schema else {
-        return None;
-    };
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    if let Some(Value::String(reference)) = map.get("$ref") {
-        if let Some((contents, resolver)) = resolve(resolver, draft, reference) {
-            if let Some(value) = pinned_value(&resolver, draft, contents, depth + 1) {
-                return Some(value);
-            }
-        }
-        if matches!(draft, Draft::Draft4 | Draft::Draft6 | Draft::Draft7) {
+    /// A successful search can still prove no pin. The outer None always abandons dispatch.
+    fn pinned_value(
+        &mut self,
+        resolver: &Resolver<'a>,
+        schema: &'a Value,
+        depth: usize,
+    ) -> Option<Option<&'a str>> {
+        self.work.spend(1)?;
+        if depth > MAX_DEPTH {
             return None;
         }
+        let Value::Object(map) = schema else {
+            return Some(None);
+        };
+        let key = SearchKey::new(schema, resolver);
+        match self.values.get(&key) {
+            Some(Visit::Active) => return None,
+            Some(Visit::Done(value)) => return Some(*value),
+            None => self.values.insert(key, Visit::Active),
+        };
+        let value = self.find_value(resolver, schema, map, depth)?;
+        self.values
+            .insert(SearchKey::new(schema, resolver), Visit::Done(value));
+        Some(value)
     }
-    // Draft 4 has no `const`.
-    let constant = map.get("const").filter(|_| draft != Draft::Draft4);
-    match (constant, map.get("enum")) {
-        (Some(Value::String(value)), _) => Some(value),
-        (_, Some(Value::Array(values))) => match values.as_slice() {
-            [Value::String(value)] => Some(value),
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
-// A target under another draft reads keywords differently, so it contributes nothing.
-fn resolve<'a>(
-    resolver: &Resolver<'a>,
-    draft: Draft,
-    reference: &str,
-) -> Option<(&'a Value, Resolver<'a>)> {
-    let (contents, resolver, target_draft) = resolver.lookup(reference).ok()?.into_inner();
-    (target_draft == draft).then_some((contents, resolver))
+    #[allow(clippy::arithmetic_side_effects)]
+    fn find_value(
+        &mut self,
+        resolver: &Resolver<'a>,
+        schema: &'a Value,
+        map: &'a Map<String, Value>,
+        depth: usize,
+    ) -> Option<Option<&'a str>> {
+        if let Some(Value::String(reference)) = map.get("$ref") {
+            let (contents, resolver) = self.resolve(resolver, reference)?;
+            if !std::ptr::eq(contents, schema) {
+                if let Some(value) = self.pinned_value(&resolver, contents, depth + 1)? {
+                    return Some(Some(value));
+                }
+            }
+            if self.ignores_ref_siblings() {
+                return Some(None);
+            }
+        }
+        let constant = map.get("const").filter(|_| self.draft != Draft::Draft4);
+        Some(match (constant, map.get("enum")) {
+            (Some(Value::String(value)), _) => Some(value),
+            (_, Some(Value::Array(values))) => match values.as_slice() {
+                [Value::String(value)] => Some(value),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -450,5 +587,175 @@ mod tests {
     fn draft4_const_does_not_pin(keyword: &str, expected: bool) {
         let (validator, _) = build(&union(keyword), Draft::Draft4);
         assert_eq!(validator.is_valid(&json!({"kind": "z"})), expected);
+    }
+
+    #[test_case("anyOf")]
+    #[test_case("oneOf")]
+    fn follows_refs_inside_embedded_resources(keyword: &str) {
+        let nested = json!({
+            "$id": "https://example.test/branch",
+            "$defs": {"tag": {"const": "a"}},
+            "required": ["kind"],
+            "properties": {
+                "aaa": {"a-probe": true},
+                "kind": {"$ref": "#/$defs/tag"}
+            }
+        });
+
+        let property_scope = pinned_by(&json!({
+            "$id": "https://example.test/property",
+            "$defs": {"tag": {"const": "a"}},
+            "$ref": "#/$defs/tag"
+        }));
+
+        for first in [nested.clone(), json!({"allOf": [nested]}), property_scope] {
+            let schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.test/root",
+                "$defs": {"tag": {"const": "wrong"}},
+                keyword: [first, branch("b"), branch("c")]
+            });
+            let (validator, calls) = build(&schema, Draft::Draft202012);
+            let matching = json!({"aaa": 0, "kind": "a"});
+            assert!(validator.is_valid(&matching));
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+            assert!(validator.validate(&matching).is_ok());
+            assert!(validator.iter_errors(&matching).next().is_none());
+            assert!(validator.evaluate(&matching).is_valid());
+            assert!(!validator.is_valid(&json!({"kind": "wrong"})));
+
+            calls.store(0, Ordering::Relaxed);
+            assert!(validator.is_valid(&json!({"aaa": 0, "kind": "c"})));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test_case("anyOf")]
+    #[test_case("oneOf")]
+    fn does_not_infer_const_for_draft4_resources(keyword: &str) {
+        let legacy = json!({
+            "$id": "https://example.test/legacy",
+            "id": "https://example.test/legacy",
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "required": ["kind"],
+            "properties": {"kind": {"const": "a"}}
+        });
+        let property_scope = pinned_by(&json!({
+            "$id": "https://example.test/property",
+            "id": "https://example.test/property",
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "const": "a"
+        }));
+        for first in [legacy.clone(), json!({"allOf": [legacy]}), property_scope] {
+            let schema = json!({keyword: [first, branch("b"), branch("c")]});
+            let (validator, _) = build(&schema, Draft::Draft202012);
+            let unpinned = json!({"kind": "z"});
+            assert!(validator.is_valid(&unpinned));
+            assert!(validator.validate(&unpinned).is_ok());
+            assert!(validator.evaluate(&unpinned).is_valid());
+            // Draft 4 also accepts b: it is ambiguous only for oneOf.
+            let common = json!({"kind": "b"});
+            assert_eq!(validator.is_valid(&common), keyword == "anyOf");
+            assert_eq!(validator.evaluate(&common).is_valid(), keyword == "anyOf");
+        }
+    }
+
+    #[test_case("anyOf")]
+    #[test_case("oneOf")]
+    fn does_not_infer_pins_from_vocabulary_disabled_by_custom_meta_schema(keyword: &str) {
+        let meta = json!({
+            "$id": "https://example.test/core-meta",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true}
+        });
+        let target = json!({
+            "$id": "https://example.test/core-only",
+            "$schema": "https://example.test/core-meta",
+            "required": ["kind"],
+            "properties": {"kind": {"const": "a"}}
+        });
+        let registry = crate::Registry::new()
+            .add("https://example.test/core-meta", &meta)
+            .expect("valid meta resource")
+            .add("https://example.test/core-only", &target)
+            .expect("valid resource")
+            .prepare()
+            .expect("valid registry");
+        let schema = json!({
+            keyword: [{"$ref": "https://example.test/core-only"}, branch("b"), branch("c")]
+        });
+        let validator = crate::draft202012::options()
+            .with_registry(&registry)
+            .build(&schema)
+            .expect("schema builds");
+        let instance = json!({"kind": "z"});
+        assert!(validator.is_valid(&instance));
+        assert!(validator.validate(&instance).is_ok());
+        assert!(validator.evaluate(&instance).is_valid());
+    }
+
+    #[test]
+    fn collects_shared_conjunction_once_and_obeys_work_budget() {
+        let schema = json!({
+            "$defs": {
+                "requirements": {"required": ["kind"]},
+                "tag": {"properties": {"kind": {"const": "a"}}},
+                "shared": {"allOf": [{"$ref": "#/$defs/requirements"}, {"$ref": "#/$defs/tag"}]}
+            },
+            "allOf": [{"$ref": "#/$defs/shared"}, {"$ref": "#/$defs/shared"}]
+        });
+        let base = referencing::uri::from_str("https://example.test/root").expect("valid URI");
+        let registry = crate::Registry::new()
+            .add(base.as_str(), &schema)
+            .expect("valid resource")
+            .prepare()
+            .expect("valid registry");
+        let resolver = registry.resolver(base);
+        let resolved = resolver.lookup("#").expect("locally registered schema");
+        let mut work = super::Work::new();
+        let mut pins = super::Pins::new(Draft::Draft202012, &mut work);
+        pins.collect(&resolver, resolved.contents(), 0)
+            .expect("small discovery");
+        assert_eq!(pins.properties.len(), 1);
+        assert_eq!(
+            pins.required_values(None).expect("small pin search")["kind"],
+            "a"
+        );
+
+        let mut work = super::Work(3);
+        let mut pins = super::Pins::new(Draft::Draft202012, &mut work);
+        assert!(pins.collect(&resolver, resolved.contents(), 0).is_none());
+    }
+
+    #[test]
+    fn any_of_evaluate_dispatches_a_single_candidate_and_keeps_complete_failures() {
+        let (validator, calls) = build(&union("anyOf"), Draft::Draft202012);
+        let passing = json!({"aaa": 0, "kind": "d", "size": 1});
+        let evaluation = validator.evaluate(&passing);
+        assert!(evaluation.is_valid());
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+
+        let failing = json!({"aaa": 0, "kind": "d", "size": "x"});
+        let evaluation = validator.evaluate(&failing);
+        assert!(!evaluation.is_valid());
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        let errors: Vec<_> = evaluation
+            .iter_errors()
+            .map(|error| (error.schema_location, error.instance_location.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                ("/anyOf/0/properties/kind/const", "/kind"),
+                ("/anyOf/0/properties/size/type", "/size"),
+                ("/anyOf/1/properties/kind/const", "/kind"),
+                ("/anyOf/1/properties/size/type", "/size"),
+                ("/anyOf/2/properties/kind/const", "/kind"),
+                ("/anyOf/2/properties/size/type", "/size"),
+                ("/anyOf/3/properties/size/type", "/size"),
+                ("/anyOf/4/properties/kind/const", "/kind"),
+                ("/anyOf/4/properties/size/type", "/size")
+            ]
+        );
     }
 }

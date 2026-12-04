@@ -5,7 +5,7 @@
 //! It is filled by reading from a stream supporting `Read` and is then
 //! accessible as a cursor for reading bytes.
 
-use std::io::{Cursor, Read, Result as IoResult};
+use std::io::{Cursor, Error, ErrorKind, Read, Result as IoResult};
 
 use bytes::Buf;
 
@@ -27,8 +27,12 @@ impl<const CHUNK_SIZE: usize> ReadBuffer<CHUNK_SIZE> {
         Self::from_partially_read(Vec::with_capacity(capacity))
     }
 
-    /// Create a input buffer filled with previously read data.
+    /// Create an input buffer filled with previously read data.
+    ///
+    /// # Panics
+    /// Panics if `CHUNK_SIZE` is zero.
     pub fn from_partially_read(part: Vec<u8>) -> Self {
+        assert!(CHUNK_SIZE > 0, "ReadBuffer chunk size must be nonzero");
         Self { storage: Cursor::new(part), chunk: Box::new([0; CHUNK_SIZE]) }
     }
 
@@ -55,15 +59,28 @@ impl<const CHUNK_SIZE: usize> ReadBuffer<CHUNK_SIZE> {
     /// Read next portion of data from the given input stream.
     pub fn read_from<S: Read>(&mut self, stream: &mut S) -> IoResult<usize> {
         self.clean_up();
-        let size = stream.read(&mut *self.chunk)?;
-        self.storage.get_mut().extend_from_slice(&self.chunk[..size]);
+        let size = loop {
+            match stream.read(&mut *self.chunk) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        let data = self.chunk.get(..size).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidData, "reader returned an invalid byte count")
+        })?;
+        self.storage.get_mut().extend_from_slice(data);
         Ok(size)
     }
 
     /// Cleans ups the part of the vector that has been already read by the cursor.
     fn clean_up(&mut self) {
-        let pos = self.storage.position() as usize;
-        self.storage.get_mut().drain(0..pos).count();
+        let pos = usize::try_from(self.storage.position()).unwrap_or(usize::MAX);
+        let storage = self.storage.get_mut();
+        if pos >= storage.len() {
+            storage.clear();
+        } else if pos != 0 {
+            drop(storage.drain(..pos));
+        }
         self.storage.set_position(0);
     }
 }

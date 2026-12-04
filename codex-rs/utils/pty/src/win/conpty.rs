@@ -62,6 +62,12 @@ fn create_conpty_handles(
     Ok((con, stdin.write, stdout.read))
 }
 
+/// Raw ConPTY handles for callers that manage I/O and shutdown themselves.
+///
+/// On older Windows builds, closing the console can wait for pending output.
+/// The caller must drain output concurrently or close every output reader
+/// before dropping the console. Use the managed PTY launcher when the caller
+/// cannot provide that lifecycle.
 pub struct RawConPty {
     con: PsuedoCon,
     input_write: FileDescriptor,
@@ -83,6 +89,9 @@ impl RawConPty {
         })
     }
 
+    /// Returns the console, input writer, and output reader, in that order.
+    /// Keep draining the reader concurrently through close, or drop it and
+    /// any clones before dropping the console.
     pub fn into_handles(self) -> (PsuedoCon, FileDescriptor, FileDescriptor) {
         let Self {
             con,

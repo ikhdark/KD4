@@ -155,6 +155,9 @@ static UNZIGZAG: [u8; 64] = [
 ];
 
 // E x i f \0 \0
+/// A segment length includes the two bytes of the length field itself.
+const MAX_SEGMENT_PAYLOAD: usize = u16::MAX as usize - 2;
+
 /// The header for an EXIF APP1 segment
 static EXIF_HEADER: [u8; 6] = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00];
 
@@ -221,8 +224,17 @@ impl<W: Write> BitWriter<W> {
         Ok(())
     }
 
+    fn reset_bits(&mut self) {
+        self.accumulator = 0;
+        self.nbits = 0;
+    }
+
     fn pad_byte(&mut self) -> io::Result<()> {
-        self.write_bits(0x7F, 7)
+        if self.nbits != 0 {
+            let padding = 8 - self.nbits;
+            self.write_bits((1 << padding) - 1, padding)?;
+        }
+        Ok(())
     }
 
     fn huffman_encode(&mut self, val: u8, table: &[(u8, u16); 256]) -> io::Result<()> {
@@ -282,8 +294,12 @@ impl<W: Write> BitWriter<W> {
     }
 
     fn write_segment(&mut self, marker: u8, data: &[u8]) -> io::Result<()> {
-        self.w.write_all(&[0xFF, marker])?;
-        self.w.write_all(&(data.len() as u16 + 2).to_be_bytes())?;
+        let length = u16::try_from(data.len())
+            .ok()
+            .and_then(|length| length.checked_add(2))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "JPEG segment too large"))?;
+        self.write_marker(marker)?;
+        self.w.write_all(&length.to_be_bytes())?;
         self.w.write_all(data)
     }
 }
@@ -347,6 +363,7 @@ impl Default for PixelDensity {
 enum EncoderError {
     /// JPEG does not support this size
     InvalidSize(u32, u32),
+    ExifTooLarge,
 }
 
 impl fmt::Display for EncoderError {
@@ -356,6 +373,7 @@ impl fmt::Display for EncoderError {
                 "Invalid image size ({w} x {h}) to encode as JPEG: \
                  width and height must be >= 1 and <= 65535"
             )),
+            EncoderError::ExifTooLarge => f.write_str("EXIF metadata is too large for a JPEG APP1 segment"),
         }
     }
 }
@@ -369,6 +387,9 @@ impl From<EncoderError> for ImageError {
 impl error::Error for EncoderError {}
 
 /// The representation of a JPEG encoder
+///
+/// Use a buffered writer such as [`io::BufWriter`] for an unbuffered file or stream:
+/// the encoder writes entropy-coded data in small increments.
 pub struct JpegEncoder<W> {
     writer: BitWriter<W>,
 
@@ -461,16 +482,21 @@ impl<W: Write> JpegEncoder<W> {
 
     /// Set the pixel density of the images the encoder will encode.
     /// If this method is not called, then a default pixel aspect ratio of 1x1 will be applied,
-    /// and no DPI information will be stored in the image.
+    /// and no DPI information will be stored in the image. If either density is zero, the
+    /// same default is used, as JFIF requires both density values to be nonzero.
     pub fn set_pixel_density(&mut self, pixel_density: PixelDensity) {
-        self.pixel_density = pixel_density;
+        self.pixel_density = if pixel_density.density.0 == 0 || pixel_density.density.1 == 0 {
+            PixelDensity::default()
+        } else {
+            pixel_density
+        };
     }
 
     /// Encodes the image stored in the raw byte buffer ```image```
     /// that has dimensions ```width``` and ```height```
     /// and ```ColorType``` ```c```
     ///
-    /// The Image in encoded with subsampling ratio 4:2:2
+    /// Color images are encoded without chroma subsampling (4:4:4).
     ///
     /// # Panics
     ///
@@ -529,20 +555,36 @@ impl<W: Write> JpegEncoder<W> {
     /// a time, inspecting each pixel exactly once. You can rely on this behaviour when calling
     /// this method.
     ///
-    /// The Image in encoded with subsampling ratio 4:2:2
+    /// Color images are encoded without chroma subsampling (4:4:4). This method supports
+    /// 8-bit luma and RGB pixels, with or without alpha. Alpha is ignored; other pixel
+    /// formats return an unsupported-color error.
     pub fn encode_image<I: GenericImageView>(&mut self, image: &I) -> ImageResult<()>
     where
         I::Pixel: PixelWithColorType,
     {
-        let n = I::Pixel::CHANNEL_COUNT;
-        let color_type = I::Pixel::COLOR_TYPE;
-        let num_components = if n == 1 || n == 2 { 1 } else { 3 };
-
-        let (width, height) = match (u16::try_from(image.width()), u16::try_from(image.height())) {
-            (Ok(w @ 1..), Ok(h @ 1..)) => (w, h),
-            _ => return Err(EncoderError::InvalidSize(image.width(), image.height()).into()),
+        let num_components = match I::Pixel::COLOR_TYPE {
+            ExtendedColorType::L8 | ExtendedColorType::La8 => 1,
+            ExtendedColorType::Rgb8 | ExtendedColorType::Rgba8 => 3,
+            color_type => {
+                return Err(ImageError::Unsupported(UnsupportedError::from_format_and_kind(
+                    ImageFormat::Jpeg.into(),
+                    UnsupportedErrorKind::Color(color_type),
+                )));
+            }
         };
 
+        let dimensions = image.dimensions();
+        let (width, height) = match (u16::try_from(dimensions.0), u16::try_from(dimensions.1)) {
+            (Ok(w @ 1..), Ok(h @ 1..)) => (w, h),
+            _ => return Err(EncoderError::InvalidSize(dimensions.0, dimensions.1).into()),
+        };
+
+        if self.exif.len() > MAX_SEGMENT_PAYLOAD - EXIF_HEADER.len() {
+            return Err(EncoderError::ExifTooLarge.into());
+        }
+
+        // Each encode call starts an independent image, even after a failed write.
+        self.writer.reset_bits();
         self.writer.write_marker(SOI)?;
 
         let mut buf = Vec::new();
@@ -612,10 +654,10 @@ impl<W: Write> JpegEncoder<W> {
         build_scan_header(&mut buf, &self.components[..num_components]);
         self.writer.write_segment(SOS, &buf)?;
 
-        if ExtendedColorType::Rgb8 == color_type || ExtendedColorType::Rgba8 == color_type {
-            self.encode_rgb(image)
+        if num_components == 3 {
+            self.encode_rgb(image, dimensions)
         } else {
-            self.encode_gray(image)
+            self.encode_gray(image, dimensions)
         }?;
 
         self.writer.pad_byte()?;
@@ -623,23 +665,23 @@ impl<W: Write> JpegEncoder<W> {
         Ok(())
     }
 
-    fn encode_gray<I: GenericImageView>(&mut self, image: &I) -> io::Result<()> {
+    fn encode_gray<I: GenericImageView>(&mut self, image: &I, (width, height): (u32, u32)) -> io::Result<()> {
         let mut yblock = [0u8; 64];
         let mut y_dcprev = 0;
         let mut dct_yblock = [0i32; 64];
 
-        for y in (0..image.height()).step_by(8) {
-            for x in (0..image.width()).step_by(8) {
-                copy_blocks_gray(image, x, y, &mut yblock);
+        for y in (0..height).step_by(8) {
+            for x in (0..width).step_by(8) {
+                copy_pixel_block(image, x, y, width, height, [&mut yblock], |pixel| {
+                    [pixel.to_luma().0[0].to_u8().unwrap()]
+                });
 
                 // Level shift and fdct
                 // Coeffs are scaled by 8
                 transform::fdct(&yblock, &mut dct_yblock);
 
                 // Quantization
-                for (i, dct) in dct_yblock.iter_mut().enumerate() {
-                    *dct = ((*dct / 8) as f32 / f32::from(self.tables[0][i])).round() as i32;
-                }
+                quantize_block(&mut dct_yblock, &self.tables[0]);
 
                 let la = &*self.luma_actable;
                 let ld = &*self.luma_dctable;
@@ -651,7 +693,7 @@ impl<W: Write> JpegEncoder<W> {
         Ok(())
     }
 
-    fn encode_rgb<I: GenericImageView>(&mut self, image: &I) -> io::Result<()> {
+    fn encode_rgb<I: GenericImageView>(&mut self, image: &I, (width, height): (u32, u32)) -> io::Result<()> {
         let mut y_dcprev = 0;
         let mut cb_dcprev = 0;
         let mut cr_dcprev = 0;
@@ -664,10 +706,18 @@ impl<W: Write> JpegEncoder<W> {
         let mut cb_block = [0u8; 64];
         let mut cr_block = [0u8; 64];
 
-        for y in (0..image.height()).step_by(8) {
-            for x in (0..image.width()).step_by(8) {
+        for y in (0..height).step_by(8) {
+            for x in (0..width).step_by(8) {
                 // RGB -> YCbCr
-                copy_blocks_ycbcr(image, x, y, &mut yblock, &mut cb_block, &mut cr_block);
+                copy_pixel_block(
+                    image,
+                    x,
+                    y,
+                    width,
+                    height,
+                    [&mut yblock, &mut cb_block, &mut cr_block],
+                    rgb_to_ycbcr,
+                );
 
                 // Level shift and fdct
                 // Coeffs are scaled by 8
@@ -676,14 +726,9 @@ impl<W: Write> JpegEncoder<W> {
                 transform::fdct(&cr_block, &mut dct_cr_block);
 
                 // Quantization
-                for i in 0usize..64 {
-                    dct_yblock[i] =
-                        ((dct_yblock[i] / 8) as f32 / f32::from(self.tables[0][i])).round() as i32;
-                    dct_cb_block[i] = ((dct_cb_block[i] / 8) as f32 / f32::from(self.tables[1][i]))
-                        .round() as i32;
-                    dct_cr_block[i] = ((dct_cr_block[i] / 8) as f32 / f32::from(self.tables[1][i]))
-                        .round() as i32;
-                }
+                quantize_block(&mut dct_yblock, &self.tables[0]);
+                quantize_block(&mut dct_cb_block, &self.tables[1]);
+                quantize_block(&mut dct_cr_block, &self.tables[1]);
 
                 let la = &*self.luma_actable;
                 let ld = &*self.luma_dctable;
@@ -704,7 +749,7 @@ impl<W: Write> JpegEncoder<W> {
             return Ok(());
         }
 
-        const MAX_CHUNK_SIZE: usize = 65533 - 14;
+        const MAX_CHUNK_SIZE: usize = MAX_SEGMENT_PAYLOAD - 14;
         const MAX_CHUNK_COUNT: usize = 255;
         const MAX_ICC_PROFILE_SIZE: usize = MAX_CHUNK_SIZE * MAX_CHUNK_COUNT;
 
@@ -880,7 +925,7 @@ fn encode_coefficient(coefficient: i32) -> (u8, u16) {
 }
 
 #[inline]
-fn rgb_to_ycbcr<P: Pixel>(pixel: P) -> (u8, u8, u8) {
+fn rgb_to_ycbcr<P: Pixel>(pixel: P) -> [u8; 3] {
     let [r, g, b] = pixel.to_rgb().0;
     let r: i32 = i32::from(r.to_u8().unwrap());
     let g: i32 = i32::from(g.to_u8().unwrap());
@@ -912,47 +957,47 @@ fn rgb_to_ycbcr<P: Pixel>(pixel: P) -> (u8, u8, u8) {
     let cb = (-C_UR * r - C_UG * g + C_UB * b + UV_BIAS_ROUNDING) >> 16;
     let cr = (C_VR * r - C_VG * g - C_VB * b + UV_BIAS_ROUNDING) >> 16;
 
-    (y as u8, cb as u8, cr as u8)
+    [y as u8, cb as u8, cr as u8]
 }
 
-/// Returns the pixel at (x,y) if (x,y) is in the image,
-/// otherwise the closest pixel in the image
-#[inline]
-fn pixel_at_or_near<I: GenericImageView>(source: &I, x: u32, y: u32) -> I::Pixel {
-    if source.in_bounds(x, y) {
-        source.get_pixel(x, y)
-    } else {
-        source.get_pixel(x.min(source.width() - 1), y.min(source.height() - 1))
+// Quantize the FDCT's eightfold-scaled coefficients with one nearest rounding
+// step. The magnitude computation makes half-way values round away from zero.
+fn quantize_block(block: &mut [i32; 64], table: &[u8; 64]) {
+    for (coefficient, &q) in block.iter_mut().zip(table) {
+        let divisor = 8 * u32::from(q);
+        let magnitude = (coefficient.unsigned_abs() + divisor / 2) / divisor;
+        *coefficient = magnitude as i32 * coefficient.signum();
     }
 }
 
-fn copy_blocks_ycbcr<I: GenericImageView>(
+fn copy_pixel_block<I: GenericImageView, const N: usize>(
     source: &I,
     x0: u32,
     y0: u32,
-    yb: &mut [u8; 64],
-    cbb: &mut [u8; 64],
-    crb: &mut [u8; 64],
+    width: u32,
+    height: u32,
+    mut blocks: [&mut [u8; 64]; N],
+    convert: impl Fn(I::Pixel) -> [u8; N],
 ) {
-    for y in 0..8 {
-        for x in 0..8 {
-            let pixel = pixel_at_or_near(source, x + x0, y + y0);
-            let (yc, cb, cr) = rgb_to_ycbcr(pixel);
-
-            yb[(y * 8 + x) as usize] = yc;
-            cbb[(y * 8 + x) as usize] = cb;
-            crb[(y * 8 + x) as usize] = cr;
+    let cols = (width - x0).min(8) as usize;
+    let rows = (height - y0).min(8) as usize;
+    for y in 0..rows {
+        let start = y * 8;
+        for x in 0..cols {
+            let pixel = source.get_pixel(x0 + x as u32, y0 + y as u32);
+            for (block, sample) in blocks.iter_mut().zip(convert(pixel)) {
+                block[start + x] = sample;
+            }
+        }
+        for block in &mut blocks {
+            let edge = block[start + cols - 1];
+            block[start + cols..start + 8].fill(edge);
         }
     }
-}
-
-fn copy_blocks_gray<I: GenericImageView>(source: &I, x0: u32, y0: u32, gb: &mut [u8; 64]) {
-    use num_traits::cast::ToPrimitive;
-    for y in 0..8 {
-        for x in 0..8 {
-            let pixel = pixel_at_or_near(source, x0 + x, y0 + y);
-            let [luma] = pixel.to_luma().0;
-            gb[(y * 8 + x) as usize] = luma.to_u8().unwrap();
+    let last_row = (rows - 1) * 8..rows * 8;
+    for y in rows..8 {
+        for block in &mut blocks {
+            block.copy_within(last_row.clone(), y * 8);
         }
     }
 }
@@ -1225,4 +1270,13 @@ fn sub_image_encoder_regression_1412() {
 
     let result = encoder.encode_image(&*subimg);
     assert!(result.is_ok(), "Failed to encode subimage: {result:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn quantization_rounds_scaled_signed_coefficients_once() {
+    let mut coefficients = [0; 64];
+    coefficients[..6].copy_from_slice(&[-1167, -37, 37, 4, -4, 3]);
+    quantize_block(&mut coefficients, &[1; 64]);
+    assert_eq!(coefficients[..6], [-146, -5, 5, 1, -1, 0]);
 }

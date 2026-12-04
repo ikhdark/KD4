@@ -335,7 +335,8 @@ impl<DB: Database> Pool<DB> {
     ///
     /// The total time this method is allowed to execute is capped by
     /// [`PoolOptions::acquire_timeout`].
-    /// If that timeout elapses, this will return [`Error::PoolClosed`].
+    /// If that timeout elapses, this will return [`Error::PoolTimedOut`].
+    /// If the pool is closed, this will return [`Error::PoolClosed`].
     ///
     /// ### Note: Cancellation/Timeout May Drop Connections
     /// If `acquire` is cancelled or times out after it acquires a connection from the idle queue or
@@ -427,6 +428,8 @@ impl<DB: Database> Pool<DB> {
     /// Returns a `Future` which can be `.await`ed to ensure all connections are
     /// gracefully closed. It will first close any idle connections currently waiting in the pool,
     /// then wait for all checked-out connections to be returned or closed.
+    /// If graceful cleanup of an idle or returning connection takes longer than
+    /// five seconds, the connection is dropped.
     ///
     /// Waiting for connections to be gracefully closed is optional, but will allow the database
     /// server to clean up the resources sooner rather than later. This is especially important
@@ -608,17 +611,11 @@ impl CloseEvent {
         // I find that this is clearer in intent than `futures_util::future::select()`
         // or `futures_util::select_biased!{}` (which isn't enabled anyway).
         std::future::poll_fn(|cx| {
-            // Poll `fut` first as the wakeup event is more likely for it than `self`.
-            if let Poll::Ready(ret) = fut.as_mut().poll(cx) {
-                return Poll::Ready(Ok(ret));
+            if self.poll_unpin(cx).is_ready() {
+                return Poll::Ready(Err(Error::PoolClosed));
             }
 
-            // Can't really factor out mapping to `Err(Error::PoolClosed)` though it seems like
-            // we should because that results in a different `Ok` type each time.
-            //
-            // Ideally we'd map to something like `Result<!, Error>` but using `!` as a type
-            // is not allowed on stable Rust yet.
-            self.poll_unpin(cx).map(|_| Err(Error::PoolClosed))
+            fut.as_mut().poll(cx).map(Ok)
         })
         .await
     }
@@ -648,13 +645,36 @@ impl FusedFuture for CloseEvent {
     }
 }
 
-/// get the time between the deadline and now and use that as our timeout
-///
-/// returns `Error::PoolTimedOut` if the deadline is in the past
-fn deadline_as_timeout(deadline: Instant) -> Result<Duration, Error> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(Error::PoolTimedOut)
+#[derive(Clone, Copy)]
+struct PoolDeadline(Option<Instant>);
+
+impl PoolDeadline {
+    fn after(duration: Duration) -> Self {
+        Self(Instant::now().checked_add(duration))
+    }
+
+    fn remaining(self) -> Result<Option<Duration>, Error> {
+        self.0
+            .map(|deadline| {
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or(Error::PoolTimedOut)
+            })
+            .transpose()
+    }
+
+    async fn run<T>(self, work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        let Some(timeout) = self.remaining()? else {
+            return work.await;
+        };
+        let result = crate::rt::timeout(timeout, work)
+            .await
+            .map_err(|_| Error::PoolTimedOut)?;
+        // Some timer backends prefer ready work to an elapsed timer in the same poll.
+        self.remaining()?;
+        result
+    }
 }
 
 #[test]

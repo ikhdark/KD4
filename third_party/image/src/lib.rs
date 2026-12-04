@@ -80,8 +80,8 @@
 //! # #[cfg(feature = "jpeg")]
 //! # fn main() -> Result<(), image::ImageError> {
 //! # use image::codecs::jpeg::JpegEncoder;
-//! # let img: DynamicImage = unimplemented!();
-//! # let writer: Box<dyn Write> = unimplemented!();
+//! # let img = DynamicImage::new_rgb8(1, 1);
+//! # let mut writer: Box<dyn Write> = Box::new(std::io::sink());
 //! let encoder = JpegEncoder::new_with_quality(&mut writer, 95);
 //! img.write_with_encoder(encoder)?;
 //! # Ok(())
@@ -91,16 +91,15 @@
 //! While [`ImageDecoder`] and [`ImageDecoderRect`] give access to more advanced decoding options:
 //!
 //! ```rust,no_run
-//! # use std::io::{BufReader, Cursor};
+//! # use std::io::BufReader;
 //! # use image::DynamicImage;
 //! # use image::ImageDecoder;
 //! # #[cfg(feature = "png")]
 //! # fn main() -> Result<(), image::ImageError> {
 //! # use image::codecs::png::PngDecoder;
-//! # let img: DynamicImage = unimplemented!();
-//! # let reader: BufReader<Cursor<&[u8]>> = unimplemented!();
-//! let decoder = PngDecoder::new(&mut reader)?;
-//! let icc = decoder.icc_profile();
+//! # let mut reader = BufReader::new(std::fs::File::open("input.png")?);
+//! let mut decoder = PngDecoder::new(&mut reader)?;
+//! let icc = decoder.icc_profile()?;
 //! let img = DynamicImage::from_decoder(decoder)?;
 //! # Ok(())
 //! # }
@@ -286,22 +285,3 @@ pub mod metadata;
 //TODO delete this module after a few releases
 mod traits;
 mod utils;
-
-// Can't use the macro-call itself within the `doc` attribute. So force it to eval it as part of
-// the macro invocation.
-//
-// The inspiration for the macro and implementation is from
-// <https://github.com/GuillaumeGomez/doc-comment>
-//
-// MIT License
-//
-// Copyright (c) 2018 Guillaume Gomez
-macro_rules! insert_as_doc {
-    { $content:expr } => {
-        #[allow(unused_doc_comments)]
-        #[doc = $content] extern "Rust" { }
-    }
-}
-
-// Provides the README.md as doc, to ensure the example works!
-insert_as_doc!(include_str!("../README.md"));

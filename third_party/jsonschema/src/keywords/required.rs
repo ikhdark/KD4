@@ -484,15 +484,18 @@ pub(crate) fn compile<'a, F: Json>(
         .filter(|_| ctx.has_vocabulary(&Vocabulary::Applicator))
     {
         let has_properties = parent.contains_key("properties");
-        let has_pattern_properties = parent.contains_key("patternProperties");
+        let properties_is_map = parent.get("properties").is_some_and(Value::is_object);
+        let has_pattern_properties = parent.get("patternProperties").is_some_and(|value| {
+            value.is_object() || !ctx.is_keyword_overridden("patternProperties")
+        });
         let additional_props_false =
             matches!(parent.get("additionalProperties"), Some(Value::Bool(false)));
 
         // Case 1: properties + additionalProperties: false + required: [1 item], no patternProperties
         // Handled by AdditionalPropertiesNotEmptyFalseWithRequired1Validator
-        if items.len() == 1
+        if matches!(items.as_slice(), [Value::String(_)])
             && additional_props_false
-            && has_properties
+            && properties_is_map
             && !has_pattern_properties
             && !ctx.is_keyword_overridden("additionalProperties")
         {
@@ -511,13 +514,13 @@ pub(crate) fn compile<'a, F: Json>(
             .get("properties")
             .and_then(Value::as_object)
             .is_some_and(|m| m.len() < HASHMAP_THRESHOLD);
-        if items.len() == 2
+        if matches!(items.as_slice(), [Value::String(_), Value::String(_)])
             && has_properties
             && !ctx.is_keyword_overridden("properties")
             && properties_below_threshold
             && !additional_props_false
             && !additional_props_is_schema
-            && !has_pattern_properties
+            && !parent.contains_key("patternProperties")
         {
             return None;
         }

@@ -245,6 +245,10 @@ impl<'a, R: BufRead> Decoder<'a, R> {
     /// This does not touch the underlying reader if the frame is already
     /// complete or if nothing has been read from this decoder yet, and never
     /// starts decoding the next frame.
+    ///
+    /// Success does not certify frame completion: the underlying reader may
+    /// have reached EOF before the frame ended. To detect truncated frames,
+    /// read the decoded stream to completion.
     pub fn finish_frame(&mut self) -> io::Result<()> {
         self.reader.finish_frame()
     }
@@ -367,8 +371,11 @@ impl<'a, R: BufRead> Encoder<'a, R> {
     /// Since it prevents bundling currently buffered data with future input,
     /// it may affect compression ratio.
     ///
-    /// * Returns the number of bytes written to `out`.
-    /// * Returns `Ok(0)` when everything has been flushed.
+    /// Returns the number of bytes written to `out` without reading more input.
+    /// Keep the returned bytes and flush again until a call with a nonempty
+    /// buffer returns `Ok(0)`. An empty buffer makes no progress.
+    ///
+    /// If a previous read reached EOF, this continues finishing the frame.
     pub fn flush(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.reader.flush(out)
     }

@@ -98,7 +98,15 @@ impl Index for str {
             *v = Value::Object(Map::new());
         }
         match v {
-            Value::Object(map) => map.entry(self.to_owned()).or_insert(Value::Null),
+            Value::Object(map) => {
+                // Borrow the key for an existing entry. The entry API requires
+                // an owned key, so only use it when insertion is necessary.
+                if map.contains_key(self) {
+                    map.get_mut(self).unwrap()
+                } else {
+                    map.entry(self.to_owned()).or_insert(Value::Null)
+                }
+            }
             _ => panic!("cannot access key {:?} in JSON {}", self, Type(v)),
         }
     }

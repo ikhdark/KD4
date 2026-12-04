@@ -18,6 +18,10 @@ use backend::fd::RawFd;
 /// use NFS or similar filesystems should take care to monitor for problems
 /// externally.
 ///
+/// On Windows, a nonblocking socket whose positive linger prevents immediate
+/// close is retried with graceful background close. Use the fallible API if
+/// you need to observe the original Winsock status.
+///
 /// [responsibility]: https://lwn.net/Articles/576518/
 ///
 /// # References

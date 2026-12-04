@@ -20,10 +20,25 @@ use std::io;
 /// Returns the number of bytes written, or an error if something happened
 /// (for instance if the destination buffer was too small).
 ///
-/// [`crate::compress_bound()`] says how large the destination might need to
-/// be. Passing a `Vec` instead of a slice works too, and then it is the
-/// `Vec`'s *capacity* that bounds the output - so `reserve` what you need
-/// rather than `resize`, since the bytes do not have to be initialized.
+/// The destination is limited by its slice length, not its allocation
+/// capacity. Use [`crate::compress_bound()`] to size it. To write into a
+/// `Vec` using its capacity without initializing the bytes first, use
+/// [`Compressor::compress_to_buffer`].
+///
+/// ```
+/// # fn main() -> std::io::Result<()> {
+/// let input = b"some data";
+/// let bound = zstd::compress_bound(input.len());
+/// let mut slice_output = vec![0; bound];
+/// let n = zstd::bulk::compress_to_buffer(input, &mut slice_output, 0)?;
+///
+/// let mut vec_output = Vec::with_capacity(bound);
+/// let mut compressor = zstd::bulk::Compressor::new(0)?;
+/// compressor.compress_to_buffer(input, &mut vec_output)?;
+/// assert_eq!(&slice_output[..n], vec_output.as_slice());
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// A level of `0` uses zstd's default (currently `3`).
 pub fn compress_to_buffer(
@@ -46,9 +61,9 @@ pub fn compress(data: &[u8], level: i32) -> io::Result<Vec<u8>> {
 /// Returns the number of bytes written, or an error if something happened
 /// (for instance if the destination buffer was too small).
 ///
-/// [`crate::decompressed_size()`] says how big the result will be, when the
-/// frame records it - there is no need to store the size alongside the data
-/// yourself.
+/// [`crate::decompressed_size()`] reads a size claim from the first frame
+/// only. It does not validate the frame or give the total for concatenated
+/// frames. Choose a bounded destination capacity independently of that claim.
 ///
 /// Only as many bytes as returned at the start of `destination` are
 /// meaningful: zstd may overwrite the rest, even if it was zero-filled
@@ -78,8 +93,8 @@ pub fn decompress_to_buffer(
 /// * otherwise, `capacity` itself, even if the data then turns out to be
 ///   invalid. So only pass a `capacity` you can afford to allocate.
 ///
-/// [`crate::decompressed_size()`] gives you the size up front, if you would
-/// rather decide for yourself.
+/// Use your own output limit for `capacity`. A first-frame header claim is
+/// not a validated or aggregate size.
 pub fn decompress(data: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
     Decompressor::new()?.decompress(data, capacity)
 }

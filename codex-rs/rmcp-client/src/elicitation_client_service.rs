@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use codex_protocol::approvals::validate_mcp_elicitation_form_schema;
+use codex_protocol::schema_validation::check_input_schema;
 use rmcp::RoleClient;
 use rmcp::model::ClientConfig;
 use rmcp::model::ClientResult;
@@ -243,6 +244,8 @@ fn openai_form_elicitation(request: CustomRequest) -> Result<Elicitation, rmcp::
         .params_as::<OpenAiFormRequestParams>()
         .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), None))?
         .ok_or_else(|| rmcp::ErrorData::invalid_params("missing params", None))?;
+    check_input_schema(&params.requested_schema)
+        .map_err(|error| rmcp::ErrorData::invalid_params(error.to_string(), None))?;
     Ok(Elicitation::OpenAiForm {
         meta: params.meta,
         message: params.message,
@@ -346,5 +349,32 @@ fn elicitation_response_result(
     serde_json::to_value(result)
         .map(CustomResult)
         .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn schema_admission_happens_before_openai_and_mcp_form_dispatch() {
+        for (method, parse) in [
+            (OPENAI_FORM_METHOD, openai_form_elicitation as fn(_) -> _),
+            (MCP_ELICITATION_CREATE_METHOD, custom_mcp_elicitation),
+        ] {
+            let ordinary = json!({
+                "message": "Name?",
+                "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}
+            });
+            assert!(parse(CustomRequest::new(method, Some(ordinary.clone()))).is_ok());
+
+            let mut oversized = ordinary;
+            oversized["requestedSchema"]["description"] = json!("a".repeat(4 * 1024 * 1024));
+            let error = parse(CustomRequest::new(method, Some(oversized)))
+                .err()
+                .expect("an oversized form must be rejected before dispatch");
+            assert!(error.message.contains("byte limit"));
+        }
+    }
 }
 

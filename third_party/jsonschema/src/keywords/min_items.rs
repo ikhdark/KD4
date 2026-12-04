@@ -24,7 +24,7 @@ impl MinItemsValidator {
         location: Location,
     ) -> CompilationResult<'a, F> {
         let Some(limit) = size_limit(ctx, schema) else {
-            return Err(fail_on_non_positive_integer(schema, location));
+            return Err(fail_on_non_positive_integer(schema, location, ctx.supports_integer_valued_numbers()));
         };
         Ok(Box::new(MinItemsValidator { limit, location }))
     }

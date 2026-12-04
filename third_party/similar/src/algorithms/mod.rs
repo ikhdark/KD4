@@ -76,8 +76,8 @@
 //! - **Myers-specific safeguards**:
 //!   Myers follows Eugene W. Myers' shortest-edit-script approach: it finds a
 //!   "middle snake" (a central diagonal run of equal items on an optimal edit
-//!   path) and recursively diffs the left and right sides around that split.
-//!   Beyond that classic middle-snake recursion, the default implementation
+//!   path) and diffs the left and right sides around that split.
+//!   Beyond classic middle-snake splitting, the default implementation
 //!   accepts promising long snakes after the search becomes expensive and
 //!   forces the best currently reached split at a size-dependent work limit.
 //!   This follows the practical policy used by Git/xdiff and can produce a
@@ -184,6 +184,10 @@ where
 /// Note that not all algorithms behave well if they reach the deadline (LCS
 /// for instance produces a very simplistic diff when the deadline is reached
 /// in all cases).
+///
+/// This generic entry point supports different old and new output types. It
+/// does not use shared-hash heuristics. For same-type slices,
+/// [`diff_slices_deadline`] can use those heuristics.
 pub fn diff_deadline<Old, New, D>(
     alg: Algorithm,
     d: &mut D,
@@ -214,13 +218,42 @@ where
     }
 }
 
+pub(crate) fn diff_deadline_same<Old, New, D>(
+    alg: Algorithm,
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+{
+    match alg {
+        Algorithm::Myers => myers::diff_deadline_same(d, old, old_range, new, new_range, deadline),
+        Algorithm::RawMyers => {
+            myers::diff_deadline_raw(d, old, old_range, new, new_range, deadline)
+        }
+        Algorithm::Patience => patience::diff_deadline_same(d, old, old_range, new, new_range, deadline),
+        Algorithm::Lcs => lcs::diff_deadline_same(d, old, old_range, new, new_range, deadline),
+        Algorithm::Hunt => hunt::diff_deadline_same(d, old, old_range, new, new_range, deadline),
+        Algorithm::Histogram => {
+            histogram::diff_deadline_same(d, old, old_range, new, new_range, deadline)
+        }
+    }
+}
+
 /// Shortcut for diffing slices with a specific algorithm.
 pub fn diff_slices<D, T>(alg: Algorithm, d: &mut D, old: &[T], new: &[T]) -> Result<(), D::Error>
 where
     D: DiffHook,
     T: Eq + Hash,
 {
-    diff(alg, d, old, 0..old.len(), new, 0..new.len())
+    diff_slices_deadline(alg, d, old, new, None)
 }
 
 /// Shortcut for diffing slices with a specific algorithm.
@@ -235,7 +268,121 @@ where
     D: DiffHook,
     T: Eq + Hash,
 {
-    diff_deadline(alg, d, old, 0..old.len(), new, 0..new.len(), deadline)
+    diff_deadline_same(alg, d, old, 0..old.len(), new, 0..new.len(), deadline)
+}
+
+#[test]
+#[cfg(feature = "std")]
+fn test_expired_deadline_skips_input_work() {
+    use core::cell::Cell;
+    use core::hash::{Hash, Hasher};
+    use core::time::Duration;
+
+    struct Counted<'a> {
+        value: usize,
+        calls: &'a Cell<(usize, usize)>,
+    }
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            let (eq, hash) = self.calls.get();
+            self.calls.set((eq + 1, hash));
+            self.value == other.value
+        }
+    }
+    impl Eq for Counted<'_> {}
+    impl Hash for Counted<'_> {
+        fn hash<H: Hasher>(&self, h: &mut H) {
+            let (eq, hash) = self.calls.get();
+            self.calls.set((eq, hash + 1));
+            0usize.hash(h);
+        }
+    }
+    struct Finished(Capture, usize);
+    impl DiffHook for Finished {
+        type Error = core::convert::Infallible;
+        fn equal(&mut self, a: usize, b: usize, n: usize) -> Result<(), Self::Error> {
+            self.0.equal(a, b, n)
+        }
+        fn delete(&mut self, a: usize, n: usize, b: usize) -> Result<(), Self::Error> {
+            self.0.delete(a, n, b)
+        }
+        fn insert(&mut self, a: usize, b: usize, n: usize) -> Result<(), Self::Error> {
+            self.0.insert(a, b, n)
+        }
+        fn finish(&mut self) -> Result<(), Self::Error> {
+            self.1 += 1;
+            Ok(())
+        }
+    }
+    let calls = Cell::new((0, 0));
+    let a: alloc::vec::Vec<_> = (0..1024).map(|value| Counted { value, calls: &calls }).collect();
+    let b: alloc::vec::Vec<_> = (0..1024).rev().map(|value| Counted { value, calls: &calls }).collect();
+    let expired = Some(Instant::now() - Duration::from_secs(1));
+    let a = a.as_slice();
+    let b = b.as_slice();
+    for diff in [
+        histogram::diff_deadline::<_, _, _>, histogram::diff_deadline_raw,
+        hunt::diff_deadline, hunt::diff_deadline_raw, patience::diff_deadline,
+        patience::diff_deadline_raw, lcs::diff_deadline, lcs::diff_deadline_raw,
+        myers::diff_deadline, myers::diff_deadline_raw,
+    ] {
+        for b in [a, b] {
+            let mut hook = Finished(Capture::new(), 0);
+            diff(&mut hook, a, 1..1020, b, 2..1021, expired).unwrap();
+            assert_eq!(calls.get(), (0, 0));
+            assert_eq!(hook.1, 1);
+            assert_eq!(hook.0.ops().len(), 2);
+            assert_eq!(hook.0.ops()[0].old_range(), 1..1020);
+            assert_eq!(hook.0.ops()[1].new_range(), 2..1021);
+        }
+    }
+}
+
+#[test]
+fn test_singleton_avoids_hashing_in_both_orientations() {
+    use core::hash::{Hash, Hasher};
+    #[derive(PartialEq, Eq)]
+    struct NoHash(usize);
+    impl Hash for NoHash {
+        fn hash<H: Hasher>(&self, _: &mut H) {
+            panic!("singleton must not hash");
+        }
+    }
+    let a: alloc::vec::Vec<_> = (0..4096).map(NoHash).collect();
+    let only = [NoHash(2048), NoHash(8192)];
+    for diff in [
+        histogram::diff_deadline::<_, _, _>, histogram::diff_deadline_raw,
+        hunt::diff_deadline, hunt::diff_deadline_raw, patience::diff_deadline, patience::diff_deadline_raw,
+    ] {
+        for (i, expected) in [(0, 1), (1, 0)] {
+            for (a, ar, b, br) in [
+                (a.as_slice(), 1..4095, only.as_slice(), i..i + 1),
+                (only.as_slice(), i..i + 1, a.as_slice(), 1..4095),
+            ] {
+                let mut d = Capture::new();
+                diff(&mut d, a, ar.clone(), b, br.clone(), None).unwrap();
+                let mut covered = (ar.start, br.start);
+                let mut equals = 0;
+                for op in d.ops() {
+                    let (old, new) = (op.old_range(), op.new_range());
+                    if !old.is_empty() {
+                        assert_eq!(old.start, covered.0);
+                        covered.0 = old.end;
+                    }
+                    if !new.is_empty() {
+                        assert_eq!(new.start, covered.1);
+                        covered.1 = new.end;
+                    }
+                    if op.tag() == crate::DiffTag::Equal {
+                        assert!(a[old.start] == b[new.start]);
+                        equals += old.len();
+                    }
+                }
+                assert_eq!(covered, (ar.end, br.end));
+                assert_eq!(equals, expected);
+            }
+        }
+    }
 }
 
 #[test]

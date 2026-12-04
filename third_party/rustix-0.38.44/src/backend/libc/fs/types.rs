@@ -1101,7 +1101,7 @@ pub type Statx = c::statx;
 /// `struct statx_timestamp` for use with [`Statx`].
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 // Use the glibc `struct statx_timestamp`.
-pub type StatxTimestamp = c::statx;
+pub type StatxTimestamp = c::statx_timestamp;
 
 /// `struct statx` for use with [`statx`].
 ///

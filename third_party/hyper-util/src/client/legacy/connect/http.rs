@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::{self, Poll, ready};
+use std::task::{self, Poll};
 use std::time::Duration;
 
 use futures_util::future::Either;
@@ -13,12 +13,16 @@ use http::uri::{Scheme, Uri};
 use pin_project_lite::pin_project;
 use socket2::TcpKeepalive;
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
 
-use super::dns::{self, GaiResolver, Resolve, resolve};
+use super::dns::{self, AddressBatches, GaiResolver, Resolution, Resolve, resolve};
 use super::{Connected, Connection};
 use crate::rt::TokioIo;
+
+#[path = "staggered.rs"]
+mod staggered;
 
 /// A connector for the `http` scheme.
 ///
@@ -68,6 +72,7 @@ struct Config {
     connect_timeout: Option<Duration>,
     enforce_http: bool,
     happy_eyeballs_timeout: Option<Duration>,
+    tcp_fallback_budget: Option<Arc<Semaphore>>,
     tcp_keepalive_config: TcpKeepaliveConfig,
     local_address_ipv4: Option<Ipv4Addr>,
     local_address_ipv6: Option<Ipv6Addr>,
@@ -95,6 +100,7 @@ struct Config {
 
 #[derive(Default, Debug, Clone, Copy)]
 struct TcpKeepaliveConfig {
+    disabled: bool,
     time: Option<Duration>,
     interval: Option<Duration>,
     retries: Option<u32>,
@@ -103,6 +109,9 @@ struct TcpKeepaliveConfig {
 impl TcpKeepaliveConfig {
     /// Converts into a `socket2::TcpKeealive` if there is any keep alive configuration.
     fn into_tcpkeepalive(self) -> Option<TcpKeepalive> {
+        if self.disabled {
+            return None;
+        }
         let mut dirty = false;
         let mut ka = TcpKeepalive::new();
         if let Some(time) = self.time {
@@ -226,6 +235,7 @@ impl<R> HttpConnector<R> {
                 connect_timeout: None,
                 enforce_http: true,
                 happy_eyeballs_timeout: Some(Duration::from_millis(300)),
+                tcp_fallback_budget: None,
                 tcp_keepalive_config: TcpKeepaliveConfig::default(),
                 local_address_ipv4: None,
                 local_address_ipv6: None,
@@ -266,12 +276,14 @@ impl<R> HttpConnector<R> {
     /// Set that all sockets have `SO_KEEPALIVE` set with the supplied duration
     /// to remain idle before sending TCP keepalive probes.
     ///
-    /// If `None`, keepalive is disabled.
+    /// If `None`, keepalive is disabled even if an interval or retry count is set.
     ///
     /// Default is `None`.
     #[inline]
     pub fn set_keepalive(&mut self, time: Option<Duration>) {
-        self.config_mut().tcp_keepalive_config.time = time;
+        let config = &mut self.config_mut().tcp_keepalive_config;
+        config.disabled = time.is_none();
+        config.time = time;
     }
 
     /// Set the duration between two successive TCP keepalive retransmissions,
@@ -339,7 +351,8 @@ impl<R> HttpConnector<R> {
     /// Set the connect timeout.
     ///
     /// If a domain resolves to multiple IP addresses, the timeout will be
-    /// evenly divided across them.
+    /// evenly divided across the eligible addresses. This timeout applies to TCP
+    /// attempts only, not DNS resolution.
     ///
     /// Default is `None`.
     #[inline]
@@ -362,6 +375,17 @@ impl<R> HttpConnector<R> {
     #[inline]
     pub fn set_happy_eyeballs_timeout(&mut self, dur: Option<Duration>) {
         self.config_mut().happy_eyeballs_timeout = dur;
+    }
+
+    /// Share the new-connection budget with speculative TCP dials after complete DNS lookups.
+    ///
+    /// The caller must hold one permit for the connection until establishment
+    /// completes. A staggered fallback uses another permit only while its TCP
+    /// dial is live. Waiting for spare capacity does not stop the original
+    /// dial from progressing. Without a shared budget, the existing family-based
+    /// scheduling is unchanged.
+    pub fn set_tcp_fallback_budget(&mut self, budget: Arc<Semaphore>) {
+        self.config_mut().tcp_fallback_budget = Some(budget);
     }
 
     /// Set that all socket have `SO_REUSEADDR` set to the supplied value `reuse_address`.
@@ -482,8 +506,9 @@ where
     type Error = ConnectError;
     type Future = HttpConnecting<R>;
 
-    fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), Self::Error>> {
-        ready!(self.resolver.poll_ready(cx)).map_err(ConnectError::dns)?;
+    fn poll_ready(&mut self, _cx: &mut task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Only DNS destinations need resolver readiness. call_async acquires it
+        // on the same resolver instance that will start the lookup.
         Poll::Ready(Ok(()))
     }
 
@@ -556,26 +581,38 @@ where
 
         // If the host is already an IP addr (v4 or v6),
         // skip resolving the dns and start connecting right away.
-        let addrs = if let Some(addrs) = dns::SocketAddrs::try_parse(host, port) {
-            addrs
+        let sock = if let Some(addrs) = dns::SocketAddrs::try_parse(host, port) {
+            ConnectingTcp::new(addrs, config).connect().await?
         } else {
             let observation = crate::kd4_timing::Span::start("dns_lookup");
-            let result = resolve(&mut self.resolver, dns::Name::new(host.into())).await;
-            observation.finish(result.is_ok());
-            let addrs = result.map_err(ConnectError::dns)?;
-            let addrs = addrs
-                .map(|mut addr| {
-                    set_port(&mut addr, port, dst.port().is_some());
-
-                    addr
-                })
-                .collect();
-            dns::SocketAddrs::new(addrs)
+            let explicit_port = dst.port().is_some();
+            // Consume a resolver-specific error before awaiting either lookup path.
+            // Custom resolvers need not make their error or address iterator Send.
+            let resolution = match resolve(&mut self.resolver, dns::Name::new(host.into())).await {
+                Ok(resolution) => resolution,
+                Err(error) => {
+                    observation.finish(false);
+                    return Err(ConnectError::dns(error));
+                }
+            };
+            match resolution {
+                Resolution::Complete(lookup) => {
+                    let addrs = {
+                        let result = lookup.await;
+                        observation.finish(result.is_ok());
+                        let addrs = result.map_err(ConnectError::dns)?.map(|mut addr| {
+                            set_port(&mut addr, port, explicit_port);
+                            addr
+                        });
+                        dns::SocketAddrs::new(addrs.collect())
+                    };
+                    connect_resolved(addrs, config).await?
+                }
+                Resolution::Streaming(batches) => {
+                    connect_batches(batches, observation, config, port, explicit_port).await?
+                }
+            }
         };
-
-        let c = ConnectingTcp::new(addrs, config);
-
-        let sock = c.connect().await?;
 
         if let Err(e) = sock.set_nodelay(config.nodelay) {
             warn!("tcp set_nodelay error: {}", e);
@@ -722,6 +759,52 @@ impl StdError for ConnectError {
     }
 }
 
+async fn connect_resolved(
+    addrs: dns::SocketAddrs,
+    config: &Config,
+) -> Result<TcpStream, ConnectError> {
+    let (Some(delay), Some(budget)) = (config.happy_eyeballs_timeout, &config.tcp_fallback_budget)
+    else {
+        return ConnectingTcp::new(addrs, config).connect().await;
+    };
+    let eligible =
+        addrs.filter_by_local_address(config.local_address_ipv4, config.local_address_ipv6);
+    let len = eligible.len();
+    if len <= 1 {
+        return ConnectingTcp::new(eligible, config).connect().await;
+    }
+    let timeout = per_address_timeout(config.connect_timeout, len);
+    let (mut preferred, mut other) = eligible.split_by_preference();
+    let order = (0..len).map(move |attempt| {
+        if attempt % 2 == 0 {
+            preferred.next().or_else(|| other.next())
+        } else {
+            other.next().or_else(|| preferred.next())
+        }
+        .expect("split preserves the eligible address count")
+    });
+    staggered::connect(order, delay, budget, |addr| async move {
+        debug!("connecting to {}", addr);
+        connect(&addr, config, timeout).await.map_err(|mut error| {
+            error.addr = Some(addr);
+            error
+        })
+    })
+    .await
+    .map_err(|error| error.unwrap_or_else(no_usable_address))
+}
+
+fn per_address_timeout(timeout: Option<Duration>, len: usize) -> Option<Duration> {
+    timeout.and_then(|timeout| timeout.checked_div(len.try_into().unwrap_or(u32::MAX)))
+}
+
+fn no_usable_address() -> ConnectError {
+    ConnectError::new(
+        "tcp connect error",
+        io::Error::new(io::ErrorKind::NotConnected, "Network unreachable"),
+    )
+}
+
 struct ConnectingTcp<'a> {
     preferred: ConnectingTcpRemote,
     fallback: Option<ConnectingTcpFallback>,
@@ -730,31 +813,27 @@ struct ConnectingTcp<'a> {
 
 impl<'a> ConnectingTcp<'a> {
     fn new(remote_addrs: dns::SocketAddrs, config: &'a Config) -> Self {
-        if let Some(fallback_timeout) = config.happy_eyeballs_timeout {
-            let (preferred_addrs, fallback_addrs) = remote_addrs
-                .split_by_preference(config.local_address_ipv4, config.local_address_ipv6);
-            if fallback_addrs.is_empty() {
-                return ConnectingTcp {
-                    preferred: ConnectingTcpRemote::new(preferred_addrs, config.connect_timeout),
-                    fallback: None,
-                    config,
-                };
-            }
+        let remote_addrs = remote_addrs.filter_by_local_address(
+            config.local_address_ipv4,
+            config.local_address_ipv6,
+        );
+        let connect_timeout = per_address_timeout(config.connect_timeout, remote_addrs.len());
 
-            ConnectingTcp {
-                preferred: ConnectingTcpRemote::new(preferred_addrs, config.connect_timeout),
-                fallback: Some(ConnectingTcpFallback {
-                    delay: tokio::time::sleep(fallback_timeout),
-                    remote: ConnectingTcpRemote::new(fallback_addrs, config.connect_timeout),
-                }),
-                config,
-            }
+        let (preferred, fallback) = if let Some(delay) = config.happy_eyeballs_timeout {
+            let (preferred, fallback) = remote_addrs.split_by_preference();
+            let fallback = (!fallback.is_empty()).then(|| ConnectingTcpFallback {
+                delay: tokio::time::sleep(delay),
+                remote: ConnectingTcpRemote::new(fallback, connect_timeout),
+            });
+            (preferred, fallback)
         } else {
-            ConnectingTcp {
-                preferred: ConnectingTcpRemote::new(remote_addrs, config.connect_timeout),
-                fallback: None,
-                config,
-            }
+            (remote_addrs, None)
+        };
+
+        Self {
+            preferred: ConnectingTcpRemote::new(preferred, connect_timeout),
+            fallback,
+            config,
         }
     }
 }
@@ -771,8 +850,6 @@ struct ConnectingTcpRemote {
 
 impl ConnectingTcpRemote {
     fn new(addrs: dns::SocketAddrs, connect_timeout: Option<Duration>) -> Self {
-        let connect_timeout = connect_timeout.and_then(|t| t.checked_div(addrs.len() as u32));
-
         Self {
             addrs,
             connect_timeout,
@@ -785,7 +862,7 @@ impl ConnectingTcpRemote {
         let mut err = None;
         for addr in &mut self.addrs {
             debug!("connecting to {}", addr);
-            match connect(&addr, config, self.connect_timeout)?.await {
+            match connect(&addr, config, self.connect_timeout).await {
                 Ok(tcp) => {
                     debug!("connected to {}", addr);
                     return Ok(tcp);
@@ -803,10 +880,7 @@ impl ConnectingTcpRemote {
 
         match err {
             Some(e) => Err(e),
-            None => Err(ConnectError::new(
-                "tcp connect error",
-                std::io::Error::new(std::io::ErrorKind::NotConnected, "Network unreachable"),
-            )),
+            None => Err(no_usable_address()),
         }
     }
 }
@@ -839,11 +913,11 @@ fn bind_local_address(
     Ok(())
 }
 
-fn connect(
+async fn connect(
     addr: &SocketAddr,
     config: &Config,
     connect_timeout: Option<Duration>,
-) -> Result<impl Future<Output = Result<TcpStream, ConnectError>>, ConnectError> {
+) -> Result<TcpStream, ConnectError> {
     // TODO(eliza): if Tokio's `TcpSocket` gains support for setting the
     // keepalive timeout, it would be nice to use that instead of socket2,
     // and avoid the unsafe `into_raw_fd`/`from_raw_fd` dance...
@@ -963,20 +1037,18 @@ fn connect(
     }
 
     let connect = socket.connect(*addr);
-    Ok(async move {
-        let observation = crate::kd4_timing::Span::start("tcp_connect");
-        let result = match connect_timeout {
-            Some(dur) => match tokio::time::timeout(dur, connect).await {
-                Ok(Ok(s)) => Ok(s),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(io::Error::new(io::ErrorKind::TimedOut, e)),
-            },
-            None => connect.await,
-        }
-        .map_err(ConnectError::m("tcp connect error"));
-        observation.finish(result.is_ok());
-        result
-    })
+    let observation = crate::kd4_timing::Span::start("tcp_connect");
+    let result = match connect_timeout {
+        Some(dur) => match tokio::time::timeout(dur, connect).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(io::Error::new(io::ErrorKind::TimedOut, e)),
+        },
+        None => connect.await,
+    }
+    .map_err(ConnectError::m("tcp connect error"));
+    observation.finish(result.is_ok());
+    result
 }
 
 impl ConnectingTcp<'_> {
@@ -1013,6 +1085,87 @@ impl ConnectingTcp<'_> {
     }
 }
 
+// Streaming lookups supply at most one batch per address family. Race the first
+// batch against arrival of the other without dropping either future.
+async fn connect_batches(
+    mut batches: AddressBatches,
+    observation: crate::kd4_timing::Span,
+    config: &Config,
+    port: u16,
+    explicit_port: bool,
+) -> Result<TcpStream, ConnectError> {
+    let mut observation = Some(observation);
+    let mut next = async || {
+        loop {
+            let batch = batches.next().await;
+            if let Some(observation) = observation.take() {
+                observation.finish(!matches!(&batch, Some(Err(_))));
+            }
+            let Some(batch) = batch else {
+                return Ok::<_, ConnectError>(None);
+            };
+            let addrs = batch.map_err(ConnectError::dns)?.map(|mut addr| {
+                set_port(&mut addr, port, explicit_port);
+                addr
+            });
+            let addrs = dns::SocketAddrs::new(addrs.collect()).filter_by_local_address(
+                config.local_address_ipv4,
+                config.local_address_ipv6,
+            );
+            if !addrs.is_empty() {
+                // The total count isn't known yet. The caller's connection
+                // deadline still covers DNS and both batches.
+                let timeout = per_address_timeout(config.connect_timeout, addrs.len());
+                return Ok(Some(ConnectingTcpRemote::new(addrs, timeout)));
+            }
+        }
+    };
+    let Some(mut first) = next().await? else {
+        return ConnectingTcp::new(dns::SocketAddrs::new(Vec::new()), config)
+            .connect()
+            .await;
+    };
+
+    let deadline = config
+        .happy_eyeballs_timeout
+        .map(|delay| tokio::time::Instant::now() + delay);
+    let preferred = pin!(first.connect(config));
+    let arrival = pin!(next());
+    match futures_util::future::select(preferred, arrival).await {
+        Either::Left((Ok(socket), _)) => Ok(socket),
+        Either::Left((Err(error), arrival)) => match arrival.await? {
+            Some(mut late) => late.connect(config).await,
+            None => Err(error),
+        },
+        Either::Right((Ok(None), preferred)) => preferred.await,
+        Either::Right((Err(error), _)) => Err(error),
+        Either::Right((Ok(Some(mut late)), preferred)) => {
+            let Some(deadline) = deadline else {
+                return match preferred.await {
+                    Ok(socket) => Ok(socket),
+                    Err(_) => late.connect(config).await,
+                };
+            };
+            let fallback_delay = pin!(tokio::time::sleep_until(deadline));
+            let fallback = pin!(async move { late.connect(config).await });
+            let (result, remaining) =
+                match futures_util::future::select(preferred, fallback_delay).await {
+                    Either::Left((result, _)) => (result, Either::Left(fallback)),
+                    Either::Right(((), preferred)) => {
+                        futures_util::future::select(preferred, fallback)
+                            .await
+                            .factor_first()
+                    }
+                };
+            if result.is_err() {
+                remaining.await
+            } else {
+                result
+            }
+        }
+    }
+}
+
 /// Respect explicit ports in the URI, if none, either
 /// keep non `0` ports resolved from a custom dns resolver,
 /// or use the default port for the scheme.
@@ -1020,6 +1173,187 @@ fn set_port(addr: &mut SocketAddr, host_port: u16, explicit: bool) {
     if explicit || addr.port() == 0 {
         addr.set_port(host_port)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{Ready, ready};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+    use tower_service::Service;
+
+    struct Resolver {
+        reserved: Arc<AtomicBool>,
+        owns: bool,
+        addresses: Vec<SocketAddr>,
+    }
+
+    impl Clone for Resolver {
+        fn clone(&self) -> Self {
+            Self {
+                reserved: self.reserved.clone(),
+                owns: false,
+                addresses: self.addresses.clone(),
+            }
+        }
+    }
+
+    impl Drop for Resolver {
+        fn drop(&mut self) {
+            if self.owns {
+                self.reserved.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Service<dns::Name> for Resolver {
+        type Response = std::vec::IntoIter<SocketAddr>;
+        type Error = io::Error;
+        type Future = Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.owns || !self.reserved.swap(true, Ordering::SeqCst) {
+                self.owns = true;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn call(&mut self, _: dns::Name) -> Self::Future {
+            assert!(self.owns, "call requires a reservation on this resolver");
+            self.owns = false;
+            self.reserved.store(false, Ordering::SeqCst);
+            ready(Ok(self.addresses.clone().into_iter()))
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_can_use_the_second_streamed_address_batch() {
+        let preferred = tokio::net::TcpSocket::new_v6().unwrap();
+        preferred.bind("[::1]:0".parse().unwrap()).unwrap();
+        let first = preferred.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = listener.local_addr().unwrap();
+        // The first port remains owned and bound, but isn't accepting connections.
+        let mut endpoints = [first, second].into_iter();
+        let batches = AddressBatches::from_poll_fn(move |_| {
+            Poll::Ready(endpoints.next().map(|address| {
+                let addresses = Box::new(std::iter::once(address)) as Box<dyn Iterator<Item = _> + Send>;
+                Ok(addresses)
+            }))
+        });
+
+        let mut connector = HttpConnector::new();
+        connector.set_happy_eyeballs_timeout(Some(Duration::ZERO));
+        let socket = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_batches(
+                batches,
+                crate::kd4_timing::Span::start("dns_lookup"),
+                &connector.config,
+                80,
+                false,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(socket.peer_addr().unwrap(), second);
+    }
+
+    #[tokio::test]
+    async fn connector_reserves_dns_on_the_call_instance_and_skips_it_for_ips() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reserved = Arc::new(AtomicBool::new(false));
+        let mut connector = HttpConnector::new_with_resolver(Resolver {
+            reserved: reserved.clone(),
+            owns: false,
+            addresses: vec![addr],
+        });
+
+        let limit = Duration::from_secs(2);
+        tokio::time::timeout(limit, std::future::poll_fn(|cx| connector.poll_ready(cx)))
+            .await.unwrap().unwrap();
+        let stream = tokio::time::timeout(
+            limit, connector.call(Uri::from_static("http://example.test/")),
+        ).await.unwrap().unwrap();
+        assert_eq!(stream.inner().peer_addr().unwrap(), addr);
+        assert!(!reserved.swap(true, Ordering::SeqCst));
+
+        tokio::time::timeout(limit, std::future::poll_fn(|cx| connector.poll_ready(cx)))
+            .await.unwrap().unwrap();
+        let stream = tokio::time::timeout(
+            limit, connector.call(format!("http://{addr}/").parse().unwrap()),
+        ).await.unwrap().unwrap();
+        assert_eq!(stream.inner().peer_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
+    async fn local_family_filter_and_timeout_split_do_not_depend_on_racing() {
+        let addresses = [
+            "[::1]:80".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            "127.0.0.2:80".parse().unwrap(),
+        ];
+        let total = Duration::from_millis(120);
+        for delay in [None, Some(Duration::ZERO), Some(total), Some(total * 2)] {
+            let mut connector = HttpConnector::new();
+            connector.set_connect_timeout(Some(total));
+            connector.set_happy_eyeballs_timeout(delay);
+            let config = &connector.config;
+            let connecting = ConnectingTcp::new(dns::SocketAddrs::new(addresses.to_vec()), config);
+            assert_eq!(connecting.preferred.connect_timeout, Some(total / 3));
+            assert_eq!(connecting.fallback.is_some(), delay.is_some());
+            if let Some(fallback) = connecting.fallback {
+                assert_eq!(fallback.remote.connect_timeout, Some(total / 3));
+            }
+
+            for local in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+                connector.set_local_address(Some(local));
+                let connecting =
+                    ConnectingTcp::new(dns::SocketAddrs::new(addresses.to_vec()), &connector.config);
+                assert!(connecting.fallback.is_none());
+                let eligible: Vec<_> = connecting.preferred.addrs.collect();
+                assert!(!eligible.is_empty());
+                assert!(eligible.iter().all(|addr| addr.is_ipv4() == local.is_ipv4()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_error_does_not_skip_later_address() {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut connector = HttpConnector::new();
+        connector.set_local_addresses(Ipv4Addr::new(192, 0, 2, 100), Ipv6Addr::LOCALHOST);
+        connector.set_happy_eyeballs_timeout(None);
+        let first = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), addr.port());
+        let cannot_bind = connect(&first, &connector.config, Some(Duration::from_secs(1)))
+            .await.unwrap_err();
+        assert_eq!(cannot_bind.to_string(), "tcp bind local error");
+        let addrs = dns::SocketAddrs::new(vec![first, addr]);
+        let stream = ConnectingTcp::new(addrs, &connector.config).connect().await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_keepalive_disable_survives_interval_and_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connector = HttpConnector::new();
+        let destination: Uri = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        connector.set_keepalive_interval(Some(Duration::from_secs(10)));
+        connector.set_keepalive_retries(Some(3));
+        connector.set_keepalive(None);
+        let io = connector.call(destination.clone()).await.unwrap();
+        assert!(!socket2::SockRef::from(io.inner()).keepalive().unwrap());
+        connector.set_keepalive(Some(Duration::from_secs(10)));
+        let io = connector.call(destination).await.unwrap();
+        assert!(socket2::SockRef::from(io.inner()).keepalive().unwrap());
+    }
 }
 
 

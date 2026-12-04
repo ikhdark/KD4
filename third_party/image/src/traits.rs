@@ -127,7 +127,7 @@ impl Enlargeable for f64 {
     type Larger = f64;
 }
 
-/// Linear interpolation without involving floating numbers.
+/// Linear interpolation using a component-specific ratio type.
 pub trait Lerp: Bounded + NumCast {
     type Ratio: Primitive;
 
@@ -163,8 +163,26 @@ impl Lerp for f32 {
     type Ratio = f32;
 
     fn lerp(a: Self, b: Self, ratio: Self::Ratio) -> Self {
-        a + (b - a) * ratio
+        if ratio == 0.0 {
+            a
+        } else if ratio == 1.0 {
+            b
+        } else {
+            // Widen before subtracting so the delta of two finite f32s cannot overflow.
+            let a = a as f64;
+            let b = b as f64;
+            (a + (b - a) * ratio as f64) as f32
+        }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lerp_f32_preserves_endpoints_and_handles_large_deltas() {
+    assert_eq!(f32::lerp(f32::MAX, -f32::MAX, 0.5), 0.0);
+    assert_eq!(f32::lerp(1.0, 1e-10, 1.0), 1e-10);
+    assert_eq!(f32::lerp(-0.0, 1.0, 0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(f32::lerp(0.25, 0.75, 0.5), 0.5);
 }
 
 /// The pixel with an associated `ColorType`.
@@ -377,7 +395,25 @@ pub(crate) mod private {
         dispatch_transform_from_sealed::<P>(transform, Into::layout(PrivateToken))
     }
 
+    pub(crate) fn prepare_rgb_from_sealed<P: SealedPixelWithColorType>(
+        from: &moxcms::ColorProfile,
+        from_layout: moxcms::Layout,
+        into: &moxcms::ColorProfile,
+        into_layout: moxcms::Layout,
+    ) -> Option<cicp::RgbExecutor<P::TransformableSubpixel>> {
+        <P::TransformableSubpixel as HelpDispatchTransform>::rgb_executor(
+            from, from_layout, into, into_layout,
+        )
+    }
+
     pub(crate) trait HelpDispatchTransform: Sized + 'static {
+        fn rgb_executor(
+            from: &moxcms::ColorProfile,
+            from_layout: moxcms::Layout,
+            into: &moxcms::ColorProfile,
+            into_layout: moxcms::Layout,
+        ) -> Option<cicp::RgbExecutor<Self>>;
+
         fn transform_on<O: SealedPixelWithColorType<TransformableSubpixel = Self>>(
             transform: &cicp::CicpTransform,
             into: LayoutWithColor,
@@ -385,6 +421,20 @@ pub(crate) mod private {
     }
 
     impl HelpDispatchTransform for u8 {
+        fn rgb_executor(
+            from: &moxcms::ColorProfile,
+            from_layout: moxcms::Layout,
+            into: &moxcms::ColorProfile,
+            into_layout: moxcms::Layout,
+        ) -> Option<cicp::RgbExecutor<Self>> {
+            let executor = from
+                .create_transform_8bit(from_layout, into, into_layout, Default::default())
+                .ok()?;
+            Some(Box::new(move |input: &[u8], output: &mut [u8]| {
+                executor.transform(input, output).expect("transform failed")
+            }))
+        }
+
         fn transform_on<O: SealedPixelWithColorType<TransformableSubpixel = Self>>(
             transform: &cicp::CicpTransform,
             into: LayoutWithColor,
@@ -394,6 +444,20 @@ pub(crate) mod private {
     }
 
     impl HelpDispatchTransform for u16 {
+        fn rgb_executor(
+            from: &moxcms::ColorProfile,
+            from_layout: moxcms::Layout,
+            into: &moxcms::ColorProfile,
+            into_layout: moxcms::Layout,
+        ) -> Option<cicp::RgbExecutor<Self>> {
+            let executor = from
+                .create_transform_16bit(from_layout, into, into_layout, Default::default())
+                .ok()?;
+            Some(Box::new(move |input: &[u16], output: &mut [u16]| {
+                executor.transform(input, output).expect("transform failed")
+            }))
+        }
+
         fn transform_on<O: SealedPixelWithColorType<TransformableSubpixel = Self>>(
             transform: &cicp::CicpTransform,
             into: LayoutWithColor,
@@ -403,6 +467,20 @@ pub(crate) mod private {
     }
 
     impl HelpDispatchTransform for f32 {
+        fn rgb_executor(
+            from: &moxcms::ColorProfile,
+            from_layout: moxcms::Layout,
+            into: &moxcms::ColorProfile,
+            into_layout: moxcms::Layout,
+        ) -> Option<cicp::RgbExecutor<Self>> {
+            let executor = from
+                .create_transform_f32(from_layout, into, into_layout, Default::default())
+                .ok()?;
+            Some(Box::new(move |input: &[f32], output: &mut [f32]| {
+                executor.transform(input, output).expect("transform failed")
+            }))
+        }
+
         fn transform_on<O: SealedPixelWithColorType<TransformableSubpixel = Self>>(
             transform: &cicp::CicpTransform,
             into: LayoutWithColor,
@@ -477,16 +555,18 @@ pub trait Pixel: Copy + Clone {
         d: Self::Subpixel,
     ) -> Self;
 
-    /// Returns a view into a slice.
+    /// Returns a view into a slice containing exactly `Self::CHANNEL_COUNT` components.
     ///
-    /// Note: The slice length is not checked on creation. Thus the caller has to ensure
-    /// that the slice is long enough to prevent panics if the pixel is used later on.
+    /// # Panics
+    ///
+    /// Panics if the length of the slice is not exactly `Self::CHANNEL_COUNT`.
     fn from_slice(slice: &[Self::Subpixel]) -> &Self;
 
-    /// Returns mutable view into a mutable slice.
+    /// Returns a mutable view into a slice containing exactly `Self::CHANNEL_COUNT` components.
     ///
-    /// Note: The slice length is not checked on creation. Thus the caller has to ensure
-    /// that the slice is long enough to prevent panics if the pixel is used later on.
+    /// # Panics
+    ///
+    /// Panics if the length of the slice is not exactly `Self::CHANNEL_COUNT`.
     fn from_slice_mut(slice: &mut [Self::Subpixel]) -> &mut Self;
 
     /// Convert this pixel to RGB

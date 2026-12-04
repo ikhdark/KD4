@@ -8,7 +8,8 @@ use tokio::{
 };
 
 use tungstenite::{
-    error::{Error, UrlError},
+    client::uri_port,
+    error::Error,
     handshake::client::{Request, Response},
     protocol::WebSocketConfig,
 };
@@ -88,35 +89,40 @@ async fn connect(
     connector: Option<Connector>,
 ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), Error> {
     let domain = domain(&request)?;
-    let port = request
-        .uri()
-        .port_u16()
-        .or_else(|| match request.uri().scheme_str() {
-            Some("wss") => Some(443),
-            Some("ws") => Some(80),
-            _ => None,
-        })
-        .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
+    let port = uri_port(request.uri())?;
 
-    let socket = connect_socket(&request, &domain, port).await?;
-
-    if disable_nagle {
-        socket.set_nodelay(true)?;
-    }
+    let socket = connect_socket(&request, &domain, port, disable_nagle).await?;
 
     crate::tls::client_async_tls_with_config(request, socket, config, connector).await
 }
 
-async fn connect_socket(request: &Request, domain: &str, port: u16) -> Result<TcpStream, Error> {
+async fn connect_socket(
+    #[cfg_attr(not(feature = "proxy"), allow(unused_variables))] request: &Request,
+    domain: &str,
+    port: u16,
+    disable_nagle: bool,
+) -> Result<TcpStream, Error> {
     #[cfg(feature = "proxy")]
     if let Some(proxy) = tungstenite::proxy::ProxyConfig::from_env(request.uri())? {
-        let addr = proxy.authority();
-        let socket = connect_happy_eyeballs(addr).await.map_err(Error::Io)?;
-        return crate::proxy::connect_via_proxy(socket, &proxy, domain, port).await;
+        let socket = connect_happy_eyeballs((unbracket_host(&proxy.host), proxy.port)).await?;
+        if disable_nagle {
+            socket.set_nodelay(true)?;
+        }
+        return crate::proxy::connect_tcp_via_proxy(socket, &proxy, domain, port).await;
     }
 
-    let addr = format!("{domain}:{port}");
-    connect_happy_eyeballs(addr).await.map_err(Error::Io)
+    let socket = connect_happy_eyeballs((domain, port)).await?;
+    if disable_nagle {
+        socket.set_nodelay(true)?;
+    }
+    Ok(socket)
+}
+
+#[cfg(feature = "proxy")]
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 async fn connect_happy_eyeballs(addr: impl tokio::net::ToSocketAddrs) -> io::Result<TcpStream> {

@@ -12,7 +12,7 @@ use super::body::{self, Body};
 #[cfg(feature = "multipart")]
 use super::multipart;
 use super::Client;
-#[cfg(any(feature = "multipart", feature = "form", feature = "json"))]
+#[cfg(all(test, any(feature = "multipart", feature = "form")))]
 use crate::header::CONTENT_TYPE;
 use crate::header::{HeaderMap, HeaderName, HeaderValue};
 use crate::{async_impl, Method, Url};
@@ -120,21 +120,14 @@ impl Request {
     /// None is returned if a body is which can not be cloned. This can be because the body is a
     /// stream.
     pub fn try_clone(&self) -> Option<Request> {
-        let body = if let Some(ref body) = self.body.as_ref() {
-            if let Some(body) = body.try_clone() {
-                Some(body)
-            } else {
-                return None;
-            }
-        } else {
-            None
+        let body = match self.body.as_ref() {
+            Some(body) => Some(body.try_clone()?),
+            None => None,
         };
-        let mut req = Request::new(self.method().clone(), self.url().clone());
-        *req.timeout_mut() = self.timeout().copied();
-        *req.headers_mut() = self.headers().clone();
-        *req.version_mut() = self.version().clone();
-        req.body = body;
-        Some(req)
+        Some(Request {
+            inner: self.inner.try_clone()?,
+            body,
+        })
     }
 
     pub(crate) fn into_async(self) -> (async_impl::Request, Option<body::Sender>) {
@@ -144,7 +137,10 @@ impl Request {
         let body = self.body.and_then(|body| {
             let (tx, body, len) = body.into_async();
             if let Some(len) = len {
-                req_async.headers_mut().insert(CONTENT_LENGTH, len.into());
+                req_async
+                    .headers_mut()
+                    .entry(CONTENT_LENGTH)
+                    .or_insert(len.into());
             }
             *req_async.body_mut() = Some(body);
             tx
@@ -157,17 +153,14 @@ impl RequestBuilder {
     pub(crate) fn new(client: Client, request: crate::Result<Request>) -> RequestBuilder {
         let mut builder = RequestBuilder { client, request };
 
-        let auth = builder
-            .request
-            .as_mut()
-            .ok()
-            .and_then(|req| async_impl::request::extract_authority(req.url_mut()));
-
-        if let Some((username, password)) = auth {
-            builder.basic_auth(username, password)
-        } else {
-            builder
+        if let Ok(ref mut req) = builder.request {
+            match async_impl::request::extract_authority(req.url_mut()) {
+                Ok(Some((username, password))) => return builder.basic_auth(username, password),
+                Ok(None) => {}
+                Err(err) => builder.request = Err(err),
+            }
         }
+        builder
     }
 
     /// Assemble a builder starting from an existing `Client` and a `Request`.
@@ -198,11 +191,11 @@ impl RequestBuilder {
         <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
         <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
     {
-        self.header_sensitive(key, value, false)
+        self.header_with_mode(key, value, false)
     }
 
     /// Add a `Header` to this Request with ability to define if header_value is sensitive.
-    fn header_sensitive<K, V>(mut self, key: K, value: V, sensitive: bool) -> RequestBuilder
+    fn header_with_mode<K, V>(mut self, key: K, value: V, replace_sensitive: bool) -> RequestBuilder
     where
         HeaderName: TryFrom<K>,
         HeaderValue: TryFrom<V>,
@@ -214,13 +207,12 @@ impl RequestBuilder {
             match <HeaderName as TryFrom<K>>::try_from(key) {
                 Ok(key) => match <HeaderValue as TryFrom<V>>::try_from(value) {
                     Ok(mut value) => {
-                        // We want to potentially make an unsensitive header
-                        // to be sensitive, not the reverse. So, don't turn off
-                        // a previously sensitive header.
-                        if sensitive {
+                        if replace_sensitive {
                             value.set_sensitive(true);
+                            req.headers_mut().insert(key, value);
+                        } else {
+                            req.inner.append_header(key, value);
                         }
-                        req.headers_mut().append(key, value);
                     }
                     Err(e) => error = Some(crate::error::builder(e.into())),
                 },
@@ -260,7 +252,7 @@ impl RequestBuilder {
     /// ```
     pub fn headers(mut self, headers: crate::header::HeaderMap) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
-            crate::util::replace_headers(req.headers_mut(), headers);
+            req.inner.replace_headers(headers);
         }
         self
     }
@@ -282,7 +274,7 @@ impl RequestBuilder {
         P: fmt::Display,
     {
         let header_value = crate::util::basic_auth(username, password);
-        self.header_sensitive(crate::header::AUTHORIZATION, header_value, true)
+        self.header_with_mode(crate::header::AUTHORIZATION, header_value, true)
     }
 
     /// Enable HTTP bearer authentication.
@@ -301,7 +293,7 @@ impl RequestBuilder {
         T: fmt::Display,
     {
         let header_value = format!("Bearer {token}");
-        self.header_sensitive(crate::header::AUTHORIZATION, &*header_value, true)
+        self.header_with_mode(crate::header::AUTHORIZATION, &*header_value, true)
     }
 
     /// Set the request body.
@@ -349,6 +341,7 @@ impl RequestBuilder {
     /// ```
     pub fn body<T: Into<Body>>(mut self, body: T) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
+            req.inner.clear_auto_body_headers();
             *req.body_mut() = Some(body.into());
         }
         self
@@ -358,7 +351,8 @@ impl RequestBuilder {
     ///
     /// The timeout is applied from when the request starts connecting until the
     /// response body has finished. It affects only this request and overrides
-    /// the timeout configured using `ClientBuilder::timeout()`.
+    /// the timeout configured using `ClientBuilder::timeout()`. An upload reader
+    /// call already running when the timeout expires cannot be interrupted.
     pub fn timeout(mut self, timeout: Duration) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             *req.timeout_mut() = Some(timeout);
@@ -461,7 +455,7 @@ impl RequestBuilder {
     /// # Errors
     ///
     /// This method fails if the passed value cannot be serialized into
-    /// url encoded format
+    /// url encoded format. An existing `Content-Type` is preserved.
     #[cfg(feature = "form")]
     #[cfg_attr(docsrs, doc(cfg(feature = "form")))]
     pub fn form<T: Serialize + ?Sized>(mut self, form: &T) -> RequestBuilder {
@@ -469,11 +463,10 @@ impl RequestBuilder {
         if let Ok(ref mut req) = self.request {
             match serde_urlencoded::to_string(form) {
                 Ok(body) => {
-                    req.headers_mut()
-                        .entry(CONTENT_TYPE)
-                        .or_insert(HeaderValue::from_static(
-                            "application/x-www-form-urlencoded",
-                        ));
+                    req.inner.clear_auto_body_headers();
+                    req.inner.set_default_content_type(HeaderValue::from_static(
+                        "application/x-www-form-urlencoded",
+                    ));
                     *req.body_mut() = Some(body.into());
                 }
                 Err(err) => error = Some(crate::error::builder(err)),
@@ -523,9 +516,9 @@ impl RequestBuilder {
         if let Ok(ref mut req) = self.request {
             match serde_json::to_vec(json) {
                 Ok(body) => {
-                    req.headers_mut()
-                        .entry(CONTENT_TYPE)
-                        .or_insert_with(|| HeaderValue::from_static("application/json"));
+                    req.inner.clear_auto_body_headers();
+                    req.inner
+                        .set_default_content_type(HeaderValue::from_static("application/json"));
                     *req.body_mut() = Some(body.into());
                 }
                 Err(err) => error = Some(crate::error::builder(err)),
@@ -558,18 +551,17 @@ impl RequestBuilder {
     /// See [`multipart`](multipart/) for more examples.
     #[cfg(feature = "multipart")]
     #[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
-    pub fn multipart(self, mut multipart: multipart::Form) -> RequestBuilder {
-        let mut builder = self.header(
-            CONTENT_TYPE,
-            format!("multipart/form-data; boundary={}", multipart.boundary()).as_str(),
-        );
-        if let Ok(ref mut req) = builder.request {
-            *req.body_mut() = Some(match multipart.compute_length() {
+    pub fn multipart(mut self, mut multipart: multipart::Form) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            let length = multipart.compute_length();
+            // The blocking body supplies its known wire length when it is adapted.
+            req.inner.set_multipart_headers(multipart.boundary(), None);
+            *req.body_mut() = Some(match length {
                 Some(length) => Body::sized(multipart.reader(), length),
                 None => Body::new(multipart.reader()),
-            })
+            });
         }
-        builder
+        self
     }
 
     /// Build a `Request`, which can be inspected, modified and executed with
@@ -696,4 +688,113 @@ fn fmt_request_fields<'a, 'b>(
         .field("headers", req.headers())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn audited_blocking_request_clone_preserves_imported_extensions() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct Marker(u32);
+
+        let mut request = HttpRequest::builder()
+            .uri("http://localhost/")
+            .extension(Marker(42))
+            .body("payload")
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("x-regression", HeaderValue::from_static("test"));
+        let request = Request::try_from(request).unwrap();
+        let cloned = request.try_clone().unwrap();
+        assert_eq!(cloned.inner.extensions().get::<Marker>(), Some(&Marker(42)));
+        assert_eq!(cloned.headers()["x-regression"], "test");
+        assert_eq!(cloned.body().unwrap().as_bytes(), Some(&b"payload"[..]));
+    }
+
+    #[cfg(feature = "multipart")]
+    #[test]
+    fn audited_blocking_replaces_multipart_content_type() {
+        let form = multipart::Form::new().text("second", "value");
+        let expected = format!("multipart/form-data; boundary={}", form.boundary());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut request = client
+            .post("http://localhost/")
+            .header(CONTENT_TYPE, "text/plain")
+            .multipart(multipart::Form::new().text("first", "value"))
+            .multipart(form)
+            .build()
+            .unwrap();
+        let headers = request.headers().get_all(CONTENT_TYPE);
+        assert_eq!(headers.iter().count(), 1);
+        assert_eq!(headers.iter().next().unwrap(), expected.as_str());
+        let wire = request.body_mut().as_mut().unwrap().buffer().unwrap();
+        assert!(!String::from_utf8_lossy(wire).contains("first"));
+        assert!(String::from_utf8_lossy(wire)
+            .starts_with(&format!("--{}\r\n", expected.split_once('=').unwrap().1)));
+    }
+
+    #[cfg(feature = "form")]
+    #[test]
+    fn audited_blocking_urlencoded_form_preserves_explicit_content_type() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let request = client
+            .post("http://localhost/")
+            .header(CONTENT_TYPE, "application/custom")
+            .form(&[("key", "value")])
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()[CONTENT_TYPE], "application/custom");
+        assert_eq!(request.body().unwrap().as_bytes(), Some(&b"key=value"[..]));
+    }
+
+    #[test]
+    fn audited_blocking_request_auth_replaces_and_rejects_invalid_userinfo() {
+        use crate::header::AUTHORIZATION;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let request = client
+            .get("http://user:password@localhost/")
+            .bearer_auth("override")
+            .build()
+            .unwrap();
+        assert_eq!(request.url().username(), "");
+        assert_eq!(request.headers().get_all(AUTHORIZATION).iter().count(), 1);
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer override");
+        assert!(request.headers()[AUTHORIZATION].is_sensitive());
+        for url in ["http://%FF:pass@localhost/", "http://user:%FF@localhost/"] {
+            assert!(client.get(url).build().unwrap_err().is_builder());
+        }
+    }
+
+    #[cfg(feature = "multipart")]
+    #[test]
+    fn audited_blocking_request_restores_explicit_headers_when_replacing_multipart() {
+        use crate::header::CONTENT_LENGTH;
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let request = client
+            .post("http://localhost/")
+            .header(CONTENT_TYPE, "application/custom")
+            .multipart(multipart::Form::new().text("field", "value"))
+            .header(CONTENT_LENGTH, 3u64)
+            .body("new")
+            .build()
+            .unwrap();
+        let (request, sender) = request.into_async();
+        assert!(sender.is_none());
+        assert_eq!(request.headers()[CONTENT_TYPE], "application/custom");
+        assert_eq!(request.headers()[CONTENT_LENGTH], "3");
+        assert_eq!(request.body().unwrap().as_bytes(), Some(&b"new"[..]));
+
+        let request = client
+            .post("http://localhost/")
+            .multipart(multipart::Form::new().text("field", "value"))
+            .body(Body::new(std::io::empty()))
+            .build()
+            .unwrap();
+        let (request, _) = request.into_async();
+        assert!(!request.headers().contains_key(CONTENT_TYPE));
+        assert!(!request.headers().contains_key(CONTENT_LENGTH));
+    }
+}

@@ -64,7 +64,14 @@ pub(crate) fn ptsname(fd: BorrowedFd<'_>, mut buffer: Vec<u8>) -> io::Result<CSt
                 ) -> c::c_int
             }
             if let Some(func) = ptsname_r.get() {
-                func(borrowed_fd(fd), buffer.as_mut_ptr().cast(), buffer.len())
+                let r = func(borrowed_fd(fd), buffer.as_mut_ptr().cast(), buffer.len());
+                // Older FreeBSD versions return -1 and set errno; newer
+                // versions may return the error number directly.
+                if r == -1 {
+                    libc_errno::errno().0
+                } else {
+                    r
+                }
             } else {
                 c::ENOSYS
             }

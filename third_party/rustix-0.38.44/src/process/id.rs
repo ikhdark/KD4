@@ -130,6 +130,9 @@ pub fn getppid() -> Option<Pid> {
 
 /// `getpgid(pid)`—Returns the process group ID of the given process.
 ///
+/// Returns [`io::Errno::OPNOTSUPP`] if the ID is not visible in the current
+/// PID namespace.
+///
 /// # References
 ///  - [POSIX]
 ///  - [Linux]
@@ -156,6 +159,10 @@ pub fn setpgid(pid: Option<Pid>, pgid: Option<Pid>) -> io::Result<()> {
 
 /// `getpgrp()`—Returns the process' group ID.
 ///
+/// # Panics
+///
+/// Panics if the group ID is not visible in the current PID namespace.
+///
 /// # References
 ///  - [POSIX]
 ///  - [Linux]
@@ -169,6 +176,9 @@ pub fn getpgrp() -> Pid {
 }
 
 /// `getsid(pid)`—Get the session ID of the given process.
+///
+/// Returns [`io::Errno::OPNOTSUPP`] if the ID is not visible in the current
+/// PID namespace.
 ///
 /// # References
 ///  - [POSIX]

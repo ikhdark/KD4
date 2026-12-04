@@ -18,6 +18,10 @@ impl TransactionManager for AnyTransactionManager {
         conn.backend.begin(statement)
     }
 
+    fn begin_rollback_marker(conn: &AnyConnection) -> Option<usize> {
+        conn.backend.begin_rollback_marker()
+    }
+
     fn commit(conn: &mut AnyConnection) -> impl Future<Output = Result<(), Error>> + Send + '_ {
         conn.backend.commit()
     }

@@ -9,6 +9,7 @@ use crate::codec::UserError::*;
 use bytes::buf::Take;
 use std::{
     cmp::{self, Ordering},
+    collections::BTreeMap,
     fmt, io, mem,
     task::Waker,
 };
@@ -44,6 +45,9 @@ pub(super) struct Prioritize {
     /// associated buffered requests. This is the same strategy as `mpsc` in the
     /// futures library.
     pending_open: store::Queue<stream::NextOpen>,
+
+    /// Unsent promises, ordered by promised stream ID across parents.
+    pending_push: BTreeMap<StreamId, store::Key>,
 
     /// Connection level flow control governing sent data
     flow: FlowControl,
@@ -97,6 +101,7 @@ impl Prioritize {
             pending_send: store::Queue::new(),
             pending_capacity: store::Queue::new(),
             pending_open: store::Queue::new(),
+            pending_push: BTreeMap::new(),
             flow,
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
@@ -123,6 +128,24 @@ impl Prioritize {
         self.schedule_send(stream, task);
     }
 
+    pub fn queue_push_promise<B>(
+        &mut self,
+        promise: frame::PushPromise,
+        buffer: &mut Buffer<Frame<B>>,
+        parent: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) {
+        let previous = self.pending_push.insert(promise.promised_id(), parent.key());
+        debug_assert!(previous.is_none());
+        self.queue_frame(promise.into(), buffer, parent, task);
+    }
+
+    fn wake_next_promise(&mut self, parent: &mut store::Ptr) {
+        if let Some((_, &key)) = self.pending_push.iter().next() {
+            self.pending_send.push(&mut parent.resolve(key));
+        }
+    }
+
     pub fn schedule_send(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
         // If the stream is waiting to be opened, nothing more to do.
         if stream.is_send_ready() {
@@ -141,6 +164,10 @@ impl Prioritize {
         self.pending_open.push(stream);
     }
 
+    pub fn cancel_pending_open(&mut self, stream: &mut store::Ptr) {
+        self.pending_open.remove(stream);
+    }
+
     /// Send a data frame
     pub fn send_data<B>(
         &mut self,
@@ -156,12 +183,14 @@ impl Prioritize {
         let sz = frame.payload().remaining();
 
         if sz > MAX_WINDOW_SIZE as usize {
+            buffer.retire(frame.into());
             return Err(UserError::PayloadTooBig);
         }
 
         let sz = sz as WindowSize;
 
         if !stream.state.is_send_streaming() {
+            buffer.retire(frame.into());
             if stream.state.is_closed() {
                 return Err(InactiveStreamId);
             } else {
@@ -169,8 +198,16 @@ impl Prioritize {
             }
         }
 
-        // Update the buffered data counter
-        stream.buffered_send_data += sz as usize;
+        // Queued bytes must fit in the capacity request counter. Reject
+        // before changing the queue, credit or END_STREAM state.
+        let total = stream.buffered_send_data.checked_add(sz as usize);
+        match total {
+            Some(total) if total <= WindowSize::MAX as usize => stream.buffered_send_data = total,
+            _ => {
+                buffer.retire(frame.into());
+                return Err(UserError::PayloadTooBig);
+            }
+        }
 
         let span =
             tracing::trace_span!("send_data", sz, requested = stream.requested_send_capacity);
@@ -182,7 +219,7 @@ impl Prioritize {
         if (stream.requested_send_capacity as usize) < stream.buffered_send_data {
             // Update the target requested capacity
             stream.requested_send_capacity =
-                cmp::min(stream.buffered_send_data, WindowSize::MAX as usize) as WindowSize;
+                stream.buffered_send_data as WindowSize;
 
             // `try_assign_capacity` will queue the stream to `pending_capacity` if the capcaity
             // cannot be assigned at the time it is called.
@@ -228,34 +265,30 @@ impl Prioritize {
         stream: &mut store::Ptr,
         counts: &mut Counts,
     ) {
+        let capacity = (stream.buffered_send_data as WindowSize).saturating_add(capacity);
         let span = tracing::trace_span!(
             "reserve_capacity",
             ?stream.id,
-            requested = capacity,
-            effective = (capacity as usize) + stream.buffered_send_data,
+            effective = capacity,
             curr = stream.requested_send_capacity
         );
         let _e = span.enter();
 
-        // Actual capacity is `capacity` + the current amount of buffered data.
-        // If it were less, then we could never send out the buffered data.
-        let capacity = (capacity as usize) + stream.buffered_send_data;
-
-        match capacity.cmp(&(stream.requested_send_capacity as usize)) {
+        match capacity.cmp(&stream.requested_send_capacity) {
             Ordering::Equal => {
                 // Nothing to do
             }
             Ordering::Less => {
                 // Update the target requested capacity
-                stream.requested_send_capacity = capacity as WindowSize;
+                stream.requested_send_capacity = capacity;
 
                 // Currently available capacity assigned to the stream
                 let available = stream.send_flow.available().as_size();
 
                 // If the stream has more assigned capacity than requested, reclaim
                 // some for the connection
-                if available as usize > capacity {
-                    let diff = available - capacity as WindowSize;
+                if available > capacity {
+                    let diff = available - capacity;
 
                     // TODO: proper error handling
                     let _res = stream.send_flow.claim_capacity(diff);
@@ -272,8 +305,7 @@ impl Prioritize {
                 }
 
                 // Update the target requested capacity
-                stream.requested_send_capacity =
-                    cmp::min(capacity, WindowSize::MAX as usize) as WindowSize;
+                stream.requested_send_capacity = capacity;
 
                 // Try to assign additional capacity to the stream. If none is
                 // currently available, the stream will be queued to receive some
@@ -383,17 +415,19 @@ impl Prioritize {
         debug_assert!(_res.is_ok());
 
         // Assign newly acquired capacity to streams pending capacity.
+        let protected = store.protected_key();
         while self.flow.available() > 0 {
             let stream = match self.pending_capacity.pop(store) {
                 Some(stream) => stream,
                 None => return,
             };
 
-            // Streams pending capacity may have been reset before capacity
-            // became available. In that case, the stream won't want any
-            // capacity, and so we shouldn't "transition" on it, but just evict
-            // it and continue the loop.
             if !(stream.state.is_send_streaming() || stream.buffered_send_data > 0) {
+                // Removing an unlinked capacity waiter can clear its final
+                // retention flag. Do not invalidate the caller's current Ptr.
+                if Some(stream.key()) != protected && !stream.is_linked() {
+                    counts.transition(stream, |_, _| {});
+                }
                 continue;
             }
 
@@ -410,7 +444,7 @@ impl Prioritize {
     fn try_assign_capacity(&mut self, stream: &mut store::Ptr) {
         // Streams over the max concurrent count should not have capacity assign to avoid starving the connection
         // capacity for open streams
-        if stream.is_pending_open {
+        if !stream.is_send_ready() {
             return;
         }
 
@@ -618,6 +652,7 @@ impl Prioritize {
             InFlightData::Nothing => panic!("wasn't expecting a frame to reclaim"),
             InFlightData::Drop => {
                 tracing::trace!("not reclaiming frame for cancelled stream");
+                buffer.retire(frame.map(|prioritized| prioritized.inner.into_inner()).into());
                 return false;
             }
             InFlightData::DataFrame(k) => {
@@ -643,6 +678,7 @@ impl Prioritize {
             return true;
         }
 
+        buffer.retire(frame.into());
         false
     }
 
@@ -664,13 +700,54 @@ impl Prioritize {
         }
     }
 
+    pub fn clear_except_opening_headers<B>(
+        &mut self,
+        buffer: &mut Buffer<Frame<B>>,
+        stream: &mut store::Ptr,
+    ) {
+        let opening = stream.pending_send.pop_front(buffer);
+        debug_assert!(matches!(opening, Some(Frame::Headers(_))));
+        self.clear_queue(buffer, stream);
+        if let Some(opening) = opening {
+            stream.pending_send.push_front(buffer, opening);
+        }
+    }
+
     pub fn clear_queue<B>(&mut self, buffer: &mut Buffer<Frame<B>>, stream: &mut store::Ptr) {
         let span = tracing::trace_span!("clear_queue", ?stream.id);
         let _e = span.enter();
 
-        // TODO: make this more efficient?
+        let mut discarded_promise = false;
         while let Some(frame) = stream.pending_send.pop_front(buffer) {
             tracing::trace!(?frame, "dropping");
+            if let Frame::PushPromise(promise) = frame {
+                self.pending_push.remove(&promise.promised_id());
+                discarded_promise = true;
+                let mut child = stream.store_mut().find_mut(&promise.promised_id())
+                    .expect("queued promise owns its child");
+                child.is_pending_push = false;
+                child.set_reset(Reason::CANCEL, Initiator::Library);
+                // Pending children cannot send, claim capacity or send further promises.
+                debug_assert_eq!(child.send_flow.available().as_size(), 0);
+                while let Some(child_frame) = child.pending_send.pop_front(buffer) {
+                    debug_assert!(!matches!(child_frame, Frame::PushPromise(_)));
+                    if matches!(child_frame, Frame::Data(_)) {
+                        buffer.retire(child_frame);
+                    }
+                }
+                child.buffered_send_data = 0;
+                child.requested_send_capacity = 0;
+                child.notify_send();
+                child.notify_recv();
+                // Retain a cleanup entry until the scheduler can release the
+                // child outside any ID-map iteration on the parent's path.
+                self.pending_send.push(&mut child);
+            } else if matches!(frame, Frame::Data(_)) {
+                buffer.retire(frame);
+            }
+        }
+        if discarded_promise {
+            self.wake_next_promise(stream);
         }
 
         stream.buffered_send_data = 0;
@@ -727,6 +804,15 @@ impl Prioritize {
 
             tracing::trace!(is_pending_reset);
 
+            // A canceled server stream either already exists at the peer
+            // or has just been reserved by its promise. No opener is needed,
+            // and unsent promises on a canceled parent must not survive.
+            if stream.state.get_scheduled_reset() == Some(Reason::CANCEL)
+                && counts.peer().is_server()
+            {
+                self.clear_queue(buffer, &mut stream);
+                self.reclaim_all_capacity(&mut stream, counts);
+            }
             let frame = match stream.pending_send.pop_front(buffer) {
                 Some(Frame::Data(mut frame)) => {
                     if let Some(reason) = stream.state.get_scheduled_reset() {
@@ -838,17 +924,21 @@ impl Prioritize {
                     }))
                 }
                 Some(Frame::PushPromise(pp)) => {
-                    let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
+                    if self.pending_push.keys().next() != Some(&pp.promised_id()) {
+                        // A lower promise is still pending. Its removal
+                        // will schedule this parent again.
+                        stream.pending_send.push_front(buffer, pp.into());
+                        continue;
+                    }
+                    self.pending_push.remove(&pp.promised_id());
+                    self.wake_next_promise(&mut stream);
+                    let mut pushed = stream.store_mut().find_mut(&pp.promised_id())
+                        .expect("queued promise owns its child");
                     pushed.is_pending_push = false;
-                    // Transition stream from pending_push to pending_open
-                    // if possible
-                    if !pushed.pending_send.is_empty() {
-                        if counts.can_inc_num_send_streams() {
-                            counts.inc_num_send_streams(&mut pushed);
-                            self.pending_send.push(&mut pushed);
-                        } else {
-                            self.queue_open(&mut pushed);
-                        }
+                    if pushed.state.is_reset() {
+                        self.pending_send.push(&mut pushed);
+                    } else if !pushed.pending_send.is_empty() {
+                        self.queue_open(&mut pushed);
                     }
                     Frame::PushPromise(pp)
                 }
@@ -951,5 +1041,163 @@ impl<B: Buf> fmt::Debug for Prioritized<B> {
             .field("end_of_stream", &self.end_of_stream)
             .field("stream", &self.stream)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod audit_contract {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            initial_max_send_streams: 1,
+            local_max_buffer_size: 1024,
+            local_next_stream_id: 2.into(),
+            local_push_enabled: true,
+            extended_connect_protocol_enabled: false,
+            local_reset_duration: Duration::ZERO,
+            local_reset_max: 0,
+            remote_reset_max: 1,
+            remote_init_window_sz: 0,
+            remote_max_initiated: None,
+            local_max_error_reset_streams: None,
+            data_frame_budget: DataFrameBudget::Auto,
+        }
+    }
+
+    fn stream(store: &mut Store, id: u32) -> store::Ptr<'_> {
+        let id = StreamId::from(id);
+        store.insert(id, Stream::new(id, 1024, 1024))
+    }
+
+    fn close_test_streams(
+        scheduler: &mut Prioritize,
+        buffer: &mut Buffer<Frame<Bytes>>,
+        store: &mut Store,
+        counts: &mut Counts,
+    ) {
+        store.for_each(|stream| {
+            counts.transition(stream, |_, stream| {
+                stream.set_reset(Reason::CANCEL, Initiator::User);
+                scheduler.clear_queue(buffer, stream);
+            });
+        });
+        scheduler.clear_pending_capacity(store, counts);
+        scheduler.clear_pending_send(store, counts);
+        scheduler.clear_pending_open(store, counts);
+        assert_eq!(store.num_wired_streams(), 0);
+    }
+
+    fn promise(parent: u32, child: u32) -> frame::PushPromise {
+        frame::PushPromise::new(
+            parent.into(),
+            child.into(),
+            frame::Pseudo::request(http::Method::GET, "https://example.test/asset".parse().unwrap(), None),
+            http::HeaderMap::new(),
+        )
+    }
+
+    fn child(store: &mut Store, id: u32) -> store::Ptr<'_> {
+        let mut child = stream(store, id);
+        child.state.reserve_local().unwrap();
+        child.is_pending_push = true;
+        child
+    }
+
+    #[test]
+    fn push_ids_follow_reservation_order_without_blocking_unrelated_frames() {
+        let mut scheduler = Prioritize::new(&config());
+        let mut store = Store::new();
+        let mut counts = Counts::new(peer::Dyn::Server, &config());
+        let mut buffer = Buffer::<Frame<Bytes>>::new();
+        child(&mut store, 2);
+        child(&mut store, 4);
+        let mut first = stream(&mut store, 1);
+        first.state.send_open(false).unwrap();
+        scheduler.send_data(frame::Data::new(1.into(), Bytes::from_static(b"a")), &mut buffer, &mut first, &mut counts, &mut None).unwrap();
+        scheduler.queue_push_promise(promise(1, 2), &mut buffer, &mut first, &mut None);
+        let mut second = stream(&mut store, 3);
+        second.state.send_open(false).unwrap();
+        scheduler.queue_push_promise(promise(3, 4), &mut buffer, &mut second, &mut None);
+        let mut other = stream(&mut store, 5);
+        other.state.send_open(false).unwrap();
+        scheduler.queue_frame(
+            frame::Headers::new(5.into(), frame::Pseudo::response(http::StatusCode::OK), http::HeaderMap::new()).into(),
+            &mut buffer,
+            &mut other,
+            &mut None,
+        );
+
+        assert!(matches!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts),
+            Some(Frame::Headers(headers)) if headers.stream_id() == frame::StreamId::from(5)));
+        assert!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts).is_none());
+        scheduler.recv_connection_window_update(1, &mut store, &mut counts).unwrap();
+        assert!(matches!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts), Some(Frame::Data(_))));
+        for id in [2u32, 4] {
+            assert!(matches!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts),
+                Some(Frame::PushPromise(frame)) if frame.promised_id() == frame::StreamId::from(id)));
+        }
+        close_test_streams(&mut scheduler, &mut buffer, &mut store, &mut counts);
+    }
+
+    #[test]
+    fn pending_push_claims_no_credit_and_reset_follows_its_promise() {
+        let mut scheduler = Prioritize::new(&config());
+        let mut store = Store::new();
+        let mut counts = Counts::new(peer::Dyn::Server, &config());
+        let mut buffer = Buffer::<Frame<Bytes>>::new();
+        let mut child = child(&mut store, 2);
+        child.state.send_open(false).unwrap();
+        scheduler.send_data(frame::Data::new(2.into(), Bytes::from_static(b"pending")), &mut buffer, &mut child, &mut counts, &mut None).unwrap();
+        scheduler.recv_connection_window_update(7, &mut store, &mut counts).unwrap();
+        let mut child = store.find_mut(&2.into()).unwrap();
+        assert_eq!(child.send_flow.available().as_size(), 0);
+        assert_eq!(scheduler.flow.available().as_size(), 7);
+        child.state.set_scheduled_reset(Reason::CANCEL);
+        let mut parent = stream(&mut store, 1);
+        parent.state.send_open(false).unwrap();
+        scheduler.queue_push_promise(promise(1, 2), &mut buffer, &mut parent, &mut None);
+
+        assert!(matches!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts), Some(Frame::PushPromise(_))));
+        assert!(matches!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts),
+            Some(Frame::Reset(reset)) if reset.stream_id() == frame::StreamId::from(2)));
+        assert!(store.find_mut(&2.into()).is_none());
+        assert_eq!(scheduler.flow.available().as_size(), 7);
+        close_test_streams(&mut scheduler, &mut buffer, &mut store, &mut counts);
+    }
+
+    #[test]
+    fn discarding_parent_promise_releases_child() {
+        let mut scheduler = Prioritize::new(&config());
+        let mut store = Store::new();
+        let mut counts = Counts::new(peer::Dyn::Server, &config());
+        let mut buffer = Buffer::<Frame<Bytes>>::new();
+        let mut child = child(&mut store, 2);
+        child.state.send_open(false).unwrap();
+        scheduler.send_data(frame::Data::new(2.into(), Bytes::from_static(b"queued")), &mut buffer, &mut child, &mut counts, &mut None).unwrap();
+        let mut parent = stream(&mut store, 1);
+        parent.state.send_open(false).unwrap();
+        scheduler.queue_push_promise(promise(1, 2), &mut buffer, &mut parent, &mut None);
+        parent.set_reset(Reason::CANCEL, Initiator::User);
+        scheduler.clear_queue(&mut buffer, &mut parent);
+        assert!(scheduler.pop_frame(&mut buffer, &mut store, 1024, &mut counts).is_none());
+        assert_eq!(store.num_wired_streams(), 0);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn popping_unlinked_capacity_waiter_releases_the_slab_slot() {
+        let mut scheduler = Prioritize::new(&config());
+        let mut store = Store::new();
+        let mut counts = Counts::new(peer::Dyn::Server, &config());
+        let mut stream = stream(&mut store, 1);
+        stream.state.send_open(false).unwrap();
+        scheduler.reserve_capacity(1, &mut stream, &mut counts);
+        assert!(stream.is_pending_send_capacity);
+        stream.set_reset(Reason::CANCEL, Initiator::Remote);
+        counts.transition(stream, |_, _| {});
+        assert_eq!(store.num_wired_streams(), 1);
+        scheduler.recv_connection_window_update(1, &mut store, &mut counts).unwrap();
+        assert_eq!(store.num_wired_streams(), 0);
     }
 }

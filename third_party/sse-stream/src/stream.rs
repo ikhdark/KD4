@@ -291,7 +291,9 @@ where
         if let Some(sse) = this.parser.parsed.pop_front() {
             return Poll::Ready(Some(Ok(sse)));
         }
-        loop {
+        // Comment-only, empty or partial-line chunks may produce no SSE item.
+        // Do not monopolize a caller's poll when such a body is always ready.
+        for _ in 0..64 {
             match ready!(this.body.as_mut().poll_next(cx)) {
                 Some(Err(error)) => return Poll::Ready(Some(Err(Error::Body(Box::new(error))))),
                 None => return Poll::Ready(None),
@@ -315,5 +317,52 @@ where
                 }
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use bytes::Bytes;
+    use futures_util::{stream, task::ArcWake};
+
+    use super::*;
+
+    #[test]
+    fn ready_comments_yield_without_losing_the_following_event() {
+        struct WakeCounter(AtomicUsize);
+        impl ArcWake for WakeCounter {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let reads = AtomicUsize::new(0);
+        let source = stream::poll_fn(|_| {
+            let next = match reads.fetch_add(1, Ordering::Relaxed) {
+                0..128 => Some(Bytes::from_static(b": keepalive\n")),
+                128 => Some(Bytes::from_static(b"data: live\n\n")),
+                _ => None,
+            };
+            Poll::Ready(next.map(Ok::<_, std::io::Error>))
+        });
+        let mut sse = std::pin::pin!(SseStream::from_bytes_stream(source));
+        let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = futures_util::task::waker_ref(&wakes);
+        let mut cx = Context::from_waker(&waker);
+        assert!(sse.as_mut().poll_next(&mut cx).is_pending());
+        assert!(reads.load(Ordering::Relaxed) < 128);
+        assert!(sse.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        let Poll::Ready(Some(Ok(event))) = sse.as_mut().poll_next(&mut cx) else {
+            panic!("missing SSE event after comments");
+        };
+        assert_eq!(event.data.as_deref(), Some("live"));
     }
 }

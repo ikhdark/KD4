@@ -4,11 +4,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use tungstenite::{
     error::{Error, UrlError},
-    proxy::{build_http_connect_request, parse_http_connect_response, ProxyAuth, ProxyConfig},
+    proxy::{
+        build_http_connect_request, format_connect_authority, validate_socks5_auth,
+        ConnectResponse, ProxyAuth, ProxyConfig, ProxyScheme,
+    },
     Result,
 };
-
-const MAX_CONNECT_RESPONSE_SIZE: usize = 8192;
 
 /// Establish a proxy tunnel over an async stream before WebSocket handshake.
 pub async fn connect_via_proxy<S>(
@@ -21,70 +22,91 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match proxy.scheme {
-        tungstenite::proxy::ProxyScheme::Http => {
-            http_connect(&mut stream, host, port, proxy.auth.as_ref()).await?;
+        ProxyScheme::Http => {
+            write_connect_request(&mut stream, host, port, proxy.auth.as_ref()).await?;
+            // A generic AsyncRead has no peek operation. Read only through the boundary
+            // so returning S does not drop tunnel bytes already received from the proxy.
+            let mut response = ConnectResponse::default();
+            loop {
+                let mut byte = [0];
+                if stream.read(&mut byte).await? == 0 {
+                    return Err(incomplete_response());
+                }
+                if let (_, Some(status)) = response.ingest(&byte)? {
+                    check_connect_status(status)?;
+                    break;
+                }
+            }
         }
-        tungstenite::proxy::ProxyScheme::Socks5 | tungstenite::proxy::ProxyScheme::Socks5h => {
-            socks5_handshake(&mut stream, host, port, proxy.auth.as_ref()).await?;
+        ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
+            socks5_handshake(&mut stream, proxy.scheme, host, port, proxy.auth.as_ref()).await?;
         }
     }
-
     Ok(stream)
 }
 
-async fn http_connect<S>(
-    stream: &mut S,
+/// Establish a proxy tunnel on TCP without reading ahead into the tunnel.
+pub async fn connect_tcp_via_proxy(
+    mut stream: tokio::net::TcpStream,
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+) -> Result<tokio::net::TcpStream> {
+    if proxy.scheme != ProxyScheme::Http {
+        return connect_via_proxy(stream, proxy, host, port).await;
+    }
+
+    write_connect_request(&mut stream, host, port, proxy.auth.as_ref()).await?;
+    let mut response = ConnectResponse::default();
+    let mut bytes = [0; 512];
+    loop {
+        // Only drain the bytes the shared parser consumed. The next read by TLS
+        // or the WebSocket handshake sees all bytes from the established tunnel.
+        let count = match stream.peek(&mut bytes).await {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Err(incomplete_response());
+        }
+        let (consumed, status) = response.ingest(&bytes[..count])?;
+        stream.read_exact(&mut bytes[..consumed]).await?;
+        if let Some(status) = status {
+            check_connect_status(status)?;
+            return Ok(stream);
+        }
+    }
+}
+
+async fn write_connect_request(
+    stream: &mut (impl AsyncWrite + Unpin),
     host: &str,
     port: u16,
     auth: Option<&ProxyAuth>,
-) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let authority = format!("{host}:{port}");
-    let request = build_http_connect_request(&authority, auth)?;
-    stream.write_all(&request).await.map_err(Error::Io)?;
-    stream.flush().await.map_err(Error::Io)?;
-
-    let response = read_connect_response(stream).await?;
-    let status = parse_http_connect_response(&response)?;
-    if !(200..300).contains(&status) {
-        return Err(Error::Url(UrlError::ProxyConnect(format!(
-            "HTTP CONNECT failed with status {status}"
-        ))));
-    }
-
+) -> Result<()> {
+    let request = build_http_connect_request(&format_connect_authority(host, port), auth)?;
+    stream.write_all(&request).await?;
+    stream.flush().await?;
     Ok(())
 }
 
-async fn read_connect_response<S>(stream: &mut S) -> Result<Vec<u8>>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 512];
-    loop {
-        if buf.len() >= MAX_CONNECT_RESPONSE_SIZE {
-            return Err(Error::Url(UrlError::ProxyConnect(
-                "HTTP CONNECT response too large".into(),
-            )));
-        }
-
-        let read = stream.read(&mut chunk).await.map_err(Error::Io)?;
-        if read == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
+fn check_connect_status(status: u16) -> Result<()> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(Error::Url(UrlError::ProxyConnect(format!(
+            "HTTP CONNECT failed with status {status}"
+        ))))
     }
+}
 
-    Ok(buf)
+fn incomplete_response() -> Error {
+    Error::Url(UrlError::ProxyConnect("incomplete HTTP CONNECT response".into()))
 }
 
 async fn socks5_handshake<S>(
     stream: &mut S,
+    scheme: ProxyScheme,
     host: &str,
     port: u16,
     auth: Option<&ProxyAuth>,
@@ -92,14 +114,15 @@ async fn socks5_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut methods = vec![0x00];
-    if auth.is_some() {
-        methods.push(0x02);
-    }
+    let greeting: &[u8] = if let Some(auth) = auth {
+        validate_socks5_auth(auth)?;
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
 
-    stream.write_all(&[0x05, methods.len() as u8]).await.map_err(Error::Io)?;
-    stream.write_all(&methods).await.map_err(Error::Io)?;
-    stream.flush().await.map_err(Error::Io)?;
+    stream.write_all(greeting).await?;
+    stream.flush().await?;
 
     let mut choice = [0u8; 2];
     stream.read_exact(&mut choice).await.map_err(Error::Io)?;
@@ -129,8 +152,19 @@ where
         }
     }
 
-    send_socks5_connect(stream, host, port).await?;
-    Ok(())
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    if scheme == ProxyScheme::Socks5 && host.parse::<std::net::IpAddr>().is_err() {
+        let addr = tokio::net::lookup_host((host, port))
+            .await?
+            .next()
+            .ok_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "SOCKS5 destination did not resolve to an address",
+            ))?;
+        send_socks5_connect(stream, &addr.ip().to_string(), port).await
+    } else {
+        send_socks5_connect(stream, host, port).await
+    }
 }
 
 async fn socks5_userpass_auth<S>(stream: &mut S, auth: &ProxyAuth) -> Result<()>
@@ -139,10 +173,6 @@ where
 {
     let username = auth.username.as_bytes();
     let password = auth.password.as_bytes();
-
-    if username.len() > u8::MAX as usize || password.len() > u8::MAX as usize {
-        return Err(Error::Url(UrlError::ProxyConnect("SOCKS5 auth credentials too long".into())));
-    }
 
     let mut buf = Vec::with_capacity(3 + username.len() + password.len());
     buf.push(0x01);
@@ -180,7 +210,7 @@ where
         request.extend_from_slice(&addr.octets());
     } else {
         let host_bytes = host.as_bytes();
-        if host_bytes.len() > u8::MAX as usize {
+        if host_bytes.is_empty() || host_bytes.len() > u8::MAX as usize {
             return Err(Error::Url(UrlError::ProxyConnect("SOCKS5 domain name too long".into())));
         }
         request.push(0x03);
@@ -194,8 +224,8 @@ where
 
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).await.map_err(Error::Io)?;
-    if header[0] != 0x05 {
-        return Err(Error::Url(UrlError::ProxyConnect("SOCKS5: invalid response version".into())));
+    if header[0] != 0x05 || header[2] != 0 {
+        return Err(Error::Url(UrlError::ProxyConnect("SOCKS5: invalid response header".into())));
     }
 
     if header[1] != 0x00 {
@@ -238,18 +268,24 @@ mod tests {
         };
 
         let client_task = tokio::spawn(async move {
-            connect_via_proxy(client, &proxy, "example.com", 443).await.unwrap();
+            let mut tunnel = connect_via_proxy(client, &proxy, "::1", 443).await.unwrap();
+            let mut data = [0; 4];
+            tunnel.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"data");
         });
 
         let mut buf = vec![0u8; 256];
         let n = server.read(&mut buf).await.unwrap();
         let request = &buf[..n];
-        assert!(std::str::from_utf8(request).unwrap().contains("CONNECT example.com:443 HTTP/1.1"));
+        assert!(std::str::from_utf8(request).unwrap().contains("CONNECT [::1]:443 HTTP/1.1"));
         assert!(std::str::from_utf8(request)
             .unwrap()
             .contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
 
-        server.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+        server
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\ndata")
+            .await
+            .unwrap();
         client_task.await.unwrap();
     }
 
@@ -257,7 +293,7 @@ mod tests {
     async fn socks5_handshake() {
         let (client, mut server) = duplex(1024);
         let proxy = ProxyConfig {
-            scheme: ProxyScheme::Socks5,
+            scheme: ProxyScheme::Socks5h,
             host: "proxy.local".into(),
             port: 1080,
             auth: None,
@@ -274,12 +310,50 @@ mod tests {
         server.write_all(&[0x05, 0x00]).await.unwrap();
 
         let mut connect_buf = [0u8; 64];
-        let _n = server.read(&mut connect_buf).await.unwrap();
-        assert_eq!(connect_buf[0], 0x05);
-        assert_eq!(connect_buf[1], 0x01);
-        assert_eq!(connect_buf[2], 0x00);
+        let n = server.read(&mut connect_buf).await.unwrap();
+        assert_eq!(&connect_buf[..n], b"\x05\x01\x00\x03\x0bexample.com\x01\xbb");
 
         server.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
         client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_keeps_bytes_after_the_final_head() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = ProxyConfig {
+            scheme: ProxyScheme::Http,
+            host: "127.0.0.1".into(),
+            port: address.port(),
+            auth: None,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let ((), ()) = tokio::join!(
+                async {
+                    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let mut tunnel =
+                        super::connect_tcp_via_proxy(stream, &proxy, "example.com", 443)
+                            .await
+                            .unwrap();
+                    let mut bytes = [0; 4];
+                    tunnel.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(&bytes, b"data");
+                },
+                async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    assert!(request.starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n"));
+                    stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\ndata")
+                        .await
+                        .unwrap();
+                },
+            );
+        })
+        .await
+        .unwrap();
     }
 }

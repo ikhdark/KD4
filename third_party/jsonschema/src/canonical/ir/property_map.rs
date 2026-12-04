@@ -81,8 +81,12 @@ impl PropertyMap {
         self.as_slice().iter().map(|entry| &entry.1)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Arc<str>, &Schema)> {
-        self.as_slice().iter().map(|entry| (&entry.0, &entry.1))
+    pub(crate) fn iter(&self) -> PropertyIter<'_> {
+        PropertyIter(self.as_slice().iter())
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&Arc<str>, &mut Schema)> {
+        self.as_mut_slice().iter_mut().map(|(key, schema)| (&*key, schema))
     }
 
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Schema> {
@@ -206,11 +210,27 @@ impl FromIterator<Entry> for PropertyMap {
     }
 }
 
+pub(crate) struct PropertyIter<'a>(std::slice::Iter<'a, Entry>);
+
+impl<'a> Iterator for PropertyIter<'a> {
+    type Item = (&'a Arc<str>, &'a Schema);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, schema)| (key, schema))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for PropertyIter<'_> {}
+
 impl<'a> IntoIterator for &'a PropertyMap {
     type Item = (&'a Arc<str>, &'a Schema);
-    type IntoIter = Box<dyn Iterator<Item = (&'a Arc<str>, &'a Schema)> + 'a>;
+    type IntoIter = PropertyIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Box::new(self.iter())
+        self.iter()
     }
 }

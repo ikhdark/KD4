@@ -44,7 +44,7 @@ pub trait HttpServerConnExec<A, B: Body>: Http2ServerConnExec<A, B> {}
 #[cfg(feature = "http2")]
 impl<A, B: Body, T: Http2ServerConnExec<A, B>> HttpServerConnExec<A, B> for T {}
 
-/// Exactly equivalent to [`Http2ServerConnExec`].
+/// No executor is required when HTTP/2 is disabled.
 #[cfg(not(feature = "http2"))]
 pub trait HttpServerConnExec<A, B: Body> {}
 
@@ -140,26 +140,12 @@ impl<E> Builder<E> {
 
     /// Returns `true` if this builder can serve an HTTP/1.1-based connection.
     pub fn is_http1_available(&self) -> bool {
-        match self.version {
-            #[cfg(feature = "http1")]
-            Some(Version::H1) => true,
-            #[cfg(feature = "http2")]
-            Some(Version::H2) => false,
-            #[cfg(any(feature = "http1", feature = "http2"))]
-            _ => true,
-        }
+        cfg!(feature = "http1") && !matches!(self.version, Some(Version::H2))
     }
 
     /// Returns `true` if this builder can serve an HTTP/2-based connection.
     pub fn is_http2_available(&self) -> bool {
-        match self.version {
-            #[cfg(feature = "http1")]
-            Some(Version::H1) => false,
-            #[cfg(feature = "http2")]
-            Some(Version::H2) => true,
-            #[cfg(any(feature = "http1", feature = "http2"))]
-            _ => true,
-        }
+        cfg!(feature = "http2") && !matches!(self.version, Some(Version::H1))
     }
 
     /// Set whether HTTP/1 connections will write header names as title case at
@@ -228,7 +214,7 @@ impl<E> Builder<E> {
         I: Read + Write + Unpin + 'static,
         E: HttpServerConnExec<S::Future, B>,
     {
-        let state = match self.version {
+        let state = match self.version.or(Version::only_compiled()) {
             #[cfg(feature = "http1")]
             Some(Version::H1) => {
                 let io = Rewind::new_buffered(io, Bytes::new());
@@ -275,13 +261,29 @@ impl<E> Builder<E> {
         I: Read + Write + Unpin + Send + 'static,
         E: HttpServerConnExec<S::Future, B>,
     {
-        UpgradeableConnection {
-            state: UpgradeableConnState::ReadVersion {
+        // Runtime protocol restrictions do not apply to this method, but
+        // there is nothing to detect when only one protocol was compiled.
+        let state = match Version::only_compiled() {
+            #[cfg(feature = "http1")]
+            Some(Version::H1) => {
+                let io = Rewind::new_buffered(io, Bytes::new());
+                let conn = self.http1.serve_connection(io, service).with_upgrades();
+                UpgradeableConnState::H1 { conn }
+            }
+            #[cfg(feature = "http2")]
+            Some(Version::H2) => {
+                let io = Rewind::new_buffered(io, Bytes::new());
+                let conn = self.http2.serve_connection(io, service);
+                UpgradeableConnState::H2 { conn }
+            }
+            _ => UpgradeableConnState::ReadVersion {
                 read_version: read_version(io),
                 builder: Cow::Borrowed(self),
                 service: Some(service),
             },
-        }
+        };
+
+        UpgradeableConnection { state }
     }
 }
 
@@ -292,6 +294,14 @@ enum Version {
 }
 
 impl Version {
+    fn only_compiled() -> Option<Self> {
+        match (cfg!(feature = "http1"), cfg!(feature = "http2")) {
+            (true, false) => Some(Self::H1),
+            (false, true) => Some(Self::H2),
+            _ => None,
+        }
+    }
+
     #[must_use]
     #[cfg(any(not(feature = "http2"), not(feature = "http1")))]
     pub fn unsupported(self) -> Error {
@@ -311,10 +321,16 @@ where
         buf: [MaybeUninit::uninit(); 24],
         filled: 0,
         version: Version::H2,
+        header_read_timeout: HeaderReadTimeoutState::default(),
         cancelled: false,
         _pin: PhantomPinned,
     }
 }
+
+#[cfg(feature = "http1")]
+type HeaderReadTimeoutState = Option<Option<http1::HeaderReadTimeout>>;
+#[cfg(not(feature = "http1"))]
+type HeaderReadTimeoutState = ();
 
 pin_project! {
     struct ReadVersion<I> {
@@ -323,6 +339,8 @@ pin_project! {
         // the amount of `buf` thats been filled
         filled: usize,
         version: Version,
+        // Outer None means detection hasn't started; inner None means disabled.
+        header_read_timeout: HeaderReadTimeoutState,
         cancelled: bool,
         // Make this future `!Unpin` for compatibility with async trait methods.
         #[pin]
@@ -336,16 +354,25 @@ impl<I> ReadVersion<I> {
     }
 }
 
-impl<I> Future for ReadVersion<I>
+struct Detected<I> {
+    version: Version,
+    io: Rewind<I>,
+    #[cfg(feature = "http1")]
+    header_read_timeout: Option<http1::HeaderReadTimeout>,
+}
+
+impl<I> ReadVersion<I>
 where
     I: Read + Unpin,
 {
-    type Output = io::Result<(Version, Rewind<I>)>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        #[cfg(feature = "http1")] http1: &http1::Builder,
+    ) -> Poll<Result<Detected<I>>> {
         let this = self.project();
         if *this.cancelled {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")));
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled").into()));
         }
 
         let mut buf = ReadBuf::uninit(&mut *this.buf);
@@ -358,10 +385,27 @@ where
         // We start as H2 and switch to H1 as soon as we don't have the preface.
         while buf.filled().len() < H2_PREFACE.len() {
             let len = buf.filled().len();
-            ready!(Pin::new(this.io.as_mut().unwrap()).poll_read(cx, buf.unfilled()))?;
+            match Pin::new(this.io.as_mut().unwrap()).poll_read(cx, buf.unfilled()) {
+                Poll::Ready(result) => result?,
+                Poll::Pending => {
+                    #[cfg(feature = "http1")]
+                    {
+                        // Only arm a sleep if detection actually has to wait. If
+                        // it resolves in this poll, H1 starts its own timer or
+                        // H2 proceeds without using the H1 timeout at all.
+                        let timeout = this
+                            .header_read_timeout
+                            .get_or_insert_with(|| http1.start_header_read_timeout());
+                        if let Some(timeout) = timeout.as_mut() {
+                            if let Poll::Ready(err) = Pin::new(timeout).poll(cx) {
+                                return Poll::Ready(Err(err.into()));
+                            }
+                        }
+                    }
+                    return Poll::Pending;
+                }
+            }
             *this.filled = buf.filled().len();
-
-            // We starts as H2 and switch to H1 when we don't get the preface.
             if buf.filled().len() == len
                 || buf.filled()[len..] != H2_PREFACE[len..buf.filled().len()]
             {
@@ -371,11 +415,13 @@ where
         }
 
         let io = this.io.take().unwrap();
-        let buf = buf.filled().to_vec();
-        Poll::Ready(Ok((
-            *this.version,
-            Rewind::new_buffered(io, Bytes::from(buf)),
-        )))
+        let prefix = Bytes::from(buf.filled().to_vec());
+        Poll::Ready(Ok(Detected {
+            version: *this.version,
+            io: Rewind::new_buffered(io, prefix),
+            #[cfg(feature = "http1")]
+            header_read_timeout: this.header_read_timeout.take().flatten(),
+        }))
     }
 }
 
@@ -399,6 +445,15 @@ pin_project! {
 enum Cow<'a, T> {
     Borrowed(&'a T),
     Owned(T),
+}
+
+impl<T: Clone> Cow<'_, T> {
+    fn into_owned(self) -> T {
+        match self {
+            Cow::Borrowed(value) => value.clone(),
+            Cow::Owned(value) => value,
+        }
+    }
 }
 
 impl<T> std::ops::Deref for Cow<'_, T> {
@@ -443,6 +498,7 @@ pin_project! {
             #[pin]
             conn: Http2Connection<I, S, E>,
         },
+        Done,
     }
 }
 
@@ -466,6 +522,7 @@ where
     pub fn graceful_shutdown(self: Pin<&mut Self>) {
         match self.project().state.project() {
             ConnStateProj::ReadVersion { read_version, .. } => read_version.cancel(),
+            ConnStateProj::Done => {}
             #[cfg(feature = "http1")]
             ConnStateProj::H1 { conn } => conn.graceful_shutdown(),
             #[cfg(feature = "http2")]
@@ -489,12 +546,13 @@ where
                 } => ConnState::ReadVersion {
                     read_version,
                     service,
-                    builder: Cow::Owned(builder.clone()),
+                    builder: Cow::Owned(builder.into_owned()),
                 },
                 #[cfg(feature = "http1")]
                 ConnState::H1 { conn } => ConnState::H1 { conn },
                 #[cfg(feature = "http2")]
                 ConnState::H2 { conn } => ConnState::H2 { conn },
+                ConnState::Done => ConnState::Done,
                 #[cfg(any(not(feature = "http1"), not(feature = "http2")))]
                 _ => unreachable!(),
             },
@@ -524,12 +582,30 @@ where
                     builder,
                     service,
                 } => {
-                    let (version, io) = ready!(read_version.poll(cx))?;
+                    let result = ready!(read_version.poll(
+                        cx,
+                        #[cfg(feature = "http1")]
+                        &builder.http1,
+                    ));
+                    let Detected {
+                        version,
+                        io,
+                        #[cfg(feature = "http1")]
+                        header_read_timeout,
+                    } = match result {
+                        Ok(detected) => detected,
+                        Err(err) => {
+                            this.state.set(ConnState::Done);
+                            return Poll::Ready(Err(err));
+                        }
+                    };
                     let service = service.take().unwrap();
                     match version {
                         #[cfg(feature = "http1")]
                         Version::H1 => {
-                            let conn = builder.http1.serve_connection(io, service);
+                            let conn = builder
+                                .http1
+                                .serve_connection_with_header_read_timeout(io, service, header_read_timeout);
                             this.state.set(ConnState::H1 { conn });
                         }
                         #[cfg(feature = "http2")]
@@ -549,6 +625,7 @@ where
                 ConnStateProj::H2 { conn } => {
                     return conn.poll(cx).map_err(Into::into);
                 }
+                ConnStateProj::Done => panic!("connection polled after completion"),
                 #[cfg(any(not(feature = "http1"), not(feature = "http2")))]
                 _ => unreachable!(),
             }
@@ -598,6 +675,7 @@ pin_project! {
             #[pin]
             conn: Http2Connection<I, S, E>,
         },
+        Done,
     }
 }
 
@@ -616,11 +694,12 @@ where
     ///
     /// # Note
     ///
-    /// This should only be called while the `Connection` future is still nothing. pending. If
+    /// This should only be called while the `UpgradeableConnection` future is pending. If
     /// called after `UpgradeableConnection::poll` has resolved, this does nothing.
     pub fn graceful_shutdown(self: Pin<&mut Self>) {
         match self.project().state.project() {
             UpgradeableConnStateProj::ReadVersion { read_version, .. } => read_version.cancel(),
+            UpgradeableConnStateProj::Done => {}
             #[cfg(feature = "http1")]
             UpgradeableConnStateProj::H1 { conn } => conn.graceful_shutdown(),
             #[cfg(feature = "http2")]
@@ -644,12 +723,13 @@ where
                 } => UpgradeableConnState::ReadVersion {
                     read_version,
                     service,
-                    builder: Cow::Owned(builder.clone()),
+                    builder: Cow::Owned(builder.into_owned()),
                 },
                 #[cfg(feature = "http1")]
                 UpgradeableConnState::H1 { conn } => UpgradeableConnState::H1 { conn },
                 #[cfg(feature = "http2")]
                 UpgradeableConnState::H2 { conn } => UpgradeableConnState::H2 { conn },
+                UpgradeableConnState::Done => UpgradeableConnState::Done,
                 #[cfg(any(not(feature = "http1"), not(feature = "http2")))]
                 _ => unreachable!(),
             },
@@ -679,12 +759,30 @@ where
                     builder,
                     service,
                 } => {
-                    let (version, io) = ready!(read_version.poll(cx))?;
+                    let result = ready!(read_version.poll(
+                        cx,
+                        #[cfg(feature = "http1")]
+                        &builder.http1,
+                    ));
+                    let Detected {
+                        version,
+                        io,
+                        #[cfg(feature = "http1")]
+                        header_read_timeout,
+                    } = match result {
+                        Ok(detected) => detected,
+                        Err(err) => {
+                            this.state.set(UpgradeableConnState::Done);
+                            return Poll::Ready(Err(err));
+                        }
+                    };
                     let service = service.take().unwrap();
                     match version {
                         #[cfg(feature = "http1")]
                         Version::H1 => {
-                            let conn = builder.http1.serve_connection(io, service).with_upgrades();
+                            let conn = builder
+                                .http1
+                                .serve_connection_with_header_read_timeout(io, service, header_read_timeout).with_upgrades();
                             this.state.set(UpgradeableConnState::H1 { conn });
                         }
                         #[cfg(feature = "http2")]
@@ -704,6 +802,7 @@ where
                 UpgradeableConnStateProj::H2 { conn } => {
                     return conn.poll(cx).map_err(Into::into);
                 }
+                UpgradeableConnStateProj::Done => panic!("connection polled after completion"),
                 #[cfg(any(not(feature = "http1"), not(feature = "http2")))]
                 _ => unreachable!(),
             }
@@ -823,6 +922,11 @@ impl<E> Http1Builder<'_, E> {
     /// Requires a [`Timer`] set by [`Http1Builder::timer`] to take effect. Panics if `header_read_timeout` is configured
     /// without a [`Timer`].
     ///
+    /// In automatic protocol mode this timeout also bounds protocol detection.
+    /// Detection and the first HTTP/1 header share one budget, starting on the
+    /// first poll. Subsequent headers get their own budget. When HTTP/2 is
+    /// detected the timeout ends with detection, not the HTTP/2 session.
+    ///
     /// Pass `None` to disable.
     ///
     /// Default is currently 30 seconds, but do not depend on that.
@@ -911,7 +1015,6 @@ impl<E> Http1Builder<'_, E> {
     /// Bind a connection together with a [`Service`], with the ability to
     /// handle HTTP upgrades. This requires that the IO object implements
     /// `Send`.
-    #[cfg(feature = "http2")]
     pub fn serve_connection_with_upgrades<I, S, B>(
         &self,
         io: I,

@@ -18,8 +18,21 @@ use crate::{
     JsonTypeSet,
 };
 
-const CANONICAL_REFERENCE_SEGMENT: &percent_encoding::AsciiSet =
-    &percent_encoding::CONTROLS.add(b'%');
+// RFC 3986 fragment = pchar / "/" / "?"; percent itself must be escaped in literal text.
+const FRAGMENT_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>')
+    .add(b'[').add(b'\\').add(b']').add(b'^').add(b'`')
+    .add(b'{').add(b'|').add(b'}');
+
+pub(crate) fn fragment(text: &str) -> percent_encoding::PercentEncode<'_> {
+    percent_encoding::utf8_percent_encode(text, FRAGMENT_ESCAPE)
+}
+
+pub(crate) fn pointer_segment(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    referencing::write_escaped_str(&mut escaped, text);
+    fragment(&escaped).to_string()
+}
 
 /// The one-key object `{key: value}`. `json!` would re-copy an already-built `Value` through
 /// `to_value` at every level of the recursion.
@@ -122,12 +135,7 @@ fn emit_reference(uri: &str, draft: Draft) -> Value {
         return keyed("$ref", Value::String(uri.to_owned()));
     }
     let mut reference = format!("#/{}/", definition_keyword(draft));
-    let mut segment = String::with_capacity(uri.len());
-    referencing::write_escaped_str(&mut segment, uri);
-    reference.extend(percent_encoding::utf8_percent_encode(
-        &segment,
-        CANONICAL_REFERENCE_SEGMENT,
-    ));
+    reference.push_str(&pointer_segment(uri));
     keyed("$ref", Value::String(reference))
 }
 
@@ -247,7 +255,7 @@ fn rebind_root_pointers(value: &mut Value, pointer: &str) -> bool {
     found
 }
 
-fn definition_name(uri: &str, prefix: &str) -> Option<String> {
+pub(crate) fn definition_name(uri: &str, prefix: &str) -> Option<String> {
     let encoded = uri.strip_prefix(prefix)?;
     let decoded = percent_encoding::percent_decode_str(encoded)
         .decode_utf8()

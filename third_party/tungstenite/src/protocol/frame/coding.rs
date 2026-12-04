@@ -93,6 +93,9 @@ impl From<OpCode> for u8 {
     }
 }
 
+/// Converts a four-bit wire opcode.
+///
+/// Panics if the input is outside `0..=15`.
 impl From<u8> for OpCode {
     fn from(byte: u8) -> OpCode {
         use self::{
@@ -191,7 +194,8 @@ pub enum CloseCode {
 impl CloseCode {
     /// Check if this CloseCode is allowed.
     pub fn is_allowed(self) -> bool {
-        !matches!(self, Bad(_) | Reserved(_) | Status | Abnormal | Tls)
+        let disallowed = |code| matches!(code, Bad(_) | Reserved(_) | Status | Abnormal | Tls);
+        !disallowed(self) && !disallowed(Self::from(u16::from(self)))
     }
 }
 
@@ -249,6 +253,8 @@ impl From<u16> for CloseCode {
             1011 => Error,
             1012 => Restart,
             1013 => Again,
+            // IANA: Bad Gateway. Keep the existing public enum shape.
+            1014 => Iana(code),
             1015 => Tls,
             1..=999 => Bad(code),
             1016..=2999 => Reserved(code),

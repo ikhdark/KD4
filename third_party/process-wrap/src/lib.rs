@@ -60,13 +60,16 @@
 //! #[cfg(windows)] { command.wrap(JobObject); }
 //! ```
 //!
-//! If targetting a single platform, then a fluent style is possible:
+//! When targeting a single platform, a fluent style is possible. For example, on Unix:
 //!
 #![cfg_attr(
-	not(all(feature = "std", feature = "process-group")),
+	not(all(unix, feature = "std", feature = "process-group")),
 	doc = "```ignore"
 )]
-#![cfg_attr(all(feature = "std", feature = "process-group"), doc = "```rust")]
+#![cfg_attr(
+	all(unix, feature = "std", feature = "process-group"),
+	doc = "```rust"
+)]
 //! use process_wrap::std::*;
 //! CommandWrap::with_new("ls", |command| { command.arg("-l"); })
 //!    .wrap(ProcessGroup::leader());
@@ -116,7 +119,7 @@
 //! use process_wrap::std::*;
 //! use windows::Win32::System::Threading::*;
 //! let mut command = CommandWrap::with_new("ls", |command| { command.arg("-l"); });
-//! command.wrap(CreationFlags(CREATE_NO_WINDOW));
+//! command.wrap(CreationFlags(CREATE_NO_WINDOW.0));
 //! ```
 //!
 //! Internally the `JobObject` wrapper always sets the `CREATE_SUSPENDED` flag, but as it is able to
@@ -151,23 +154,23 @@
 //!   incorporate all or part of the second, concretely typed wrapper. By default, this does nothing
 //!   (that is, only the first registered wrapper instance of a type applies).
 //!
-//! - **`fn pre_spawn(&mut self, command: &mut Command, core: &CommandWrap)`** is called before
-//!   the command is spawned, and gives mutable access to it. It also gives mutable access to the
-//!   wrapper instance, so state can be stored if needed. The `core` reference gives access to data
-//!   from other wrappers; for example, that's how `CreationFlags` on Windows works along with
-//!   `JobObject`. By default does nothing.
+//! - **`fn pre_spawn(&mut self, command: &mut Command, core: &CommandWrap) -> io::Result<()>`**
+//!   is called before spawning and gives mutable access to the command. It also gives mutable
+//!   access to the wrapper instance, so state can be stored if needed. The `core` reference gives
+//!   access to data from other wrappers; for example, that's how `CreationFlags` on Windows works
+//!   along with `JobObject`. By default it succeeds without doing anything.
 //!
-//! - **`fn post_spawn(&mut self, child: &mut tokio::process::Child, core: &CommandWrap)`** is
-//!   called after spawn, and should be used for any necessary cleanups. It is offered for
-//!   completeness but is expected to be less used than `wrap_child()`. By default does nothing.
+//! - **`fn post_spawn(&mut self, command: &mut Command, child: &mut Child, core: &CommandWrap) -> io::Result<()>`**
+//!   is called after spawning and can update the command or child. By default it succeeds without
+//!   doing anything. `Command` and `Child` come from the chosen frontend (`std::process` or
+//!   `tokio::process`).
 //!
-//! - **`fn wrap_child(&mut self, child: Box<dyn TokioChildWrapper>, core: &CommandWrap)`** is
-//!   called after all `post_spawn()`s have run. If your wrapper needs to override the methods on
-//!   Child, then it should create an instance of its own type implementing `TokioChildWrapper` and
-//!   return it here. Child wraps are _in order_: you may end up with a `Foo(Bar(Child))` or a
-//!   `Bar(Foo(Child))` depending on if `.wrap(Foo).wrap(Bar)` or `.wrap(Bar).wrap(Foo)` was called.
-//!   If your functionality is order-dependent, make sure to specify so in your documentation! By
-//!   default does nothing: no wrapping is performed and the input `child` is returned as-is.
+//! - **`fn wrap_child(&mut self, child: Box<dyn ChildWrapper>, core: &CommandWrap) -> io::Result<Box<dyn ChildWrapper>>`**
+//!   is called after all `post_spawn()`s have run. If your wrapper needs to override methods on
+//!   the child, return an instance of your own type implementing that frontend's `ChildWrapper`.
+//!   Child wraps are applied in registration order, so the last wrapper is outermost. If your
+//!   functionality is order-dependent, document the required order. By default the input `child`
+//!   is returned as-is.
 //!
 //! ## An Example Logging Wrapper
 //!
@@ -195,22 +198,23 @@
 //!     fn pre_spawn(&mut self, command: &mut Command, _core: &CommandWrap) -> io::Result<()> {
 //!         let mut logfile = File::create(&self.path)?;
 //!         let (mut rx, tx) = io::pipe()?;
+//!         let stdout = tx.try_clone()?;
 //!
-//!         thread::spawn(move || {
-//!          io::copy(&mut rx, &mut logfile).unwrap();
-//!         });
+//!         thread::Builder::new().spawn(move || io::copy(&mut rx, &mut logfile).map(|_| ()))?;
 //!
-//!         command.stdout(tx.try_clone()?).stderr(tx);
+//!         command.stdout(stdout).stderr(tx);
 //!         Ok(())
 //!     }
 //! }
 //! ```
 //!
-//! That's a great start, but it's actually introduced a resource leak: if the main thread of your
-//! program exits before that background one does, then the background thread won't get a chance to
-//! call `logfile`'s `Drop` implementation which closes the file. The file handle will be left open!
-//! To fix this, we'll need to keep track of the background thread's `ThreadHandle` and `.join()` it
-//! when calling `.wait()` on the `ChildWrapper`.
+//! This detaches the logging thread: the caller cannot observe copy errors or know when copying
+//! is complete. If the process exits first, the OS closes its handles, but output that has not yet
+//! been copied can be lost. Store the thread's `JoinHandle` and join it from `ChildWrapper::wait`.
+//! Wait for the child first. If that fails, return the wait error without joining: a running child
+//! may still hold the pipe open. The caller can retry, or terminate the child and then wait again.
+//! After a successful child wait, report any logging I/O error and convert a logger panic to an
+//! I/O error. Dropping the child wrapper without waiting does not guarantee logging has completed.
 //!
 #![cfg_attr(not(feature = "std"), doc = "```ignore")]
 #![cfg_attr(feature = "std", doc = "```rust")]
@@ -225,7 +229,7 @@
 //! #[derive(Debug)]
 //! struct LogFile {
 //!     path: PathBuf,
-//!     thread: Option<JoinHandle<()>>,
+//!     thread: Option<JoinHandle<io::Result<()>>>,
 //! }
 //!
 //! impl LogFile {
@@ -241,12 +245,13 @@
 //!     fn pre_spawn(&mut self, command: &mut Command, _core: &CommandWrap) -> io::Result<()> {
 //!         let mut logfile = File::create(&self.path)?;
 //!         let (mut rx, tx) = io::pipe()?;
+//!         let stdout = tx.try_clone()?;
 //!
-//!         self.thread = Some(thread::spawn(move || {
-//!          io::copy(&mut rx, &mut logfile).unwrap();
-//!         }));
+//!         self.thread = Some(
+//!             thread::Builder::new().spawn(move || io::copy(&mut rx, &mut logfile).map(|_| ()))?,
+//!         );
 //!
-//!         command.stdout(tx.try_clone()?).stderr(tx);
+//!         command.stdout(stdout).stderr(tx);
 //!         Ok(())
 //!     }
 //!
@@ -266,7 +271,7 @@
 //! #[derive(Debug)]
 //! struct LogFileChild {
 //!     inner: Box<dyn ChildWrapper>,
-//!     thread: Option<JoinHandle<()>>,
+//!     thread: Option<JoinHandle<io::Result<()>>>,
 //! }
 //!
 //! impl ChildWrapper for LogFileChild {
@@ -290,26 +295,23 @@
 //!     }
 //!
 //!     fn wait(&mut self) -> io::Result<ExitStatus> {
-//!         let exit_status = self.inner.wait();
+//!         let exit_status = self.inner.wait()?;
 //!
-//!         if let Some(thread) = mem::take(&mut self.thread) {
-//!          thread.join().unwrap();
+//!         if let Some(thread) = self.thread.take() {
+//!             thread.join().map_err(|_| io::Error::other("logging thread panicked"))??;
 //!         }
 //!
-//!         exit_status
+//!         Ok(exit_status)
 //!     }
 //! }
 //! ```
 //!
-//! Now we're cleaning up after ourselves, but there is one last issue: if you actually call
-//! `.wait()`, then your program will deadlock! This is because `io::copy` copies data until `rx`
-//! returns an EOF, but that only happens after *all* copies of `tx` are dropped. Currently, our
-//! `Command` is holding onto `tx` even after calling `.spawn()`, so unless we manually drop the
-//! `Command` (freeing both copies of `tx`) before calling `.wait()`, our program will deadlock!
-//! We can fix this by telling `Command` to drop `tx` right after spawning the child — by this
-//! point, the `ChildWrapper` will have already inherited the copies of `tx` that it needs, so
-//! dropping `tx` from `Command` should be totally safe. We'll get `Command` to "drop" `tx` by
-//! setting its `stdin` and `stdout` to `Stdio::null()` in `CommandWrapper::post_spawn()`.
+//! There is one last issue: after the child exits, joining the logging thread can still block.
+//! The copy reads until EOF, which only happens after *all* copies of `tx` are dropped. `Command`
+//! retains its copies even after `.spawn()`. In `CommandWrapper::post_spawn()`, replace its
+//! `stdout` and `stderr` with `Stdio::null()` to close those copies without changing the
+//! already-spawned child's streams. The logging thread will reach EOF once the child and any
+//! descendants that inherited its writers also close them.
 //!
 #![cfg_attr(not(feature = "std"), doc = "```ignore")]
 #![cfg_attr(feature = "std", doc = "```rust")]
@@ -323,7 +325,7 @@
 //! # #[derive(Debug)]
 //! # struct LogFile {
 //! #     path: PathBuf,
-//! #     thread: Option<JoinHandle<()>>,
+//! #     thread: Option<JoinHandle<io::Result<()>>>,
 //! # }
 //! #
 //! impl CommandWrapper for LogFile {
@@ -359,7 +361,7 @@
 //! # #[derive(Debug)]
 //! # struct LogFile {
 //! #     path: PathBuf,
-//! #     thread: Option<JoinHandle<()>>,
+//! #     thread: Option<JoinHandle<io::Result<()>>>,
 //! # }
 //! #
 //! # impl LogFile {
@@ -375,12 +377,13 @@
 //! #     fn pre_spawn(&mut self, command: &mut Command, _core: &CommandWrap) -> io::Result<()> {
 //! #         let mut logfile = File::create(&self.path)?;
 //! #         let (mut rx, tx) = io::pipe()?;
+//! #         let stdout = tx.try_clone()?;
 //! #
-//! #         self.thread = Some(thread::spawn(move || {
-//! #          io::copy(&mut rx, &mut logfile).unwrap();
-//! #         }));
+//! #         self.thread = Some(
+//! #             thread::Builder::new().spawn(move || io::copy(&mut rx, &mut logfile).map(|_| ()))?,
+//! #         );
 //! #
-//! #         command.stdout(tx.try_clone()?).stderr(tx);
+//! #         command.stdout(stdout).stderr(tx);
 //! #         Ok(())
 //! #     }
 //! #
@@ -411,7 +414,7 @@
 //! # #[derive(Debug)]
 //! # struct LogFileChild {
 //! #     inner: Box<dyn ChildWrapper>,
-//! #     thread: Option<JoinHandle<()>>,
+//! #     thread: Option<JoinHandle<io::Result<()>>>,
 //! # }
 //! #
 //! # impl ChildWrapper for LogFileChild {
@@ -435,13 +438,13 @@
 //! #     }
 //! #
 //! #     fn wait(&mut self) -> io::Result<ExitStatus> {
-//! #         let exit_status = self.inner.wait();
+//! #         let exit_status = self.inner.wait()?;
 //! #
-//! #         if let Some(thread) = mem::take(&mut self.thread) {
-//! #          thread.join().unwrap();
+//! #         if let Some(thread) = self.thread.take() {
+//! #             thread.join().map_err(|_| io::Error::other("logging thread panicked"))??;
 //! #         }
 //! #
-//! #         exit_status
+//! #         Ok(exit_status)
 //! #     }
 //! # }
 //! #

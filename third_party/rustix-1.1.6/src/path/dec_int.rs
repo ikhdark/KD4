@@ -12,16 +12,8 @@ use core::fmt;
 use core::hint::unreachable_unchecked;
 use core::mem::{self, MaybeUninit};
 use core::num::{NonZeroU8, NonZeroUsize};
-#[cfg(all(feature = "std", unix))]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(all(
-    feature = "std",
-    target_os = "wasi",
-    any(not(target_env = "p2"), wasip2)
-))]
-use std::os::wasi::ffi::OsStrExt;
 #[cfg(feature = "std")]
-use {std::ffi::OsStr, std::path::Path};
+use std::path::Path;
 
 /// Format an integer into a decimal `Path` component, without constructing a
 /// temporary `PathBuf` or `String`.
@@ -64,6 +56,9 @@ mod private {
 
         fn as_unsigned(self) -> (bool, Self::Unsigned);
         fn eq_zero(self) -> bool;
+
+        // Return the least-significant decimal digit of the magnitude and
+        // divide this value by ten, truncating toward zero.
         fn div_mod_10(&mut self) -> u8;
     }
 
@@ -108,12 +103,14 @@ mod private {
 
                 #[inline]
                 fn eq_zero(self) -> bool {
-                    unimplemented!()
+                    self == 0
                 }
 
                 #[inline]
                 fn div_mod_10(&mut self) -> u8 {
-                    unimplemented!()
+                    let digit = (*self % 10).unsigned_abs() as u8;
+                    *self /= 10;
+                    digit
                 }
             }
         )+ }
@@ -232,7 +229,7 @@ impl DecInt {
             unsafe { unreachable_unchecked() };
         }
         let init = &self.buf[(self.buf.len() - len)..];
-        // SAFETY: We're guaranteed to have initialized `len + 1` bytes.
+        // SAFETY: These `len` bytes were initialized, including the NUL.
         unsafe { mem::transmute::<&[MaybeUninit<u8>], &[u8]>(init) }
     }
 
@@ -249,8 +246,7 @@ impl DecInt {
 impl AsRef<Path> for DecInt {
     #[inline]
     fn as_ref(&self) -> &Path {
-        let as_os_str: &OsStr = OsStrExt::from_bytes(self.as_bytes());
-        Path::new(as_os_str)
+        Path::new(self.as_str())
     }
 }
 

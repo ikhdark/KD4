@@ -24,38 +24,27 @@ pub(crate) fn select(
 ) -> io::Result<i32> {
     use core::ptr::{null, null_mut};
 
-    let readfds = match readfds {
-        Some(readfds) => {
-            assert!(readfds.len() >= readfds[0].0 as usize);
-            readfds.as_mut_ptr()
+    fn checked_set(fds: Option<&mut [FdSetElement]>) -> io::Result<*mut FdSetElement> {
+        match fds {
+            Some(fds) if !fds.is_empty() => {
+                crate::event::fd_array_count(fds).ok_or(io::Errno::INVAL)?;
+                Ok(fds.as_mut_ptr())
+            }
+            _ => Ok(null_mut()),
         }
-        None => null_mut(),
-    };
-    let writefds = match writefds {
-        Some(writefds) => {
-            assert!(writefds.len() >= writefds[0].0 as usize);
-            writefds.as_mut_ptr()
-        }
-        None => null_mut(),
-    };
-    let exceptfds = match exceptfds {
-        Some(exceptfds) => {
-            assert!(exceptfds.len() >= exceptfds[0].0 as usize);
-            exceptfds.as_mut_ptr()
-        }
-        None => null_mut(),
-    };
+    }
+
+    let readfds = checked_set(readfds)?;
+    let writefds = checked_set(writefds)?;
+    let exceptfds = checked_set(exceptfds)?;
 
     let timeout_data;
     let timeout_ptr = match timeout {
         Some(timeout) => {
-            // Convert from `Timespec` to `TIMEVAL`.
+            let (seconds, micros) = crate::timespec::select_timeout_parts(timeout)?;
             timeout_data = c::TIMEVAL {
-                tv_sec: timeout
-                    .tv_sec
-                    .try_into()
-                    .map_err(|_| io::Errno::OPNOTSUPP)?,
-                tv_usec: ((timeout.tv_nsec + 999) / 1000) as _,
+                tv_sec: seconds.try_into().map_err(|_| io::Errno::OPNOTSUPP)?,
+                tv_usec: micros as _,
             };
             &timeout_data
         }

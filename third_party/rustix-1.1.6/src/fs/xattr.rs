@@ -227,7 +227,7 @@ pub fn setxattr<P: path::Arg, Name: path::Arg>(
     })
 }
 
-/// `setxattr(path, name, value.as_ptr(), value.len(), flags)`—Set extended
+/// `lsetxattr(path, name, value.as_ptr(), value.len(), flags)`—Set extended
 /// filesystem attributes, without following symlinks in the last path
 /// component.
 ///

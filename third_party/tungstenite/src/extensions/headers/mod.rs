@@ -1,6 +1,5 @@
 //! HTTP Request and response header handling.
 use headers::Error;
-use http::HeaderValue;
 
 mod sec_websocket_extensions;
 #[allow(unused)]
@@ -8,50 +7,47 @@ pub(crate) use sec_websocket_extensions::{
     SecWebsocketExtensions, WebsocketExtensionParam, WebsocketProtocolExtension,
 };
 
-/// Reads a comma-delimited raw header into a Vec.
-fn from_comma_delimited<'i, I, T, E>(values: &mut I) -> Result<E, Error>
-where
-    I: Iterator<Item = &'i HeaderValue>,
-    T: ::std::str::FromStr,
-    E: ::std::iter::FromIterator<T>,
-{
-    from_delimited(&mut values.flat_map(|header_value| header_value.to_str()), ',')
+pub(crate) fn is_token(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
 }
 
-/// Reads a single-character-delimited raw header into a Vec.
-fn from_delimited<'i, I, T, E>(values: &mut I, delimiter: char) -> Result<E, Error>
-where
-    I: Iterator<Item = &'i str>,
-    T: ::std::str::FromStr,
-    E: ::std::iter::FromIterator<T>,
-{
-    values
-        .flat_map(|string| {
-            let mut in_quotes = false;
-            string
-                .split(move |c| {
-                    #[allow(clippy::collapsible_else_if)]
-                    if in_quotes {
-                        if c == '"' {
-                            in_quotes = false;
-                        }
-                        false // dont split
-                    } else {
-                        if c == delimiter {
-                            true // split
-                        } else {
-                            if c == '"' {
-                                in_quotes = true;
-                            }
-                            false // dont split
-                        }
-                    }
-                })
-                .filter_map(|x| match x.trim() {
-                    "" => None,
-                    y => Some(y),
-                })
-                .map(|x| x.parse().map_err(|_| Error::invalid()))
-        })
-        .collect()
+fn trim_ows(value: &str) -> &str {
+    value.trim_matches([' ', '\t'])
+}
+
+fn split_quoted(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    value.split(move |c| {
+        if escaped {
+            escaped = false;
+        } else if in_quotes && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && c == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+fn parse_parameter_value(value: &str) -> Result<String, Error> {
+    if !value.starts_with('"') {
+        return is_token(value.as_bytes()).then(|| value.to_owned()).ok_or_else(Error::invalid);
+    }
+
+    // RFC 6455 §9.1: the unescaped quoted string must itself be a token.
+    let quoted =
+        value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(Error::invalid)?;
+    let mut decoded = Vec::with_capacity(quoted.len());
+    let mut bytes = quoted.bytes();
+    while let Some(b) = bytes.next() {
+        decoded.push(if b == b'\\' { bytes.next().ok_or_else(Error::invalid)? } else { b });
+    }
+    if !is_token(&decoded) {
+        return Err(Error::invalid());
+    }
+    Ok(String::from_utf8(decoded).expect("token is ASCII"))
 }

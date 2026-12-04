@@ -131,6 +131,22 @@ impl State {
         Ok(())
     }
 
+    /// Send an interim response without committing final response headers.
+    pub fn send_interim(&mut self) -> Result<(), UserError> {
+        match self.inner {
+            Open { local: AwaitingHeaders, .. } | HalfClosedRemote(AwaitingHeaders) => Ok(()),
+            ReservedLocal => {
+                self.inner = HalfClosedRemote(AwaitingHeaders);
+                Ok(())
+            }
+            _ => Err(UserError::UnexpectedFrameType),
+        }
+    }
+
+    pub fn can_send_push(&self) -> bool {
+        matches!(self.inner, Open { .. } | HalfClosedRemote(..))
+    }
+
     /// Opens the receive-half of the stream when a HEADERS frame is received.
     ///
     /// Returns true if this transitions the state to Open.
@@ -162,8 +178,7 @@ impl State {
                 if eos {
                     Closed(Cause::EndStream)
                 } else if frame.is_informational() {
-                    tracing::trace!("skipping 1xx response headers");
-                    ReservedRemote
+                    HalfClosedLocal(AwaitingHeaders)
                 } else {
                     HalfClosedLocal(Streaming)
                 }
@@ -301,7 +316,7 @@ impl State {
             Closed(..) => {}
             _ => {
                 tracing::trace!("handle_error; err={:?}", err);
-                self.inner = Closed(Cause::Error(err.clone()));
+                self.inner = self.closed_with_error(err.clone());
             }
         }
     }
@@ -311,15 +326,23 @@ impl State {
             Closed(..) => {}
             ref state => {
                 tracing::trace!("recv_eof; state={:?}", state);
-                self.inner = Closed(Cause::Error(
+                self.inner = self.closed_with_error(
                     io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "stream closed because of a broken pipe",
                     )
                     .into(),
-                ));
+                );
             }
         }
+    }
+
+    fn closed_with_error(&self, error: Error) -> Inner {
+        Closed(if self.is_recv_end_stream() {
+            Cause::ErrorAfterEndStream(error)
+        } else {
+            Cause::Error(error)
+        })
     }
 
     /// Indicates that the local side will not send more data to the local.
@@ -366,6 +389,19 @@ impl State {
             Closed(Cause::ScheduledLibraryReset(..)) => true,
             _ => false,
         }
+    }
+
+    pub fn is_local_reset(&self) -> bool {
+        matches!(
+            self.inner,
+            Closed(Cause::ScheduledLibraryReset(_))
+                | Closed(Cause::Error(Error::Reset(_, _, Initiator::User | Initiator::Library)))
+                | Closed(Cause::ErrorAfterEndStream(Error::Reset(
+                    _,
+                    _,
+                    Initiator::User | Initiator::Library,
+                )))
+        )
     }
 
     pub fn is_remote_reset(&self) -> bool {
@@ -518,5 +554,35 @@ mod tests {
             state.ensure_reason(PollReset::Streaming).unwrap(),
             Some(Reason::NO_ERROR)
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_contract {
+    use super::*;
+
+    #[test]
+    fn eof_and_connection_error_preserve_a_completed_receive_half() {
+        let mut state = State::default();
+        state.send_open(false).unwrap();
+        let mut headers = frame::Headers::new(
+            StreamId::from(1),
+            frame::Pseudo::response(http::StatusCode::OK),
+            http::HeaderMap::new(),
+        );
+        headers.set_end_stream();
+        state.recv_open(&headers).unwrap();
+        assert!(state.is_send_streaming());
+
+        let mut eof = state.clone();
+        eof.recv_eof();
+        assert!(eof.is_recv_end_stream());
+        assert!(!eof.ensure_recv_open().unwrap());
+        assert!(eof.is_send_closed());
+
+        state.handle_error(&Error::remote_go_away(bytes::Bytes::new(), Reason::NO_ERROR));
+        assert!(state.is_recv_end_stream());
+        assert!(!state.ensure_recv_open().unwrap());
+        assert!(state.is_send_closed());
     }
 }

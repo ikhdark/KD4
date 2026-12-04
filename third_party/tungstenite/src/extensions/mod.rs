@@ -69,6 +69,25 @@ impl ExtensionsConfig {
         permessage_compression_offer.into_iter()
     }
 
+    /// Verify we have a local implementation for every manually supplied offer.
+    pub(crate) fn validate_offers(
+        &self,
+        offers: &SecWebsocketExtensions,
+    ) -> Result<(), ExtensionsError> {
+        for offer in offers.iter() {
+            match offer.name() {
+                #[cfg(feature = "deflate")]
+                compression::deflate::EXTENSION_NAME if self.permessage_deflate.is_some() => {
+                    use compression::deflate::{PermessageDeflateConfig, EXTENSION_NAME};
+                    PermessageDeflateConfig::parse_params(offer.params())
+                        .map_err(|_| ExtensionsError::MalformedExtension(EXTENSION_NAME))?;
+                }
+                name => return Err(ExtensionsError::InvalidExtension(name.into())),
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that the given extensions are compatible with the given config
     /// (if any).
     ///
@@ -79,6 +98,9 @@ impl ExtensionsConfig {
     pub(crate) fn verify_agreed_on(
         &self,
         agreed: SecWebsocketExtensions,
+        #[cfg_attr(not(feature = "deflate"), allow(unused_variables))] offers: Option<
+            &SecWebsocketExtensions,
+        >,
     ) -> Result<Extensions, ExtensionsError> {
         #[cfg_attr(not(feature = "deflate"), allow(unused_mut))]
         let mut per_message_compression = None;
@@ -101,17 +123,26 @@ impl ExtensionsConfig {
                         .permessage_deflate
                         .ok_or_else(|| ExtensionsError::InvalidExtension(EXTENSION_NAME.into()))?;
 
-                    let extension: PermessageDeflateConfig = PermessageDeflateConfig::parse_params(
-                        extension.params(),
-                    )
-                    .map_err(|_: DeflateParameterError| {
-                        ExtensionsError::MalformedExtension(EXTENSION_NAME)
-                    })?;
+                    let extension: PermessageDeflateConfig =
+                        PermessageDeflateConfig::parse_response_params(extension.params())
+                            .map_err(|_: DeflateParameterError| {
+                                ExtensionsError::MalformedExtension(EXTENSION_NAME)
+                            })?;
 
                     let deflate_config = deflate.accept_response(extension).map_err(|e| {
                         ExtensionsError::InvalidExtension(format!("{EXTENSION_NAME}: {e}").into())
                     })?;
 
+                    let offered = offers.is_some_and(|offers| {
+                        offers.iter().any(|offer| {
+                            offer.name() == EXTENSION_NAME
+                                && PermessageDeflateConfig::parse_params(offer.params())
+                                    .is_ok_and(|offer| offer.allows_response(extension))
+                        })
+                    });
+                    if !offered {
+                        return Err(ExtensionsError::InvalidExtension(EXTENSION_NAME.into()));
+                    }
                     per_message_compression =
                         Some(DeflateContext::new(Role::Client, deflate_config).into());
                 }
@@ -188,17 +219,14 @@ impl ExtensionsConfig {
                     //   that a server accepts PMCEs with higher preference if the
                     //   server supports them.
                     //
-                    // Follow the RFC recommendation by not overwriting a PMCE that
-                    // is already configured.
-                    if per_message_compression.is_some() {
-                        continue;
-                    }
-
                     if let Some((config, response)) = deflate.accept_offer(extension) {
                         per_message_compression = Some((
                             DeflateContext::new(Role::Server, config).into(),
                             response.into(),
                         ));
+                        // The header syntax has already been parsed. Do not
+                        // negotiate or log lower-priority alternatives.
+                        break;
                     }
                 }
                 // Ignore any unknown extensions in the offer.

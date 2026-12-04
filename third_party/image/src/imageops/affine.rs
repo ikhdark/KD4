@@ -44,6 +44,9 @@ where
 }
 
 /// Rotate an image 90 degrees clockwise and put the result into the destination [`ImageBuffer`].
+///
+/// This operation copies samples without color conversion and retains destination color
+/// metadata. Use the allocating variant to retain the source color metadata.
 pub fn rotate90_in<I, Container>(
     image: &I,
     destination: &mut ImageBuffer<I::Pixel, Container>,
@@ -70,6 +73,9 @@ where
 }
 
 /// Rotate an image 180 degrees clockwise and put the result into the destination [`ImageBuffer`].
+///
+/// This operation copies samples without color conversion and retains destination color
+/// metadata. Use the allocating variant to retain the source color metadata.
 pub fn rotate180_in<I, Container>(
     image: &I,
     destination: &mut ImageBuffer<I::Pixel, Container>,
@@ -96,6 +102,9 @@ where
 }
 
 /// Rotate an image 270 degrees clockwise and put the result into the destination [`ImageBuffer`].
+///
+/// This operation copies samples without color conversion and retains destination color
+/// metadata. Use the allocating variant to retain the source color metadata.
 pub fn rotate270_in<I, Container>(
     image: &I,
     destination: &mut ImageBuffer<I::Pixel, Container>,
@@ -146,6 +155,9 @@ where
 }
 
 /// Flip an image horizontally and put the result into the destination [`ImageBuffer`].
+///
+/// This operation copies samples without color conversion and retains destination color
+/// metadata. Use the allocating variant to retain the source color metadata.
 pub fn flip_horizontal_in<I, Container>(
     image: &I,
     destination: &mut ImageBuffer<I::Pixel, Container>,
@@ -172,6 +184,9 @@ where
 }
 
 /// Flip an image vertically and put the result into the destination [`ImageBuffer`].
+///
+/// This operation copies samples without color conversion and retains destination color
+/// metadata. Use the allocating variant to retain the source color metadata.
 pub fn flip_vertical_in<I, Container>(
     image: &I,
     destination: &mut ImageBuffer<I::Pixel, Container>,

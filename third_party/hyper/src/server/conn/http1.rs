@@ -19,7 +19,7 @@ use crate::proto;
 use crate::service::HttpService;
 use crate::{
     common::time::{Dur, Time},
-    rt::Timer,
+    rt::{Sleep, Timer},
 };
 
 type Http1Dispatcher<T, B, S> = proto::h1::Dispatcher<
@@ -83,6 +83,24 @@ pub struct Builder {
     max_buf_size: Option<usize>,
     pipeline_flush: bool,
     date_header: bool,
+}
+
+/// A first-header timeout started externally, for example during protocol detection.
+#[doc(hidden)]
+pub struct HeaderReadTimeout(Pin<Box<dyn Sleep>>);
+
+impl fmt::Debug for HeaderReadTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeaderReadTimeout").finish()
+    }
+}
+
+impl Future for HeaderReadTimeout {
+    type Output = crate::Error;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.as_mut().poll(cx).map(|()| crate::Error::new_header_timeout())
+    }
 }
 
 /// Deconstructed parts of a `Connection`.
@@ -372,6 +390,23 @@ impl Builder {
         self
     }
 
+    /// Start the first-header timeout ahead of connection setup.
+    ///
+    /// Without a timer no deadline is available. Any configured timeout is
+    /// still validated if this builder is used to construct a connection.
+    #[doc(hidden)]
+    pub fn start_header_read_timeout(&self) -> Option<HeaderReadTimeout> {
+        if matches!(self.timer, Time::Empty) {
+            return None;
+        }
+        let duration = self
+            .timer
+            .check(self.h1_header_read_timeout, "header_read_timeout")?;
+        Some(HeaderReadTimeout(
+            self.timer.sleep_until(self.timer.now() + duration),
+        ))
+    }
+
     /// Set whether HTTP/1 connections should try to use vectored writes,
     /// or always flatten into a single buffer.
     ///
@@ -475,6 +510,26 @@ impl Builder {
         <S::ResBody as Body>::Error: Into<Box<dyn StdError + Send + Sync>>,
         I: Read + Write + Unpin,
     {
+        self.serve_connection_with_header_read_timeout(io, service, None)
+    }
+
+    /// Bind an HTTP/1 connection with an already-running first-header timeout.
+    /// The timeout must come from this builder before it was reconfigured.
+    /// Subsequent headers use the builder's configured duration as usual.
+    #[doc(hidden)]
+    pub fn serve_connection_with_header_read_timeout<I, S>(
+        &self,
+        io: I,
+        service: S,
+        timeout: Option<HeaderReadTimeout>,
+    ) -> Connection<I, S>
+    where
+        S: HttpService<IncomingBody>,
+        S::Error: Into<Box<dyn StdError + Send + Sync>>,
+        S::ResBody: 'static,
+        <S::ResBody as Body>::Error: Into<Box<dyn StdError + Send + Sync>>,
+        I: Read + Write + Unpin,
+    {
         let mut conn = proto::Conn::new(io);
         conn.set_h1_parser_config(self.h1_parser_config.clone());
         conn.set_timer(self.timer.clone());
@@ -501,6 +556,9 @@ impl Builder {
             .check(self.h1_header_read_timeout, "header_read_timeout")
         {
             conn.set_http1_header_read_timeout(dur);
+            if let Some(timeout) = timeout {
+                conn.set_http1_header_read_timeout_fut(timeout.0);
+            }
         }
         if let Some(writev) = self.h1_writev {
             if writev {

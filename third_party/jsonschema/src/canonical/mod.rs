@@ -7,10 +7,11 @@
 //!
 //! </div>
 //!
-//! Canonicalization rewrites a schema to a normal form that accepts the same values. Two schemas
-//! accepting the same values reduce to the same form, and a schema proven to accept nothing
-//! reduces to `false`. A schema the canonical form cannot model comes back unchanged as
-//! [`CanonicalKind::Raw`]; see [Unsupported schemas](#unsupported-schemas).
+//! Canonicalization rewrites a schema to a normal form that preserves validation behavior.
+//! This is best-effort normalization, not a decision procedure for semantic equivalence:
+//! unequal forms may still accept exactly the same values (for example, equivalent patterns).
+//! A schema proven to accept nothing reduces to `false`. An unsupported whole document comes
+//! back unchanged as [`CanonicalKind::Raw`]; see [Unsupported schemas](#unsupported-schemas).
 //!
 //! # Examples
 //!
@@ -54,6 +55,10 @@
 //! JSON Schema. Annotations such as `title` and `description` are dropped. The draft, whether
 //! `format` asserts, and the regular-expression engine all change what a schema accepts, so each
 //! result carries them, and set operations refuse operands that differ in any of them.
+//!
+//! Canonicalization follows this crate's validator for legacy draft behavior. In Draft 6,
+//! `contentEncoding` and `contentMediaType` can act as assertions. In Draft 2019-09, a
+//! matching `contains` subschema can evaluate items for `unevaluatedItems`, as in 2020-12.
 //!
 //! # Comparing two versions of a schema
 //!
@@ -170,6 +175,8 @@
 pub mod json;
 
 pub(crate) mod algebra;
+#[cfg(test)]
+mod audit_scope_tests;
 mod candidates;
 pub(crate) mod containment;
 pub(crate) mod context;

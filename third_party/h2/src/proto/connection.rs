@@ -359,7 +359,9 @@ where
         // second (and thus, the clock wouldn't have changed enough to matter).
         self.clear_expired_reset_streams();
 
-        loop {
+        // Give the write side and other tasks a turn even on an always-ready
+        // transport. The outer Pending path drives outbound frames.
+        for _ in 0..64 {
             // First, ensure that the `Connection` is able to receive a frame
             //
             // The order here matters:
@@ -406,6 +408,9 @@ where
                 }
             }
         }
+
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn clear_expired_reset_streams(&mut self) {

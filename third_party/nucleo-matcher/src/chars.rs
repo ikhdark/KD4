@@ -14,6 +14,12 @@ mod case_fold;
 #[cfg(feature = "unicode-normalization")]
 mod normalize;
 
+// Match the ASCII subset of char::is_whitespace, including vertical tab.
+#[inline]
+pub(crate) fn is_ascii_whitespace(c: u8) -> bool {
+    matches!(c, b'\t'..=b'\r' | b' ')
+}
+
 pub(crate) trait Char: Copy + Eq + Ord + fmt::Display {
     const ASCII: bool;
     fn char_class(self, config: &Config) -> CharClass;
@@ -56,7 +62,7 @@ impl Char for AsciiChar {
             CharClass::Upper
         } else if c >= b'0' && c <= b'9' {
             CharClass::Number
-        } else if c.is_ascii_whitespace() {
+        } else if is_ascii_whitespace(c) {
             CharClass::Whitespace
         } else if config.delimiter_chars.contains(&c) {
             CharClass::Delimiter

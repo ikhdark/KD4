@@ -1,0 +1,5 @@
+# The aligned header and the one-byte field have target-independent sizes.
+ArcInner 64
+ArcInner;{item} 63
+ArcInner;{item};0;u8 1
+{root};ptr {ptr}

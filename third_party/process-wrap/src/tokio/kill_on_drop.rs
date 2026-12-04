@@ -10,6 +10,11 @@ use super::{CommandWrap, CommandWrapper};
 /// fact in the wrapper, so that it can be used by other wrappers. Notably this is used by the
 /// `JobObject` wrapper.
 ///
+/// On Unix this only enables Tokio's native child kill-on-drop behavior. Combining it with
+/// `ProcessGroup` or `ProcessSession` does not send a signal to the entire process group on drop.
+/// In contrast, the `std` frontend's `KillOnDrop` invokes the wrapped kill operation when it is
+/// installed last.
+///
 /// # Example
 ///
 /// ```rust,no_run

@@ -37,10 +37,10 @@ pub enum WindowsPathSeparatorStyle {
     #[default]
     Auto,
 
-    /// Always use `/` in emitted event paths.
+    /// Use `/` in emitted event paths, except for verbatim and device paths.
     Slash,
 
-    /// Always use `\` in emitted event paths.
+    /// Use `\` in emitted event paths, preserving verbatim and device paths as received.
     Backslash,
 }
 
@@ -89,10 +89,11 @@ impl Config {
     ///
     /// The default poll frequency is 30 seconds.
     ///
-    /// This will enable automatic polling, overwriting [`with_manual_polling()`](Config::with_manual_polling).
+    /// A nonzero interval enables automatic polling, overwriting
+    /// [`with_manual_polling()`](Config::with_manual_polling). A zero interval disables it.
     #[must_use]
     pub fn with_poll_interval(mut self, dur: Duration) -> Self {
-        self.poll_interval = Some(dur);
+        self.poll_interval = (!dur.is_zero()).then_some(dur);
         self
     }
 
@@ -118,6 +119,7 @@ impl Config {
     /// When enabled, each scan reads and hashes every regular file, increasing I/O and CPU usage.
     /// Content changes produce `Modify(Data(Any))`; modification time changes with identical
     /// contents produce `Modify(Metadata(WriteTime))`.
+    /// Failed reads emit an error; a later successful scan compares with the last successful hash.
     ///
     /// Without it, changes to a regular file's size or modification time produce `Modify(Data(Any))`,
     /// including `touch`. Changes preserving both go undetected, as can happen on `/proc` and `/sys`.

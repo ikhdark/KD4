@@ -1,3 +1,4 @@
+use crate::de::PrivateMapKey;
 use crate::error::Error;
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
@@ -9,7 +10,6 @@ use serde::de::{
     self, Deserialize, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Unexpected,
     Visitor,
 };
-use serde::forward_to_deserialize_any;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
 /// Reference to a range of bytes encompassing a single valid JSON value in the
@@ -509,25 +509,6 @@ impl<'de> Visitor<'de> for BoxedFromString {
     }
 }
 
-struct RawKeyDeserializer;
-
-impl<'de> Deserializer<'de> for RawKeyDeserializer {
-    type Error = Error;
-
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Error>
-    where
-        V: de::Visitor<'de>,
-    {
-        visitor.visit_borrowed_str(TOKEN)
-    }
-
-    forward_to_deserialize_any! {
-        bool u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 char str string seq
-        bytes byte_buf map struct option unit newtype_struct ignored_any
-        unit_struct tuple_struct tuple enum identifier
-    }
-}
-
 pub struct OwnedRawDeserializer {
     pub raw_value: Option<String>,
 }
@@ -542,7 +523,7 @@ impl<'de> MapAccess<'de> for OwnedRawDeserializer {
         if self.raw_value.is_none() {
             return Ok(None);
         }
-        seed.deserialize(RawKeyDeserializer).map(Some)
+        seed.deserialize(PrivateMapKey(TOKEN)).map(Some)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Error>
@@ -567,7 +548,7 @@ impl<'de> MapAccess<'de> for BorrowedRawDeserializer<'de> {
         if self.raw_value.is_none() {
             return Ok(None);
         }
-        seed.deserialize(RawKeyDeserializer).map(Some)
+        seed.deserialize(PrivateMapKey(TOKEN)).map(Some)
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Error>

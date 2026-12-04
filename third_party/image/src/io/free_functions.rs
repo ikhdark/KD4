@@ -1,14 +1,14 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Seek, Write};
+use std::mem::size_of;
 use std::path::Path;
-use std::{iter, mem::size_of};
 
 use crate::io::encoder::ImageEncoderBoxed;
 use crate::{codecs::*, ExtendedColorType, ImageReader};
 
 use crate::error::{
     ImageError, ImageFormatHint, ImageResult, LimitError, LimitErrorKind, ParameterError,
-    ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
+    ParameterErrorKind,
 };
 use crate::{DynamicImage, ImageDecoder, ImageFormat};
 
@@ -52,9 +52,72 @@ pub fn save_buffer_with_format(
     color: impl Into<ExtendedColorType>,
     format: ImageFormat,
 ) -> ImageResult<()> {
-    let buffered_file_write = &mut BufWriter::new(File::create(path)?); // always seekable
-    let encoder = encoder_for_format(format, buffered_file_write)?;
-    encoder.write_image(buf, width, height, color.into())
+    save_with_encoder(path, format, |encoder| {
+        encoder.write_image(buf, width, height, color.into())
+    })
+}
+
+/// Open and finish a file that the library owns, unlike a caller-provided writer.
+pub(crate) fn save_with_encoder(
+    path: impl AsRef<Path>,
+    format: ImageFormat,
+    encode: impl for<'a> FnOnce(Box<dyn ImageEncoderBoxed + 'a>) -> ImageResult<()>,
+) -> ImageResult<()> {
+    if !format.writing_enabled() {
+        return Err(unsupported_encoder(format));
+    }
+    encode_and_flush(BufWriter::new(File::create(path)?), format, encode)
+}
+
+fn encode_and_flush(
+    mut writer: BufWriter<impl Write + Seek>,
+    format: ImageFormat,
+    encode: impl for<'a> FnOnce(Box<dyn ImageEncoderBoxed + 'a>) -> ImageResult<()>,
+) -> ImageResult<()> {
+    encode(encoder_for_format(format, &mut writer)?)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Preserve expressible RGB color in an ICC-capable encoder, or return the
+/// sample interpretation expected by an encoder without that support.
+pub(crate) fn encode_color_target(
+    encoder: &mut dyn ImageEncoderBoxed,
+    format: ImageFormat,
+    color: crate::metadata::Cicp,
+    layout: ExtendedColorType,
+    icc: Option<&[u8]>,
+) -> Option<crate::metadata::Cicp> {
+    use crate::metadata::Cicp;
+
+    let target = match format {
+        // These formats store linear, not transfer-encoded, RGB light.
+        ImageFormat::OpenExr | ImageFormat::Hdr => Cicp::SRGB_LINEAR,
+        _ => Cicp::SRGB,
+    };
+    if target == color && icc.is_none() {
+        return None;
+    }
+    if matches!(
+        layout,
+        ExtendedColorType::Rgb8
+            | ExtendedColorType::Rgba8
+            | ExtendedColorType::Rgb16
+            | ExtendedColorType::Rgba16
+            | ExtendedColorType::Rgb32F
+            | ExtendedColorType::Rgba32F
+    ) {
+        if let Some(profile) = icc.map(<[u8]>::to_vec).or_else(|| color.rgb_icc_profile()) {
+            if encoder.set_icc_profile(profile).is_ok() {
+                return None;
+            }
+        }
+    }
+    Some(target)
+}
+
+fn unsupported_encoder(format: ImageFormat) -> ImageError {
+    ImageError::Unsupported(ImageFormatHint::Exact(format).into())
 }
 
 pub(crate) fn encoder_for_format<'a, W: Write + Seek>(
@@ -90,18 +153,11 @@ pub(crate) fn encoder_for_format<'a, W: Write + Seek>(
         ImageFormat::WebP => Box::new(webp::WebPEncoder::new_lossless(buffered_write)),
         #[cfg(feature = "hdr")]
         ImageFormat::Hdr => Box::new(hdr::HdrEncoder::new(buffered_write)),
-        _ => {
-            return Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormatHint::Unknown,
-                    UnsupportedErrorKind::Format(ImageFormatHint::Name(format!("{format:?}"))),
-                ),
-            ));
-        }
+        _ => return Err(unsupported_encoder(format)),
     })
 }
 
-static MAGIC_BYTES: [(&[u8], &[u8], ImageFormat); 22] = [
+static MAGIC_BYTES: &[(&[u8], &[u8], ImageFormat)] = &[
     (b"\x89PNG\r\n\x1a\n", b"", ImageFormat::Png),
     (&[0xff, 0xd8, 0xff], b"", ImageFormat::Jpeg),
     (b"GIF89a", b"", ImageFormat::Gif),
@@ -113,11 +169,12 @@ static MAGIC_BYTES: [(&[u8], &[u8], ImageFormat); 22] = [
     ),
     (b"MM\x00*", b"", ImageFormat::Tiff),
     (b"II*\x00", b"", ImageFormat::Tiff),
+    (b"MM\x00+\x00\x08\x00\x00", b"", ImageFormat::Tiff),
+    (b"II+\x00\x08\x00\x00\x00", b"", ImageFormat::Tiff),
     (b"DDS ", b"", ImageFormat::Dds),
     (b"BM", b"", ImageFormat::Bmp),
     (&[0, 0, 1, 0], b"", ImageFormat::Ico),
     (b"#?RADIANCE", b"", ImageFormat::Hdr),
-    (b"\0\0\0\0ftypavif", b"\xFF\xFF\0\0", ImageFormat::Avif),
     (&[0x76, 0x2f, 0x31, 0x01], b"", ImageFormat::OpenExr), // = &exr::meta::magic_number::BYTES
     (b"qoif", b"", ImageFormat::Qoi),
     (b"P1", b"", ImageFormat::Pnm),
@@ -143,23 +200,73 @@ pub fn guess_format(buffer: &[u8]) -> ImageResult<ImageFormat> {
 }
 
 pub(crate) fn guess_format_impl(buffer: &[u8]) -> Option<ImageFormat> {
-    for &(signature, mask, format) in &MAGIC_BYTES {
-        if mask.is_empty() {
-            if buffer.starts_with(signature) {
-                return Some(format);
-            }
-        } else if buffer.len() >= signature.len()
-            && buffer
-                .iter()
-                .zip(signature.iter())
-                .zip(mask.iter().chain(iter::repeat(&0xFF)))
-                .all(|((&byte, &sig), &mask)| byte & mask == sig)
-        {
-            return Some(format);
-        }
-    }
+    MAGIC_BYTES
+        .iter()
+        .find(|(signature, mask, _)| crate::hooks::signature_matches(buffer, signature, mask))
+        .map(|(_, _, format)| *format)
+        .or_else(|| avif_brand_matches(buffer).then_some(ImageFormat::Avif))
+}
 
-    None
+/// Upper bound for file-type metadata inspected by content guessing.
+const MAX_AVIF_FILE_TYPE_LOOKAHEAD: u64 = 4096;
+
+fn avif_file_type_layout(prefix: &[u8]) -> Option<(usize, usize)> {
+    if prefix.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    let (size, header_len) = match u32::from_be_bytes(prefix.get(..4)?.try_into().ok()?) {
+        0 => return None, // A file-type box cannot occupy the remainder of an AVIF file.
+        1 => (u64::from_be_bytes(prefix.get(8..16)?.try_into().ok()?), 16),
+        size => (u64::from(size), 8),
+    };
+    let body_size = size.checked_sub(header_len as u64)?;
+    if body_size < 8 || body_size % 4 != 0 {
+        return None;
+    }
+    Some((header_len, size.min(MAX_AVIF_FILE_TYPE_LOOKAHEAD) as usize))
+}
+
+pub(crate) fn avif_format_lookahead(prefix: &[u8]) -> Option<usize> {
+    avif_file_type_layout(prefix).map(|(_, end)| end)
+}
+
+fn avif_brand_matches(prefix: &[u8]) -> bool {
+    let Some((header_len, end)) = avif_file_type_layout(prefix) else {
+        return false;
+    };
+    let Some(brands) = prefix.get(header_len..prefix.len().min(end)) else {
+        return false;
+    };
+    // Skip minor_version; only recognize the still-image brand understood by
+    // the decoder. An avis file may need a sequence decoder.
+    brands.get(..4) == Some(b"avif")
+        || brands
+            .get(8..)
+            .is_some_and(|compatible| compatible.chunks_exact(4).any(|brand| brand == b"avif"))
+}
+
+#[test]
+fn avif_signature_checks_only_brands_inside_the_file_type_box() {
+    assert_eq!(
+        guess_format_impl(b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif"),
+        Some(ImageFormat::Avif)
+    );
+    assert_eq!(
+        guess_format_impl(b"\0\0\0\x14ftypmif1\0\0\0\0mif1avif"),
+        None
+    );
+    assert_eq!(
+        guess_format_impl(b"\0\0\0\x18ftypmif1avifmif1avis"),
+        None
+    );
+    assert_eq!(
+        guess_format_impl(b"\0\x01\0\0ftypavif\0\0\0\0"),
+        Some(ImageFormat::Avif)
+    );
+    assert_eq!(
+        guess_format_impl(b"\0\0\0\x01ftyp\0\0\0\0\0\0\0\x18avif\0\0\0\0"),
+        Some(ImageFormat::Avif)
+    );
 }
 
 /// Decodes a specific region of the image, represented by the rectangle
@@ -184,9 +291,6 @@ where
     F2: FnMut(&mut D, &mut [u8]) -> Result<(), E>,
     ImageError: From<E>,
 {
-    let scanline_bytes = u64::try_from(scanline_bytes).unwrap();
-    let row_pitch = u64::try_from(row_pitch).unwrap();
-
     let (x, y, width, height) = (
         u64::from(x),
         u64::from(y),
@@ -194,16 +298,40 @@ where
         u64::from(height),
     );
     let dimensions = decoder.dimensions();
+    let dimension_error =
+        || ImageError::Parameter(ParameterError::from_kind(ParameterErrorKind::DimensionMismatch));
+    let extent_error =
+        || ImageError::Limits(LimitError::from_kind(LimitErrorKind::InsufficientMemory));
+    if width == 0
+        || height == 0
+        || x + width > u64::from(dimensions.0)
+        || y + height > u64::from(dimensions.1)
+        || scanline_bytes == 0
+    {
+        return Err(dimension_error());
+    }
+
     let bytes_per_pixel = u64::from(decoder.color_type().bytes_per_pixel());
     let row_bytes = bytes_per_pixel * u64::from(dimensions.0);
-    let total_bytes = width * height * bytes_per_pixel;
-
-    assert!(
-        buf.len() >= usize::try_from(total_bytes).unwrap_or(usize::MAX),
-        "output buffer too short\n expected `{}`, provided `{}`",
-        total_bytes,
-        buf.len()
-    );
+    let start_in_row = x * bytes_per_pixel;
+    let end_in_row = (x + width) * bytes_per_pixel;
+    let scanline_bytes = u64::try_from(scanline_bytes).map_err(|_| extent_error())?;
+    let output_row = usize::try_from(width * bytes_per_pixel).map_err(|_| extent_error())?;
+    if row_pitch < output_row {
+        return Err(dimension_error());
+    }
+    let height = usize::try_from(height).map_err(|_| extent_error())?;
+    let output_extent = (height - 1)
+        .checked_mul(row_pitch)
+        .and_then(|last| last.checked_add(output_row))
+        .ok_or_else(extent_error)?;
+    if buf.len() < output_extent {
+        return Err(dimension_error());
+    }
+    let last_end = (y + (height - 1) as u64)
+        .checked_mul(row_bytes)
+        .and_then(|offset| offset.checked_add(end_in_row))
+        .ok_or_else(extent_error)?;
 
     let mut current_scanline = 0;
     let mut tmp = Vec::new();
@@ -261,35 +389,25 @@ where
                     }
 
                     current_scanline += 1;
+                    if end - position <= scanline_bytes {
+                        break;
+                    }
                     position += scanline_bytes;
                 }
                 Ok(())
             };
 
-        if x + width > u64::from(dimensions.0)
-            || y + height > u64::from(dimensions.1)
-            || width == 0
-            || height == 0
-        {
-            return Err(ImageError::Parameter(ParameterError::from_kind(
-                ParameterErrorKind::DimensionMismatch,
-            )));
-        }
-        if scanline_bytes > usize::MAX as u64 {
-            return Err(ImageError::Limits(LimitError::from_kind(
-                LimitErrorKind::InsufficientMemory,
-            )));
-        }
-
-        if x == 0 && width == u64::from(dimensions.0) && row_pitch == row_bytes {
-            let start = x * bytes_per_pixel + y * row_bytes;
-            let end = (x + width) * bytes_per_pixel + (y + height - 1) * row_bytes;
-            read_image_range(start, end, buf)?;
+        if x == 0 && width == u64::from(dimensions.0) && row_pitch == output_row {
+            read_image_range(y * row_bytes, last_end, &mut buf[..output_extent])?;
         } else {
-            for (output_slice, row) in buf.chunks_mut(row_pitch as usize).zip(y..(y + height)) {
-                let start = x * bytes_per_pixel + row * row_bytes;
-                let end = (x + width) * bytes_per_pixel + row * row_bytes;
-                read_image_range(start, end, output_slice)?;
+            for row in 0..height {
+                let output_start = row * row_pitch;
+                let offset = (y + row as u64) * row_bytes;
+                read_image_range(
+                    offset + start_in_row,
+                    offset + end_in_row,
+                    &mut buf[output_start..output_start + output_row],
+                )?;
             }
         }
     }
@@ -301,29 +419,168 @@ where
 /// Reads all of the bytes of a decoder into a Vec<T>. No particular alignment
 /// of the output buffer is guaranteed.
 ///
-/// Panics if there isn't enough memory to decode the image.
+/// Returns a limits error if the output vector cannot be allocated.
 pub(crate) fn decoder_to_vec<T>(decoder: impl ImageDecoder) -> ImageResult<Vec<T>>
 where
     T: crate::traits::Primitive + bytemuck::Pod,
 {
-    let total_bytes = usize::try_from(decoder.total_bytes());
-    if total_bytes.is_err() || total_bytes.unwrap() > isize::MAX as usize {
-        return Err(ImageError::Limits(LimitError::from_kind(
-            LimitErrorKind::InsufficientMemory,
-        )));
+    let memory_limit =
+        || ImageError::Limits(LimitError::from_kind(LimitErrorKind::InsufficientMemory));
+    let total_bytes = usize::try_from(decoder.total_bytes()).map_err(|_| memory_limit())?;
+    if total_bytes > isize::MAX as usize {
+        return Err(memory_limit());
     }
 
-    let mut buf = vec![num_traits::Zero::zero(); total_bytes.unwrap() / size_of::<T>()];
+    let len = total_bytes / size_of::<T>();
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| memory_limit())?;
+    buf.resize(len, num_traits::Zero::zero());
     decoder.read_image(bytemuck::cast_slice_mut(buf.as_mut_slice()))?;
     Ok(buf)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use super::*;
     use crate::ColorType;
-    use std::io;
 
-    use super::{load_rect, ImageDecoder, ImageResult};
+    pub(crate) struct TestFile {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl TestFile {
+        pub(crate) fn new(extension: &str, contents: &[u8]) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir =
+                    std::env::temp_dir().join(format!("image-io-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {
+                        let path = dir.join("input").with_extension(extension);
+                        let file = TestFile { dir, path };
+                        std::fs::write(&file.path, contents).unwrap();
+                        return file;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("could not create test directory: {error}"),
+                }
+            }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    #[test]
+    fn unsupported_file_save_keeps_existing_output() {
+        let temp = TestFile::new("dds", b"existing image");
+        let error = save_buffer(temp.path(), &[0, 0, 0], 1, 1, ColorType::Rgb8).unwrap_err();
+        let ImageError::Unsupported(error) = error else {
+            panic!("expected an unsupported-format error, got {error}");
+        };
+        assert_eq!(
+            error.format_hint(),
+            ImageFormatHint::Exact(ImageFormat::Dds)
+        );
+        assert_eq!(std::fs::read(temp.path()).unwrap(), b"existing image");
+    }
+
+    #[test]
+    fn advertised_encoders_match_dispatch() {
+        let mut writer = io::Cursor::new(Vec::<u8>::new());
+        for format in ImageFormat::all() {
+            assert_eq!(
+                encoder_for_format(format, &mut writer).is_ok(),
+                format.writing_enabled(),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "ff")]
+    #[test]
+    fn file_save_checks_the_final_buffered_write() {
+        use std::cell::Cell;
+
+        struct FailedWrite<'a>(&'a Cell<usize>);
+
+        impl Write for FailedWrite<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + 1);
+                Err(io::Error::other("final write failed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Seek for FailedWrite<'_> {
+            fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+                unreachable!("farbfeld encoding is sequential")
+            }
+        }
+
+        let writes = Cell::new(0);
+        let result = encode_and_flush(
+            BufWriter::new(FailedWrite(&writes)),
+            ImageFormat::Farbfeld,
+            |encoder| {
+                encoder.write_image(&[0; 8], 1, 1, ExtendedColorType::Rgba16)?;
+                assert_eq!(writes.get(), 0, "encoding alone must leave bytes buffered");
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(result, Err(ImageError::IoError(error)) if error.to_string() == "final write failed")
+        );
+        assert!(writes.get() > 0);
+
+        let temp = TestFile::new("ff", b"previous content");
+        save_buffer(temp.path(), &[0; 8], 1, 1, ColorType::Rgba16).unwrap();
+        assert_eq!(
+            crate::open(temp.path())
+                .unwrap()
+                .as_rgba16()
+                .unwrap()
+                .as_raw(),
+            &[0; 4]
+        );
+    }
+
+    #[cfg(feature = "tiff")]
+    #[test]
+    fn detect_and_decode_big_tiff() {
+        use ::tiff::encoder::{colortype::Gray8, TiffEncoder};
+
+        let mut output = io::Cursor::new(Vec::new());
+        TiffEncoder::new_big(&mut output)
+            .unwrap()
+            .write_image::<Gray8>(1, 1, &[71])
+            .unwrap();
+        let input = output.into_inner();
+        assert_eq!(guess_format(&input).unwrap(), ImageFormat::Tiff);
+        assert_eq!(
+            crate::load_from_memory(&input)
+                .unwrap()
+                .as_luma8()
+                .unwrap()
+                .as_raw(),
+            &[71]
+        );
+    }
 
     #[test]
     fn test_load_rect() {
@@ -446,6 +703,28 @@ mod tests {
             .unwrap();
             assert_eq!(output[0..9], [6, 7, 11, 12, 16, 17, 21, 22, 0]);
         }
+    }
+
+    #[cfg(feature = "ff")]
+    #[test]
+    fn test_load_rect_pitched_extent() {
+        use crate::codecs::farbfeld::{FarbfeldDecoder, FarbfeldEncoder};
+        use crate::{ImageDecoderRect, ImageEncoder};
+        use std::io::Cursor;
+
+        let pixels: Vec<u8> = (0..8u16).flat_map(u16::to_ne_bytes).collect();
+        let mut encoded = Vec::new();
+        FarbfeldEncoder::new(&mut encoded)
+            .write_image(&pixels, 1, 2, ColorType::Rgba16.into())
+            .unwrap();
+        let mut decoder = FarbfeldDecoder::new(Cursor::new(encoded)).unwrap();
+        let mut output = [0xFF; 20];
+        assert!(decoder.read_rect(0, 0, 1, 2, &mut output[..19], 12).is_err());
+        assert_eq!(output, [0xFF; 20]);
+        decoder.read_rect(0, 0, 1, 2, &mut output, 12).unwrap();
+        assert_eq!(&output[..8], &pixels[..8]);
+        assert_eq!(&output[8..12], &[0xFF; 4]);
+        assert_eq!(&output[12..], &pixels[8..]);
     }
 
     #[test]

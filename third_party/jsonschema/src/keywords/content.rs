@@ -279,12 +279,17 @@ pub(crate) fn compile_content_encoding<'a, F: Json>(
     schema: &'a Map<String, Value>,
     subschema: &'a Value,
 ) -> Option<CompilationResult<'a, F>> {
-    // Performed during media type validation
-    if schema.get("contentMediaType").is_some() {
-        // TODO. what if media type is not supported?
-        return None;
-    }
     if let Value::String(content_encoding) = subschema {
+        // The combined validator checks the encoding only when both supports are available.
+        if ctx.get_content_encoding_convert(content_encoding).is_some()
+            && schema
+                .get("contentMediaType")
+                .and_then(Value::as_str)
+                .and_then(|media_type| ctx.get_content_media_type_check(media_type))
+                .is_some()
+        {
+            return None;
+        }
         let func = ctx.get_content_encoding_check(content_encoding)?;
         Some(ContentEncodingValidator::compile(
             content_encoding,
@@ -511,6 +516,82 @@ mod tests {
             .expect("Invalid schema");
         let error = validator.validate(instance).expect_err("Should fail");
         assert_eq!(error.schema_path().as_str(), expected);
+    }
+
+    #[test]
+    fn draft7_encoding_survives_unknown_or_disabled_media_type() {
+        let schema = json!({"contentEncoding": "base64", "contentMediaType": "image/png"});
+        let options = crate::options().with_draft(Draft::Draft7);
+        let validator = options.build(&schema).unwrap();
+        let bad = json!("!!!");
+        let good = json!("e30=");
+        assert!(!validator.is_valid(&bad));
+        assert_eq!(
+            validator.validate(&bad).unwrap_err().schema_path().as_str(),
+            "/contentEncoding"
+        );
+        assert!(validator.is_valid(&good));
+
+        let schema = json!({"contentEncoding": "base64", "contentMediaType": "application/json"});
+        let validator = options
+            .without_content_media_type_support("application/json")
+            .build(&schema)
+            .unwrap();
+        assert!(!validator.is_valid(&bad));
+        assert!(validator.is_valid(&good));
+    }
+
+    #[test]
+    fn draft7_custom_content_uses_checker_or_converter_as_appropriate() {
+        let options = crate::options()
+            .with_draft(Draft::Draft7)
+            .with_content_encoding(
+                "custom",
+                |value| value.starts_with("wrapped:"),
+                |value| Ok(value.strip_prefix("wrapped:").map(str::to_owned)),
+            );
+        let schema = json!({"contentEncoding": "custom", "contentMediaType": "image/png"});
+        let encoding_only = options.build(&schema).unwrap();
+        assert!(!encoding_only.is_valid(&json!("invalid")));
+        assert!(encoding_only.is_valid(&json!("wrapped:not JSON")));
+        let schema = json!({"contentEncoding": "custom", "contentMediaType": "application/json"});
+        let combined = options.build(&schema).unwrap();
+        for (instance, location) in [
+            (json!("invalid"), "/contentEncoding"),
+            (json!("wrapped:not JSON"), "/contentMediaType"),
+        ] {
+            assert_eq!(
+                combined
+                    .validate(&instance)
+                    .unwrap_err()
+                    .schema_path()
+                    .as_str(),
+                location
+            );
+        }
+        assert!(combined.is_valid(&json!("wrapped:{}")));
+
+        let no_converter = options
+            .without_content_encoding_support("custom")
+            .build(&schema)
+            .unwrap();
+        assert!(no_converter.is_valid(&json!("invalid")));
+    }
+
+    #[test]
+    fn modern_content_formats_remain_annotations() {
+        let schema = json!({"contentEncoding": "base64", "contentMediaType": "image/png"});
+        for draft in [Draft::Draft201909, Draft::Draft202012] {
+            let validator = crate::options().with_draft(draft).build(&schema).unwrap();
+            let output = validator.evaluate(&json!("!!!"));
+            assert!(output.flag().valid);
+            let annotations: Vec<_> = output
+                .iter_annotations()
+                .map(|entry| (entry.schema_location, entry.annotations.value()))
+                .collect();
+            assert!(annotations.contains(&("/contentEncoding", &json!("base64"))));
+            assert!(annotations.contains(&("/contentMediaType", &json!("image/png"))));
+        }
     }
 
     #[test]

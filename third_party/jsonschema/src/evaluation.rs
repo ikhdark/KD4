@@ -73,7 +73,7 @@ impl ErrorDescription {
     #[must_use]
     pub(crate) fn from_validation_error(e: &ValidationError<'_>) -> Self {
         ErrorDescription {
-            keyword: e.kind().keyword().to_owned(),
+            keyword: e.keyword().to_owned(),
             message: e.to_string(),
         }
     }
@@ -120,6 +120,8 @@ pub(crate) struct EvaluationNode {
     pub(crate) errors: Vec<ErrorDescription>,
     pub(crate) first_child: u32,
     pub(crate) next_sibling: u32,
+    /// Number of nodes reachable in this subtree, including this node.
+    subtree_len: u32,
 }
 
 /// Nodes per chunk. A power of two so the index split is a shift and a mask.
@@ -138,7 +140,10 @@ pub(crate) struct EvaluationArena {
 impl EvaluationArena {
     #[inline]
     pub(crate) fn push(&mut self, node: EvaluationNode) -> u32 {
-        let index = u32::try_from(self.len).expect("evaluation exceeded u32 nodes");
+        let index = u32::try_from(self.len)
+            .ok()
+            .filter(|&index| index != NO_NODE)
+            .expect("evaluation exceeded supported node count");
         if self.len % CHUNK == 0 {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
@@ -194,6 +199,7 @@ pub(crate) struct ChildList {
     first: u32,
     last: u32,
     len: u32,
+    subtree_len: u32,
     /// Whether every child pushed so far is valid.
     valid: bool,
 }
@@ -204,6 +210,7 @@ impl Default for ChildList {
             first: NO_NODE,
             last: NO_NODE,
             len: 0,
+            subtree_len: 0,
             valid: true,
         }
     }
@@ -212,8 +219,10 @@ impl Default for ChildList {
 impl ChildList {
     #[inline]
     pub(crate) fn push(&mut self, arena: &mut EvaluationArena, node: EvaluationNode) {
+        let subtree_len = node.subtree_len;
         self.valid &= node.valid;
         let index = arena.push(node);
+        self.subtree_len += subtree_len;
         if self.last == NO_NODE {
             self.first = index;
         } else {
@@ -253,6 +262,117 @@ impl ChildList {
     }
 }
 
+/// Retains only annotations with the same locations, visibility and payload in every
+/// completed recovery run. The recovery output uses their original paths without retaining
+/// any speculative branch structure.
+#[derive(Default)]
+pub(crate) struct AnnotationIntersection {
+    shared: Option<Vec<RecoveredAnnotation>>,
+}
+
+#[derive(PartialEq)]
+struct RecoveredAnnotation {
+    is_root: bool,
+    node: EvaluationNode,
+}
+
+impl RecoveredAnnotation {
+    fn key(&self) -> (bool, Location, Arc<str>, Location, bool) {
+        (
+            self.is_root,
+            self.node.keyword_location.clone(),
+            Arc::clone(&self.node.schema_location),
+            self.node.instance_location.clone(),
+            self.node.valid,
+        )
+    }
+}
+
+impl AnnotationIntersection {
+    pub(crate) fn observe(&mut self, arena: &EvaluationArena, root: &EvaluationNode) {
+        if self.shared.as_ref().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let mut annotations = Vec::new();
+        let mut stack = vec![(root, false, true)];
+        while let Some((node, has_invalid_ancestor, is_root)) = stack.pop() {
+            // Flattening must not promote annotations below a failed ancestor into
+            // iter_annotations' visible output.
+            if (!has_invalid_ancestor && node.annotations.is_some())
+                || node.dropped_annotations.is_some()
+            {
+                annotations.push(RecoveredAnnotation {
+                    is_root,
+                    node: EvaluationNode {
+                        keyword_location: node.keyword_location.clone(),
+                        absolute_keyword_location: node.absolute_keyword_location.clone(),
+                        schema_location: node.schema_location.clone(),
+                        instance_location: node.instance_location.clone(),
+                        valid: node.valid,
+                        annotations: node.annotations.clone(),
+                        dropped_annotations: node.dropped_annotations.clone(),
+                        errors: Vec::new(),
+                        first_child: NO_NODE,
+                        next_sibling: NO_NODE,
+                        subtree_len: 1,
+                    },
+                });
+            }
+
+            let start = stack.len();
+            stack.extend(
+                ChildIndices {
+                    arena,
+                    current: node.first_child,
+                }
+                .map(|index| {
+                    (
+                        arena.node(index),
+                        has_invalid_ancestor || !node.valid,
+                        false,
+                    )
+                }),
+            );
+            stack[start..].reverse();
+        }
+
+        if let Some(shared) = &mut self.shared {
+            let mut by_site = AHashMap::<_, Vec<_>>::with_capacity(annotations.len());
+            for entry in &annotations {
+                by_site.entry(entry.key()).or_default().push(entry);
+            }
+            shared.retain(|entry| {
+                let Some(candidates) = by_site.get_mut(&entry.key()) else {
+                    return false;
+                };
+                if let Some(index) = candidates.iter().position(|candidate| *candidate == entry) {
+                    candidates.swap_remove(index);
+                    true
+                } else {
+                    false
+                }
+            });
+        } else {
+            self.shared = Some(annotations);
+        }
+    }
+
+    pub(crate) fn apply(self, arena: &mut EvaluationArena, root: &mut EvaluationNode) {
+        for RecoveredAnnotation { is_root, mut node } in self.shared.into_iter().flatten().rev() {
+            if is_root {
+                if node.valid == root.valid {
+                    root.annotations = node.annotations;
+                    root.dropped_annotations = node.dropped_annotations;
+                }
+            } else {
+                node.next_sibling = root.first_child;
+                root.first_child = arena.push(node);
+                root.subtree_len += 1;
+            }
+        }
+    }
+}
+
 impl EvaluationNode {
     pub(crate) fn valid(
         keyword_location: Location,
@@ -274,6 +394,7 @@ impl EvaluationNode {
             errors: Vec::new(),
             first_child: children.first,
             next_sibling: NO_NODE,
+            subtree_len: children.subtree_len + 1,
         }
     }
 
@@ -298,14 +419,16 @@ impl EvaluationNode {
             errors,
             first_child: children.first,
             next_sibling: NO_NODE,
+            subtree_len: children.subtree_len + 1,
         }
     }
 }
 
 /// Result of evaluating a JSON instance against a schema.
 ///
-/// This type provides access to structured output formats as defined in the
-/// [JSON Schema specification](https://json-schema.org/draft/2020-12/json-schema-core#name-output-structure).
+/// This type provides structured output in the
+/// [JSON Schema Output v1](https://github.com/json-schema-org/json-schema-spec/blob/main/specs/output/jsonschema-validation-output-machines.md)
+/// formats, not Draft 2020-12's Basic, Detailed, and Verbose formats.
 ///
 /// # Output Formats
 ///
@@ -314,6 +437,12 @@ impl EvaluationNode {
 /// - **Flag**: Simple boolean validity indicator via [`flag()`](Self::flag)
 /// - **List**: Flat list of all evaluation units via [`list()`](Self::list)
 /// - **Hierarchical**: Nested tree structure via [`hierarchical()`](Self::hierarchical)
+///
+/// List and hierarchical units use `evaluationPath` for the path taken during
+/// evaluation (including reference traversals), `schemaLocation` for the
+/// canonical keyword location (an absolute URI when available, otherwise a JSON
+/// Pointer), and `instanceLocation` for the instance JSON Pointer. Optional
+/// fields include annotations, dropped annotations, errors, and nested details.
 ///
 /// All formats are serializable to JSON using `serde_json`.
 ///
@@ -756,9 +885,7 @@ where
 {
     let mut state = serializer.serialize_struct("ListOutput", 2)?;
     state.serialize_field("valid", &arena.node(root).valid)?;
-    let mut entries = Vec::new();
-    collect_list_entries(arena, root, &mut entries);
-    state.serialize_field("details", &entries)?;
+    state.serialize_field("details", &ListEntries { arena, root })?;
     state.end()
 }
 
@@ -773,13 +900,67 @@ where
     serialize_unit(arena, root, serializer, true)
 }
 
-fn collect_list_entries<'a>(arena: &'a EvaluationArena, index: u32, out: &mut Vec<ListEntry<'a>>) {
-    // Note: The spec says "Output units which do not contain errors or annotations SHOULD be
-    // excluded" but the official test suite includes all nodes. We include all nodes to match
-    // the reference implementation and test suite expectations.
-    out.push(ListEntry::new(arena, index));
-    for child in arena.child_indices(index) {
-        collect_list_entries(arena, child, out);
+struct ListEntries<'a> {
+    arena: &'a EvaluationArena,
+    root: u32,
+}
+
+impl ListEntries<'_> {
+    fn descendants(&self) -> Preorder<'_> {
+        Preorder {
+            arena: self.arena,
+            next: self.arena.node(self.root).first_child,
+            pending_siblings: Vec::new(),
+        }
+    }
+}
+
+impl Serialize for ListEntries<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let root = self.arena.node(self.root);
+        let mut seq = serializer.serialize_seq(Some(root.subtree_len as usize))?;
+
+        // Include all nodes to match the official test suite, even though the
+        // specification recommends omitting units without errors or annotations.
+        for index in std::iter::once(self.root).chain(self.descendants()) {
+            seq.serialize_element(&ListEntry {
+                arena: self.arena,
+                index,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// Traverse children before siblings, buffering only siblings deferred by descent.
+struct Preorder<'a> {
+    arena: &'a EvaluationArena,
+    next: u32,
+    pending_siblings: Vec<u32>,
+}
+
+impl Iterator for Preorder<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = if self.next == NO_NODE {
+            self.pending_siblings.pop()?
+        } else {
+            self.next
+        };
+        let node = self.arena.node(index);
+        if node.first_child == NO_NODE {
+            self.next = node.next_sibling;
+        } else {
+            if node.next_sibling != NO_NODE {
+                self.pending_siblings.push(node.next_sibling);
+            }
+            self.next = node.first_child;
+        }
+        Some(index)
     }
 }
 
@@ -793,7 +974,13 @@ where
     S: serde::Serializer,
 {
     let node = arena.node(index);
-    let mut state = serializer.serialize_struct("OutputUnit", 7)?;
+    let has_details = include_children && node.first_child != NO_NODE;
+    let field_count = 4
+        + usize::from(node.annotations.is_some())
+        + usize::from(node.dropped_annotations.is_some())
+        + usize::from(!node.errors.is_empty())
+        + usize::from(has_details);
+    let mut state = serializer.serialize_struct("OutputUnit", field_count)?;
     state.serialize_field("valid", &node.valid)?;
     state.serialize_field("evaluationPath", node.keyword_location.as_str())?;
     state.serialize_field("schemaLocation", node.schema_location.as_ref())?;
@@ -807,7 +994,7 @@ where
     if !node.errors.is_empty() {
         state.serialize_field("errors", &ErrorEntriesSerializer(&node.errors))?;
     }
-    if include_children && node.first_child != NO_NODE {
+    if has_details {
         state.serialize_field("details", &DetailsSerializer { arena, index })?;
     }
     state.end()
@@ -848,12 +1035,6 @@ pub(crate) fn format_keyword_location(
 struct ListEntry<'a> {
     arena: &'a EvaluationArena,
     index: u32,
-}
-
-impl<'a> ListEntry<'a> {
-    fn new(arena: &'a EvaluationArena, index: u32) -> Self {
-        ListEntry { arena, index }
-    }
 }
 
 impl Serialize for ListEntry<'_> {
@@ -1271,6 +1452,226 @@ mod tests {
             vec![ErrorDescription::from_string(msg)],
             ChildList::default(),
         )
+    }
+
+    struct CheckLength;
+    struct CountElements(usize, usize);
+
+    impl SerializeStruct for CountElements {
+        type Ok = ();
+        type Error = serde_json::Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), Self::Error> {
+            self.1 += 1;
+            Ok(())
+        }
+
+        fn end(self) -> Result<(), Self::Error> {
+            assert_eq!(self.0, self.1);
+            Ok(())
+        }
+    }
+
+    impl SerializeSeq for CountElements {
+        type Ok = ();
+        type Error = serde_json::Error;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), Self::Error> {
+            self.1 += 1;
+            Ok(())
+        }
+
+        fn end(self) -> Result<(), Self::Error> {
+            assert_eq!(self.0, self.1);
+            Ok(())
+        }
+    }
+
+    macro_rules! unexpected_serialize {
+        ($($name:ident($($arg:ident : $ty:ty),*) -> $ok:ty;)*) => {
+            $(fn $name(self, $($arg: $ty),*) -> Result<$ok, Self::Error> {
+                unreachable!(stringify!($name))
+            })*
+        }
+    }
+
+    impl serde::Serializer for CheckLength {
+        type Ok = ();
+        type Error = serde_json::Error;
+        type SerializeSeq = CountElements;
+        type SerializeStruct = CountElements;
+        type SerializeTuple = serde::ser::Impossible<(), Self::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<(), Self::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<(), Self::Error>;
+        type SerializeMap = serde::ser::Impossible<(), Self::Error>;
+        type SerializeStructVariant = serde::ser::Impossible<(), Self::Error>;
+
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            len: usize,
+        ) -> Result<CountElements, Self::Error> {
+            Ok(CountElements(len, 0))
+        }
+
+        fn serialize_seq(self, len: Option<usize>) -> Result<CountElements, Self::Error> {
+            Ok(CountElements(len.expect("flat sequence length"), 0))
+        }
+
+        unexpected_serialize! {
+            serialize_bool(_v: bool) -> ();
+            serialize_i8(_v: i8) -> ();
+            serialize_i16(_v: i16) -> ();
+            serialize_i32(_v: i32) -> ();
+            serialize_i64(_v: i64) -> ();
+            serialize_u8(_v: u8) -> ();
+            serialize_u16(_v: u16) -> ();
+            serialize_u32(_v: u32) -> ();
+            serialize_u64(_v: u64) -> ();
+            serialize_f32(_v: f32) -> ();
+            serialize_f64(_v: f64) -> ();
+            serialize_char(_v: char) -> ();
+            serialize_str(_v: &str) -> ();
+            serialize_bytes(_v: &[u8]) -> ();
+            serialize_none() -> ();
+            serialize_unit() -> ();
+            serialize_unit_struct(_name: &'static str) -> ();
+            serialize_unit_variant(_name: &'static str, _i: u32, _v: &'static str) -> ();
+            serialize_tuple(_len: usize) -> Self::SerializeTuple;
+            serialize_tuple_struct(_name: &'static str, _len: usize) -> Self::SerializeTupleStruct;
+            serialize_tuple_variant(_name: &'static str, _i: u32, _v: &'static str, _len: usize) -> Self::SerializeTupleVariant;
+            serialize_map(_len: Option<usize>) -> Self::SerializeMap;
+            serialize_struct_variant(_name: &'static str, _i: u32, _v: &'static str, _len: usize) -> Self::SerializeStructVariant;
+        }
+
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Self::Error> {
+            unreachable!()
+        }
+
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), Self::Error> {
+            unreachable!()
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), Self::Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn output_announces_exact_lengths() {
+        let validator = crate::validator_for(&json!({
+            "type": "object",
+            "properties": {"p": {"type": "string", "title": "label"}},
+        }))
+        .unwrap();
+        let simple = crate::validator_for(&json!(true)).unwrap();
+        simple
+            .evaluate(&json!(1))
+            .hierarchical()
+            .serialize(CheckLength)
+            .unwrap();
+        for instance in [json!({"p": "ok"}), json!({"p": 3})] {
+            let evaluation = validator.evaluate(&instance);
+            let arena = &evaluation.arena;
+            let root = evaluation.root;
+            let details = ListEntries { arena, root };
+            evaluation.hierarchical().serialize(CheckLength).unwrap();
+            evaluation.list().serialize(CheckLength).unwrap();
+            details.serialize(CheckLength).unwrap();
+            for index in std::iter::once(root).chain(details.descendants()) {
+                serialize_unit(arena, index, CheckLength, true).unwrap();
+                serialize_unit(arena, index, CheckLength, false).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn flat_output_streams_wide_and_linear_arenas() {
+        const SIZE: usize = 32_768;
+        let mut arena = EvaluationArena::default();
+        arena.push(leaf_with_annotation("/orphan", json!(true)));
+        let children = ChildList::from_nodes(
+            &mut arena,
+            (0..SIZE).map(|i| leaf_with_annotation(&format!("/{i}"), json!(i))),
+        );
+        let root = EvaluationNode::valid(loc(), None, "", loc(), None, children);
+        let evaluation = Evaluation::with_root(arena, root);
+        let entries = ListEntries {
+            arena: &evaluation.arena,
+            root: evaluation.root,
+        };
+        let mut wide = entries.descendants();
+        for i in 0..SIZE {
+            let node = entries.arena.node(wide.next().unwrap());
+            assert_eq!(node.schema_location.as_ref(), format!("/{i}"));
+        }
+        assert!(wide.next().is_none());
+        // Compare traversal storage with the removed full list representation.
+        let mut baseline = Vec::new();
+        for index in std::iter::once(entries.root).chain(entries.descendants()) {
+            baseline.push(ListEntry {
+                arena: entries.arena,
+                index,
+            });
+        }
+        assert_eq!(wide.pending_siblings.capacity(), 0);
+        println!(
+            "flat traversal auxiliary bytes: old {}, new 0",
+            baseline.capacity() * std::mem::size_of::<ListEntry<'_>>()
+        );
+        entries.serialize(CheckLength).unwrap();
+        let flat = serde_json::to_value(evaluation.list()).unwrap();
+        assert_eq!(flat["details"].as_array().unwrap().len(), SIZE + 1);
+        assert_eq!(flat["details"][SIZE]["annotations"], SIZE - 1);
+
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut arena = EvaluationArena::default();
+                let mut children = ChildList::default();
+                for _ in 0..SIZE {
+                    let node = EvaluationNode::valid(loc(), None, "", loc(), None, children);
+                    children = ChildList::of(&mut arena, node);
+                }
+                let root = EvaluationNode::valid(loc(), None, "", loc(), None, children);
+                let evaluation = Evaluation::with_root(arena, root);
+                let entries = ListEntries {
+                    arena: &evaluation.arena,
+                    root: evaluation.root,
+                };
+                let mut descendants = entries.descendants();
+                assert_eq!((&mut descendants).count(), SIZE);
+                assert_eq!(descendants.pending_siblings.capacity(), 0);
+                let flat = serde_json::to_value(evaluation.list()).unwrap();
+                assert_eq!(flat["details"].as_array().unwrap().len(), SIZE + 1);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "evaluation exceeded supported node count")]
+    fn evaluation_arena_rejects_the_sentinel_index() {
+        let mut arena = EvaluationArena {
+            len: NO_NODE as usize,
+            chunks: Vec::new(),
+        };
+        arena.push(leaf_with_annotation("", json!(true)));
     }
 
     #[test]

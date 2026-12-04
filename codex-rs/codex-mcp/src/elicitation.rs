@@ -26,6 +26,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::schema_validation::check_input_schema;
 use codex_rmcp_client::Elicitation;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::SendElicitation;
@@ -303,20 +304,12 @@ impl ElicitationRequestManager {
                     .lock()
                     .map(|profile| profile.clone())
                     .unwrap_or_default();
-                if mcp_permission_prompt_is_auto_approved(
+                let auto_accept = mcp_permission_prompt_is_auto_approved(
                     approval_policy,
                     &permission_profile,
                     McpPermissionPromptAutoApproveContext::default(),
-                ) && can_auto_accept_elicitation(&elicitation)
-                {
-                    return Ok(ElicitationResponse {
-                        action: ElicitationAction::Accept,
-                        content: Some(serde_json::json!({})),
-                        meta: None,
-                    });
-                }
-
-                if elicitation_is_rejected_by_policy(approval_policy) {
+                ) && can_auto_accept_elicitation(&elicitation);
+                if !auto_accept && elicitation_is_rejected_by_policy(approval_policy) {
                     return Ok(ElicitationResponse {
                         action: ElicitationAction::Decline,
                         content: None,
@@ -324,25 +317,32 @@ impl ElicitationRequestManager {
                     });
                 }
 
-                let public_request_id = format!(
-                    "{ROUTED_REQUEST_ID_PREFIX}{}",
-                    NEXT_ELICITATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-                );
-                let routed_request_id = RequestId::String(public_request_id.clone().into());
                 let request = match elicitation {
                     Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
                         meta,
                         message,
                         requested_schema,
-                    }) => ElicitationRequest::Form {
-                        meta: meta
-                            .map(serde_json::to_value)
-                            .transpose()
-                            .context("failed to serialize MCP elicitation metadata")?,
-                        message,
-                        requested_schema: serde_json::to_value(requested_schema)
-                            .context("failed to serialize MCP elicitation schema")?,
-                    },
+                    }) => {
+                        let requested_schema = serde_json::to_value(requested_schema)
+                            .context("failed to serialize MCP elicitation schema")?;
+                        check_input_schema(&requested_schema)
+                            .context("invalid or unsupported MCP elicitation form schema")?;
+                        if auto_accept {
+                            return Ok(ElicitationResponse {
+                                action: ElicitationAction::Accept,
+                                content: Some(serde_json::json!({})),
+                                meta: None,
+                            });
+                        }
+                        ElicitationRequest::Form {
+                            meta: meta
+                                .map(serde_json::to_value)
+                                .transpose()
+                                .context("failed to serialize MCP elicitation metadata")?,
+                            message,
+                            requested_schema,
+                        }
+                    }
                     Elicitation::Mcp(rmcp::model::ElicitRequestParams::UrlElicitationParams {
                         meta,
                         message,
@@ -385,6 +385,11 @@ impl ElicitationRequestManager {
                     ),
                     ElicitationRequest::Url { .. } | ElicitationRequest::OpenAiForm { .. } => None,
                 };
+                let public_request_id = format!(
+                    "{ROUTED_REQUEST_ID_PREFIX}{}",
+                    NEXT_ELICITATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+                );
+                let routed_request_id = RequestId::String(public_request_id.clone().into());
                 let _active_elicitation = lifecycle.as_ref().map(ElicitationLifecycle::start);
                 let event = ElicitationRequestEvent {
                     turn_id: None,
@@ -488,5 +493,78 @@ fn can_auto_accept_elicitation(elicitation: &Elicitation) -> bool {
                 && requested_schema.required.as_ref().is_none_or(Vec::is_empty)
         }
         Elicitation::Mcp(_) | Elicitation::OpenAiForm { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn elicitation_schema_admission_preserves_form_routing_and_format_validation() {
+        let manager = ElicitationRequestManager::new(
+            AskForApproval::OnRequest,
+            PermissionProfile::default(),
+            None,
+            ElicitationRequestRouter::default(),
+        );
+        let schema = json!({
+            "type": "object",
+            "properties": { "email": { "type": "string", "format": "email" } },
+            "required": ["email"]
+        });
+        let params = serde_json::from_value::<rmcp::model::ElicitRequestParams>(json!({
+            "mode": "form",
+            "message": "Provide an email address",
+            "requestedSchema": schema
+        }))
+        .unwrap();
+
+        for (email, expected_action) in [
+            ("person@example.test", ElicitationAction::Accept),
+            ("invalid-email", ElicitationAction::Decline),
+        ] {
+            let (tx, rx) = async_channel::bounded(1);
+            let send = manager.make_sender("server".to_string(), tx);
+            let request_id = RequestId::String("form".into());
+            let response = tokio::spawn(send(request_id, Elicitation::Mcp(params.clone())));
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let EventMsg::ElicitationRequest(event) = event.msg else {
+                panic!("expected an elicitation request");
+            };
+            let ElicitationRequest::Form {
+                requested_schema, ..
+            } = event.request
+            else {
+                panic!("expected a standard MCP form");
+            };
+            assert_eq!(requested_schema, schema);
+            let ProtocolRequestId::String(id) = event.id else {
+                panic!("expected a routed request ID");
+            };
+            let content = json!({"email": email});
+            manager
+                .resolve(
+                    event.server_name,
+                    RequestId::String(id.into()),
+                    ElicitationResponse {
+                        action: ElicitationAction::Accept,
+                        content: Some(content.clone()),
+                        meta: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let response = response.await.unwrap().unwrap();
+            assert_eq!(response.action, expected_action);
+            assert_eq!(
+                response.content,
+                (expected_action == ElicitationAction::Accept).then_some(content)
+            );
+        }
     }
 }

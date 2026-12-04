@@ -1,17 +1,15 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
-use std::iter;
 use std::path::Path;
 
 use crate::error::{ImageFormatHint, ImageResult, UnsupportedError, UnsupportedErrorKind};
-use crate::hooks::{GenericReader, DECODING_HOOKS, GUESS_FORMAT_HOOKS};
+use crate::hooks::{self, GenericReader};
 use crate::io::limits::Limits;
 use crate::{DynamicImage, ImageDecoder, ImageError, ImageFormat};
 
 use super::free_functions;
 
-#[derive(Clone)]
 enum Format {
     BuiltIn(ImageFormat),
     Extension(OsString),
@@ -133,7 +131,10 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
         self.limits = Limits::no_limits();
     }
 
-    /// Set a custom set of decoding limits.
+    /// Set custom decoding limits.
+    ///
+    /// Most codecs and custom decoding hooks are constructed before these limits are passed
+    /// to their decoder, so the limits do not bound all work done during construction.
     pub fn limits(&mut self, limits: Limits) {
         self.limits = limits;
     }
@@ -145,13 +146,12 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
 
     /// Makes a decoder.
     ///
-    /// For all formats except PNG, the limits are ignored and can be set with
-    /// `ImageDecoder::set_limits` after calling this function. PNG is handled specially because that
-    /// decoder has a different API which does not allow setting limits after construction.
+    /// PNG and AVIF use limits during construction. Other formats apply limits
+    /// later through `ImageDecoder::set_limits`.
     fn make_decoder(
         format: Format,
         reader: R,
-        limits_for_png: Limits,
+        _construction_limits: Limits,
     ) -> ImageResult<Box<dyn ImageDecoder + 'a>> {
         #[allow(unused)]
         use crate::codecs::*;
@@ -159,18 +159,14 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
         let format = match format {
             Format::BuiltIn(format) => format,
             Format::Extension(ext) => {
-                {
-                    let hooks = DECODING_HOOKS.read().unwrap();
-                    if let Some(hooks) = hooks.as_ref() {
-                        if let Some(hook) = hooks.get(&ext.to_ascii_lowercase()) {
-                            return hook(GenericReader(BufReader::new(Box::new(reader))));
-                        }
-                    }
+                // The callback may register or decode other formats; do not hold the lock.
+                if let Some(hook) = hooks::decoding_hook(&ext) {
+                    return hook(GenericReader(Box::new(reader)));
                 }
 
-                ImageFormat::from_extension(&ext).ok_or(ImageError::Unsupported(
-                    ImageFormatHint::PathExtension(ext.into()).into(),
-                ))?
+                ImageFormat::from_extension(&ext).ok_or_else(|| {
+                    ImageError::Unsupported(ImageFormatHint::PathExtension(ext.into()).into())
+                })?
             }
         };
 
@@ -178,9 +174,9 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
         // Default is unreachable if all features are supported.
         Ok(match format {
             #[cfg(feature = "avif-native")]
-            ImageFormat::Avif => Box::new(avif::AvifDecoder::new(reader)?),
+            ImageFormat::Avif => Box::new(avif::AvifDecoder::with_limits(reader, _construction_limits)?),
             #[cfg(feature = "png")]
-            ImageFormat::Png => Box::new(png::PngDecoder::with_limits(reader, limits_for_png)?),
+            ImageFormat::Png => Box::new(png::PngDecoder::with_limits(reader, _construction_limits)?),
             #[cfg(feature = "gif")]
             ImageFormat::Gif => Box::new(gif::GifDecoder::new(reader)?),
             #[cfg(feature = "jpeg")]
@@ -229,9 +225,7 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
     /// format if the guess was successful. If the guess was unable to determine a format then
     /// the current format of the reader is unchanged.
     ///
-    /// Returns an error if the underlying reader fails. The format is unchanged. The error is a
-    /// `std::io::Error` and not `ImageError` since the only error case is an error when the
-    /// underlying reader seeks.
+    /// Returns a `std::io::Error` if reading or seeking fails. The format is unchanged.
     ///
     /// When an error occurs, the reader may not have been properly reset and it is potentially
     /// hazardous to continue with more io.
@@ -259,39 +253,66 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
     }
 
     fn guess_format(&mut self) -> io::Result<Option<Format>> {
-        let mut start = [0; 16];
+        const BUILTIN_LOOKAHEAD: usize = 16;
 
-        // Save current offset, read start, restore offset.
-        let cur = self.inner.stream_position()?;
-        let len = io::copy(
-            // Accept shorter files but read at most 16 bytes.
-            &mut self.inner.by_ref().take(16),
-            &mut Cursor::new(&mut start[..]),
-        )?;
-        self.inner.seek(SeekFrom::Start(cur))?;
-
-        let hooks = GUESS_FORMAT_HOOKS.read().unwrap();
-        for &(signature, mask, ref extension) in &*hooks {
-            if mask.is_empty() {
-                if start.starts_with(signature) {
-                    return Ok(Some(Format::Extension(extension.clone())));
+        let hooks = hooks::DetectionSnapshot::new();
+        let infer_format = |prefix: &[u8]| {
+            hooks
+                .detect(prefix)
+                .map(Format::Extension)
+                .or_else(|| free_functions::guess_format_impl(prefix).map(Format::BuiltIn))
+        };
+        let lookahead = BUILTIN_LOOKAHEAD.max(hooks.max_signature_len);
+        match self.inner.fill_buf() {
+            // Do not consume or seek if the whole prefix is already buffered.
+            Ok(prefix) if prefix.len() >= lookahead => {
+                let format = infer_format(&prefix[..lookahead]);
+                if format.is_some() {
+                    return Ok(format);
                 }
-            } else if start.len() >= signature.len()
-                && start
-                    .iter()
-                    .zip(signature.iter())
-                    .zip(mask.iter().chain(iter::repeat(&0xFF)))
-                    .all(|((&byte, &sig), &mask)| byte & mask == sig)
+                match free_functions::avif_format_lookahead(&prefix[..lookahead]) {
+                    Some(end) if end > lookahead => {
+                        let available = prefix.len().min(end);
+                        if available == end {
+                            return Ok(infer_format(&prefix[..available]));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ok(_) => {}
+            // The ordinary read path retries interrupted reads.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+
+        // A short buffer does not imply EOF. Read across buffer boundaries and restore
+        // the original position using the same seek contract as the ordinary read path.
+        let start = self.inner.stream_position()?;
+        let mut read = self.inner.by_ref().take(lookahead as u64);
+        let mut short_prefix = [0; BUILTIN_LOOKAHEAD];
+        let mut prefix = if lookahead == BUILTIN_LOOKAHEAD {
+            let len = io::copy(&mut read, &mut Cursor::new(&mut short_prefix[..]))? as usize;
+            std::borrow::Cow::Borrowed(&short_prefix[..len])
+        } else {
+            let mut prefix = Vec::new();
+            read.read_to_end(&mut prefix)?;
+            std::borrow::Cow::Owned(prefix)
+        };
+        let mut format = infer_format(&prefix);
+        if format.is_none() && prefix.len() == lookahead {
+            if let Some(end) =
+                free_functions::avif_format_lookahead(&prefix).filter(|&end| end > lookahead)
             {
-                return Ok(Some(Format::Extension(extension.clone())));
+                self.inner
+                    .by_ref()
+                    .take((end - lookahead) as u64)
+                    .read_to_end(prefix.to_mut())?;
+                format = infer_format(&prefix);
             }
         }
-
-        if let Some(format) = free_functions::guess_format_impl(&start[..len as usize]) {
-            return Ok(Some(Format::BuiltIn(format)));
-        }
-
-        Ok(None)
+        self.inner.seek(SeekFrom::Start(start))?;
+        Ok(format)
     }
 
     /// Read the image dimensions.
@@ -323,7 +344,7 @@ impl<'a, R: 'a + BufRead + Seek> ImageReader<R> {
     }
 
     fn require_format(&mut self) -> ImageResult<Format> {
-        self.format.clone().ok_or_else(|| {
+        self.format.take().ok_or_else(|| {
             ImageError::Unsupported(UnsupportedError::from_format_and_kind(
                 ImageFormatHint::Unknown,
                 UnsupportedErrorKind::Format(ImageFormatHint::Unknown),
@@ -359,5 +380,82 @@ impl ImageReader<BufReader<File>> {
             format,
             limits: Limits::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guess_reuses_the_buffer_and_keeps_a_nonzero_offset() -> io::Result<()> {
+        struct Counted {
+            inner: Cursor<Vec<u8>>,
+            reads: usize,
+            seeks: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                self.inner.read(output)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(position)
+            }
+        }
+        fn source() -> BufReader<Counted> {
+            let mut input = vec![0; 1024];
+            input[5..13].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut inner = Cursor::new(input);
+            inner.set_position(5);
+            BufReader::new(Counted {
+                inner,
+                reads: 0,
+                seeks: 0,
+            })
+        }
+
+        // Compare with the former read-copy-absolute-seek sequence.
+        let mut old = source();
+        let start = old.stream_position()?;
+        let mut prefix = [0; 16];
+        io::copy(
+            &mut old.by_ref().take(16),
+            &mut Cursor::new(&mut prefix[..]),
+        )?;
+        assert_eq!(
+            free_functions::guess_format_impl(&prefix),
+            Some(ImageFormat::Png)
+        );
+        old.seek(SeekFrom::Start(start))?;
+        let mut old_bytes = [0; 8];
+        old.read_exact(&mut old_bytes)?;
+        assert_eq!((old.get_ref().reads, old.get_ref().seeks), (2, 2));
+
+        let reader = ImageReader::new(source()).with_guessed_format()?;
+        assert_eq!(reader.format(), Some(ImageFormat::Png));
+        let mut source = reader.into_inner();
+        let mut new_bytes = [0; 8];
+        source.read_exact(&mut new_bytes)?;
+        assert_eq!((source.get_ref().reads, source.get_ref().seeks), (1, 0));
+        assert_eq!(new_bytes, old_bytes);
+
+        let tiny = BufReader::with_capacity(
+            2,
+            Counted {
+                inner: Cursor::new(b".....farbfeld".to_vec()),
+                reads: 0,
+                seeks: 0,
+            },
+        );
+        let mut tiny = tiny;
+        tiny.seek(SeekFrom::Start(5))?;
+        let reader = ImageReader::new(tiny).with_guessed_format()?;
+        assert_eq!(reader.format(), Some(ImageFormat::Farbfeld));
+        assert_eq!(reader.into_inner().stream_position()?, 5);
+        Ok(())
     }
 }

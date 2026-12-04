@@ -32,12 +32,24 @@ pub(crate) trait Http1Transaction {
     type Outgoing: Default;
     #[cfg(feature = "tracing")]
     const LOG: &'static str;
-    fn parse(bytes: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<Self::Incoming>;
+    #[cfg(test)]
+    fn parse(bytes: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<Self::Incoming> {
+        Self::parse_with_budget(bytes, ctx, &mut ParseBudget::new())
+    }
+
+    fn parse_with_budget(
+        bytes: &mut BytesMut,
+        ctx: ParseContext<'_>,
+        budget: &mut ParseBudget,
+    ) -> ParseResult<Self::Incoming>;
     fn encode(enc: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder>;
 
     fn on_error(err: &crate::Error) -> Option<MessageHead<Self::Outgoing>>;
 
-    fn is_switching_protocols(_head: &MessageHead<Self::Outgoing>) -> bool {
+    fn is_switching_protocols(
+        _head: &MessageHead<Self::Outgoing>,
+        _method: Option<&Method>,
+    ) -> bool {
         false
     }
 
@@ -70,6 +82,32 @@ pub(crate) struct ParsedMessage<T> {
     expect_continue: bool,
     keep_alive: bool,
     wants_upgrade: bool,
+}
+
+// Shared across informational heads already buffered and those read by
+// the same parser poll. One large but valid head may exceed the byte budget.
+pub(crate) struct ParseBudget {
+    heads: usize,
+    bytes: usize,
+}
+
+impl ParseBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            heads: 16,
+            bytes: 256 * 1024,
+        }
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.heads == 0 || self.bytes == 0
+    }
+
+    #[cfg(feature = "client")]
+    fn consume(&mut self, len: usize) {
+        self.heads -= 1;
+        self.bytes = self.bytes.saturating_sub(len);
+    }
 }
 
 pub(crate) struct ParseContext<'ctx> {

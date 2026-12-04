@@ -16,6 +16,7 @@ pub use self::{
 use crate::{
     error::{CapacityError, Error, ProtocolError, Result},
     protocol::frame::mask::apply_mask,
+    protocol::Role,
     Message,
 };
 use bytes::{Buf, BytesMut};
@@ -45,8 +46,11 @@ impl<Stream> FrameSocket<Stream> {
         FrameSocket { stream, codec: FrameCodec::from_partially_read(part, READ_BUF_LEN) }
     }
 
-    /// Extract a stream from the socket.
-    pub fn into_inner(self) -> (Stream, BytesMut) {
+    /// Extract the stream and unread input, including any partially read frame.
+    ///
+    /// Call [`flush`](Self::flush) beforehand to avoid discarding buffered output.
+    pub fn into_inner(mut self) -> (Stream, BytesMut) {
+        self.codec.in_buffer.truncate(self.codec.received_len);
         (self.stream, self.codec.in_buffer)
     }
 
@@ -65,9 +69,10 @@ impl<Stream> FrameSocket<Stream>
 where
     Stream: Read,
 {
-    /// Read a frame from stream.
+    /// Read a frame from the stream. Returns `None` only at a frame boundary.
+    /// A masked frame retains its mask in the header, with its payload decoded.
     pub fn read(&mut self, max_size: Option<usize>) -> Result<Option<Frame>> {
-        self.codec.read_frame(&mut self.stream, max_size, false, true)
+        self.codec.read_frame(&mut self.stream, max_size, None, true)
     }
 }
 
@@ -96,15 +101,24 @@ where
     /// Flush writes.
     pub fn flush(&mut self) -> Result<()> {
         self.codec.write_out_buffer(&mut self.stream)?;
-        Ok(self.stream.flush()?)
+        Ok(retry_interrupted(|| self.stream.flush())?)
+    }
+}
+
+pub(super) fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == IoErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 
 /// A codec for WebSocket frames.
-#[derive(Debug)]
 pub(super) struct FrameCodec {
-    /// Buffer to read data from the stream.
+    /// Prefix of received bytes followed by reusable initialized receive space.
     in_buffer: BytesMut,
+    received_len: usize,
     in_buf_max_read: usize,
     /// Buffer to send packets to the network.
     out_buffer: BytesMut,
@@ -116,16 +130,28 @@ pub(super) struct FrameCodec {
     /// Setting this to non-zero will buffer small writes from hitting
     /// the stream.
     out_buffer_write_len: usize,
-    /// Header and remaining size of the incoming packet being processed.
-    header: Option<(FrameHeader, u64)>,
+    /// Header, its encoded length, and its payload length, if already parsed.
+    /// Keep the header bytes in `in_buffer` until the full frame can be consumed.
+    header: Option<(FrameHeader, usize, u64)>,
+}
+
+impl std::fmt::Debug for FrameCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameCodec")
+            .field("received_len", &self.received_len)
+            .field("buffered_write_len", &self.out_buffer.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FrameCodec {
     /// Create a new frame codec.
     pub(super) fn new(in_buf_len: usize) -> Self {
+        let in_buf_max_read = in_buf_len.max(FrameHeader::MAX_SIZE);
         Self {
-            in_buffer: BytesMut::with_capacity(in_buf_len),
-            in_buf_max_read: in_buf_len.max(FrameHeader::MAX_SIZE),
+            in_buffer: BytesMut::zeroed(in_buf_max_read),
+            received_len: 0,
+            in_buf_max_read,
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
             out_buffer_write_len: 0,
@@ -135,16 +161,26 @@ impl FrameCodec {
 
     /// Create a new frame codec from partially read data.
     pub(super) fn from_partially_read(part: Vec<u8>, min_in_buf_len: usize) -> Self {
+        let received_len = part.len();
+        let in_buf_max_read = min_in_buf_len.max(FrameHeader::MAX_SIZE);
         let mut in_buffer = BytesMut::from_iter(part);
-        in_buffer.reserve(min_in_buf_len.saturating_sub(in_buffer.len()));
+        if received_len < in_buf_max_read {
+            in_buffer.resize(in_buf_max_read, 0);
+        }
         Self {
             in_buffer,
-            in_buf_max_read: min_in_buf_len.max(FrameHeader::MAX_SIZE),
-            out_buffer: <_>::default(),
+            received_len,
+            in_buf_max_read,
+            out_buffer: BytesMut::new(),
             max_out_buffer_len: usize::MAX,
             out_buffer_write_len: 0,
             header: None,
         }
+    }
+
+    /// Change the maximum size of the next read without discarding pending input.
+    pub(super) fn set_in_buffer_read_len(&mut self, len: usize) {
+        self.in_buf_max_read = len.max(FrameHeader::MAX_SIZE);
     }
 
     /// Sets a maximum size for the out buffer.
@@ -163,81 +199,101 @@ impl FrameCodec {
         &mut self,
         stream: &mut impl Read,
         max_size: Option<usize>,
-        unmask: bool,
+        role: Option<Role>,
         accept_unmasked: bool,
     ) -> Result<Option<Frame>> {
-        let max_size = max_size.unwrap_or(usize::MAX);
+        // Leave room for the retained header, and respect Vec/Bytes allocation limits.
+        let max_size =
+            max_size.unwrap_or(usize::MAX).min(isize::MAX as usize - FrameHeader::MAX_SIZE);
 
-        let mut payload = loop {
+        loop {
             if self.header.is_none() {
-                let mut cursor = Cursor::new(&mut self.in_buffer);
-                self.header = FrameHeader::parse(&mut cursor)?;
-                let advanced = cursor.position();
-                bytes::Buf::advance(&mut self.in_buffer, advanced as _);
+                let mut cursor = Cursor::new(&self.in_buffer[..self.received_len]);
+                self.header = FrameHeader::parse(&mut cursor)?
+                    .map(|(header, len)| (header, cursor.position() as usize, len));
+            }
 
-                if let Some((_, len)) = &self.header {
-                    let len = *len as usize;
+            if let Some((header, header_len, len)) = &self.header {
+                let len = usize::try_from(*len).unwrap_or(usize::MAX);
+                if len > max_size {
+                    return Err(CapacityError::MessageTooLong { size: len, max_size }.into());
+                }
 
-                    // Enforce frame size limit early
-                    if len > max_size {
-                        return Err(Error::Capacity(CapacityError::MessageTooLong {
-                            size: len,
-                            max_size,
-                        }));
+                match role {
+                    Some(Role::Server) if header.mask.is_none() && !accept_unmasked => {
+                        return Err(ProtocolError::UnmaskedFrameFromClient.into());
                     }
+                    Some(Role::Client) if header.mask.is_some() => {
+                        return Err(ProtocolError::MaskedFrameFromServer.into());
+                    }
+                    _ => {}
+                }
 
-                    // Reserve full message length only once, even for multiple
-                    // loops or if WouldBlock errors cause multiple fn calls.
-                    self.in_buffer.reserve(len);
-                } else {
-                    self.in_buffer.reserve(FrameHeader::MAX_SIZE);
+                if role.is_some() && matches!(header.opcode, coding::OpCode::Control(_)) {
+                    if !header.is_final {
+                        return Err(ProtocolError::FragmentedControlFrame.into());
+                    }
+                    if len > 125 {
+                        return Err(ProtocolError::ControlFrameTooBig.into());
+                    }
+                }
+
+                let frame_len = *header_len + len;
+                if self.received_len >= frame_len {
+                    let (mut header, header_len, _) = self.header.take().expect("parsed header");
+                    let mut frame_bytes = self.in_buffer.split_to(frame_len);
+                    self.received_len -= frame_len;
+                    frame_bytes.advance(header_len);
+                    if let Some(mask) = header.mask {
+                        apply_mask(&mut frame_bytes, mask);
+                        if role == Some(Role::Server) {
+                            header.mask = None;
+                        }
+                    }
+                    trace!(
+                        "received frame: opcode={}, final={}, payload_len={}",
+                        header.opcode,
+                        header.is_final,
+                        frame_bytes.len()
+                    );
+                    return Ok(Some(Frame::from_payload(header, frame_bytes.freeze())));
                 }
             }
 
-            if let Some((_, len)) = &self.header {
-                let len = *len as usize;
-                if len <= self.in_buffer.len() {
-                    break self.in_buffer.split_to(len);
-                }
-            }
-
-            // Not enough data in buffer.
             if self.read_in(stream)? == 0 {
-                trace!("no frame received");
-                return Ok(None);
-            }
-        };
-
-        let (mut header, length) = self.header.take().expect("Bug: no frame header");
-        debug_assert_eq!(payload.len() as u64, length);
-
-        if unmask {
-            if let Some(mask) = header.mask.take() {
-                // A server MUST remove masking for data frames received from a client
-                // as described in Section 5.3. (RFC 6455)
-                apply_mask(&mut payload, mask);
-            } else if !accept_unmasked {
-                // The server MUST close the connection upon receiving a
-                // frame that is not masked. (RFC 6455)
-                // The only exception here is if the user explicitly accepts given
-                // stream by setting WebSocketConfig.accept_unmasked_frames to true
-                return Err(Error::Protocol(ProtocolError::UnmaskedFrameFromClient));
+                return if self.received_len == 0 {
+                    Ok(None)
+                } else {
+                    Err(ProtocolError::ResetWithoutClosingHandshake.into())
+                };
             }
         }
-
-        let frame = Frame::from_payload(header, payload.freeze());
-        trace!("received frame {frame}");
-        Ok(Some(frame))
     }
 
-    /// Read into available `in_buffer` capacity.
     fn read_in(&mut self, stream: &mut impl Read) -> io::Result<usize> {
-        let len = self.in_buffer.len();
-        debug_assert!(self.in_buffer.capacity() > len);
-        self.in_buffer.resize(self.in_buffer.capacity().min(len + self.in_buf_max_read), 0);
-        let size = stream.read(&mut self.in_buffer[len..]);
-        self.in_buffer.truncate(len + size.as_ref().copied().unwrap_or(0));
-        size
+        let start = self.received_len;
+        // Read progressively rather than allocating the advertised payload length.
+        // Retain initialized spare bytes so short or blocked reads never re-zero them.
+        if start == self.in_buffer.len() {
+            let end = start.saturating_add(self.in_buf_max_read).min(isize::MAX as usize);
+            if end == start {
+                return Err(IoError::new(
+                    IoErrorKind::InvalidData,
+                    "frame exceeds platform capacity",
+                ));
+            }
+            self.in_buffer.resize(end, 0);
+        }
+        let end = self.in_buffer.len().min(start.saturating_add(self.in_buf_max_read));
+        let size = retry_interrupted(|| stream.read(&mut self.in_buffer[start..end]))?;
+        if size > end - start {
+            return Err(IoError::new(
+                IoErrorKind::InvalidData,
+                "reader returned an invalid byte count",
+            ));
+        }
+        self.received_len += size;
+        Ok(size)
     }
 
     /// Writes a frame into the `out_buffer`.
@@ -251,10 +307,20 @@ impl FrameCodec {
     where
         Stream: Write,
     {
-        if frame.len() + self.out_buffer.len() > self.max_out_buffer_len {
+        if frame.len() > self.max_out_buffer_len.saturating_sub(self.out_buffer.len()) {
             return Err(Error::WriteBufferFull(Message::Frame(frame).into()));
         }
 
+        self.queue_frame(frame);
+
+        if self.out_buffer.len() > self.out_buffer_write_len {
+            self.write_out_buffer(stream)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn queue_frame(&mut self, frame: Frame) {
         trace!(
             "writing frame: opcode={}, final={}, payload_len={}",
             frame.header().opcode,
@@ -264,12 +330,6 @@ impl FrameCodec {
 
         self.out_buffer.reserve(frame.len());
         frame.format_into_buf(&mut self.out_buffer);
-
-        if self.out_buffer.len() > self.out_buffer_write_len {
-            self.write_out_buffer(stream)
-        } else {
-            Ok(())
-        }
     }
 
     /// Writes the out_buffer to the provided stream.
@@ -280,7 +340,14 @@ impl FrameCodec {
         Stream: Write,
     {
         while !self.out_buffer.is_empty() {
-            let len = stream.write(&self.out_buffer)?;
+            let len = retry_interrupted(|| stream.write(&self.out_buffer))?;
+            if len > self.out_buffer.len() {
+                return Err(IoError::new(
+                    IoErrorKind::InvalidData,
+                    "writer returned an invalid byte count",
+                )
+                .into());
+            }
             if len == 0 {
                 // This is the same as "Connection reset by peer"
                 return Err(IoError::new(

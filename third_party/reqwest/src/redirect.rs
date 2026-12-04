@@ -236,19 +236,18 @@ pub(crate) enum ActionKind {
     Error(Box<dyn StdError + Send + Sync>),
 }
 
-pub(crate) fn remove_sensitive_headers(headers: &mut HeaderMap, next: &Url, previous: &[Url]) {
-    if let Some(previous) = previous.last() {
-        let cross_host = next.host_str() != previous.host_str()
-            || next.port_or_known_default() != previous.port_or_known_default()
-            || next.scheme() != previous.scheme();
-        if cross_host {
-            headers.remove(AUTHORIZATION);
-            headers.remove(COOKIE);
-            headers.remove("cookie2");
-            headers.remove(PROXY_AUTHORIZATION);
-            headers.remove(WWW_AUTHENTICATE);
-        }
-    }
+fn changes_origin(next: &Url, previous: &Url) -> bool {
+    next.host_str() != previous.host_str()
+        || next.port_or_known_default() != previous.port_or_known_default()
+        || next.scheme() != previous.scheme()
+}
+
+fn remove_sensitive_headers(headers: &mut HeaderMap) {
+    headers.remove(AUTHORIZATION);
+    headers.remove(COOKIE);
+    headers.remove("cookie2");
+    headers.remove(PROXY_AUTHORIZATION);
+    headers.remove(WWW_AUTHENTICATE);
 }
 
 #[derive(Debug)]
@@ -267,6 +266,8 @@ pub(crate) struct TowerRedirectPolicy {
     policy: Arc<Policy>,
     referer: bool,
     urls: Vec<Url>,
+    next_url: Option<Url>,
+    strip_credentials: bool,
     https_only: bool,
 }
 
@@ -276,6 +277,8 @@ impl TowerRedirectPolicy {
             policy: Arc::new(policy),
             referer: false,
             urls: Vec::new(),
+            next_url: None,
+            strip_credentials: false,
             https_only: false,
         }
     }
@@ -313,7 +316,7 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
             Err(e) => return Err(crate::error::builder(e)),
         };
 
-        self.urls.push(previous_url.clone());
+        self.urls.push(previous_url);
 
         match self.policy.check(attempt.status(), &next_url, &self.urls) {
             ActionKind::Follow => {
@@ -322,34 +325,117 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
                 }
 
                 if self.https_only && next_url.scheme() != "https" {
-                    return Err(crate::error::redirect(
-                        crate::error::url_bad_scheme(next_url.clone()),
-                        next_url,
-                    ));
+                    return Err(crate::error::redirect_bad_scheme(next_url));
                 }
+
+                // FollowRedirect starts each hop with the original request headers.
+                // Once an origin boundary is crossed, keep those credentials stripped.
+                let previous_url = self.urls.last().expect("redirect has a previous URL");
+                self.strip_credentials |= changes_origin(&next_url, previous_url);
+                self.next_url = Some(next_url);
                 Ok(TowerAction::Follow)
             }
             ActionKind::Stop => Ok(TowerAction::Stop),
-            ActionKind::Error(e) => Err(crate::error::redirect(e, previous_url)),
+            ActionKind::Error(e) => Err(crate::error::redirect(
+                e,
+                self.urls.pop().expect("redirect has a previous URL"),
+            )),
         }
     }
 
     fn on_request(&mut self, req: &mut http::Request<async_impl::body::Body>) {
-        if let Ok(next_url) = Url::parse(&req.uri().to_string()) {
-            remove_sensitive_headers(req.headers_mut(), &next_url, &self.urls);
-            if self.referer {
-                if let Some(previous_url) = self.urls.last() {
-                    if let Some(v) = make_referer(&next_url, previous_url) {
-                        req.headers_mut().insert(REFERER, v);
-                    }
-                }
-            }
+        let Some(next_url) = self.next_url.take() else {
+            return;
         };
+        let headers = req.headers_mut();
+        if self.strip_credentials {
+            remove_sensitive_headers(headers);
+        }
+        if self.referer {
+            let previous_url = self.urls.last().expect("redirect has a previous URL");
+            if let Some(value) = make_referer(&next_url, previous_url) {
+                headers.insert(REFERER, value);
+            } else {
+                headers.remove(REFERER);
+            }
+        }
     }
 
     // This must be implemented to make 307 and 308 redirects work
     fn clone_body(&self, body: &async_impl::body::Body) -> Option<async_impl::body::Body> {
         body.try_clone()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use http::{Request, Response};
+    use std::future::ready;
+    use tower::{service_fn, ServiceExt};
+    use tower_http::follow_redirect::FollowRedirect;
+
+    #[tokio::test]
+    async fn audit_headers_across_redirect_chain() {
+        for automatic in [false, true] {
+            let mut policy = TowerRedirectPolicy::new(Policy::default());
+            policy.with_referer(automatic);
+            let service = service_fn(move |req: Request<async_impl::body::Body>| {
+                let (location, auth, expected_referrer) = match req.uri().path() {
+                    "/start" => (Some("/same"), true, Some("https://a.example/manual")),
+                    "/same" => (
+                        Some("https://b.example/first"),
+                        true,
+                        Some("https://a.example/start"),
+                    ),
+                    "/first" => (Some("/second"), false, Some("https://a.example/same")),
+                    "/second" => (
+                        Some("http://b.example/final"),
+                        false,
+                        Some("https://b.example/first"),
+                    ),
+                    "/final" => (None, false, None),
+                    _ => unreachable!(),
+                };
+                for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
+                    assert_eq!(req.headers().contains_key(name), auth);
+                }
+                assert_eq!(req.headers().contains_key("cookie2"), auth);
+                assert_eq!(
+                    req.headers()
+                        .get(REFERER)
+                        .map(|value| value.to_str().unwrap()),
+                    if automatic {
+                        expected_referrer
+                    } else {
+                        Some("https://a.example/manual")
+                    }
+                );
+
+                let mut res = Response::builder();
+                if let Some(location) = location {
+                    res = res.status(302).header(http::header::LOCATION, location);
+                }
+                ready(Ok::<_, crate::Error>(res.body(()).unwrap()))
+            });
+
+            let res = FollowRedirect::with_policy(service, policy)
+                .oneshot(
+                    Request::builder()
+                        .uri("https://a.example/start")
+                        .header(AUTHORIZATION, "example")
+                        .header(COOKIE, "example")
+                        .header("cookie2", "example")
+                        .header(PROXY_AUTHORIZATION, "example")
+                        .header(WWW_AUTHENTICATE, "example")
+                        .header(REFERER, "https://a.example/manual")
+                        .body(async_impl::body::Body::default())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
     }
 }
 

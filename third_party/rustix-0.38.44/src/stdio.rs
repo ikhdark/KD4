@@ -17,7 +17,6 @@ use backend::fd::{BorrowedFd, FromRawFd, RawFd};
 use {
     crate::io,
     backend::fd::{AsFd, AsRawFd},
-    core::mem::ManuallyDrop,
 };
 
 /// `STDIN_FILENO`—Standard input, borrowed.
@@ -338,7 +337,7 @@ pub const unsafe fn stderr() -> BorrowedFd<'static> {
 /// `STDERR_FILENO`—Standard error, owned.
 ///
 /// This is similar to [`stderr`], however it returns an `OwnedFd` which closes
-/// standard output when it is dropped.
+/// standard error when it is dropped.
 ///
 /// # Safety
 ///
@@ -475,44 +474,112 @@ pub const fn raw_stderr() -> RawFd {
     c::STDERR_FILENO as RawFd
 }
 
-/// Utility function to safely `dup2` over stdin (fd 0).
-#[cfg(not(any(windows, target_os = "wasi")))]
+/// Duplicate `fd` over stdin (fd 0).
+///
+/// If the source is already fd 0, no duplication is performed. Passing
+/// its `OwnedFd` by value still closes stdin when the owner is dropped on
+/// return. Pass a borrow of the owner if it should remain open.
+///
+/// Without the `std` feature, this function is unsafe.
+#[cfg(all(feature = "std", not(any(windows, target_os = "wasi"))))]
 #[inline]
 pub fn dup2_stdin<Fd: AsFd>(fd: Fd) -> io::Result<()> {
-    let fd = fd.as_fd();
-    if fd.as_raw_fd() != c::STDIN_FILENO {
-        // SAFETY: We wrap the returned `OwnedFd` to `ManuallyDrop` so that it
-        // isn't dropped.
-        let mut target = ManuallyDrop::new(unsafe { take_stdin() });
-        backend::io::syscalls::dup2(fd, &mut target)?;
-    }
-    Ok(())
+    // SAFETY: Safe std code cannot close or take ownership of stdin.
+    unsafe { dup2_stdio(fd.as_fd(), raw_stdin()) }
 }
 
-/// Utility function to safely `dup2` over stdout (fd 1).
-#[cfg(not(any(windows, target_os = "wasi")))]
+/// Duplicate `fd` over stdin (fd 0).
+///
+/// If the source is already fd 0, no duplication is performed. Passing
+/// its `OwnedFd` by value still closes stdin when the owner is dropped on
+/// return. Pass a borrow of the owner if it should remain open.
+///
+/// # Safety
+///
+/// The caller must control the target descriptor slot, even if it is closed.
+/// If the source differs from the target, no other owner or borrower may
+/// rely on the target's current file description, and no other code may
+/// concurrently close or independently claim the target.
+#[cfg(all(not(feature = "std"), not(any(windows, target_os = "wasi"))))]
+#[inline]
+pub unsafe fn dup2_stdin<Fd: AsFd>(fd: Fd) -> io::Result<()> {
+    // SAFETY: The caller is responsible for control of the target.
+    unsafe { dup2_stdio(fd.as_fd(), raw_stdin()) }
+}
+
+/// Duplicate `fd` over stdout (fd 1).
+///
+/// If the source is already fd 1, no duplication is performed. Passing
+/// its `OwnedFd` by value still closes stdout when the owner is dropped on
+/// return. Pass a borrow of the owner if it should remain open.
+///
+/// Without the `std` feature, this function is unsafe.
+#[cfg(all(feature = "std", not(any(windows, target_os = "wasi"))))]
 #[inline]
 pub fn dup2_stdout<Fd: AsFd>(fd: Fd) -> io::Result<()> {
-    let fd = fd.as_fd();
-    if fd.as_raw_fd() != c::STDOUT_FILENO {
-        // SAFETY: We wrap the returned `OwnedFd` to `ManuallyDrop` so that it
-        // isn't dropped.
-        let mut target = ManuallyDrop::new(unsafe { take_stdout() });
-        backend::io::syscalls::dup2(fd, &mut target)?;
-    }
-    Ok(())
+    // SAFETY: Safe std code cannot close or take ownership of stdout.
+    unsafe { dup2_stdio(fd.as_fd(), raw_stdout()) }
 }
 
-/// Utility function to safely `dup2` over stderr (fd 2).
-#[cfg(not(any(windows, target_os = "wasi")))]
+/// Duplicate `fd` over stdout (fd 1).
+///
+/// If the source is already fd 1, no duplication is performed. Passing
+/// its `OwnedFd` by value still closes stdout when the owner is dropped on
+/// return. Pass a borrow of the owner if it should remain open.
+///
+/// # Safety
+///
+/// The caller must control the target descriptor slot, even if it is closed.
+/// If the source differs from the target, no other owner or borrower may
+/// rely on the target's current file description, and no other code may
+/// concurrently close or independently claim the target.
+#[cfg(all(not(feature = "std"), not(any(windows, target_os = "wasi"))))]
+#[inline]
+pub unsafe fn dup2_stdout<Fd: AsFd>(fd: Fd) -> io::Result<()> {
+    // SAFETY: The caller is responsible for control of the target.
+    unsafe { dup2_stdio(fd.as_fd(), raw_stdout()) }
+}
+
+/// Duplicate `fd` over stderr (fd 2).
+///
+/// If the source is already fd 2, no duplication is performed. Passing
+/// its `OwnedFd` by value still closes stderr when the owner is dropped on
+/// return. Pass a borrow of the owner if it should remain open.
+///
+/// Without the `std` feature, this function is unsafe.
+#[cfg(all(feature = "std", not(any(windows, target_os = "wasi"))))]
 #[inline]
 pub fn dup2_stderr<Fd: AsFd>(fd: Fd) -> io::Result<()> {
-    let fd = fd.as_fd();
-    if fd.as_raw_fd() != c::STDERR_FILENO {
-        // SAFETY: We wrap the returned `OwnedFd` to `ManuallyDrop` so that it
-        // isn't dropped.
-        let mut target = ManuallyDrop::new(unsafe { take_stderr() });
-        backend::io::syscalls::dup2(fd, &mut target)?;
+    // SAFETY: Safe std code cannot close or take ownership of stderr.
+    unsafe { dup2_stdio(fd.as_fd(), raw_stderr()) }
+}
+
+/// Duplicate `fd` over stderr (fd 2).
+///
+/// If the source is already fd 2, no duplication is performed. Passing
+/// its `OwnedFd` by value still closes stderr when the owner is dropped on
+/// return. Pass a borrow of the owner if it should remain open.
+///
+/// # Safety
+///
+/// The caller must control the target descriptor slot, even if it is closed.
+/// If the source differs from the target, no other owner or borrower may
+/// rely on the target's current file description, and no other code may
+/// concurrently close or independently claim the target.
+#[cfg(all(not(feature = "std"), not(any(windows, target_os = "wasi"))))]
+#[inline]
+pub unsafe fn dup2_stderr<Fd: AsFd>(fd: Fd) -> io::Result<()> {
+    // SAFETY: The caller is responsible for control of the target.
+    unsafe { dup2_stdio(fd.as_fd(), raw_stderr()) }
+}
+
+#[cfg(not(any(windows, target_os = "wasi")))]
+#[inline]
+unsafe fn dup2_stdio(fd: BorrowedFd<'_>, target: RawFd) -> io::Result<()> {
+    if fd.as_raw_fd() == target {
+        return Ok(());
     }
-    Ok(())
+
+    // SAFETY: The caller controls the target independently of the source.
+    unsafe { backend::io::syscalls::dup2_raw(fd, target) }
 }

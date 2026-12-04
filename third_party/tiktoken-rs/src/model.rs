@@ -1,125 +1,215 @@
-/*!
- * contains information about OpenAI models.
- */
+//! Context and output metadata for OpenAI models.
 
-/// Macro to check if a given str starts with any of the specified prefixes.
-macro_rules! starts_with_any {
-    ($str:expr, $($prefix:expr),* $(,)?) => {
-        false $(|| $str.starts_with($prefix))*
-    };
+/// Remove the fine-tuning namespace before evaluating tokenizer, limits, and framing.
+pub(crate) fn base_model_name(model: &str) -> &str {
+    model
+        .strip_prefix("ft:")
+        .map_or(model, |rest| rest.split(':').next().unwrap_or(rest))
 }
 
-/// Returns the context size of a specified model.
+/// Published model limits. These values do not establish endpoint availability or tokenizer support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelLimits {
+    /// Combined input and output context window.
+    pub context_window: usize,
+    /// Separately published input cap, when known.
+    pub max_input_tokens: Option<usize>,
+    /// Published output cap (including reasoning tokens where applicable).
+    pub max_output_tokens: usize,
+}
+
+/// Return published limits for a known model name or listed snapshot.
 ///
-/// The context size represents the maximum number of tokens a model can process in a single input.
-/// This function checks the model name and returns the corresponding context size.
-/// See <https://platform.openai.com/docs/models> for up-to-date information.
+/// This intentionally does not infer limits from tokenizer prefixes. See
+/// <https://platform.openai.com/docs/models> for the current model documentation.
+pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
+    let (context_window, max_input_tokens, max_output_tokens) = match base_model_name(model) {
+        "gpt-4-turbo" | "gpt-4-turbo-2024-04-09" => (128_000, None, 4_096),
+        "gpt-3.5-turbo-instruct" => (4_096, None, 4_096),
+        "babbage-002" | "davinci-002" => (16_384, None, 16_384),
+        "gpt-5-chat-latest"
+        | "gpt-5.1-chat-latest"
+        | "gpt-5.2-chat-latest"
+        | "gpt-5.3-chat-latest" => (128_000, None, 16_384),
+        "gpt-5.5"
+        | "gpt-5.5-2026-04-23"
+        | "gpt-5.5-pro"
+        | "gpt-5.5-pro-2026-04-23"
+        | "gpt-5.4"
+        | "gpt-5.4-2026-03-05"
+        | "gpt-5.4-pro"
+        | "gpt-5.4-pro-2026-03-05" => (1_050_000, None, 128_000),
+        "gpt-5.6-sol" => (1_050_000, Some(922_000), 128_000),
+        "gpt-5"
+        | "gpt-5-2025-08-07"
+        | "gpt-5-mini"
+        | "gpt-5-mini-2025-08-07"
+        | "gpt-5-nano"
+        | "gpt-5-nano-2025-08-07"
+        | "gpt-5.4-mini"
+        | "gpt-5.4-mini-2026-03-17"
+        | "gpt-5.4-nano"
+        | "gpt-5.4-nano-2026-03-17"
+        | "gpt-5.3-codex" => (400_000, Some(272_000), 128_000),
+        "gpt-5-pro" | "gpt-5-pro-2025-10-06" => (400_000, None, 272_000),
+        "gpt-5.1"
+        | "gpt-5.1-2025-11-13"
+        | "gpt-5.2"
+        | "gpt-5.2-2025-12-11"
+        | "gpt-5.2-pro"
+        | "gpt-5.2-pro-2025-12-11" => (400_000, None, 128_000),
+        "gpt-4.1"
+        | "gpt-4.1-2025-04-14"
+        | "gpt-4.1-mini"
+        | "gpt-4.1-mini-2025-04-14"
+        | "gpt-4.1-nano"
+        | "gpt-4.1-nano-2025-04-14" => (1_047_576, None, 32_768),
+        "gpt-4o"
+        | "gpt-4o-2024-08-06"
+        | "gpt-4o-mini"
+        | "gpt-4o-mini-2024-07-18"
+        | "gpt-4.5-preview"
+        | "gpt-4.5-preview-2025-02-27" => (128_000, None, 16_384),
+        "gpt-3.5-turbo" | "gpt-3.5-turbo-0125" => (16_385, None, 4_096),
+        "gpt-4" | "gpt-4-0613" => (8_192, None, 8_192),
+        "o1-mini" | "o1-mini-2024-09-12" => (128_000, None, 65_536),
+        "o1-preview" | "o1-preview-2024-09-12" => (128_000, None, 32_768),
+        "o1" | "o1-2024-12-17" | "o3" | "o3-2025-04-16" | "o3-mini" | "o3-mini-2025-01-31"
+        | "o3-pro" | "o3-pro-2025-06-10" | "o4-mini" | "o4-mini-2025-04-16"
+        | "codex-mini-latest" => (200_000, None, 100_000),
+        _ => return None,
+    };
+    Some(ModelLimits {
+        context_window,
+        max_input_tokens,
+        max_output_tokens,
+    })
+}
+
+fn is_family(model: &str, prefix: &str) -> bool {
+    model == prefix
+        || model
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Return a published context window, or a compatibility estimate for select model families.
 ///
-/// # Arguments
-///
-/// * `model` - A string slice that holds the name of the model.
-///
-/// # Examples
+/// Context metadata covers only a subset of tokenizer names and does not imply a tokenizer or an
+/// endpoint is available. In particular, the GPT-6 family default is context-only. Use
+/// [`get_model_limits`] to tell published per-model limits apart from compatibility estimates.
 ///
 /// ```
 /// use tiktoken_rs::model::get_context_size;
-/// let model = "gpt-4-32k";
-/// let context_size = get_context_size(model);
-/// assert_eq!(context_size, Some(32768));
+/// assert_eq!(get_context_size("gpt-4-32k"), Some(32_768));
 /// ```
-///
-/// # Returns
-///
-/// Returns `None` if the model is not recognized. Callers should handle this case
-/// explicitly rather than assuming a default context size.
 pub fn get_context_size(model: &str) -> Option<usize> {
-    if let Some(rest) = model.strip_prefix("ft:") {
-        let base = rest.split(':').next().unwrap_or(rest);
-        return get_context_size(base);
+    if let Some(limits) = get_model_limits(model) {
+        return Some(limits.context_window);
     }
-    if starts_with_any!(model, "gpt-6") {
+    let model = base_model_name(model);
+    let families: &[(&[&str], usize)] = &[
+        (&["gpt-5.4-mini", "gpt-5.4-nano"], 400_000),
+        (&["gpt-5.3-codex-spark"], 128_000),
+        (&["gpt-5.6-sol", "gpt-5.5", "gpt-5.4"], 1_050_000),
+        (&["gpt-5.3", "gpt-5.2", "gpt-5.1", "gpt-5"], 400_000),
+        (&["codex-mini", "o3", "o1", "o4-mini"], 200_000),
+        (&["gpt-oss"], 131_072),
+        (&["gpt-4.1"], 1_047_576),
+        (
+            &[
+                "chatgpt-4o",
+                "gpt-4o",
+                "gpt-4.5",
+                "gpt-4-turbo",
+                "gpt-4-0125",
+                "gpt-4-1106",
+            ],
+            128_000,
+        ),
+        (&["gpt-4-32k"], 32_768),
+        (&["gpt-4"], 8_192),
+        (&["gpt-3.5-turbo-instruct"], 4_096),
+        (&["gpt-3.5-turbo", "gpt-3.5", "gpt-35-turbo"], 16_385),
+        (&["text-davinci-002", "text-davinci-003"], 4_097),
+        (&["code-cushman-001"], 2_048),
+        (&["code-davinci-002"], 8_001),
+        (&["text-embedding-ada-002"], 8_192),
+    ];
+    if model.starts_with("gpt-6") {
         return Some(1_050_000);
     }
-    if starts_with_any!(model, "gpt-5.4-mini", "gpt-5.4-nano") {
-        return Some(400_000);
-    }
-    if starts_with_any!(model, "gpt-5.4") {
-        return Some(1_050_000);
-    }
-    if starts_with_any!(model, "gpt-5.3-codex-spark") {
+    if ["o1-mini", "o1-preview"]
+        .iter()
+        .any(|prefix| is_family(model, prefix))
+    {
         return Some(128_000);
     }
-    if starts_with_any!(model, "gpt-5") {
-        return Some(400_000);
+    if [
+        "ada",
+        "babbage",
+        "curie",
+        "davinci",
+        "text-ada-001",
+        "text-babbage-001",
+        "text-curie-001",
+    ]
+    .contains(&model)
+    {
+        return Some(2_049);
     }
-    if starts_with_any!(model, "codex-mini") {
-        return Some(200_000);
+    families.iter().find_map(|(prefixes, size)| {
+        prefixes
+            .iter()
+            .any(|prefix| is_family(model, prefix))
+            .then_some(*size)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_context_regressions() {
+        for (model, expected) in [
+            ("gpt-4-turbo", 128_000),
+            ("gpt-4-turbo-2024-04-09", 128_000),
+            ("gpt-3.5-turbo-instruct", 4_096),
+            ("gpt-3.5-turbo-instruct-0914", 4_096),
+            ("babbage-002", 16_384),
+            ("davinci-002", 16_384),
+            ("gpt-5-chat-latest", 128_000),
+            ("gpt-5.1-chat-latest", 128_000),
+            ("gpt-5.2-chat-latest", 128_000),
+            ("gpt-5.3-chat-latest", 128_000),
+            ("gpt-5.5", 1_050_000),
+            ("gpt-5.5-2026-04-23", 1_050_000),
+            ("gpt-5.6-sol", 1_050_000),
+            ("gpt-5.4-mini", 400_000),
+            ("gpt-5.3-codex-spark", 128_000),
+            ("ft:gpt-4o-2024-08-06:org:id", 128_000),
+            ("gpt-4-32k-0613", 32_768),
+            ("gpt-6-astra", 1_050_000),
+        ] {
+            assert_eq!(get_context_size(model), Some(expected), "{model}");
+        }
     }
-    if starts_with_any!(model, "gpt-oss") {
-        return Some(131_072);
+
+    #[test]
+    fn exact_limits_do_not_follow_tokenizer_inference() {
+        assert_eq!(
+            crate::tokenizer::get_tokenizer("gpt-50-made-up"),
+            Some(crate::tokenizer::Tokenizer::O200kBase)
+        );
+        assert_eq!(get_context_size("gpt-50-made-up"), None);
+        assert_eq!(get_context_size("o4-does-not-exist"), None);
+        assert_eq!(get_model_limits("gpt-5-unlisted"), None);
+        assert_eq!(get_model_limits("gpt-6-astra"), None);
+        assert_eq!(crate::tokenizer::get_tokenizer("gpt-6-astra"), None);
+        assert_eq!(
+            get_model_limits("gpt-5.6-sol").unwrap().max_input_tokens,
+            Some(922_000)
+        );
     }
-    if starts_with_any!(model, "o1-mini", "o1-preview") {
-        return Some(128_000);
-    }
-    if starts_with_any!(model, "o1", "o3", "o4") {
-        return Some(200_000);
-    }
-    if starts_with_any!(model, "gpt-4.1") {
-        return Some(1_047_576);
-    }
-    if starts_with_any!(model, "chatgpt-4o", "gpt-4o") {
-        return Some(128_000);
-    }
-    if starts_with_any!(model, "gpt-4.5") {
-        return Some(128_000);
-    }
-    if starts_with_any!(model, "gpt-4-turbo-") {
-        return Some(128_000);
-    }
-    if starts_with_any!(model, "gpt-4-0125") {
-        return Some(128_000);
-    }
-    if starts_with_any!(model, "gpt-4-1106") {
-        return Some(128_000);
-    }
-    if starts_with_any!(model, "gpt-4-32k") {
-        return Some(32_768);
-    }
-    if starts_with_any!(model, "gpt-4") {
-        return Some(8192);
-    }
-    if starts_with_any!(model, "gpt-3.5-turbo-0125") {
-        return Some(16_385);
-    }
-    if starts_with_any!(model, "gpt-3.5-turbo-1106") {
-        return Some(16_385);
-    }
-    if starts_with_any!(model, "gpt-3.5-turbo-16k") {
-        return Some(16_385);
-    }
-    if starts_with_any!(model, "gpt-3.5-turbo", "gpt-3.5", "gpt-35-turbo") {
-        return Some(16_385);
-    }
-    if starts_with_any!(model, "text-davinci-002", "text-davinci-003") {
-        return Some(4097);
-    }
-    if starts_with_any!(model, "ada", "babbage", "curie") {
-        return Some(2049);
-    }
-    if starts_with_any!(model, "code-cushman-001") {
-        return Some(2048);
-    }
-    if starts_with_any!(model, "code-davinci-002") {
-        return Some(8001);
-    }
-    if starts_with_any!(model, "davinci") {
-        return Some(2049);
-    }
-    if starts_with_any!(model, "text-ada-001", "text-babbage-001", "text-curie-001") {
-        return Some(2049);
-    }
-    if starts_with_any!(model, "text-embedding-ada-002") {
-        return Some(8192);
-    }
-    None
 }

@@ -244,13 +244,14 @@ pub(crate) unsafe fn select(
         None => null_mut(),
     };
 
-    let timeout_data;
+    // Some implementations write back the remaining timeout.
+    let mut timeout_data;
     let timeout_ptr = match timeout {
         Some(timeout) => {
             timeout_data = timeout.to_timeval()?;
-            &timeout_data
+            &mut timeout_data as *mut c::timeval
         }
-        None => null(),
+        None => null_mut(),
     };
 
     // On Apple platforms, use the specially mangled `select` which doesn't
@@ -279,7 +280,7 @@ pub(crate) unsafe fn select(
             readfds.cast(),
             writefds.cast(),
             exceptfds.cast(),
-            timeout_ptr as *mut c::timeval,
+            timeout_ptr,
         ))
     }
 }
@@ -293,37 +294,34 @@ pub(crate) unsafe fn select(
     exceptfds: Option<&mut [FdSetElement]>,
     timeout: Option<&Timespec>,
 ) -> io::Result<i32> {
-    let len = crate::event::fd_set_num_elements_for_fd_array(nfds as usize);
-
-    let readfds = match readfds {
-        Some(readfds) => {
-            assert!(readfds.len() >= len);
-            readfds.as_mut_ptr()
+    if nfds < 0 {
+        return Err(io::Errno::INVAL);
+    }
+    let checked_set = |fds: Option<&mut [FdSetElement]>| match fds {
+        Some(fds) if !fds.is_empty() => {
+            // wasi-libc walks the active entries, not nfds. Its C type
+            // declares a fixed array, so don't let it index beyond that.
+            let count = crate::event::fd_array_count(fds).ok_or(io::Errno::INVAL)?;
+            if count > c::FD_SETSIZE as usize {
+                return Err(io::Errno::INVAL);
+            }
+            Ok(fds.as_mut_ptr())
         }
-        None => null_mut(),
-    };
-    let writefds = match writefds {
-        Some(writefds) => {
-            assert!(writefds.len() >= len);
-            writefds.as_mut_ptr()
-        }
-        None => null_mut(),
-    };
-    let exceptfds = match exceptfds {
-        Some(exceptfds) => {
-            assert!(exceptfds.len() >= len);
-            exceptfds.as_mut_ptr()
-        }
-        None => null_mut(),
+        _ => Ok(null_mut()),
     };
 
-    let timeout_data;
+    let readfds = checked_set(readfds)?;
+    let writefds = checked_set(writefds)?;
+    let exceptfds = checked_set(exceptfds)?;
+
+    // Some implementations write back the remaining timeout.
+    let mut timeout_data;
     let timeout_ptr = match timeout {
         Some(timeout) => {
             timeout_data = timeout.to_timeval()?;
-            &timeout_data
+            &mut timeout_data as *mut c::timeval
         }
-        None => null(),
+        None => null_mut(),
     };
 
     ret_c_int(c::select(
@@ -331,7 +329,7 @@ pub(crate) unsafe fn select(
         readfds.cast(),
         writefds.cast(),
         exceptfds.cast(),
-        timeout_ptr as *mut c::timeval,
+        timeout_ptr,
     ))
 }
 
@@ -411,6 +409,12 @@ pub(crate) unsafe fn port_getn(
     mut nget: u32,
     timeout: Option<&Timespec>,
 ) -> io::Result<usize> {
+    // `port_getn` special-cases a max value of 0 to be a query that returns
+    // the number of events, so bail out early if needed.
+    if events.1 == 0 {
+        return Ok(0);
+    }
+
     // If we don't have to fix y2038 on this platform, `Timespec` is
     // the same as `c::timespec` and it's easy.
     #[cfg(not(fix_y2038))]
@@ -432,20 +436,23 @@ pub(crate) unsafe fn port_getn(
         }
     };
 
-    // `port_getn` special-cases a max value of 0 to be a query that returns
-    // the number of events, so bail out early if needed.
-    if events.1 == 0 {
-        return Ok(0);
-    }
-
     // In Rust ≥ 1.65, the `as _` can be `.cast_mut()`.
-    ret(c::port_getn(
+    let max_events = events.1.try_into().unwrap_or(u32::MAX);
+    let result = ret(c::port_getn(
         borrowed_fd(port),
         events.0.cast(),
-        events.1.try_into().unwrap_or(u32::MAX),
+        max_events,
         &mut nget,
         timeout as _,
-    ))?;
+    ));
+    match result {
+        Ok(()) => (),
+        Err(io::Errno::TIME) if nget != 0 => (),
+        Err(err) => return Err(err),
+    }
+    if nget > max_events {
+        return Err(io::Errno::OVERFLOW);
+    }
 
     Ok(nget as usize)
 }

@@ -15,13 +15,13 @@ use bytes::{Buf, Bytes};
 /// of the padding.
 ///
 /// If the padded payload is invalid (e.g. the length of the padding is equal
-/// to the total length), returns `None`.
+/// to the total length), returns an error.
 pub fn strip_padding(payload: &mut Bytes) -> Result<u8, Error> {
     let payload_len = payload.len();
     if payload_len == 0 {
         // If this is the case, the frame is invalid as no padding length can be
         // extracted, even though the frame should be padded.
-        return Err(Error::TooMuchPadding);
+        return Err(Error::BadFrameSize);
     }
 
     let pad_len = payload[0] as usize;

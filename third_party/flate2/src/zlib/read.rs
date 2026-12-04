@@ -182,8 +182,9 @@ impl<R: Read> ZlibDecoder<R> {
     /// Creates a new decoder which will decompress data read from the given
     /// stream `r`, using `buf` as backing to speed up reading.
     ///
-    /// Note that the specified buffer will only be used up to its current
-    /// length. The buffer's capacity will also not grow over time.
+    /// `buf` must have nonzero length (for example, `vec![0; 32768]`).
+    /// Reserved capacity without initialized bytes is not usable. The buffer
+    /// will be used at its current length and will not grow.
     pub fn new_with_buf(r: R, buf: Vec<u8>) -> ZlibDecoder<R> {
         ZlibDecoder {
             inner: bufread::ZlibDecoder::new(BufReader::with_buf(buf, r)),
@@ -200,8 +201,9 @@ impl<R: Read> ZlibDecoder<R> {
     /// stream `r`, using `buf` as backing to speed up reading,
     /// along with `decompression` settings to configure decoder.
     ///
-    /// Note that the specified buffer will only be used up to its current
-    /// length. The buffer's capacity will also not grow over time.
+    /// `buf` must have nonzero length (for example, `vec![0; 32768]`).
+    /// Reserved capacity without initialized bytes is not usable. The buffer
+    /// will be used at its current length and will not grow.
     pub fn new_with_decompress_and_buf(
         r: R,
         buf: Vec<u8>,

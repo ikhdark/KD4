@@ -69,6 +69,14 @@ impl Map<String, Value> {
         }
     }
 
+    #[inline]
+    pub(crate) fn with_capacity_hint(capacity: Option<usize>, already_read: usize) -> Self {
+        let capacity = capacity.map_or(0, |remaining| {
+            crate::de::cautious_capacity::<(String, Value)>(remaining.saturating_add(already_read))
+        });
+        Self::with_capacity(capacity)
+    }
+
     /// Clears the map, removing all values.
     #[inline]
     pub fn clear(&mut self) {
@@ -540,7 +548,7 @@ impl<'de> de::Deserialize<'de> for Map<String, Value> {
             where
                 V: de::MapAccess<'de>,
             {
-                let mut values = Map::new();
+                let mut values = Map::with_capacity_hint(visitor.size_hint(), 0);
 
                 while let Some((key, value)) = tri!(visitor.next_entry()) {
                     values.insert(key, value);
@@ -1187,3 +1195,27 @@ type IntoValuesImpl = btree_map::IntoValues<String, Value>;
 type IntoValuesImpl = indexmap::map::IntoValues<String, Value>;
 
 delegate_iterator!((IntoValues) => Value);
+
+#[cfg(all(test, feature = "preserve_order"))]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[test]
+    fn object_size_hints_include_the_first_key_and_are_bounded() {
+        let input: Map<String, Value> = (0..1025)
+            .map(|index| (alloc::format!("key{index}"), Value::Null))
+            .collect();
+        let expected = Map::with_capacity(input.len()).map.capacity();
+        let standalone = Map::deserialize(&input).unwrap();
+        assert_eq!(standalone.map.capacity(), expected);
+        assert_eq!(standalone, input);
+        let object = Value::deserialize(&input).unwrap();
+        let Value::Object(object) = object else {
+            unreachable!()
+        };
+        assert_eq!(object.map.capacity(), expected);
+        assert_eq!(object, input);
+        assert!(Map::with_capacity_hint(Some(usize::MAX), 1).map.capacity() < usize::MAX / 2);
+    }
+}

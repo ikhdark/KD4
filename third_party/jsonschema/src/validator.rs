@@ -11,7 +11,7 @@ use crate::{
     node::SchemaNode,
     paths::{LazyLocation, Location, RefTracker},
     regex::{RegexEngine, RegexError},
-    unfinished_matches::{self, assume_each_outcome, MatchAssumptions, MatchSite},
+    unfinished_matches::{self, MatchAssumptions, MatchSite},
     Draft, Json, Node, NodeIdentity, SerdeJson, ValidationError, ValidationOptions,
 };
 use ahash::AHashMap;
@@ -540,7 +540,7 @@ pub struct Validator<F: Json = SerdeJson> {
     pub(crate) root: SchemaNode<F>,
     /// `$ref` targets compiled off the call stack. Owning them here drops a long `$ref` chain
     /// one target at a time; `root` drops first, so each target is released from this list.
-    pub(crate) targets: Vec<SchemaNode<F>>,
+    pub(crate) targets: Arc<[SchemaNode<F>]>,
     pub(crate) draft: Draft,
 }
 
@@ -655,6 +655,10 @@ impl<F: Json> Validator<F> {
         }
     }
     /// Run validation against `instance` and return an iterator over [`ValidationError`] in the error case.
+    ///
+    /// Errors are collected before this method returns. Calling `next()` or `take(n)` on the
+    /// iterator does not limit validation work. Use [`Validator::validate`] if only the first
+    /// error is needed.
     #[inline]
     #[must_use]
     pub fn iter_errors<'i>(&'i self, instance: F::Node<'i>) -> ErrorIterator<'i> {
@@ -683,10 +687,20 @@ impl<F: Json> Validator<F> {
 
     #[cold]
     fn valid_under_every_outcome(&self, instance: &F::Node<'_>, first: MatchAssumptions) -> bool {
-        unfinished_matches::validity(assume_each_outcome(
+        unfinished_matches::validity_under_outcomes(
             |matches| in_context(matches, |ctx| self.root.is_valid(instance, ctx)),
             first,
-        ))
+        )
+    }
+
+    fn collect_outcome_errors<'i>(
+        &self,
+        instance: &F::Node<'i>,
+        ctx: &mut ValidationContext,
+    ) -> Vec<ValidationError<'i>> {
+        let mut errors = Vec::new();
+        self.root.collect_errors(instance, &LazyLocation::new(), None, ctx, &mut errors);
+        errors
     }
 
     #[cold]
@@ -695,24 +709,13 @@ impl<F: Json> Validator<F> {
         instance: &F::Node<'i>,
         first: MatchAssumptions,
     ) -> Vec<ValidationError<'i>> {
-        let outcomes = assume_each_outcome(
-            |matches| {
-                in_context(matches, |ctx| {
-                    let mut errors = Vec::new();
-                    self.root.collect_errors(
-                        instance,
-                        &LazyLocation::new(),
-                        None,
-                        ctx,
-                        &mut errors,
-                    );
-                    errors
-                })
-            },
+        unfinished_matches::errors_under_outcomes(
+            |slot| in_context(slot, |ctx| self.collect_outcome_errors(instance, ctx)),
             first,
-        );
-        unfinished_matches::errors(outcomes, || instance.lazy_value())
+            |path| unfinished_matches::native_instance_at::<F>(instance, path),
+        )
     }
+
     /// Evaluate the schema and expose structured output formats.
     #[must_use]
     #[inline]
@@ -726,40 +729,57 @@ impl<F: Json> Validator<F> {
                 let root = ctx.arena.push(root);
                 Evaluation::new(std::mem::take(&mut ctx.arena), root)
             }
-            // What the instance evaluates to depends on the unfinished matches; only the errors
-            // shared by every outcome are known.
-            Some(first) => {
-                Self::evaluation_from_errors(self.errors_under_every_outcome(&instance, *first))
-            }
+            Some(first) => self.recover_evaluation(&instance, *first, root),
         }
     }
 
-    /// A root with one child per error and no annotations.
     #[cold]
-    fn evaluation_from_errors(errors: Vec<ValidationError<'_>>) -> Evaluation {
-        let root_location = crate::evaluation::format_keyword_location(&Location::new(), None);
+    fn recover_evaluation(
+        &self,
+        instance: &F::Node<'_>,
+        first: MatchAssumptions,
+        initial: EvaluationNode,
+    ) -> Evaluation {
+        use crate::evaluation::AnnotationIntersection;
+        use std::ops::ControlFlow;
+
+        let mut errors = unfinished_matches::ErrorIntersection::default();
+        let mut annotations = AnnotationIntersection::default();
+        let ControlFlow::Continue(end) = unfinished_matches::visit_outcomes(
+            |slot| {
+                in_context(slot, |ctx| {
+                    let root = self.root.evaluate_instance(instance, &LazyLocation::new(), None, ctx);
+                    let errors = if root.valid {
+                        Vec::new()
+                    } else {
+                        self.collect_outcome_errors(instance, ctx)
+                    };
+                    (errors, std::mem::take(&mut ctx.arena), root)
+                })
+            },
+            first,
+            |(outcome_errors, arena, root)| {
+                errors.observe(outcome_errors);
+                annotations.observe(&arena, &root);
+                ControlFlow::<std::convert::Infallible>::Continue(())
+            },
+        ) else {
+            unreachable!("the observer always continues");
+        };
+        let complete = matches!(&end, unfinished_matches::RecoveryEnd::Complete(_));
+        let errors = errors.finish(end, |path| unfinished_matches::native_instance_at::<F>(instance, path));
+
         let mut arena = EvaluationArena::default();
-        if errors.is_empty() {
-            return Evaluation::with_root(
-                arena,
-                EvaluationNode::valid(
-                    Location::new(),
-                    None,
-                    root_location,
-                    Location::new(),
-                    None,
-                    ChildList::default(),
-                ),
-            );
-        }
         let mut children = ChildList::default();
         for error in &errors {
+            let uri = error.absolute_keyword_location().cloned().map(Arc::new);
+            let schema_location = crate::evaluation::format_keyword_location(error.schema_path(), uri.as_ref());
             children.push(
                 &mut arena,
                 EvaluationNode::invalid(
                     error.evaluation_path().clone(),
-                    None,
-                    crate::evaluation::format_keyword_location(error.schema_path(), None),
+                    uri,
+                    schema_location,
                     error.instance_path().clone(),
                     None,
                     vec![ErrorDescription::from_validation_error(error)],
@@ -767,19 +787,33 @@ impl<F: Json> Validator<F> {
                 ),
             );
         }
-        Evaluation::with_root(
-            arena,
-            EvaluationNode::invalid(
-                Location::new(),
+
+        let mut root = if errors.is_empty() {
+            EvaluationNode::valid(
+                initial.keyword_location,
+                initial.absolute_keyword_location,
+                initial.schema_location,
+                initial.instance_location,
                 None,
-                root_location,
-                Location::new(),
+                children,
+            )
+        } else {
+            EvaluationNode::invalid(
+                initial.keyword_location,
+                initial.absolute_keyword_location,
+                initial.schema_location,
+                initial.instance_location,
                 None,
                 Vec::new(),
                 children,
-            ),
-        )
+            )
+        };
+        if complete {
+            annotations.apply(&mut arena, &mut root);
+        }
+        Evaluation::with_root(arena, root)
     }
+
     /// The [`Draft`] this validator applies: the one set via `with_draft`, else the one `$schema`
     /// declares, else the default.
     #[must_use]
@@ -794,7 +828,9 @@ impl<F: Json> Validator<F> {
 /// convenience function.
 ///
 /// Each key is a URI-fragment JSON pointer (e.g. `"#"`, `"#/$defs/User"`).
-/// The root schema is always present under the key `"#"`.
+/// The root schema is always present under the key `"#"`. Entries use the original document's
+/// schema locations and inherit their enclosing resource's dialect and base URI. Only positions
+/// recognized as schemas by the draft are indexed; custom keyword payloads are opaque.
 pub struct ValidatorMap<F: Json = SerdeJson> {
     pub(crate) validators: AHashMap<String, Validator<F>>,
 }
@@ -862,18 +898,6 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::sync::LazyLock;
     use test_case::test_case;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn load(path: &str, idx: usize) -> Value {
-        use std::{fs::File, io::Read, path::Path};
-        let path = Path::new(path);
-        let mut file = File::open(path).unwrap();
-        let mut content = String::new();
-        file.read_to_string(&mut content).ok().unwrap();
-        let data: Value = serde_json::from_str(&content).unwrap();
-        let case = &data.as_array().unwrap()[idx];
-        case.get("schema").unwrap().clone()
-    }
 
     /// Large enough that early paths are built directly and later ones come from the cache.
     #[test]
@@ -1060,7 +1084,12 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn validate_ref() {
-        let schema = load("tests/suite/tests/draft7/ref.json", 1);
+        // JSON-Schema-Test-Suite 55719286, draft7/ref.json:
+        // "relative pointer ref to object". Keep the original case usable in the vendor package.
+        let schema = json!({"properties": {
+            "foo": {"type": "integer"},
+            "bar": {"$ref": "#/properties/foo"},
+        }});
         let value = json!({"bar": 3});
         let validator = crate::validator_for(&schema).unwrap();
         assert!(validator.validate(&value).is_ok());
@@ -1634,6 +1663,310 @@ mod tests {
         for error in &errors {
             assert_eq!(error.schema_path().as_str(), "/$defs/Person/required");
             assert_eq!(error.evaluation_path().as_str(), "/$ref/required");
+        }
+    }
+
+    #[test]
+    fn audit_compiler_boolean_root_validation_follows_draft() {
+        for draft in [
+            Draft::Draft4,
+            Draft::Draft6,
+            Draft::Draft7,
+            Draft::Draft201909,
+            Draft::Draft202012,
+        ] {
+            for value in [true, false] {
+                let options = crate::options().with_draft(draft);
+                let schema = json!(value);
+                if draft == Draft::Draft4 {
+                    assert!(options.build(&schema).is_err());
+                    assert!(options.build_map(&schema).is_err());
+                } else {
+                    assert_eq!(
+                        options.build(&schema).unwrap().is_valid(&Value::Null),
+                        value,
+                        "{draft:?}"
+                    );
+                    assert_eq!(
+                        options.build_map(&schema).unwrap()["#"].is_valid(&Value::Null),
+                        value,
+                        "{draft:?}"
+                    );
+                }
+            }
+        }
+        let schema = json!({"additionalProperties": false});
+        let options = crate::options().with_draft(Draft::Draft4);
+        let map = options.build_map(&schema).unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map["#"].is_valid(&json!({})));
+        assert!(!map["#"].is_valid(&json!({"x": 1})));
+    }
+
+    #[test]
+    fn audit_compiler_map_preserves_ancestor_base_and_draft() {
+        let child_target = json!({"type": "string"});
+        let root_target = json!({"type": "integer"});
+        let registry = crate::Registry::new()
+            .add("https://example.test/child/target", &child_target)
+            .unwrap()
+            .add("https://example.test/target", &root_target)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let schema = json!({
+            "$id": "https://example.test/root",
+            "$defs": {"Child": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "child/",
+                "properties": {"-~/": {"$ref": "target", "type": "integer"}}
+            }}
+        });
+        let existing = crate::options().with_registry(&registry);
+        let map = existing.build_map(&schema).unwrap();
+        let child = &map["#/$defs/Child/properties/-~0~1"];
+        assert_eq!(child.draft(), Draft::Draft7);
+        assert!(child.is_valid(&json!("child")));
+        assert!(!child.is_valid(&json!(5)));
+        assert!(map["#/$defs/Child"].is_valid(&json!({"-~/": "child"})));
+        assert!(!map["#/$defs/Child"].is_valid(&json!({"-~/": 5})));
+    }
+
+    #[test]
+    fn audit_compiler_map_propagates_failures_and_ignores_literal_data() {
+        fn fail<'a>(
+            _: &'a Map<String, Value>,
+            _: &'a Value,
+            _: Location,
+        ) -> Result<Box<dyn for<'i> Keyword<'i>>, ValidationError<'a>> {
+            Err(ValidationError::schema("factory failed"))
+        }
+        let options = crate::options().with_keyword("factoryFails", fail);
+        for schema in [
+            json!({"factoryFails": true}),
+            json!({"$defs": {"sub": {"factoryFails": true}}}),
+        ] {
+            assert!(options
+                .build_map(&schema)
+                .unwrap_err()
+                .to_string()
+                .contains("factory failed"));
+        }
+        let literal =
+            json!({"factoryFails": true, "$schema": "literal", "properties": {"x": false}});
+        let schema = json!({
+            "const": vec![literal; 2048],
+            "$defs": {"A": true},
+            "properties": {"value": false}
+        });
+        let map = options.build_map(&schema).unwrap();
+        let mut keys = map.keys().collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, ["#", "#/$defs/A", "#/properties/value"]);
+        assert!(!map["#/properties/value"].is_valid(&Value::Null));
+    }
+
+    #[test]
+    fn audit_compiler_map_reuses_compiled_applicator_children() {
+        struct Pass;
+        impl<'i> Keyword<'i> for Pass {
+            fn validate(&self, _: &'i Value) -> Result<(), ValidationError<'i>> {
+                Ok(())
+            }
+            fn is_valid(&self, _: &'i Value) -> bool {
+                true
+            }
+        }
+        let compile_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = compile_count.clone();
+        let options = crate::options().with_keyword(
+            "countCompile",
+            move |_: &Map<String, Value>, _: &Value, _: Location| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Box::new(Pass) as Box<dyn for<'i> Keyword<'i>>)
+            },
+        );
+        for depth in [8, 24, 48] {
+            compile_count.store(0, std::sync::atomic::Ordering::Relaxed);
+            let mut schema = json!({"countCompile": true, "type": "string"});
+            for _ in 0..depth {
+                schema = json!({"countCompile": true, "properties": {"x": schema}});
+            }
+            let map = options.build_map(&schema).unwrap();
+            assert_eq!(map.len(), depth + 1);
+            assert_eq!(
+                compile_count.load(std::sync::atomic::Ordering::Relaxed),
+                depth + 1
+            );
+            let path = format!("#{}", "/properties/x".repeat(depth));
+            let leaf = map[&path].clone();
+            drop(map);
+            assert!(leaf.is_valid(&json!("valid")));
+            assert!(!leaf.is_valid(&json!(1)));
+        }
+    }
+
+    #[test]
+    fn audit_compiler_comment_is_not_an_annotation() {
+        let schema = json!({"$comment": "private", "x-annotation": "visible"});
+        let validator = crate::validator_for(&schema).unwrap();
+        let evaluation = validator.evaluate(&Value::Null);
+        let annotations: Vec<_> = evaluation.iter_annotations().collect();
+        assert!(annotations.iter().any(|entry| entry
+            .annotations
+            .value()
+            .get("x-annotation")
+            .is_some()));
+        assert!(annotations.iter().all(|entry| entry
+            .annotations
+            .value()
+            .get("$comment")
+            .is_none()));
+    }
+
+    #[test]
+    fn audit_compiler_embedded_schema_errors_rebase_all_instance_paths() {
+        use crate::error::ValidationErrorKind::AnyOf;
+        let embedded = json!({"$schema": "http://json-schema.org/draft-07/schema#", "$id": "https://example.test/inner", "type": 42});
+        let direct = crate::validator_for(&embedded).unwrap_err();
+        let schema = json!({"$defs": {"inner": embedded}});
+        let error = crate::validator_for(&schema).unwrap_err();
+        let (
+            AnyOf { context },
+            AnyOf {
+                context: direct_context,
+            },
+        ) = (error.kind(), direct.kind())
+        else {
+            panic!("expected nested draft-7 type meta-schema errors: {error:?}");
+        };
+        assert!(!context.is_empty());
+        assert_eq!(error.instance_path().as_str(), "/$defs/inner/type");
+        for (nested, original) in context
+            .iter()
+            .flatten()
+            .zip(direct_context.iter().flatten())
+        {
+            assert_eq!(
+                nested.instance_path().as_str(),
+                format!("/$defs/inner{}", original.instance_path())
+            );
+            assert_eq!(nested.schema_path(), original.schema_path());
+            assert_eq!(nested.evaluation_path(), original.evaluation_path());
+        }
+    }
+
+    #[test]
+    fn audit_compiler_exact_custom_meta_assertions_use_meta_api() {
+        let custom_meta = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "required": ["description"]
+        });
+        let registry = crate::Registry::new()
+            .add("https://example.test/require-description", &custom_meta)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let schema =
+            json!({"$schema": "https://example.test/require-description", "type": "string"});
+
+        // The build API validates the selected draft and compiles the instance validator.
+        // The meta API documents exact meta-schema validation, including custom assertions.
+        let validator = crate::options()
+            .with_registry(&registry)
+            .build(&schema)
+            .unwrap();
+        assert!(validator.is_valid(&json!("a string")));
+        assert!(!validator.is_valid(&json!(42)));
+        let meta = crate::meta::options().with_registry(&registry);
+        assert!(meta.validate(&schema).is_err());
+
+        let mut described = schema;
+        described["description"] = json!("valid custom schema");
+        assert!(meta.validate(&described).is_ok());
+    }
+
+    #[test]
+    fn audit_compiler_nested_custom_dialect_vocabulary_support() {
+        let first = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true, "https://json-schema.org/draft/2020-12/vocab/applicator": true}
+        });
+        let second = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true, "https://json-schema.org/draft/2020-12/vocab/validation": true, "https://example.test/custom-vocab": true}
+        });
+        let registry = crate::Registry::new()
+            .add("https://example.test/first", &first)
+            .unwrap()
+            .add("https://example.test/second", &second)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let schema = json!({
+            "$schema": "https://example.test/first",
+            "properties": {"child": {
+                "$id": "https://example.test/child",
+                "$schema": "https://example.test/second",
+                "type": "string"
+            }}
+        });
+        let options = crate::options().with_registry(&registry);
+        assert!(options
+            .build(&schema)
+            .unwrap_err()
+            .to_string()
+            .contains("https://example.test/custom-vocab"));
+        let supported = options.with_vocabulary("https://example.test/custom-vocab");
+        let validator = supported.build(&schema).unwrap();
+        assert!(!validator.is_valid(&json!({"child": 42})));
+        assert!(validator.is_valid(&json!({"child": "valid"})));
+        let map = supported.build_map(&schema).unwrap();
+        assert_eq!(map["#/properties/child"].draft(), Draft::Draft202012);
+        assert!(!map["#/properties/child"].is_valid(&json!(42)));
+    }
+
+    #[cfg(all(feature = "resolve-async", not(target_family = "wasm")))]
+    #[tokio::test]
+    async fn audit_compiler_async_builder_preserves_base_for_all_consumers() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Record(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl referencing::AsyncRetrieve for Record {
+            async fn retrieve(
+                &self,
+                uri: &referencing::Uri<String>,
+            ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+                self.0.lock().unwrap().push(uri.as_str().into());
+                if uri.as_str() == "https://example.test/schemas/target" {
+                    Ok(json!({"type": "string"}))
+                } else {
+                    Err(format!("unexpected URI: {uri}").into())
+                }
+            }
+        }
+        for base_first in [false, true] {
+            let record = Record::default();
+            let options = if base_first {
+                crate::async_options()
+                    .with_base_uri("https://example.test/schemas/")
+                    .with_retriever(record.clone())
+            } else {
+                crate::async_options()
+                    .with_retriever(record.clone())
+                    .with_base_uri("https://example.test/schemas/")
+            };
+            let schema = json!({"$ref": "target"});
+            assert!(!options.build(&schema).await.unwrap().is_valid(&json!(12)));
+            assert!(!options.build_map(&schema).await.unwrap()["#"].is_valid(&json!(12)));
+            options.bundle(&schema).await.unwrap();
+            options.dereference(&schema).await.unwrap();
+            let requests = record.0.lock().unwrap();
+            assert_eq!(
+                requests.as_slice(),
+                ["https://example.test/schemas/target"; 4]
+            );
         }
     }
 

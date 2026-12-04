@@ -1,4 +1,8 @@
 use super::*;
+use std::collections::VecDeque;
+use std::time::Instant;
+
+const EMPTY_DATA_FRAME_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct Budget {
@@ -83,9 +87,9 @@ pub(super) struct Counts {
     /// Whether the DATA frame budget follows the target connection window.
     data_frame_budget_is_auto: bool,
 
-    /// Number of empty, non-final DATA frames received over the lifetime of
-    /// the connection.
-    num_recv_empty_data_frames: usize,
+    /// Timestamps of the last accepted empty, non-final DATA frames, oldest first.
+    /// Only this kind of frame allocates or updates the sliding window.
+    empty_data_frames: VecDeque<Instant>,
 }
 
 impl Counts {
@@ -105,7 +109,7 @@ impl Counts {
             num_local_error_reset_streams: 0,
             data_frame_budget: Budget::new(config.data_frame_budget.resolve(None)),
             data_frame_budget_is_auto: config.data_frame_budget.is_auto(),
-            num_recv_empty_data_frames: 0,
+            empty_data_frames: VecDeque::new(),
         }
     }
 
@@ -119,14 +123,7 @@ impl Counts {
     /// Records the framing overhead of a DATA frame.
     pub fn record_data_frame(&mut self, payload_len: usize) -> Result<(), BudgetExhausted> {
         if payload_len == 0 {
-            self.num_recv_empty_data_frames = self
-                .num_recv_empty_data_frames
-                .checked_add(1)
-                .ok_or(BudgetExhausted)?;
-            if self.num_recv_empty_data_frames > MAX_RECV_EMPTY_DATA_FRAMES {
-                return Err(BudgetExhausted);
-            }
-            Ok(())
+            self.record_empty_data_frame(Instant::now())
         } else if payload_len < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
             self.data_frame_budget
                 .consume(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD - payload_len)
@@ -135,6 +132,22 @@ impl Counts {
                 .replenish(payload_len - DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD);
             Ok(())
         }
+    }
+
+    fn record_empty_data_frame(&mut self, now: Instant) -> Result<(), BudgetExhausted> {
+        let recent = &mut self.empty_data_frames;
+        // Keep timestamps ordered even if the platform clock goes backwards.
+        let now = recent.back().map_or(now, |&last| now.max(last));
+        // Check the oldest of the last N accepted frames. Once it expires,
+        // reusing its slot is enough; older expired timestamps don't count.
+        if recent.len() == MAX_RECV_EMPTY_DATA_FRAMES {
+            if now.saturating_duration_since(recent[0]) < EMPTY_DATA_FRAME_WINDOW {
+                return Err(BudgetExhausted);
+            }
+            recent.pop_front();
+        }
+        recent.push_back(now);
+        Ok(())
     }
 
     /// Releases the framing overhead of a DATA frame that is no longer
@@ -258,10 +271,16 @@ impl Counts {
         self.num_remote_reset_streams += 1;
     }
 
-    pub(crate) fn dec_num_remote_reset_streams(&mut self) {
+    fn dec_num_remote_reset_streams(&mut self) {
         assert!(self.num_remote_reset_streams > 0);
 
         self.num_remote_reset_streams -= 1;
+    }
+
+    pub fn release_remote_reset(&mut self, stream: &mut Stream) {
+        if std::mem::take(&mut stream.is_remote_reset_counted) {
+            self.dec_num_remote_reset_streams();
+        }
     }
 
     pub fn apply_remote_settings(&mut self, settings: &frame::Settings, is_initial: bool) {
@@ -308,12 +327,13 @@ impl Counts {
             self.num_send_streams
         );
 
+        if is_reset_counted && !stream.is_pending_reset_expiration() {
+            self.dec_num_reset_streams();
+        }
+
         if stream.is_closed() {
             if !stream.is_pending_reset_expiration() {
                 stream.unlink();
-                if is_reset_counted {
-                    self.dec_num_reset_streams();
-                }
             }
 
             if !stream.state.is_scheduled_reset() && stream.is_counted {
@@ -466,6 +486,7 @@ mod tests {
                 .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD)
                 .unwrap();
         }
+        assert_eq!(counts.empty_data_frames.capacity(), 0);
     }
 
     #[test]
@@ -483,26 +504,76 @@ mod tests {
         let mut counts = counts();
         counts.data_frame_budget = Budget::new(0);
 
-        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
-            counts.record_data_frame(0).unwrap();
-        }
-
-        // Empty frames have their own limit, while a non-empty small frame
-        // still consumes the independently configured DATA frame budget.
-        assert!(counts.record_data_frame(0).is_err());
+        counts.record_data_frame(0).unwrap();
+        counts.release_data_frame(0);
+        assert_eq!(counts.empty_data_frames.len(), 1);
         assert!(counts.record_data_frame(1).is_err());
     }
 
     #[test]
-    fn large_data_frames_do_not_replenish_empty_data_frame_limit() {
+    fn empty_data_frame_burst_recovers_at_the_interval_boundary() {
         let mut counts = counts();
+        let start = Instant::now();
+        let boundary = start + EMPTY_DATA_FRAME_WINDOW;
 
         for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
-            counts.record_data_frame(0).unwrap();
-            counts
-                .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 2)
-                .unwrap();
+            counts.record_empty_data_frame(start).unwrap();
         }
-        assert!(counts.record_data_frame(0).is_err());
+        assert!(counts.record_empty_data_frame(start).is_err());
+        assert!(counts
+            .record_empty_data_frame(boundary - Duration::from_nanos(1))
+            .is_err());
+
+        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
+            counts.record_empty_data_frame(boundary).unwrap();
+        }
+        assert!(counts.record_empty_data_frame(boundary).is_err());
+        assert_eq!(counts.empty_data_frames.len(), MAX_RECV_EMPTY_DATA_FRAMES);
+    }
+
+    #[test]
+    fn empty_data_frame_window_expires_staggered_charges_individually() {
+        let mut counts = counts();
+        let start = Instant::now();
+        let later = start + EMPTY_DATA_FRAME_WINDOW / 2;
+
+        counts.record_empty_data_frame(start).unwrap();
+        for _ in 1..MAX_RECV_EMPTY_DATA_FRAMES {
+            counts.record_empty_data_frame(later).unwrap();
+        }
+
+        let first_expiry = start + EMPTY_DATA_FRAME_WINDOW;
+        counts.record_empty_data_frame(first_expiry).unwrap();
+        assert!(counts.record_empty_data_frame(first_expiry).is_err());
+
+        let later_expiry = later + EMPTY_DATA_FRAME_WINDOW;
+        for _ in 1..MAX_RECV_EMPTY_DATA_FRAMES {
+            counts.record_empty_data_frame(later_expiry).unwrap();
+        }
+        assert!(counts.record_empty_data_frame(later_expiry).is_err());
+        assert_eq!(counts.empty_data_frames.len(), MAX_RECV_EMPTY_DATA_FRAMES);
+    }
+
+    #[test]
+    fn nonempty_data_does_not_replenish_empty_data_frame_window() {
+        let mut counts = counts();
+        let start = Instant::now();
+        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
+            counts.record_empty_data_frame(start).unwrap();
+        }
+
+        let small = DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD - 1;
+        counts.record_data_frame(small).unwrap();
+        counts.release_data_frame(small);
+        counts
+            .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 2)
+            .unwrap();
+        counts.set_target_connection_window_size(1024 * 1024);
+
+        assert!(counts.record_empty_data_frame(start).is_err());
+        assert_eq!(
+            counts.data_frame_budget.available(),
+            DEFAULT_DATA_FRAME_BUDGET
+        );
     }
 }

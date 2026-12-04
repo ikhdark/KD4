@@ -32,7 +32,8 @@ pub trait ImageEncoder {
     ///
     /// # Panics
     ///
-    /// Panics if `width * height * color_type.bytes_per_pixel() != buf.len()`.
+    /// Panics if the buffer length does not match the dimensions and color layout.
+    /// Packed formats round each row up to a whole number of bytes.
     fn write_image(
         self,
         buf: &[u8],
@@ -43,13 +44,12 @@ pub trait ImageEncoder {
 
     /// Set the ICC profile to use for the image.
     ///
-    /// This function is a no-op for formats that don't support ICC profiles.
-    /// For formats that do support ICC profiles, the profile will be embedded
-    /// in the image when it is saved.
+    /// On success, the profile will be embedded in the image when it is saved.
     ///
     /// # Errors
     ///
-    /// This function returns an error if the format does not support ICC profiles.
+    /// Returns an error if the format or encoder does not support writing ICC profiles.
+    /// If retaining the profile is optional, the caller can handle this error and encode without it.
     fn set_icc_profile(&mut self, icc_profile: Vec<u8>) -> Result<(), UnsupportedError> {
         let _ = icc_profile;
         Err(UnsupportedError::from_format_and_kind(
@@ -62,14 +62,12 @@ pub trait ImageEncoder {
 
     /// Set the EXIF metadata to use for the image.
     ///
-    /// This function is a no-op for formats that don't support EXIF metadata.
-    /// For formats that do support EXIF metadata, the metadata will be embedded
-    /// in the image when it is saved.
+    /// On success, the metadata will be embedded in the image when it is saved.
     ///
     /// # Errors
     ///
-    /// This function returns an error if the format does not support EXIF metadata or if the
-    /// encoder doesn't implement saving EXIF metadata yet.
+    /// Returns an error if the format or encoder does not support writing EXIF metadata.
+    /// If retaining the metadata is optional, the caller can handle this error and encode without it.
     fn set_exif_metadata(&mut self, exif: Vec<u8>) -> Result<(), UnsupportedError> {
         let _ = exif;
         Err(UnsupportedError::from_format_and_kind(

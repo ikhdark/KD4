@@ -96,6 +96,11 @@ where
         self.layer.on_register_dispatch(subscriber);
     }
 
+    #[cfg(all(feature = "registry", feature = "std"))]
+    fn __is_transparent_span_close(&self) -> bool {
+        self.inner.__is_transparent_span_close()
+    }
+
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         self.pick_interest(self.layer.register_callsite(metadata), || {
             self.inner.register_callsite(metadata)
@@ -103,20 +108,14 @@ where
     }
 
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        if self.layer.enabled(metadata, self.ctx()) {
-            // if the outer layer enables the callsite metadata, ask the subscriber.
-            self.inner.enabled(metadata)
-        } else {
-            // otherwise, the callsite is disabled by the layer
-
-            // If per-layer filters are in use, and we are short-circuiting
-            // (rather than calling into the inner type), clear the current
-            // per-layer filter `enabled` state.
-            #[cfg(feature = "registry")]
+        let enabled = self.layer.enabled(metadata, self.ctx()) && self.inner.enabled(metadata);
+        // The inner subscriber can also reject after a per-layer decision
+        // was recorded. In either case there will be no consuming callback.
+        #[cfg(feature = "registry")]
+        if !enabled {
             filter::FilterState::clear_enabled();
-
-            false
         }
+        enabled
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
@@ -144,13 +143,15 @@ where
     }
 
     fn event_enabled(&self, event: &Event<'_>) -> bool {
-        if self.layer.event_enabled(event, self.ctx()) {
-            // if the outer layer enables the event, ask the inner subscriber.
-            self.inner.event_enabled(event)
-        } else {
-            // otherwise, the event is disabled by this layer
-            false
+        let enabled =
+            self.layer.event_enabled(event, self.ctx()) && self.inner.event_enabled(event);
+        // Span/event callbacks consume the per-layer decisions. A global
+        // rejection has no callback, so do not leave those decisions pending.
+        #[cfg(feature = "registry")]
+        if !enabled {
+            filter::FilterState::clear_enabled();
         }
+        enabled
     }
 
     fn event(&self, event: &Event<'_>) {
@@ -183,26 +184,30 @@ where
 
     fn try_close(&self, id: span::Id) -> bool {
         #[cfg(all(feature = "registry", feature = "std"))]
-        let subscriber = &self.inner as &dyn Subscriber;
-        #[cfg(all(feature = "registry", feature = "std"))]
-        let mut guard = subscriber
-            .downcast_ref::<Registry>()
-            .map(|registry| registry.start_close(id.clone()));
-        if self.inner.try_close(id.clone()) {
-            // If we have a registry's close guard, indicate that the span is
-            // closing.
-            #[cfg(all(feature = "registry", feature = "std"))]
-            {
-                if let Some(g) = guard.as_mut() {
-                    g.set_closing()
-                };
-            }
+        let (_guard, closed) = {
+            let forwarded = Registry::in_forwarded_close(self, &id);
+            let guard = if forwarded {
+                // The outer Layered found the registry for this operation.
+                None
+            } else {
+                (&self.inner as &dyn Subscriber)
+                    .downcast_ref::<Registry>()
+                    .and_then(|registry| registry.start_close(&id, self))
+            };
+            let closed = if !self.inner_is_registry && (forwarded || guard.is_some()) {
+                Registry::forward_close(&self.inner, id.clone())
+            } else {
+                self.inner.try_close(id.clone())
+            };
+            (guard, closed)
+        };
+        #[cfg(not(all(feature = "registry", feature = "std")))]
+        let closed = self.inner.try_close(id.clone());
 
+        if closed {
             self.layer.on_close(id, self.ctx());
-            true
-        } else {
-            false
         }
+        closed
     }
 
     #[inline]
@@ -235,6 +240,11 @@ where
         // If downcasting to `Self`, return a pointer to `self`.
         if id == TypeId::of::<Self>() {
             return Some(self as *const _ as *const ());
+        }
+
+        if id == TypeId::of::<super::NoneLayerMarker>() {
+            return unsafe { self.layer.downcast_raw(id) }
+                .filter(|_| self.inner_is_registry || super::subscriber_is_none(&self.inner));
         }
 
         unsafe { self.layer.downcast_raw(id) }.or_else(|| unsafe { self.inner.downcast_raw(id) })
@@ -376,6 +386,10 @@ where
                 unsafe { self.layer.downcast_raw(id) }.and(unsafe { self.inner.downcast_raw(id) })
             }
 
+            id if id == TypeId::of::<super::NoneLayerMarker>() => {
+                unsafe { self.layer.downcast_raw(id) }.and(unsafe { self.inner.downcast_raw(id) })
+            }
+
             // Otherwise, try to downcast both branches normally...
             _ => unsafe { self.layer.downcast_raw(id) }
                 .or_else(|| unsafe { self.inner.downcast_raw(id) }),
@@ -411,11 +425,12 @@ where
 impl<A, B, S> Layered<A, B, S>
 where
     A: Layer<S>,
+    B: 'static,
     S: Subscriber,
 {
     pub(super) fn new(layer: A, inner: B, inner_has_layer_filter: bool) -> Self {
         #[cfg(all(feature = "registry", feature = "std"))]
-        let inner_is_registry = TypeId::of::<S>() == TypeId::of::<crate::registry::Registry>();
+        let inner_is_registry = TypeId::of::<B>() == TypeId::of::<crate::registry::Registry>();
 
         #[cfg(not(all(feature = "registry", feature = "std")))]
         let inner_is_registry = false;

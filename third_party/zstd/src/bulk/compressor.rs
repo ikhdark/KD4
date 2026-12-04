@@ -217,14 +217,13 @@ impl<'a> Compressor<'a> {
         Ok(())
     }
 
-    /// Sets the expected size of the input.
+    /// Sets the context's input-size pledge for a streaming frame.
     ///
-    /// This affects the compression effectiveness.
+    /// One-shot bulk compression uses the actual source slice length instead:
+    /// a different pledge does not cause an error. To enforce an expected
+    /// length during streaming compression, set it on a streaming encoder.
     ///
-    /// It is an error to give an incorrect size (an error will be returned when closing the
-    /// stream if the size does not match what was pledged).
-    ///
-    /// Giving a `None` size means the size is unknown (this is the default).
+    /// Passing `None` clears the pledge.
     pub fn set_pledged_src_size(
         &mut self,
         size: Option<u64>,

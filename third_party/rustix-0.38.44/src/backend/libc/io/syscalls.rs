@@ -230,7 +230,19 @@ pub(crate) fn is_read_write(fd: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
     use core::mem::MaybeUninit;
 
     let (mut read, mut write) = crate::fs::fd::_is_file_read_write(fd)?;
-    let mut not_socket = false;
+    if !read && !write {
+        return Ok((read, write));
+    }
+
+    // A zero-length receive is not EOF on message sockets, and a zero-length
+    // send would transmit a message. Only use the shutdown probe on streams.
+    match crate::net::sockopt::get_socket_type(fd) {
+        Ok(crate::net::SocketType::STREAM) => (),
+        Ok(_) => return Ok((read, write)),
+        Err(err) if err.raw_os_error() == c::ENOTSOCK => return Ok((read, write)),
+        Err(err) => return Err(err),
+    }
+
     if read {
         // Do a `recv` with `PEEK` and `DONTWAIT` for 1 byte. A 0 indicates
         // the read side is shut down; an `EWOULDBLOCK` indicates the read
@@ -250,20 +262,22 @@ pub(crate) fn is_read_write(fd: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
                 #[allow(unreachable_patterns)] // `EAGAIN` may equal `EWOULDBLOCK`
                 match errno().0 {
                     c::EAGAIN | c::EWOULDBLOCK => (),
-                    c::ENOTSOCK => not_socket = true,
                     err => return Err(io::Errno(err)),
                 }
             }
             _ => (),
         }
     }
-    if write && !not_socket {
-        // Do a `send` with `DONTWAIT` for 0 bytes. An `EPIPE` indicates
-        // the write side is shut down.
-        if unsafe { c::send(borrowed_fd(fd), [].as_ptr(), 0, c::MSG_DONTWAIT) } == -1 {
+    if write {
+        // On a stream, a zero-length send can detect a closed write side.
+        // Suppress SIGPIPE per call where this flag is supported.
+        let flags = c::MSG_DONTWAIT;
+        #[cfg(not(target_os = "vita"))]
+        let flags = flags | c::MSG_NOSIGNAL;
+        if unsafe { c::send(borrowed_fd(fd), [].as_ptr(), 0, flags) } == -1 {
             #[allow(unreachable_patterns)] // `EAGAIN` may equal `EWOULDBLOCK`
             match errno().0 {
-                c::EAGAIN | c::EWOULDBLOCK | c::ENOTSOCK => (),
+                c::EAGAIN | c::EWOULDBLOCK => (),
                 c::EPIPE => write = false,
                 err => return Err(io::Errno(err)),
             }
@@ -275,7 +289,7 @@ pub(crate) fn is_read_write(fd: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
 #[cfg(target_os = "wasi")]
 #[cfg(all(feature = "fs", feature = "net"))]
 pub(crate) fn is_read_write(_fd: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
-    todo!("Implement is_read_write for WASI in terms of fd_fdstat_get");
+    Err(io::Errno::NOSYS)
 }
 
 pub(crate) fn fcntl_getfd(fd: BorrowedFd<'_>) -> io::Result<FdFlags> {
@@ -305,7 +319,15 @@ pub(crate) fn dup(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
 #[allow(clippy::needless_pass_by_ref_mut)]
 #[cfg(not(target_os = "wasi"))]
 pub(crate) fn dup2(fd: BorrowedFd<'_>, new: &mut OwnedFd) -> io::Result<()> {
-    unsafe { ret_discarded_fd(c::dup2(borrowed_fd(fd), borrowed_fd(new.as_fd()))) }
+    // SAFETY: An exclusive borrow of the owned target authorizes replacement.
+    unsafe { dup2_raw(fd, borrowed_fd(new.as_fd()) as RawFd) }
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[inline]
+pub(crate) unsafe fn dup2_raw(fd: BorrowedFd<'_>, target: RawFd) -> io::Result<()> {
+    // The caller controls the target descriptor slot, which may be closed.
+    unsafe { ret_discarded_fd(c::dup2(borrowed_fd(fd), target as _)) }
 }
 
 #[allow(clippy::needless_pass_by_ref_mut)]
@@ -339,7 +361,12 @@ pub(crate) fn dup3(fd: BorrowedFd<'_>, new: &mut OwnedFd, flags: DupFlags) -> io
     target_os = "haiku",
     target_os = "redox",
 ))]
-pub(crate) fn dup3(fd: BorrowedFd<'_>, new: &mut OwnedFd, _flags: DupFlags) -> io::Result<()> {
+pub(crate) fn dup3(fd: BorrowedFd<'_>, new: &mut OwnedFd, flags: DupFlags) -> io::Result<()> {
+    // dup2 cannot set close-on-exec atomically. Do not replace new on error.
+    if !flags.is_empty() {
+        return Err(io::Errno::OPNOTSUPP);
+    }
+
     // Android 5.0 has `dup3`, but libc doesn't have bindings. Emulate it
     // using `dup2`. We don't need to worry about the difference between
     // `dup2` and `dup3` when the file descriptors are equal because we

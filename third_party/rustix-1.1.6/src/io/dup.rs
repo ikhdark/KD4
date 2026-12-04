@@ -52,9 +52,10 @@ pub fn dup<Fd: AsFd>(fd: Fd) -> io::Result<OwnedFd> {
 /// and should only be used on file descriptors where you know how `new` will
 /// be subsequently used.
 ///
-/// This function does not set the `O_CLOEXEC` flag. To do a `dup2` that does
-/// set `O_CLOEXEC`, use [`dup3`] with [`DupFlags::CLOEXEC`] on platforms which
-/// support it, or [`fcntl_dupfd_cloexec`].
+/// This function does not set the close-on-exec flag. To replace a specific
+/// descriptor and set close-on-exec, use [`dup3`] with [`DupFlags::CLOEXEC`]
+/// on platforms that support it. Use [`fcntl_dupfd_cloexec`] only if a new
+/// descriptor is acceptable; it does not replace an occupied descriptor.
 ///
 /// For `dup2` to stdin, stdout, and stderr, see [`stdio::dup2_stdin`],
 /// [`stdio::dup2_stdout`], and [`stdio::dup2_stderr`].
@@ -97,6 +98,10 @@ pub fn dup2<Fd: AsFd>(fd: Fd, new: &mut OwnedFd) -> io::Result<()> {
 /// fails in the case that `fd` and `new` have the same file descriptor value.
 /// This additional difference is the reason this function isn't named
 /// `dup2_with`.
+///
+/// Where this operation is implemented using `dup2` (Apple platforms,
+/// Android with the libc backend, DragonFly BSD, Haiku, and Redox), nonempty
+/// flags return [`io::Errno::OPNOTSUPP`] without replacing `new`.
 ///
 /// # References
 ///  - [Linux]

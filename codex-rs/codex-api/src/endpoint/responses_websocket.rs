@@ -26,7 +26,6 @@ use codex_websocket_client::WebSocketConnection;
 use codex_websocket_client::WebSocketConnector;
 use futures::FutureExt;
 use futures::Sink;
-use futures::SinkExt;
 use futures::Stream;
 use http::HeaderMap;
 use http::StatusCode;
@@ -40,6 +39,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -69,6 +69,7 @@ struct WsStream {
     retired: Arc<AtomicBool>,
     handshake_metadata_emitted: bool,
     tx_command: mpsc::Sender<WsCommand>,
+    last_write_id: Arc<AtomicUsize>,
     rx_message: WsIngressReceiver,
     rx_failure: Option<oneshot::Receiver<WsError>>,
     pending_failure: Option<WsError>,
@@ -80,6 +81,8 @@ const WEBSOCKET_INGRESS_CAPACITY: usize = 1600;
 const WEBSOCKET_INGRESS_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBSOCKET_REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WEBSOCKET_WRITE_ERROR_READ_GRACE: Duration = Duration::from_millis(100);
+const WEBSOCKET_EARLY_ERROR_MAX_BYTES: usize = 64 * 1024;
 const WEBSOCKET_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBSOCKET_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The socket task only has to read local state to answer.
@@ -92,6 +95,7 @@ struct StagedWsMessage {
     message: Message,
     payload_bytes: usize,
     received_at: Instant,
+    write_id: usize,
 }
 
 #[derive(Clone)]
@@ -211,8 +215,8 @@ struct PendingProbePing {
     deadline: Option<Instant>,
 }
 
-/// Dropping a queued command proves it was never handed to the socket. Dropping
-/// an active write does not. Resolve that distinction even when the pump exits.
+/// Until the request is handed to the sink, dropping the command proves it was
+/// never sent. After the handoff, its outcome can be unknown even if the pump exits.
 struct WsSendReceipt {
     tx_result: Option<oneshot::Sender<Result<(), WsSendError>>>,
     dispatch_started: bool,
@@ -250,10 +254,60 @@ enum WsSendError {
     Socket(WsError),
 }
 
+struct PendingWsSend {
+    message: Option<Message>,
+    dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
+    receipt: WsSendReceipt,
+}
+
+impl PendingWsSend {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut socket: Pin<&mut WebSocketConnection>,
+        last_write_id: &AtomicUsize,
+    ) -> Poll<Result<(), WsSendError>> {
+        if !self.receipt.dispatch_started && self.receipt.is_closed() {
+            return Poll::Ready(Err(WsSendError::NotSent));
+        }
+        let guard = self.dispatch_guard.take();
+        let mut write = || {
+            if self.message.is_some() {
+                std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
+                self.receipt.dispatch_started = true;
+                last_write_id.fetch_add(1, Ordering::AcqRel);
+                socket
+                    .as_mut()
+                    .start_send(self.message.take().expect("unsent request"))
+                    .map_err(WsSendError::Socket)?;
+            }
+            socket.as_mut().poll_flush(cx).map_err(WsSendError::Socket)
+        };
+        if let Some(guard) = guard {
+            let mut result = Poll::Ready(Err(WsSendError::Admission(
+                "dispatch guard did not admit the operation".into(),
+            )));
+            guard
+                .admit(&mut || result = write())
+                .map_err(WsSendError::Admission)?;
+            result
+        } else {
+            write()
+        }
+    }
+}
+
+enum WsPumpEvent {
+    Write(Result<(), WsSendError>),
+    Read(Option<Result<Message, WsError>>),
+}
+
 impl WsStream {
     fn new(inner: WebSocketConnection) -> Self {
         let retired = Arc::new(AtomicBool::new(false));
         let pump_retired = Arc::clone(&retired);
+        let last_write_id = Arc::new(AtomicUsize::new(0));
+        let pump_write_id = Arc::clone(&last_write_id);
         let (tx_command, mut rx_command) = mpsc::channel::<WsCommand>(32);
         let (tx_message, rx_message) = ws_ingress_channel(
             WEBSOCKET_INGRESS_CAPACITY,
@@ -269,17 +323,23 @@ impl WsStream {
             let mut last_ping_id = 0u64;
             let mut pending_ping: Option<PendingProbePing> = None;
             let mut pong_deadline: Option<Instant> = None;
+            let mut pending_write: Option<PendingWsSend> = None;
+            let mut read_grace_deadline: Option<Instant> = None;
             loop {
+                if read_grace_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    break;
+                }
                 let control_deadline = pong_deadline
                     .into_iter()
                     .chain(pending_ping.as_ref().and_then(|ping| ping.deadline))
+                    .chain(read_grace_deadline)
                     .min();
                 tokio::select! {
-                    command = rx_command.recv() => {
+                    command = rx_command.recv(), if pending_write.is_none() && read_grace_deadline.is_none() => {
                         let Some(command) = command else {
                             break;
                         };
-                        let (message, dispatch_guard, mut receipt) = match command {
+                        let (message, dispatch_guard, receipt) = match command {
                             WsCommand::Send { message, dispatch_guard, receipt } => {
                                 (message, dispatch_guard, receipt)
                             }
@@ -316,7 +376,6 @@ impl WsStream {
                             receipt.finish(Err(WsSendError::NotSent));
                             continue;
                         }
-                        receipt.dispatch_started = true;
                         // A generation write flushes the sink. End any previous
                         // diagnostic attempt and restore the normal resend limit.
                         pending_ping = None;
@@ -324,15 +383,11 @@ impl WsStream {
                         if active_probe.take().is_some() {
                             inner.set_tcp_resend_limit(None);
                         }
-                        let result = codex_http_client::with_dispatch_guard(dispatch_guard,
-                            codex_http_client::admit_dispatch(inner.send(message))).await
-                            .map_err(WsSendError::Admission)
-                            .and_then(|result| result.map_err(WsSendError::Socket));
-                        let should_break = matches!(&result, Err(WsSendError::Socket(_)));
-                        receipt.finish(result);
-                        if should_break {
-                            break;
-                        }
+                        pending_write = Some(PendingWsSend {
+                            message: Some(message),
+                            dispatch_guard,
+                            receipt,
+                        });
                     }
                     // Pause reads at the ingress bounds, but keep dispatch commands
                     // runnable: a reused connection sends before draining ingress.
@@ -362,10 +417,15 @@ impl WsStream {
                             Err(WsIngressSendError::Closed) => break,
                         }
                     }
-                    message = std::future::poll_fn(|cx| {
+                    event = std::future::poll_fn(|cx| {
                         let mut socket = Pin::new(&mut inner);
-                        // Poll both halves with the same waker. In particular, a
-                        // Pending flush must not park reads behind writable I/O.
+                        // One task owns the socket: a Pending upload or control
+                        // flush must not park the reader behind writable I/O.
+                        if let Some(write) = pending_write.as_mut()
+                            && let Poll::Ready(result) = write.poll(cx, socket.as_mut(), &pump_write_id)
+                        {
+                            return Poll::Ready(WsPumpEvent::Write(result));
+                        }
                         if let Some(ping) = pending_ping.as_mut()
                             && ping.message.is_some()
                             && let Poll::Ready(ready) = socket.as_mut().poll_ready(cx)
@@ -380,8 +440,9 @@ impl WsStream {
                                 pending_ping = None;
                             }
                         }
-                        if (pong_deadline.is_some()
-                            || pending_ping.as_ref().is_some_and(|ping| ping.message.is_none()))
+                        if pending_write.is_none()
+                            && (pong_deadline.is_some()
+                                || pending_ping.as_ref().is_some_and(|ping| ping.message.is_none()))
                             && let Poll::Ready(result) = socket.as_mut().poll_flush(cx)
                         {
                             if let Some(ping) = pending_ping.take() {
@@ -396,23 +457,50 @@ impl WsStream {
                                 }
                             }
                             if pong_deadline.take().is_some() && let Err(error) = result {
-                                return Poll::Ready(Some(Err(error)));
+                                return Poll::Ready(WsPumpEvent::Read(Some(Err(error))));
                             }
                         }
                         if pending_message.is_none() {
-                            socket.poll_next(cx)
+                            socket.poll_next(cx).map(WsPumpEvent::Read)
                         } else {
                             Poll::Pending
                         }
                     }) => {
-                        let Some(message) = message else {
-                            pump_retired.store(true, Ordering::Release);
-                            break;
+                        let message = match event {
+                            WsPumpEvent::Write(result) => {
+                                let write = pending_write.take().expect("active request write");
+                                if result.is_ok() {
+                                    // This flush included any automatically queued Pong.
+                                    pong_deadline = None;
+                                }
+                                if let Err(WsSendError::Socket(error)) = &result {
+                                    pump_retired.store(true, Ordering::Release);
+                                    if !write.receipt.dispatch_started
+                                        || matches!(error, WsError::Protocol(ProtocolError::SendAfterClosing))
+                                    {
+                                        write.receipt.finish(Err(WsSendError::NotSent));
+                                        break;
+                                    }
+                                    pong_deadline = None;
+                                    // A failed upload cannot reuse this socket. Give the
+                                    // existing reader a brief chance to stage a rejection.
+                                    read_grace_deadline = Some(Instant::now() + WEBSOCKET_WRITE_ERROR_READ_GRACE);
+                                }
+                                write.receipt.finish(result);
+                                continue;
+                            }
+                            WsPumpEvent::Read(Some(message)) => message,
+                            WsPumpEvent::Read(None) => {
+                                pump_retired.store(true, Ordering::Release);
+                                break;
+                            }
                         };
                         match message {
                             Ok(Message::Ping(_)) => {
                                 // Tungstenite has already queued the mandatory reply.
-                                pong_deadline.get_or_insert_with(|| Instant::now() + WEBSOCKET_CONTROL_WRITE_TIMEOUT);
+                                if read_grace_deadline.is_none() {
+                                    pong_deadline.get_or_insert_with(|| Instant::now() + WEBSOCKET_CONTROL_WRITE_TIMEOUT);
+                                }
                             }
                             Ok(Message::Pong(payload)) => {
                                 if let Some(probe) = &active_probe && probe.is_active() {
@@ -427,11 +515,16 @@ impl WsStream {
                                 // must not leave a closed socket eligible for dispatch.
                                 if matches!(&message, Message::Close(_)) {
                                     pump_retired.store(true, Ordering::Release);
+                                    // No further write is possible. Before start_send the
+                                    // request is known unsent; after it, wake recovery to drain
+                                    // the already-ordered ingress.
+                                    pending_write.take();
                                 }
                                 pending_message = Some(StagedWsMessage {
                                     payload_bytes: message.len(),
                                     message,
                                     received_at: Instant::now(),
+                                    write_id: pump_write_id.load(Ordering::Acquire),
                                 });
                             }
                             Err(err) => {
@@ -481,6 +574,7 @@ impl WsStream {
             retired,
             handshake_metadata_emitted: false,
             tx_command,
+            last_write_id,
             rx_message,
             rx_failure: Some(rx_failure),
             pending_failure: None,
@@ -489,7 +583,7 @@ impl WsStream {
         }
     }
 
-    async fn send(&self, message: Message, idle_timeout: Duration) -> Result<(), ApiError> {
+    async fn send(&mut self, message: Message, idle_timeout: Duration) -> Result<(), ApiError> {
         let dispatch_guard = codex_http_client::bind_dispatch_guard(None);
         let admission_timeout = idle_timeout.min(WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT);
         let write_timeout = idle_timeout.min(WEBSOCKET_REQUEST_WRITE_TIMEOUT);
@@ -502,15 +596,17 @@ impl WsStream {
                 delay: None,
             })?
             .map_err(|_| websocket_closed_before_dispatch())?;
+        let prior_write_id = self.last_write_id.load(Ordering::Acquire);
+        let write_deadline = Instant::now() + write_timeout;
         let (tx_result, rx_result) = oneshot::channel();
         permit.send(WsCommand::Send {
             message,
             dispatch_guard,
             receipt: WsSendReceipt { tx_result: Some(tx_result), dispatch_started: false },
         });
-        let reason = match tokio::time::timeout(write_timeout, rx_result).await {
+        let reason = match tokio::time::timeout_at(write_deadline, rx_result).await {
             Ok(Ok(Ok(()))) => return Ok(()),
-            Ok(Ok(Err(WsSendError::NotSent | WsSendError::Socket(WsError::Protocol(ProtocolError::SendAfterClosing))))) => {
+            Ok(Ok(Err(WsSendError::NotSent))) => {
                 return Err(websocket_closed_before_dispatch());
             }
             Ok(Ok(Err(WsSendError::Admission(error)))) => return Err(ApiError::Transport(TransportError::Build(error))),
@@ -522,12 +618,35 @@ impl WsStream {
                 write_timeout.as_millis(),
             ),
         };
+        let recover_until = write_deadline.min(Instant::now() + WEBSOCKET_WRITE_ERROR_READ_GRACE);
+        if let Some(rejection) = self.early_rejection(prior_write_id, recover_until).await {
+            return Err(rejection);
+        }
         Err(ApiError::ProviderFailure {
             code: Some("dispatch_outcome_unknown".into()),
             message: format!(
                 "Model request outcome is unknown after dispatch ({reason}); automatic replay was stopped to avoid duplicate generation."
             ),
         })
+    }
+
+    async fn early_rejection(
+        &mut self,
+        prior_write_id: usize,
+        deadline: Instant,
+    ) -> Option<ApiError> {
+        // Examine at most the first queued application frame. If it shows
+        // progress, belongs to an earlier send, or is unrecognized, a later
+        // rejection does not prove this dispatch was never accepted.
+        let staged = if let Some(staged) = self.rx_message.try_recv() {
+            staged
+        } else {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::timeout_at(deadline, self.next()).await.ok()??.ok()?
+        };
+        classify_early_rejection(staged, prior_write_id)
     }
 
     /// Never waits: a full queue already shows that the socket task is not draining it.
@@ -1469,10 +1588,30 @@ struct WrappedWebsocketErrorEvent {
     headers: Option<JsonMap<String, Value>>,
 }
 
+fn classify_early_rejection(staged: StagedWsMessage, prior_write_id: usize) -> Option<ApiError> {
+    if staged.write_id == prior_write_id {
+        return None;
+    }
+    let error = match staged.message {
+        Message::Text(text) if text.len() <= WEBSOCKET_EARLY_ERROR_MAX_BYTES => {
+            let envelope: Value = serde_json::from_str(&text).ok()?;
+            if envelope.get("type").and_then(Value::as_str) != Some("error") {
+                return None;
+            }
+            // Without a validated response.created, a response-scoped
+            // error might belong to an earlier response on this socket.
+            map_wrapped_websocket_error_event(&envelope, &text, |_| false)?
+        }
+        Message::Close(frame) => websocket_response_close_error(frame, false),
+        _ => return None,
+    };
+    matches!(error, ApiError::WebsocketRejected { .. }).then_some(error)
+}
+
 fn map_wrapped_websocket_error_event(
     envelope: &Value,
     original_payload: &str,
-    interpreter: &ResponsesEventInterpreter,
+    admits_response_id: impl FnOnce(&str) -> bool,
 ) -> Option<ApiError> {
     // A late error can be the first frame dequeued after a new send. Honor
     // explicit response identities before granting any replay classification.
@@ -1485,7 +1624,7 @@ fn map_wrapped_websocket_error_event(
     .flatten()
     .filter_map(Value::as_str);
     if let Some(id) = ids.next()
-        && (!interpreter.admits_error_response_id(id) || ids.any(|other| id != other))
+        && (!admits_response_id(id) || ids.any(|other| id != other))
     {
         return Some(ApiError::invalid_response(
             "websocket error belongs to a different response",
@@ -1689,7 +1828,11 @@ async fn run_websocket_response_stream(
                 });
                 let events = match interpreter.process_payload_with_error_mapper(
                     &text,
-                    |envelope, interpreter| map_wrapped_websocket_error_event(envelope, &text, interpreter),
+                    |envelope, interpreter| {
+                        map_wrapped_websocket_error_event(envelope, &text, |id| {
+                            interpreter.admits_error_response_id(id)
+                        })
+                    },
                     observe,
                     |kind| {
                         if let Some(silence) = silence.as_mut() {
@@ -1758,29 +1901,32 @@ async fn run_websocket_response_stream(
                 ));
             }
             Message::Close(frame) => {
-                let mut message =
-                    "websocket closed by server before response.completed".to_string();
-                let code = frame.as_ref().map(|frame| u16::from(frame.code));
-                if let Some(frame) = frame {
-                    message.push_str(&format!(
-                        " (code {}, reason: {:?})",
-                        frame.code,
-                        frame.reason.as_str()
-                    ));
-                }
-                if code == Some(1009) && !received_text {
-                    return Err(ApiError::WebsocketRejected {
-                        reason: codex_protocol::error::WebsocketRecoveryReason::MessageTooLarge,
-                        message,
-                        delay: None,
-                    });
-                }
-                return Err(ApiError::WebsocketClosed { code, message });
+                return Err(websocket_response_close_error(frame, received_text));
             }
             Message::Frame(_) => {}
             Message::Ping(_) | Message::Pong(_) => {}
         }
     }
+}
+
+fn websocket_response_close_error(frame: Option<CloseFrame>, received_text: bool) -> ApiError {
+    let mut message = "websocket closed by server before response.completed".to_string();
+    let code = frame.as_ref().map(|frame| u16::from(frame.code));
+    if let Some(frame) = frame {
+        message.push_str(&format!(
+            " (code {}, reason: {:?})",
+            frame.code,
+            frame.reason.as_str()
+        ));
+    }
+    if code == Some(1009) && !received_text {
+        return ApiError::WebsocketRejected {
+            reason: codex_protocol::error::WebsocketRecoveryReason::MessageTooLarge,
+            message,
+            delay: None,
+        };
+    }
+    ApiError::WebsocketClosed { code, message }
 }
 
 fn websocket_response_task_failed(send_may_have_started: bool) -> ApiError {
@@ -1819,7 +1965,7 @@ fn websocket_read_error(err: WsError) -> ApiError {
 }
 
 async fn send_websocket_request(
-    ws_stream: &WsStream,
+    ws_stream: &mut WsStream,
     request_text: Utf8Bytes,
     idle_timeout: Duration,
     telemetry: Option<&Arc<dyn WebsocketTelemetry>>,
@@ -1863,3 +2009,7 @@ fn serialize_websocket_request(
             .map_err(encode_error)
     }
 }
+
+#[cfg(test)]
+#[path = "responses_websocket_tests.rs"]
+mod tests;

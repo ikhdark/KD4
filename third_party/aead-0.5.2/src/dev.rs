@@ -1,0 +1,91 @@
+//! Development-related functionality
+pub use blobby;
+
+/// Define an AEAD test from a nonempty `data/<test name>.blb` corpus.
+///
+/// Each vector must have a one-byte pass flag: `0` for failure or `1` for success.
+#[macro_export]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev")))]
+macro_rules! new_test {
+    ($name:ident, $test_name:expr, $cipher:ty $(,)?) => {
+        #[test]
+        fn $name() {
+            use ::core::{
+                convert::TryInto,
+                result::Result::{Err, Ok},
+            };
+            use $crate::{dev::blobby::Blob6Iterator, Aead, KeyInit, Payload};
+
+            fn run_test(
+                key: &[u8],
+                nonce: &[u8],
+                aad: &[u8],
+                pt: &[u8],
+                ct: &[u8],
+                pass: bool,
+            ) -> ::core::result::Result<(), &'static str> {
+                let key = key.try_into().map_err(|_| "wrong key size")?;
+                let cipher = <$cipher>::new(key);
+                let nonce = nonce.try_into().map_err(|_| "wrong nonce size")?;
+
+                if !pass {
+                    let res = cipher.decrypt(nonce, Payload { aad: aad, msg: ct });
+                    if res.is_ok() {
+                        return Err("decryption must return error");
+                    }
+                    return Ok(());
+                }
+
+                let res = cipher
+                    .encrypt(nonce, Payload { aad: aad, msg: pt })
+                    .map_err(|_| "encryption failure")?;
+                if res != ct {
+                    return Err("encrypted data is different from target ciphertext");
+                }
+                let res = cipher
+                    .decrypt(nonce, Payload { aad: aad, msg: ct })
+                    .map_err(|_| "decryption failure")?;
+                if res != pt {
+                    return Err("decrypted data is different from target plaintext");
+                }
+                Ok(())
+            }
+
+            let data = ::core::include_bytes!(::core::concat!("data/", $test_name, ".blb"));
+            let mut saw_vector = false;
+            for (i, row) in Blob6Iterator::new(data).unwrap().enumerate() {
+                let [key, nonce, aad, pt, ct, status] =
+                    row.unwrap_or_else(|err| ::core::panic!("invalid vector row {}: {:?}", i, err));
+                let pass = match status {
+                    [0] => false,
+                    [1] => true,
+                    _ => ::core::panic!("invalid pass flag in vector {}: {:?}", i, status),
+                };
+                if let Err(reason) = run_test(key, nonce, aad, pt, ct, pass) {
+                    ::core::panic!(
+                        "\n\
+                            Failed test №{}\n\
+                            reason: \t{:?}\n\
+                            key:\t{:?}\n\
+                            nonce:\t{:?}\n\
+                            aad:\t{:?}\n\
+                            plaintext:\t{:?}\n\
+                            ciphertext:\t{:?}\n\
+                            pass:\t{}\n\
+                        ",
+                        i,
+                        reason,
+                        key,
+                        nonce,
+                        aad,
+                        pt,
+                        ct,
+                        pass,
+                    );
+                }
+                saw_vector = true;
+            }
+            ::core::assert!(saw_vector, "no vectors in {}", $test_name);
+        }
+    };
+}

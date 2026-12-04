@@ -271,20 +271,94 @@ fn in_place_cycle_members(component: &[Arc<str>], internal: &ReferenceEdges) -> 
         .collect()
 }
 
-/// Definition keys on a cycle whose every edge is in place.
-pub(crate) fn in_place_cycle_keys(
-    root: &Schema,
-    definitions: &DefinitionMap,
-) -> AHashSet<Arc<str>> {
-    let edges = reference_edges(root, definitions);
-    strongly_connected(&edges)
-        .into_iter()
-        .filter(|component| is_cyclic(component, &edges))
-        .flat_map(|component| {
-            let internal = restrict(&component, &edges, Edges::All);
-            in_place_cycle_members(&component, &internal)
-        })
-        .collect()
+/// In-place cycles in the definitions, plus the paths that can close through the document root.
+/// Replacing the root can add cycles only along those paths; it never changes the definition graph.
+pub(crate) struct InPlaceCycles {
+    pub(crate) definition_members: AHashSet<Arc<str>>,
+    reaches_root: AHashSet<Arc<str>>,
+    root_paths: ReferenceEdges,
+}
+
+impl InPlaceCycles {
+    pub(crate) fn new(definitions: &DefinitionMap) -> Self {
+        let mut edges = reference_edges(&Schema::truthy(), definitions);
+        for targets in edges.values_mut() {
+            targets.retain(|(_, position)| *position == Position::InPlace);
+        }
+        let mut definition_members = AHashSet::new();
+        let mut reaches_root = AHashSet::from_iter([Arc::from(ROOT_DEFINITION_KEY)]);
+        // Components come out target-first. If any member can reach the root, all can.
+        for component in strongly_connected(&edges) {
+            if component.iter().any(|key| {
+                reaches_root.contains(key)
+                    || edges[key]
+                        .iter()
+                        .any(|(target, _)| reaches_root.contains(target))
+            }) {
+                reaches_root.extend(component.iter().cloned());
+            }
+            if is_cyclic(&component, &edges) {
+                definition_members.extend(component);
+            }
+        }
+        edges.retain(|key, targets| {
+            targets.retain(|(target, _)| reaches_root.contains(target));
+            reaches_root.contains(key) && !targets.is_empty()
+        });
+        Self {
+            definition_members,
+            reaches_root,
+            root_paths: edges,
+        }
+    }
+
+    pub(crate) fn root_members(&self, schema: &Schema) -> AHashSet<Arc<str>> {
+        let mut references = Vec::new();
+        collect_classified_references(schema, Position::InPlace, &mut references);
+        let targets = references
+            .into_iter()
+            .filter_map(|(key, position)| (position == Position::InPlace).then_some(key));
+        self.members_from_root_targets(targets, || true)
+            .expect("the initial graph walk is not limited")
+    }
+
+    /// For a root consisting of one reference, charge only the paths that can close the cycle.
+    pub(crate) fn root_members_for_reference(
+        &self,
+        target: &Arc<str>,
+        spend: impl FnMut() -> bool,
+    ) -> Option<AHashSet<Arc<str>>> {
+        self.members_from_root_targets(std::iter::once(target), spend)
+    }
+
+    fn members_from_root_targets<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a Arc<str>>,
+        mut spend: impl FnMut() -> bool,
+    ) -> Option<AHashSet<Arc<str>>> {
+        let mut members = AHashSet::new();
+        let mut pending = Vec::new();
+        for target in targets {
+            if self.reaches_root.contains(target) && !members.contains(target) {
+                if !spend() {
+                    return None;
+                }
+                members.insert(Arc::clone(target));
+                pending.push(Arc::clone(target));
+            }
+        }
+        while let Some(key) = pending.pop() {
+            for (target, _) in self.root_paths.get(&key).into_iter().flatten() {
+                if !spend() {
+                    return None;
+                }
+                if members.insert(Arc::clone(target)) {
+                    pending.push(Arc::clone(target));
+                }
+            }
+        }
+        Some(members)
+    }
 }
 
 /// Which edges a restricted subgraph keeps.
@@ -591,7 +665,11 @@ fn resolve_empty_definitions<'a>(
     // A target resolved as `true` cannot also be resolved as `false`: `reference_to_definition`
     // reads one set before the other, so an overlap would silently pick a winner.
     assumed.retain(|key| !proven.admits_all.contains(key));
-    let mut assumed = plausible_assumptions(parsed, assumed);
+    if assumed.is_empty() {
+        return Ok(assumed);
+    }
+    let dependents = fold_dependents(parsed, edges);
+    let mut assumed = plausible_assumptions(parsed, assumed, &dependents);
     // Terminates because a continuing round drops at least one assumption.
     while !assumed.is_empty() {
         let hypothesis = Assumptions {
@@ -611,7 +689,7 @@ fn resolve_empty_definitions<'a>(
         if survivors.len() == assumed.len() {
             return Ok(assumed);
         }
-        assumed = plausible_assumptions(parsed, survivors);
+        assumed = plausible_assumptions(parsed, survivors, &dependents);
     }
     Ok(assumed)
 }
@@ -720,37 +798,65 @@ fn may_fold(schema: &Schema, assumed: &AHashSet<Arc<str>>) -> bool {
     }
 }
 
+/// The reverse reference index may contain edges that cannot make a body fold (for example
+/// properties that are optional). `may_fold` remains the sole authority for that decision.
+type FoldDependents<'a> = AHashMap<&'a str, Vec<(&'a Arc<str>, &'a Schema)>>;
+
+fn fold_dependents<'a>(parsed: &'a ParseOutput, edges: &'a ReferenceEdges) -> FoldDependents<'a> {
+    let mut reverse = FoldDependents::new();
+    // The root can start as an assumption, but only definitions are added by the closure.
+    for (key, body) in &parsed.definitions {
+        for (target, _) in edges.get(key).into_iter().flatten() {
+            let dependents = reverse.entry(target.as_ref()).or_default();
+            // A body can name the same target in-place and at a consuming position.
+            if dependents
+                .last()
+                .is_none_or(|(previous, _)| *previous != key)
+            {
+                dependents.push((key, body));
+            }
+        }
+    }
+    reverse
+}
+
 /// `assumed` grown with every definition that could fold once the assumptions hold.
 ///
 /// A cycle can collapse through a definition outside it, so filtering against the bare assumptions
-/// would miss those.
-fn foldable_closure(parsed: &ParseOutput, assumed: &AHashSet<Arc<str>>) -> AHashSet<Arc<str>> {
+/// would miss those. Once the initial scan finds bodies that fold without any new dependency,
+/// only a newly foldable dependency can change a body's monotone `may_fold` result.
+fn foldable_closure(
+    parsed: &ParseOutput,
+    assumed: &AHashSet<Arc<str>>,
+    dependents: &FoldDependents<'_>,
+) -> AHashSet<Arc<str>> {
     let mut candidates = assumed.clone();
-    loop {
-        let mut grew = false;
-        for (key, body) in &parsed.definitions {
-            if !candidates.contains(key) && may_fold(body, &candidates) {
-                candidates.insert(Arc::clone(key));
-                grew = true;
-            }
-        }
-        if !grew {
-            return candidates;
+    let mut pending: Vec<_> = assumed.iter().cloned().collect();
+    for (key, body) in &parsed.definitions {
+        if !candidates.contains(key) && may_fold(body, &candidates) {
+            candidates.insert(Arc::clone(key));
+            pending.push(Arc::clone(key));
         }
     }
+    while let Some(key) = pending.pop() {
+        for &(dependent, body) in dependents.get(key.as_ref()).into_iter().flatten() {
+            if !candidates.contains(dependent) && may_fold(body, &candidates) {
+                candidates.insert(Arc::clone(dependent));
+                pending.push(Arc::clone(dependent));
+            }
+        }
+    }
+    candidates
 }
 
 /// Shrink `assumed` to the members that could still fold, until the set stops changing.
 fn plausible_assumptions(
     parsed: &ParseOutput,
     mut assumed: AHashSet<Arc<str>>,
+    dependents: &FoldDependents<'_>,
 ) -> AHashSet<Arc<str>> {
-    // The loop below would sweep every definition to produce a subset of the empty set.
-    if assumed.is_empty() {
-        return assumed;
-    }
-    loop {
-        let candidates = foldable_closure(parsed, &assumed);
+    while !assumed.is_empty() {
+        let candidates = foldable_closure(parsed, &assumed, dependents);
         let kept: AHashSet<Arc<str>> = assumed
             .iter()
             .filter(|key| body_of(parsed, key).is_some_and(|body| may_fold(body, &candidates)))
@@ -761,6 +867,7 @@ fn plausible_assumptions(
         }
         assumed = kept;
     }
+    assumed
 }
 
 /// Whether `key`'s body came back `false` from a parse carrying the round's hypothesis.
@@ -805,7 +912,6 @@ mod tests {
         );
         parse::parse(schema, &ctx, &resolver, None)
             .expect("the fixture parses")
-            .0
             .expect("the fixture is modeled")
     }
 
@@ -915,6 +1021,81 @@ mod tests {
             }
         });
         assert_eq!(guarded(&schema), vec!["#/$defs/a".to_string()]);
+    }
+
+    #[test]
+    fn root_cycles_depend_on_the_root_used_for_the_walk() {
+        let a: Arc<str> = Arc::from("a");
+        let b: Arc<str> = Arc::from("b");
+        let isolated: Arc<str> = Arc::from("isolated");
+        let reference = |key: &Arc<str>| Schema::new(SchemaKind::Reference(Arc::clone(key)));
+        let root = Arc::from(ROOT_DEFINITION_KEY);
+        let definitions = DefinitionMap::from([
+            (Arc::clone(&a), reference(&b)),
+            (Arc::clone(&b), reference(&root)),
+            (Arc::clone(&isolated), reference(&isolated)),
+        ]);
+        let cycles = InPlaceCycles::new(&definitions);
+        assert_eq!(cycles.definition_members, AHashSet::from_iter([isolated]));
+        assert!(cycles.root_members(&Schema::truthy()).is_empty());
+        let expected = AHashSet::from_iter([Arc::clone(&a), b, root]);
+        assert_eq!(cycles.root_members(&reference(&a)), expected);
+        assert_eq!(
+            cycles.root_members_for_reference(&a, || true),
+            Some(expected)
+        );
+        assert!(cycles.root_members_for_reference(&a, || false).is_none());
+    }
+
+    #[test]
+    fn foldability_propagates_through_aliases_without_widening_dependencies() {
+        use crate::canonical::ir::AtLeastTwo;
+
+        let reference = |key: &str| Schema::new(SchemaKind::Reference(Arc::from(key)));
+        let branches = || AtLeastTwo::new(vec![reference("a"), reference("blocked")]).unwrap();
+        let mut parsed = parsed_of(&json!(false));
+        parsed.definitions = DefinitionMap::from([
+            (Arc::from("a"), reference("b")),
+            (Arc::from("b"), reference("c")),
+            (Arc::from("c"), reference("z")),
+            (Arc::from("blocked"), Schema::truthy()),
+            (Arc::from("and"), Schema::new(SchemaKind::AllOf(branches()))),
+            (Arc::from("or"), Schema::new(SchemaKind::AnyOf(branches()))),
+            (Arc::from("root-alias"), reference(ROOT_DEFINITION_KEY)),
+            (Arc::from("z"), Schema::falsy()),
+        ]);
+        let edges = reference_edges(&parsed.root, &parsed.definitions);
+        let dependents = fold_dependents(&parsed, &edges);
+        let mut expected = AHashSet::from_iter(["a", "and", "b", "c", "z"].map(Arc::from));
+        assert_eq!(
+            foldable_closure(&parsed, &AHashSet::new(), &dependents),
+            expected
+        );
+        let root = Arc::from(ROOT_DEFINITION_KEY);
+        expected.extend([Arc::clone(&root), Arc::from("root-alias")]);
+        assert_eq!(
+            foldable_closure(&parsed, &AHashSet::from_iter([root]), &dependents),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_required_recursive_definition_empties_its_aliases() {
+        let value = json!({
+            "$ref": "#/$defs/a",
+            "$defs": {
+                "a": {"$ref": "#/$defs/b"},
+                "b": {"$ref": "#/$defs/c"},
+                "c": {"type": "object", "required": ["child"],
+                      "properties": {"child": {"$ref": "#/$defs/c"}}}
+            }
+        });
+        let canonical = crate::canonicalize(&value).expect("the document canonicalizes");
+        assert_eq!(canonical.satisfiability(), crate::canonical::Satisfiability::No);
+        let emitted = canonical.to_json_schema();
+        let validator = crate::validator_for(&emitted).expect("the emitted schema compiles");
+        assert!(!validator.is_valid(&json!({})));
+        assert!(!validator.is_valid(&json!({"child": {}})));
     }
 
     #[test]

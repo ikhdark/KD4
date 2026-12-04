@@ -1,17 +1,19 @@
 use crate::{
     compiler,
     error::ValidationError,
-    keywords::CompilationResult,
+    keywords::{
+        minmax::{checked_float_bound, number_range_error},
+        CompilationResult,
+    },
     numeric,
     paths::{LazyLocation, Location, RefTracker},
     types::JsonType,
     validator::{Validate, ValidationContext},
     Json, LazyInstance, Node,
 };
-#[cfg(feature = "arbitrary-precision")]
 use jsonschema_value::JsonNumber;
 use serde_json::{Map, Value};
-use std::borrow::Cow;
+use std::{borrow::Cow, num::NonZeroU64};
 
 pub(crate) struct MultipleOfFloatValidator {
     multiple_of: f64,
@@ -78,23 +80,27 @@ impl<F: Json> Validate<F> for MultipleOfFloatValidator {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IntegralDivisor {
+    Uint(NonZeroU64),
+    Float(f64),
+}
+
 pub(crate) struct MultipleOfIntegerValidator {
-    multiple_of: f64,
-    #[cfg(feature = "arbitrary-precision")]
+    multiple_of: IntegralDivisor,
     original_value: serde_json::Number,
     location: Location,
 }
 
 impl MultipleOfIntegerValidator {
     #[inline]
-    pub(crate) fn compile<'a, F: Json>(
-        multiple_of: f64,
-        #[cfg(feature = "arbitrary-precision")] original_value: &serde_json::Number,
+    fn compile<'a, F: Json>(
+        multiple_of: IntegralDivisor,
+        original_value: &serde_json::Number,
         location: Location,
     ) -> CompilationResult<'a, F> {
         Ok(Box::new(MultipleOfIntegerValidator {
             multiple_of,
-            #[cfg(feature = "arbitrary-precision")]
             original_value: original_value.clone(),
             location,
         }))
@@ -103,10 +109,23 @@ impl MultipleOfIntegerValidator {
 
 impl<F: Json> Validate<F> for MultipleOfIntegerValidator {
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
-        if let Some(item) = instance.as_number() {
-            numeric::is_multiple_of_integer(&item, self.multiple_of)
-        } else {
-            true
+        let Some(item) = instance.as_number() else {
+            return true;
+        };
+        match self.multiple_of {
+            IntegralDivisor::Float(divisor) => numeric::is_multiple_of_integer(&item, divisor),
+            IntegralDivisor::Uint(divisor) => {
+                if let Some(value) = item.as_u64() {
+                    value % divisor == 0
+                } else if let Some(value) = item.as_i64() {
+                    value.unsigned_abs() % divisor == 0
+                } else if divisor.get() <= 1_u64 << 53 {
+                    #[allow(clippy::cast_precision_loss)] // This range is exact in f64.
+                    numeric::is_multiple_of_integer(&item, divisor.get() as f64)
+                } else {
+                    decimal_is_multiple_of_uint(&item.as_str(), divisor)
+                }
+            }
         }
     }
 
@@ -119,28 +138,59 @@ impl<F: Json> Validate<F> for MultipleOfIntegerValidator {
     ) -> Result<(), ValidationError<'i>> {
         if !Validate::<F>::is_valid(self, instance, ctx) {
             #[cfg(feature = "arbitrary-precision")]
-            {
-                return Err(ValidationError::multiple_of(
-                    self.location.clone(),
-                    crate::paths::capture_evaluation_path(tracker, &self.location),
-                    location.into(),
-                    instance.lazy_value(),
-                    Value::Number(self.original_value.clone()),
-                ));
-            }
+            let multiple_of = Value::Number(self.original_value.clone());
             #[cfg(not(feature = "arbitrary-precision"))]
-            {
-                return Err(ValidationError::multiple_of(
-                    self.location.clone(),
-                    crate::paths::capture_evaluation_path(tracker, &self.location),
-                    location.into(),
-                    instance.lazy_value(),
-                    self.multiple_of,
-                ));
-            }
+            let multiple_of = self.original_value.as_f64().expect("compiled finite divisor");
+            return Err(ValidationError::multiple_of(
+                self.location.clone(),
+                crate::paths::capture_evaluation_path(tracker, &self.location),
+                location.into(),
+                instance.lazy_value(),
+                multiple_of,
+            ));
         }
         Ok(())
     }
+}
+
+/// Divide the written decimal coefficient modulo a large u64 divisor without rounding it
+/// through binary64 or expanding a scientific exponent into a string of zeros.
+fn decimal_is_multiple_of_uint(text: &str, divisor: NonZeroU64) -> bool {
+    use fraction::{BigInt, BigUint};
+
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let (significand, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = significand.split_once('.').unwrap_or((significand, ""));
+    let fraction = fraction.trim_end_matches('0');
+    let whole = whole.trim_start_matches('0');
+    let (whole, adjustment) = if fraction.is_empty() {
+        let trimmed = whole.trim_end_matches('0');
+        (trimmed, (whole.len() - trimmed.len()) as i128)
+    } else {
+        (whole, -(fraction.len() as i128))
+    };
+
+    if whole.is_empty() && fraction.is_empty() {
+        return true;
+    }
+    let Ok(exponent) = exponent.parse::<BigInt>() else {
+        return false;
+    };
+    let Ok(shift) = BigUint::try_from(exponent + adjustment) else {
+        // The nonzero coefficient has no trailing zeros: a negative shift is nonintegral.
+        return false;
+    };
+    let divisor = u128::from(divisor.get());
+    let remainder = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .fold(0_u128, |rest, byte| (rest * 10 + u128::from(byte - b'0')) % divisor);
+    if remainder == 0 {
+        return true;
+    }
+    let modulus = BigUint::from(divisor);
+    let scale = BigUint::from(10_u8).modpow(&shift, &modulus);
+    BigUint::from(remainder) * scale % modulus == BigUint::ZERO
 }
 
 #[cfg(feature = "arbitrary-precision")]
@@ -170,58 +220,22 @@ impl MultipleOfBigIntValidator {
 impl<F: Json> Validate<F> for MultipleOfBigIntValidator {
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
         use num_bigint::BigInt;
-        use num_traits::One;
+        use numeric::bignum::Decimal;
+
         if let Some(item) = instance.as_number() {
             if let Some(instance) = numeric::bignum::past_digit_budget(&item.as_str()) {
-                return instance
-                    .is_multiple_of(&numeric::bignum::Decimal::of_integer(&self.multiple_of));
+                return instance.is_multiple_of(&Decimal::of_integer(&self.multiple_of));
             }
             if let Some(instance_bigint) = numeric::bignum::try_parse_bigint(&item.to_number()) {
                 numeric::bignum::is_multiple_of_bigint(&instance_bigint, &self.multiple_of)
             } else if let Some(v) = item.as_u64() {
-                let v_bigint = BigInt::from(v);
-                numeric::bignum::is_multiple_of_bigint(&v_bigint, &self.multiple_of)
+                numeric::bignum::is_multiple_of_bigint(&BigInt::from(v), &self.multiple_of)
             } else if let Some(v) = item.as_i64() {
-                let v_bigint = BigInt::from(v);
-                numeric::bignum::is_multiple_of_bigint(&v_bigint, &self.multiple_of)
-            } else if let Some(v) = item.as_f64() {
-                if v.fract() != 0.0 {
-                    return false;
-                }
-                // JSON numbers that originate as f64 are only exactly representable if their
-                // absolute value is below 2^53. Within that "safe integer" window we can round-trip
-                // to i64 without losing bits, so convert and reuse the bigint path.
-                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                if v.is_finite() && v.abs() < (1u64 << 53) as f64 {
-                    let v_bigint = BigInt::from(v as i64);
-                    numeric::bignum::is_multiple_of_bigint(&v_bigint, &self.multiple_of)
-                } else {
-                    // 2^53 and above can no longer be recovered exactly from the binary64 mantissa,
-                    // so we bail out instead of pretending we know whether the bigint divisor divides
-                    // such an approximation.
-                    false
-                }
+                numeric::bignum::is_multiple_of_bigint(&BigInt::from(v), &self.multiple_of)
             } else {
-                // as_f64() returning None means the literal overflowed binary64 (e.g. 1e10000) or was
-                // written in plain decimal form with more precision than f64 can carry. We attempt to
-                // parse it as an exact BigFraction and only accept it when the denominator is 1 so we
-                // can safely convert it to BigInt before running the modulo check below.
-                if let Some(instance_bigfrac) =
-                    numeric::bignum::try_parse_bigfraction(&item.to_number())
-                {
-                    if instance_bigfrac.denom().is_none_or(One::is_one) {
-                        if let Some(numer) = instance_bigfrac.numer() {
-                            let instance_bigint = BigInt::from(numer.clone());
-                            return numeric::bignum::is_multiple_of_bigint(
-                                &instance_bigint,
-                                &self.multiple_of,
-                            );
-                        }
-                    }
-                }
-                // If we made it here we encountered scientific notation that can’t be normalized, or
-                // a decimal with a fractional part. Either way it cannot be an integer multiple.
-                false
+                // Even Some(0.0) can be an underflowed nonzero decimal. Never infer
+                // integrality from the rounded value.
+                Decimal::parse(&item.as_str()).is_multiple_of(&Decimal::of_integer(&self.multiple_of))
             }
         } else {
             true
@@ -274,12 +288,10 @@ impl MultipleOfBigFracValidator {
 #[cfg(feature = "arbitrary-precision")]
 impl<F: Json> Validate<F> for MultipleOfBigFracValidator {
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
-        use num_traits::ToPrimitive;
+        use numeric::bignum::Decimal;
         if let Some(item) = instance.as_number() {
             if let Some(instance) = numeric::bignum::past_digit_budget(&item.as_str()) {
-                if let Some(multiple) = numeric::bignum::Decimal::of_fraction(&self.multiple_of) {
-                    return instance.is_multiple_of(&multiple);
-                }
+                return instance.is_multiple_of(&Decimal::parse(self.original_value.as_str()));
             }
             // Try to parse instance as BigFraction for exact precision
             if let Some(instance_bigfrac) =
@@ -298,9 +310,8 @@ impl<F: Json> Validate<F> for MultipleOfBigFracValidator {
                 let v_frac = fraction::BigFraction::from(v);
                 numeric::bignum::is_multiple_of_bigfrac(&v_frac, &self.multiple_of)
             } else {
-                // Fall back to the regular float-based validation since precision is already lost
-                let multiple_f64 = self.multiple_of.to_f64().unwrap_or(f64::INFINITY);
-                numeric::is_multiple_of_float(&item, multiple_f64)
+                Decimal::parse(&item.as_str())
+                    .is_multiple_of(&Decimal::parse(self.original_value.as_str()))
             }
         } else {
             true
@@ -371,6 +382,13 @@ pub(crate) fn compile<'a, F: Json>(
 ) -> Option<CompilationResult<'a, F>> {
     if let Value::Number(multiple_of) = schema {
         let location = ctx.location().join("multipleOf");
+        // Metaschema validation normally checks this first. Keep the local compiler
+        // safe when compiling a metaschema or running without that validation.
+        if !positive(multiple_of) {
+            let error = ValidationError::schema("multipleOf must be greater than zero")
+                .with_schema_context(schema, location, "multipleOf");
+            return Some(Err(error));
+        }
 
         #[cfg(feature = "arbitrary-precision")]
         {
@@ -399,37 +417,30 @@ pub(crate) fn compile<'a, F: Json>(
             }
         }
 
-        // If not BigInt or BigFraction, try to represent as f64
-        // Note: Extreme scientific notation (e.g., 1e309, 1e400) cannot fit in f64
-        if let Some(f64_value) = multiple_of.as_f64() {
-            #[cfg(feature = "arbitrary-precision")]
-            {
-                if f64_value.fract() == 0. {
-                    Some(MultipleOfIntegerValidator::compile(
-                        f64_value,
-                        multiple_of,
-                        location,
-                    ))
-                } else {
-                    Some(MultipleOfFloatValidator::compile(
-                        f64_value,
-                        multiple_of,
-                        location,
-                    ))
-                }
-            }
-            #[cfg(not(feature = "arbitrary-precision"))]
-            {
-                if f64_value.fract() == 0. {
-                    Some(MultipleOfIntegerValidator::compile(f64_value, location))
-                } else {
-                    Some(MultipleOfFloatValidator::compile(f64_value, location))
-                }
+        if let Some(divisor) = multiple_of.as_u64().and_then(NonZeroU64::new) {
+            return Some(MultipleOfIntegerValidator::compile(
+                IntegralDivisor::Uint(divisor),
+                multiple_of,
+                location,
+            ));
+        }
+        if let Some(f64_value) = checked_float_bound(multiple_of) {
+            if f64_value.fract() == 0.0 {
+                Some(MultipleOfIntegerValidator::compile(
+                    IntegralDivisor::Float(f64_value),
+                    multiple_of,
+                    location,
+                ))
+            } else {
+                Some(MultipleOfFloatValidator::compile(
+                    f64_value,
+                    #[cfg(feature = "arbitrary-precision")]
+                    multiple_of,
+                    location,
+                ))
             }
         } else {
-            // Extreme numbers beyond f64 range (e.g., 1e309) - not supported
-            // Skip this keyword - all instances will be considered valid
-            None
+            Some(number_range_error(ctx, "multipleOf", schema))
         }
     } else {
         let location = ctx.location().join("multipleOf");
@@ -441,6 +452,21 @@ pub(crate) fn compile<'a, F: Json>(
             JsonType::Number,
         )))
     }
+}
+
+fn positive(number: &serde_json::Number) -> bool {
+    if let Some(value) = number.as_f64() {
+        if value != 0.0 {
+            return value > 0.0;
+        }
+    }
+    // Overflow and underflow do not make a positive preserved literal invalid.
+    let text = JsonNumber::as_str(number);
+    !text.starts_with('-')
+        && text
+            .split(['e', 'E'])
+            .next()
+            .is_some_and(|significand| significand.bytes().any(|byte| matches!(byte, b'1'..=b'9')))
 }
 
 #[cfg(test)]

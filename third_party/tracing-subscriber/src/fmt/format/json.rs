@@ -5,16 +5,17 @@ use crate::{
         fmt_layer::{FmtContext, FormattedFields},
         writer::WriteAdaptor,
     },
-    registry::LookupSpan,
+    registry::{LookupSpan, SpanRef},
 };
 use alloc::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt::{self, Write},
     format,
-    string::String,
+    string::{String, ToString},
 };
 use serde::ser::{SerializeMap, Serializer as _};
-use serde_json::Serializer;
+use serde_json::{Map, Serializer, Value};
 use tracing_core::{
     field::{self, Field},
     span::Record,
@@ -69,7 +70,12 @@ use tracing_log::NormalizeEvent;
 ///   object.
 ///
 /// By default, event fields are not flattened, and both current span and span
-/// list are logged.
+/// list are logged. These describe the event's ancestry (rather than spans
+/// entered on its thread if it has an explicit parent).
+/// An application span field named `name` is kept under `fields` so the
+/// top-level `name` remains the span's metadata name. If a span also has an
+/// application field named `fields`, that field is preserved within this object.
+/// Custom field formatters must write a JSON object.
 ///
 /// # Valuable Support
 ///
@@ -96,119 +102,177 @@ pub struct Json {
 }
 
 impl Json {
-    /// If set to `true` event metadata will be flattened into the root object.
+    /// If set to `true`, event fields are flattened into the root object.
+    ///
+    /// Fields that would collide with emitted metadata (or the reserved
+    /// `fields` key) are kept under `fields` instead.
     pub fn flatten_event(&mut self, flatten_event: bool) {
         self.flatten_event = flatten_event;
     }
 
-    /// If set to `false`, formatted events won't contain a field for the current span.
+    /// If set to `false`, events won't contain a field for their direct parent span.
     pub fn with_current_span(&mut self, display_current_span: bool) {
         self.display_current_span = display_current_span;
     }
 
-    /// If set to `false`, formatted events won't contain a list of all currently
-    /// entered spans. Spans are logged in a list from root to leaf.
+    /// If set to `false`, events won't contain a list of their parent spans.
+    /// Spans are logged in a list from root to leaf.
     pub fn with_span_list(&mut self, display_span_list: bool) {
         self.display_span_list = display_span_list;
     }
 }
 
-struct SerializableContext<'a, 'b, Span, N>(
-    &'b crate::layer::Context<'a, Span>,
-    std::marker::PhantomData<N>,
-)
+struct SerializableScope<'borrow, 'ctx, 'lookup, S, N>
 where
-    Span: Subscriber + for<'lookup> crate::registry::LookupSpan<'lookup>,
-    N: for<'writer> FormatFields<'writer> + 'static;
-
-impl<Span, N> serde::ser::Serialize for SerializableContext<'_, '_, Span, N>
-where
-    Span: Subscriber + for<'lookup> crate::registry::LookupSpan<'lookup>,
-    N: for<'writer> FormatFields<'writer> + 'static,
+    S: LookupSpan<'lookup>,
 {
-    fn serialize<Ser>(&self, serializer_o: Ser) -> Result<Ser::Ok, Ser::Error>
-    where
-        Ser: serde::ser::Serializer,
-    {
-        use serde::ser::SerializeSeq;
-        let mut serializer = serializer_o.serialize_seq(None)?;
-
-        if let Some(leaf_span) = self.0.lookup_current() {
-            for span in leaf_span.scope().from_root() {
-                serializer.serialize_element(&SerializableSpan(&span, self.1))?;
-            }
-        }
-
-        serializer.end()
-    }
+    ctx: &'borrow FmtContext<'ctx, S, N>,
+    parent: &'borrow SpanRef<'lookup, S>,
+    leaf: Option<&'borrow JsonSpan>,
 }
 
-struct SerializableSpan<'a, 'b, Span, N>(
-    &'b crate::registry::SpanRef<'a, Span>,
-    std::marker::PhantomData<N>,
-)
+impl<S, N> serde::Serialize for SerializableScope<'_, '_, '_, S, N>
 where
-    Span: for<'lookup> crate::registry::LookupSpan<'lookup>,
-    N: for<'writer> FormatFields<'writer> + 'static;
-
-impl<Span, N> serde::ser::Serialize for SerializableSpan<'_, '_, Span, N>
-where
-    Span: for<'lookup> crate::registry::LookupSpan<'lookup>,
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
     N: for<'writer> FormatFields<'writer> + 'static,
 {
     fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
     where
-        Ser: serde::ser::Serializer,
+        Ser: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq;
+
+        let mut serializer = serializer.serialize_seq(None)?;
+        for span in self.parent.scope().from_root() {
+            if let Some(leaf) = self.leaf.filter(|_| span.id() == self.parent.id()) {
+                serializer.serialize_element(leaf)?;
+            } else {
+                serializer.serialize_element(&JsonSpan::load(self.ctx, &span))?;
+            }
+        }
+        serializer.end()
+    }
+}
+
+struct JsonSpan {
+    name: &'static str,
+    fields: Map<String, Value>,
+}
+
+impl JsonSpan {
+    fn load<S, N>(ctx: &FmtContext<'_, S, N>, span: &SpanRef<'_, S>) -> Self
+    where
+        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+        N: for<'writer> FormatFields<'writer> + 'static,
+    {
+        let fields = ctx.with_span_fields(span, |fields| {
+            fields
+                .filter(|fields| !fields.is_empty())
+                .map(|fields| serde_json::from_str::<Value>(fields))
+        });
+        let fields = match fields {
+            None => Map::new(),
+            Some(Ok(Value::Object(fields))) => fields,
+            Some(Ok(value)) => {
+                let mut fields = Map::new();
+                fields.insert("field".into(), value);
+                fields.insert("field_error".into(), "field was not a valid object".into());
+                fields
+            }
+            Some(Err(error)) => {
+                let mut fields = Map::new();
+                fields.insert("field_error".into(), error.to_string().into());
+                fields
+            }
+        };
+        Self {
+            name: span.name(),
+            fields,
+        }
+    }
+}
+
+impl serde::Serialize for JsonSpan {
+    fn serialize<Ser>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error>
+    where
+        Ser: serde::Serializer,
     {
         let mut serializer = serializer.serialize_map(None)?;
-
-        let ext = self.0.extensions();
-        let data = ext
-            .get::<FormattedFields<N>>()
-            .expect("Unable to find FormattedFields in extensions; this is a bug");
-
-        // TODO: let's _not_ do this, but this resolves
-        // https://github.com/tokio-rs/tracing/issues/391.
-        // We should probably rework this to use a `serde_json::Value` or something
-        // similar in a JSON-specific layer, but I'd (david)
-        // rather have a uglier fix now rather than shipping broken JSON.
-        match serde_json::from_str::<serde_json::Value>(data) {
-            Ok(serde_json::Value::Object(fields)) => {
-                for field in fields {
-                    serializer.serialize_entry(&field.0, &field.1)?;
-                }
+        let mut conflicts = BTreeMap::new();
+        let has_name = self.fields.contains_key("name");
+        for (key, value) in &self.fields {
+            if has_name && matches!(key.as_str(), "name" | "fields") {
+                conflicts.insert(key, value);
+            } else {
+                serializer.serialize_entry(key, value)?;
             }
-            // We have fields for this span which are valid JSON but not an object.
-            // This is probably a bug, so panic if we're in debug mode
-            Ok(_) if cfg!(debug_assertions) => panic!(
-                "span '{}' had malformed fields! this is a bug.\n  error: invalid JSON object\n  fields: {:?}",
-                self.0.metadata().name(),
-                data
-            ),
-            // If we *aren't* in debug mode, it's probably best not to
-            // crash the program, let's log the field found but also an
-            // message saying it's type  is invalid
-            Ok(value) => {
-                serializer.serialize_entry("field", &value)?;
-                serializer.serialize_entry("field_error", "field was no a valid object")?
-            }
-            // We have previously recorded fields for this span
-            // should be valid JSON. However, they appear to *not*
-            // be valid JSON. This is almost certainly a bug, so
-            // panic if we're in debug mode
-            Err(e) if cfg!(debug_assertions) => panic!(
-                "span '{}' had malformed fields! this is a bug.\n  error: {}\n  fields: {:?}",
-                self.0.metadata().name(),
-                e,
-                data
-            ),
-            // If we *aren't* in debug mode, it's probably best not
-            // crash the program, but let's at least make sure it's clear
-            // that the fields are not supposed to be missing.
-            Err(e) => serializer.serialize_entry("field_error", &format!("{}", e))?,
-        };
-        serializer.serialize_entry("name", self.0.metadata().name())?;
+        }
+        if !conflicts.is_empty() {
+            serializer.serialize_entry("fields", &conflicts)?;
+        }
+        serializer.serialize_entry("name", self.name)?;
         serializer.end()
+    }
+}
+
+// Preserve tracing-serde's default event field types and output order. Only
+// colliding values need to be held back from the destination map.
+struct FlattenedFields<'a, M> {
+    inner: M,
+    reserved: &'a [&'static str],
+    conflicts: BTreeMap<String, Value>,
+}
+
+impl<M: SerializeMap> SerializeMap for FlattenedFields<'_, M> {
+    type Ok = M::Ok;
+    type Error = M::Error;
+
+    fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "event fields must serialize as entries",
+        ))
+    }
+
+    fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "event fields must serialize as entries",
+        ))
+    }
+
+    fn serialize_entry<K, V>(&mut self, key: &K, value: &V) -> Result<(), Self::Error>
+    where
+        K: serde::Serialize + ?Sized,
+        V: serde::Serialize + ?Sized,
+    {
+        let key = serde_json::to_value(key).map_err(serde::ser::Error::custom)?;
+        let key = match key {
+            Value::String(key) => key,
+            _ => {
+                return Err(serde::ser::Error::custom(
+                    "event field name must be a string",
+                ))
+            }
+        };
+        if self.reserved.contains(&key.as_str()) {
+            let value = serde_json::to_value(value).map_err(serde::ser::Error::custom)?;
+            self.conflicts.insert(key, value);
+            Ok(())
+        } else {
+            self.inner.serialize_entry(&key, value)
+        }
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.finish()?.end()
+    }
+}
+
+impl<M: SerializeMap> FlattenedFields<'_, M> {
+    fn finish(mut self) -> Result<M, M::Error> {
+        if !self.conflicts.is_empty() {
+            self.inner.serialize_entry("fields", &self.conflicts)?;
+        }
+        Ok(self.inner)
     }
 }
 
@@ -227,8 +291,18 @@ where
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
-        let mut timestamp = String::new();
-        self.timer.format_time(&mut Writer::new(&mut timestamp))?;
+        let timestamp = self.display_timestamp.then(|| {
+            let mut value = String::new();
+            if self
+                .timer
+                .format_time(&mut Writer::new(&mut value))
+                .is_err()
+            {
+                value.clear();
+                value.push_str("<unknown time>");
+            }
+            value
+        });
 
         #[cfg(feature = "tracing-log")]
         let normalized_meta = event.normalized_metadata();
@@ -237,90 +311,142 @@ where
         #[cfg(not(feature = "tracing-log"))]
         let meta = event.metadata();
 
+        let parent = if self.format.display_current_span || self.format.display_span_list {
+            ctx.parent_span()
+        } else {
+            None
+        };
+        let leaf = if self.format.display_current_span {
+            parent.as_ref().map(|span| JsonSpan::load(ctx, span))
+        } else {
+            None
+        };
+        let thread =
+            (self.display_thread_name || self.display_thread_id).then(std::thread::current);
+        let has_thread_name = self.display_thread_name
+            && (!self.display_thread_id
+                || thread.as_ref().and_then(|thread| thread.name()).is_some());
+        let filename = if self.display_filename {
+            meta.file()
+        } else {
+            None
+        };
+        let line_number = if self.display_line_number {
+            meta.line()
+        } else {
+            None
+        };
+
+        // JsonFields uses tracing-serde's streaming path for events, preserving
+        // its existing field order and representations. Custom formatters may
+        // transform/drop fields, but never write arbitrary text into the event.
+        let event_fields = if std::any::TypeId::of::<N>() == std::any::TypeId::of::<JsonFields>() {
+            None
+        } else {
+            let mut fields = String::new();
+            ctx.format_fields(Writer::new(&mut fields), event)?;
+            Some(serde_json::from_str::<Map<String, Value>>(&fields).map_err(|_| fmt::Error)?)
+        };
+
         let mut visit = || {
             let mut serializer = Serializer::new(WriteAdaptor::new(&mut writer));
 
             let mut serializer = serializer.serialize_map(None)?;
 
-            if self.display_timestamp {
-                serializer.serialize_entry("timestamp", &timestamp)?;
+            if let Some(timestamp) = &timestamp {
+                serializer.serialize_entry("timestamp", timestamp)?;
             }
 
             if self.display_level {
                 serializer.serialize_entry("level", &meta.level().as_serde())?;
             }
 
-            let format_field_marker: std::marker::PhantomData<N> = std::marker::PhantomData;
-
-            let current_span = if self.format.display_current_span || self.format.display_span_list
-            {
-                event
-                    .parent()
-                    .and_then(|id| ctx.span(id))
-                    .or_else(|| ctx.lookup_current())
-            } else {
-                None
-            };
-
             if self.format.flatten_event {
-                let mut visitor = tracing_serde::SerdeMapVisitor::new(serializer);
-                event.record(&mut visitor);
+                let keys = [
+                    Some("fields"),
+                    timestamp.is_some().then_some("timestamp"),
+                    self.display_level.then_some("level"),
+                    self.display_target.then_some("target"),
+                    filename.map(|_| "filename"),
+                    line_number.map(|_| "line_number"),
+                    leaf.as_ref().map(|_| "span"),
+                    (self.format.display_span_list && parent.is_some()).then_some("spans"),
+                    has_thread_name.then_some("threadName"),
+                    self.display_thread_id.then_some("threadId"),
+                ];
+                let mut reserved = [""; 10];
+                let mut count = 0;
+                for key in keys.iter().copied().flatten() {
+                    reserved[count] = key;
+                    count += 1;
+                }
 
-                serializer = visitor.take_serializer()?;
+                let mut flattened = FlattenedFields {
+                    inner: serializer,
+                    reserved: &reserved[..count],
+                    conflicts: BTreeMap::new(),
+                };
+                if let Some(fields) = &event_fields {
+                    for (key, value) in fields {
+                        flattened.serialize_entry(key, value)?;
+                    }
+                } else {
+                    let mut visitor = tracing_serde::SerdeMapVisitor::new(flattened);
+                    event.record(&mut visitor);
+                    flattened = visitor.take_serializer()?;
+                }
+                serializer = flattened.finish()?;
+            } else if let Some(fields) = &event_fields {
+                serializer.serialize_entry("fields", fields)?;
             } else {
                 use tracing_serde::fields::AsMap;
                 serializer.serialize_entry("fields", &event.field_map())?;
-            };
+            }
 
             if self.display_target {
                 serializer.serialize_entry("target", meta.target())?;
             }
 
-            if self.display_filename {
-                if let Some(filename) = meta.file() {
-                    serializer.serialize_entry("filename", filename)?;
+            if let Some(filename) = filename {
+                serializer.serialize_entry("filename", filename)?;
+            }
+
+            if let Some(line_number) = line_number {
+                serializer.serialize_entry("line_number", &line_number)?;
+            }
+
+            if let Some(leaf) = &leaf {
+                serializer.serialize_entry("span", leaf)?;
+            }
+
+            if self.format.display_span_list {
+                if let Some(parent) = &parent {
+                    serializer.serialize_entry(
+                        "spans",
+                        &SerializableScope {
+                            ctx,
+                            parent,
+                            leaf: leaf.as_ref(),
+                        },
+                    )?;
                 }
             }
 
-            if self.display_line_number {
-                if let Some(line_number) = meta.line() {
-                    serializer.serialize_entry("line_number", &line_number)?;
-                }
-            }
-
-            if self.format.display_current_span {
-                if let Some(ref span) = current_span {
-                    serializer
-                        .serialize_entry("span", &SerializableSpan(span, format_field_marker))
-                        .unwrap_or(());
-                }
-            }
-
-            if self.format.display_span_list && current_span.is_some() {
-                serializer.serialize_entry(
-                    "spans",
-                    &SerializableContext(&ctx.ctx, format_field_marker),
-                )?;
-            }
-
-            if self.display_thread_name {
-                let current_thread = std::thread::current();
-                match current_thread.name() {
-                    Some(name) => {
-                        serializer.serialize_entry("threadName", name)?;
+            if let Some(thread) = &thread {
+                if self.display_thread_name {
+                    match thread.name() {
+                        Some(name) => serializer.serialize_entry("threadName", name)?,
+                        // Fall back to thread ID when the name is absent and
+                        // there is no separate thread-ID field.
+                        None if !self.display_thread_id => serializer
+                            .serialize_entry("threadName", &format_args!("{:?}", thread.id()))?,
+                        _ => {}
                     }
-                    // fall-back to thread id when name is absent and ids are not enabled
-                    None if !self.display_thread_id => {
-                        serializer
-                            .serialize_entry("threadName", &format!("{:?}", current_thread.id()))?;
-                    }
-                    _ => {}
                 }
-            }
 
-            if self.display_thread_id {
-                serializer
-                    .serialize_entry("threadId", &format!("{:?}", std::thread::current().id()))?;
+                if self.display_thread_id {
+                    serializer.serialize_entry("threadId", &format_args!("{:?}", thread.id()))?;
+                }
             }
 
             serializer.end()
@@ -374,9 +500,7 @@ impl<'a> FormatFields<'a> for JsonFields {
 
     /// Record additional field(s) on an existing span.
     ///
-    /// By default, this appends a space to the current set of fields if it is
-    /// non-empty, and then calls `self.format_fields`. If different behavior is
-    /// required, the default implementation of this method can be overridden.
+    /// Recorded values replace existing values with the same field name.
     fn add_fields(
         &self,
         current: &'a mut FormattedFields<Self>,
@@ -407,10 +531,12 @@ impl<'a> FormatFields<'a> for JsonFields {
         // then, we could store fields as JSON values, and add to them
         // without having to parse and re-serialize.
         let mut new = String::new();
-        let map: BTreeMap<&'_ str, serde_json::Value> =
-            serde_json::from_str(current).map_err(|_| fmt::Error)?;
+        let map: BTreeMap<String, Value> = serde_json::from_str(current).map_err(|_| fmt::Error)?;
         let mut v = JsonVisitor::new(&mut new);
-        v.values = map;
+        v.values = map
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect();
         fields.record(&mut v);
         v.finish()?;
         current.fields = new;
@@ -424,7 +550,7 @@ impl<'a> FormatFields<'a> for JsonFields {
 /// [visitor]: crate::field::Visit
 /// [`MakeVisitor`]: crate::field::MakeVisitor
 pub struct JsonVisitor<'a> {
-    values: BTreeMap<&'a str, serde_json::Value>,
+    values: BTreeMap<Cow<'static, str>, Value>,
     writer: &'a mut dyn Write,
 }
 
@@ -439,8 +565,6 @@ impl<'a> JsonVisitor<'a> {
     ///
     /// # Arguments
     /// - `writer`: the writer to format to.
-    /// - `is_empty`: whether or not any fields have been previously written to
-    ///   that writer.
     pub fn new(writer: &'a mut dyn Write) -> Self {
         Self {
             values: BTreeMap::new(),
@@ -462,7 +586,7 @@ impl crate::field::VisitOutput<fmt::Result> for JsonVisitor<'_> {
             let mut ser_map = serializer.serialize_map(None)?;
 
             for (k, v) in self.values {
-                ser_map.serialize_entry(k, &v)?;
+                ser_map.serialize_entry(&*k, &v)?;
             }
 
             ser_map.end()
@@ -494,60 +618,74 @@ impl field::Visit for JsonVisitor<'_> {
             }
         };
 
-        self.values.insert(field.name(), value);
+        self.values.insert(json_field_name(field).into(), value);
     }
 
     /// Visit a double precision floating point value.
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.values
-            .insert(field.name(), serde_json::Value::from(value));
+        self.values.insert(
+            json_field_name(field).into(),
+            serde_json::Value::from(value),
+        );
     }
 
     /// Visit a signed 64-bit integer value.
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.values
-            .insert(field.name(), serde_json::Value::from(value));
+        self.values.insert(
+            json_field_name(field).into(),
+            serde_json::Value::from(value),
+        );
     }
 
     /// Visit an unsigned 64-bit integer value.
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.values
-            .insert(field.name(), serde_json::Value::from(value));
+        self.values.insert(
+            json_field_name(field).into(),
+            serde_json::Value::from(value),
+        );
     }
 
     /// Visit a boolean value.
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.values
-            .insert(field.name(), serde_json::Value::from(value));
+        self.values.insert(
+            json_field_name(field).into(),
+            serde_json::Value::from(value),
+        );
     }
 
     /// Visit a string value.
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.values
-            .insert(field.name(), serde_json::Value::from(value));
+        self.values.insert(
+            json_field_name(field).into(),
+            serde_json::Value::from(value),
+        );
     }
 
     fn record_bytes(&mut self, field: &Field, value: &[u8]) {
-        self.values
-            .insert(field.name(), serde_json::Value::from(value));
+        self.values.insert(
+            json_field_name(field).into(),
+            serde_json::Value::from(value),
+        );
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        match field.name() {
-            // Skip fields that are actually log metadata that have already been handled
-            #[cfg(feature = "tracing-log")]
-            name if name.starts_with("log.") => (),
-            name if name.starts_with("r#") => {
-                self.values
-                    .insert(&name[2..], serde_json::Value::from(format!("{:?}", value)));
-            }
-            name => {
-                self.values
-                    .insert(name, serde_json::Value::from(format!("{:?}", value)));
-            }
-        };
+        // Skip fields that are actually log metadata that have already been handled.
+        #[cfg(feature = "tracing-log")]
+        if field.name().starts_with("log.") {
+            return;
+        }
+        self.values.insert(
+            json_field_name(field).into(),
+            Value::String(format!("{value:?}")),
+        );
     }
 }
+
+fn json_field_name(field: &Field) -> &'static str {
+    let name = field.name();
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -555,7 +693,248 @@ mod test {
     use tracing::{self, subscriber::with_default};
 
     use std::fmt;
-    use std::path::Path;
+
+    #[test]
+    fn fmt_audit_json_explicit_ancestry_and_lifecycle() {
+        let output = MockMakeWriter::default();
+        let subscriber = subscriber()
+            .with_writer(output.clone())
+            .with_span_events(FmtSpan::FULL)
+            .without_time()
+            .finish();
+        with_default(subscriber, || {
+            let root = tracing::info_span!(parent: None, "root", identity = "R");
+            let child = tracing::info_span!(parent: &root, "child", identity = "B");
+            let ambient = tracing::info_span!(parent: None, "ambient", identity = "A");
+            let _entered = ambient.enter();
+            let json = output.get_string();
+            let new = json
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|event| event["span"]["identity"] == "B")
+                .unwrap();
+            assert_eq!(new["fields"]["message"], "new");
+            assert_eq!(new["spans"][0]["identity"], "R");
+            assert_eq!(new["spans"][1], new["span"]);
+
+            tracing::info!(parent: None, "detached");
+            let detached = parse_as_json(&output);
+            assert_eq!(detached["fields"]["message"], "detached");
+            assert!(detached.get("span").is_none());
+            assert!(detached.get("spans").is_none());
+
+            tracing::info!("ambient");
+            let contextual = parse_as_json(&output);
+            assert_eq!(contextual["span"]["identity"], "A");
+            assert_eq!(contextual["spans"][0], contextual["span"]);
+
+            tracing::info!(parent: &child, "explicit");
+            let explicit = parse_as_json(&output);
+            assert_eq!(explicit["span"]["identity"], "B");
+            assert_eq!(explicit["spans"][0]["identity"], "R");
+            assert_eq!(explicit["spans"][1], explicit["span"]);
+
+            let entered = child.enter();
+            let _ = output.get_string();
+            drop(entered);
+            let exit = parse_as_json(&output);
+            assert_eq!(exit["fields"]["message"], "exit");
+            assert_eq!(exit["spans"][0]["identity"], "R");
+            assert_eq!(exit["spans"][1], exit["span"]);
+            drop(child);
+            let close = parse_as_json(&output);
+            assert_eq!(close["fields"]["message"], "close");
+            assert_eq!(close["spans"][0]["identity"], "R");
+            assert_eq!(close["spans"][1], close["span"]);
+        });
+    }
+
+    #[test]
+    fn fmt_audit_json_span_updates_escaped_and_raw_keys() {
+        let output = MockMakeWriter::default();
+        let subscriber = subscriber()
+            .with_writer(output.clone())
+            .without_time()
+            .finish();
+        with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "keys",
+                "back\\slash" = 1,
+                "quo\"te" = 2,
+                "new\nline" = 3,
+                "été" = 4,
+                "r#type" = 5,
+                "r#match" = ?6,
+                plain = field::Empty
+            );
+            let _entered = span.enter();
+            span.record("plain", 7);
+            span.record("r#type", field::debug(8));
+            span.record("r#match", 9);
+            tracing::info!("recorded");
+            let event = parse_as_json(&output);
+            let value = &event["span"];
+            assert_eq!(value["back\\slash"], 1);
+            assert_eq!(value["quo\"te"], 2);
+            assert_eq!(value["new\nline"], 3);
+            assert_eq!(value["été"], 4);
+            assert_eq!(value["plain"], 7);
+            assert_eq!(value["type"], "8");
+            assert_eq!(value["match"], 9);
+            assert!(value.get("r#type").is_none());
+            assert!(value.get("r#match").is_none());
+        });
+    }
+
+    #[test]
+    fn fmt_audit_json_metadata_collisions_preserve_both_values() {
+        let output = MockMakeWriter::default();
+        let subscriber = subscriber()
+            .with_writer(output.clone())
+            .without_time()
+            .with_span_list(false)
+            .flatten_event(true)
+            .finish();
+        with_default(subscriber, || {
+            let span =
+                tracing::info_span!("span metadata", name = "user name", fields = "user fields");
+            let _entered = span.enter();
+            tracing::info!(target: "metadata target", level = "user level",
+                target = "user target", fields = "user event fields", ordinary = 1);
+        });
+        let raw = output.get_string();
+        let object: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(object["level"], "INFO");
+        assert_eq!(object["target"], "metadata target");
+        assert_eq!(object["fields"]["level"], "user level");
+        assert_eq!(object["fields"]["target"], "user target");
+        assert_eq!(object["fields"]["fields"], "user event fields");
+        assert_eq!(object["ordinary"], 1);
+        assert_eq!(object["span"]["name"], "span metadata");
+        assert_eq!(object["span"]["fields"]["name"], "user name");
+        assert_eq!(object["span"]["fields"]["fields"], "user fields");
+        for entry in [
+            r#""level":"user level""#,
+            r#""level":"INFO""#,
+            r#""target":"user target""#,
+            r#""target":"metadata target""#,
+            r#""name":"user name""#,
+            r#""name":"span metadata""#,
+        ] {
+            assert_eq!(raw.matches(entry).count(), 1, "{raw}");
+        }
+    }
+
+    #[test]
+    fn fmt_audit_json_failed_or_disabled_timer_never_discards_the_event() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct FailingTimer(Arc<AtomicUsize>);
+        impl FormatTime for FailingTimer {
+            fn format_time(&self, w: &mut Writer<'_>) -> fmt::Result {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                w.write_str("partial time")?;
+                Err(fmt::Error)
+            }
+        }
+
+        let writer = MockMakeWriter::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let disabled = subscriber()
+            .with_writer(writer.clone())
+            .without_time()
+            .with_timer(FailingTimer(calls.clone()))
+            .finish();
+        with_default(disabled, || tracing::info!(known = 37, "disabled"));
+        let no_time = parse_as_json(&writer);
+        assert_eq!(no_time["fields"]["known"], 37);
+        assert!(no_time.get("timestamp").is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let enabled = subscriber()
+            .with_writer(writer.clone())
+            .with_timer(FailingTimer(calls.clone()))
+            .finish();
+        with_default(enabled, || tracing::info!(known = 64, "enabled"));
+        let time = parse_as_json(&writer);
+        assert_eq!(time["fields"]["known"], 64);
+        assert_eq!(time["timestamp"], "<unknown time>");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fmt_audit_json_span_writer_failure_is_returned() {
+        use crate::layer::Layer as _;
+        use crate::Registry;
+
+        struct RejectSpan(bool);
+        impl Write for RejectSpan {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if text == "span" && !self.0 {
+                    self.0 = true;
+                    Err(fmt::Error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        struct Check;
+        impl FormatEvent<Registry, JsonFields> for Check {
+            fn format_event(
+                &self,
+                ctx: &FmtContext<'_, Registry, JsonFields>,
+                _: Writer<'_>,
+                event: &Event<'_>,
+            ) -> fmt::Result {
+                let json = Format::default().json().without_time();
+                let mut writer = RejectSpan(false);
+                let result = json.format_event(ctx, Writer::new(&mut writer), event);
+                assert!(writer.0);
+                assert!(result.is_err());
+                Ok(())
+            }
+        }
+
+        let subscriber = crate::fmt::layer()
+            .fmt_fields(JsonFields::new())
+            .event_format(Check)
+            .with_subscriber(Registry::default());
+        with_default(subscriber, || {
+            let span = tracing::info_span!("writer_failure");
+            let _entered = span.enter();
+            tracing::info!("check writer propagation");
+        });
+    }
+
+    #[test]
+    fn fmt_audit_json_custom_fields_transform_span_and_event() {
+        struct Custom;
+        impl<'a> FormatFields<'a> for Custom {
+            fn format_fields<R: RecordFields>(&self, mut writer: Writer<'a>, _: R) -> fmt::Result {
+                writer.write_str(r#"{"redacted":true}"#)
+            }
+        }
+
+        let writer = MockMakeWriter::default();
+        let subscriber = subscriber()
+            .fmt_fields(Custom)
+            .with_writer(writer.clone())
+            .without_time()
+            .finish();
+        with_default(subscriber, || {
+            let span = tracing::info_span!("user", secret = "span");
+            let _entered = span.enter();
+            tracing::info!(secret = "event");
+        });
+        let output = parse_as_json(&writer);
+        assert_eq!(output["fields"], serde_json::json!({"redacted": true}));
+        assert_eq!(
+            output["span"],
+            serde_json::json!({"redacted": true, "name": "user"})
+        );
+    }
 
     struct MockTime;
     impl FormatTime for MockTime {
@@ -591,15 +970,7 @@ mod test {
 
     #[test]
     fn json_filename() {
-        let current_path = Path::new("tracing-subscriber")
-            .join("src")
-            .join("fmt")
-            .join("format")
-            .join("json.rs")
-            .to_str()
-            .expect("path must be valid unicode")
-            // escape windows backslashes
-            .replace('\\', "\\\\");
+        let current_path = file!().replace('\\', "\\\\");
         let expected =
             &format!("{}{}{}",
                     "{\"timestamp\":\"fake time\",\"level\":\"INFO\",\"span\":{\"answer\":42,\"name\":\"json_span\",\"number\":3},\"spans\":[{\"answer\":42,\"name\":\"json_span\",\"number\":3}],\"target\":\"tracing_subscriber::fmt::format::json::test\",\"filename\":\"",

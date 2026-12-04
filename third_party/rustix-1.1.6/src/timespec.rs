@@ -20,7 +20,7 @@ pub struct Timespec {
     /// Seconds.
     pub tv_sec: Secs,
 
-    /// Nanoseconds. Must be less than 1_000_000_000.
+    /// Nanoseconds. A normalized value is in `0..1_000_000_000`.
     ///
     /// When passed to [`rustix::fs::utimensat`], this field may instead be
     /// assigned the values [`UTIME_NOW`] or [`UTIME_OMIT`].
@@ -104,20 +104,13 @@ impl Timespec {
     /// );
     /// ```
     pub const fn checked_add(self, rhs: Self) -> Option<Self> {
-        if let Some(mut tv_sec) = self.tv_sec.checked_add(rhs.tv_sec) {
-            let mut tv_nsec = self.tv_nsec + rhs.tv_nsec;
-            if tv_nsec >= 1_000_000_000 {
-                tv_nsec -= 1_000_000_000;
-                if let Some(carried_sec) = tv_sec.checked_add(1) {
-                    tv_sec = carried_sec;
-                } else {
-                    return None;
-                }
-            }
-            Some(Self { tv_sec, tv_nsec })
-        } else {
-            None
+        let mut tv_nsec = self.tv_nsec + rhs.tv_nsec;
+        let mut tv_sec = self.tv_sec as i128 + rhs.tv_sec as i128;
+        if tv_nsec >= 1_000_000_000 {
+            tv_nsec -= 1_000_000_000;
+            tv_sec += 1;
         }
+        Self::from_wide_seconds(tv_sec, tv_nsec)
     }
 
     /// Checked `Timespec` subtraction. Returns `None` if overflow occurred.
@@ -173,19 +166,24 @@ impl Timespec {
     /// );
     /// ```
     pub const fn checked_sub(self, rhs: Self) -> Option<Self> {
-        if let Some(mut tv_sec) = self.tv_sec.checked_sub(rhs.tv_sec) {
-            let mut tv_nsec = self.tv_nsec - rhs.tv_nsec;
-            if tv_nsec < 0 {
-                tv_nsec += 1_000_000_000;
-                if let Some(borrowed_sec) = tv_sec.checked_sub(1) {
-                    tv_sec = borrowed_sec;
-                } else {
-                    return None;
-                }
-            }
-            Some(Self { tv_sec, tv_nsec })
-        } else {
+        let mut tv_nsec = self.tv_nsec - rhs.tv_nsec;
+        let mut tv_sec = self.tv_sec as i128 - rhs.tv_sec as i128;
+        if tv_nsec < 0 {
+            tv_nsec += 1_000_000_000;
+            tv_sec -= 1;
+        }
+        Self::from_wide_seconds(tv_sec, tv_nsec)
+    }
+
+    // The carry or borrow can bring a seconds sum or difference back into range.
+    const fn from_wide_seconds(tv_sec: i128, tv_nsec: Nsecs) -> Option<Self> {
+        if tv_sec < Secs::MIN as i128 || tv_sec > Secs::MAX as i128 {
             None
+        } else {
+            Some(Self {
+                tv_sec: tv_sec as Secs,
+                tv_nsec,
+            })
         }
     }
 
@@ -240,6 +238,8 @@ impl Timespec {
     }
 }
 
+/// Converts a normalized, nonnegative timestamp to a duration. Filesystem
+/// timestamp sentinels are not normalized values and must not be passed here.
 impl TryFrom<Timespec> for Duration {
     type Error = TryFromIntError;
 
@@ -332,11 +332,24 @@ impl From<Timespec> for LibcTimespec {
     fn from(t: Timespec) -> Self {
         Self {
             tv_sec: t.tv_sec,
-            tv_nsec: t.tv_nsec as _,
+            // Keep unrepresentable values invalid for the receiving syscall.
+            // The ordinary nanosecond range and both UTIME_* sentinels fit in i32.
+            tv_nsec: i32::try_from(t.tv_nsec).unwrap_or(-1),
             padding: core::mem::MaybeUninit::uninit(),
         }
     }
 }
+#[cfg(all(test, fix_y2038))]
+#[test]
+fn time64_narrowing_keeps_out_of_range_nanoseconds_invalid() {
+    for nsec in [0, 999_999_999, 1_073_741_822, 1_073_741_823] {
+        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, nsec as i32);
+    }
+    for nsec in [4_294_967_296, -4_294_967_296, 5_368_709_118, 5_368_709_119] {
+        assert_eq!(LibcTimespec::from(Timespec { tv_sec: 1, tv_nsec: nsec }).tv_nsec, -1);
+    }
+}
+
 
 #[cfg(not(fix_y2038))]
 pub(crate) fn as_libc_timespec_ptr(timespec: &Timespec) -> *const c::timespec {
@@ -380,7 +393,7 @@ pub(crate) fn fix_negative_nsecs(
     #[cold]
     fn adjust(secs: &mut c::time_t, nsecs: c::c_long) -> c::c_long {
         assert!(nsecs >= -1_000_000_000);
-        assert!(*secs < 0);
+        assert!(*secs <= 0);
         assert!(*secs > c::time_t::MIN);
         *secs -= 1;
         nsecs + 1_000_000_000
@@ -399,14 +412,103 @@ mod tests {
     #[cfg(apple)]
     #[test]
     fn test_negative_timestamps() {
-        let mut secs = -59;
-        let mut nsecs = -900_000_000;
-        (secs, nsecs) = fix_negative_nsecs(secs, nsecs);
-        assert_eq!(secs, -60);
-        assert_eq!(nsecs, 100_000_000);
-        (secs, nsecs) = fix_negative_nsecs(secs, nsecs);
-        assert_eq!(secs, -60);
-        assert_eq!(nsecs, 100_000_000);
+        for ((secs, nsecs), expected) in [
+            ((0, -1), (-1, 999_999_999)),
+            ((0, -999_999_999), (-1, 1)),
+            ((-59, -900_000_000), (-60, 100_000_000)),
+            ((-1, 999_999_999), (-1, 999_999_999)),
+            ((c::time_t::MIN + 1, -1), (c::time_t::MIN, 999_999_999)),
+        ] {
+            let normalized = fix_negative_nsecs(secs, nsecs);
+            assert_eq!(normalized, expected);
+            assert_eq!(fix_negative_nsecs(normalized.0, normalized.1), expected);
+        }
+    }
+
+    #[cfg(apple)]
+    #[test]
+    #[should_panic]
+    fn test_negative_timestamp_underflow() {
+        fix_negative_nsecs(c::time_t::MIN, -1);
+    }
+
+    const fn ts(tv_sec: Secs, tv_nsec: Nsecs) -> Timespec {
+        Timespec { tv_sec, tv_nsec }
+    }
+
+    #[test]
+    fn checked_arithmetic_at_extremes() {
+        const N: i128 = 1_000_000_000;
+        let seconds = [
+            Secs::MIN,
+            Secs::MIN + 1,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            Secs::MAX - 1,
+            Secs::MAX,
+        ];
+        let nanos = [0, 1, 499_999_999, 500_000_000, 999_999_998, 999_999_999];
+
+        let total = |t: Timespec| t.tv_sec as i128 * N + t.tv_nsec as i128;
+        let normalized = |value: i128| {
+            let sec = value.div_euclid(N);
+            Secs::try_from(sec)
+                .ok()
+                .map(|sec| ts(sec, value.rem_euclid(N) as Nsecs))
+        };
+
+        for a_s in seconds {
+            for a_ns in nanos {
+                let a = ts(a_s, a_ns);
+                for b_s in seconds {
+                    for b_ns in nanos {
+                        let b = ts(b_s, b_ns);
+                        assert_eq!(
+                            a.checked_add(b),
+                            normalized(total(a) + total(b)),
+                            "{a:?} + {b:?}"
+                        );
+                        assert_eq!(
+                            a.checked_sub(b),
+                            normalized(total(a) - total(b)),
+                            "{a:?} - {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_boundary_add_operators() {
+        const ADD: Option<Timespec> = ts(Secs::MIN, 999_999_999).checked_add(ts(-1, 1));
+        assert_eq!(ADD, Some(ts(Secs::MIN, 0)));
+
+        let mut a = ts(Secs::MIN, 999_999_999);
+        assert_eq!(a + ts(-1, 1), ts(Secs::MIN, 0));
+        a += ts(-1, 1);
+        assert_eq!(a, ts(Secs::MIN, 0));
+    }
+
+    #[test]
+    fn overflow_boundary_sub_operators() {
+        const SUB: Option<Timespec> = ts(Secs::MAX, 0).checked_sub(ts(-1, 1));
+        assert_eq!(SUB, Some(ts(Secs::MAX, 999_999_999)));
+
+        let mut b = ts(Secs::MAX, 0);
+        assert_eq!(b - ts(-1, 1), ts(Secs::MAX, 999_999_999));
+        b -= ts(-1, 1);
+        assert_eq!(b, ts(Secs::MAX, 999_999_999));
+        assert_eq!(-ts(Secs::MIN, 1), ts(Secs::MAX, 999_999_999));
+    }
+
+    #[test]
+    #[should_panic]
+    fn negation_overflows_at_exact_minimum() {
+        let _ = -ts(Secs::MIN, 0);
     }
 
     #[test]

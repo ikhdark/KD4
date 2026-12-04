@@ -345,7 +345,8 @@ pub(crate) fn tcflow(fd: BorrowedFd<'_>, action: Action) -> io::Result<()> {
 pub(crate) fn tcgetsid(fd: BorrowedFd<'_>) -> io::Result<Pid> {
     unsafe {
         let pid = ret_pid_t(c::tcgetsid(borrowed_fd(fd)))?;
-        Ok(Pid::from_raw_unchecked(pid))
+        // The terminal's session can exist but not be visible in this namespace.
+        Pid::from_raw(pid).ok_or(io::Errno::OPNOTSUPP)
     }
 }
 
@@ -412,10 +413,10 @@ pub(crate) fn set_speed(termios: &mut Termios, arbitrary_speed: u32) -> io::Resu
 #[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
 #[inline]
 pub(crate) fn set_output_speed(termios: &mut Termios, arbitrary_speed: u32) -> io::Result<()> {
-    #[cfg(bsd)]
+    #[cfg(any(bsd, target_os = "nto"))]
     let encoded_speed = arbitrary_speed;
 
-    #[cfg(not(bsd))]
+    #[cfg(not(any(bsd, target_os = "nto")))]
     let encoded_speed = match crate::termios::speed::encode(arbitrary_speed) {
         Some(encoded_speed) => encoded_speed,
         #[cfg(linux_kernel)]
@@ -452,10 +453,10 @@ pub(crate) fn set_output_speed(termios: &mut Termios, arbitrary_speed: u32) -> i
 #[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
 #[inline]
 pub(crate) fn set_input_speed(termios: &mut Termios, arbitrary_speed: u32) -> io::Result<()> {
-    #[cfg(bsd)]
+    #[cfg(any(bsd, target_os = "nto"))]
     let encoded_speed = arbitrary_speed;
 
-    #[cfg(not(bsd))]
+    #[cfg(not(any(bsd, target_os = "nto")))]
     let encoded_speed = match crate::termios::speed::encode(arbitrary_speed) {
         Some(encoded_speed) => encoded_speed,
         #[cfg(linux_kernel)]

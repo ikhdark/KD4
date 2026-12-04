@@ -77,7 +77,11 @@ pub(crate) fn clock_getres(id: ClockId) -> Timespec {
     #[cfg(not(fix_y2038))]
     unsafe {
         let mut timespec = MaybeUninit::<Timespec>::uninit();
-        let _ = c::clock_getres(id as c::clockid_t, as_libc_timespec_mut_ptr(&mut timespec));
+        ret(c::clock_getres(
+            id as c::clockid_t,
+            as_libc_timespec_mut_ptr(&mut timespec),
+        ))
+        .unwrap();
         timespec.assume_init()
     }
 }
@@ -274,7 +278,7 @@ pub(crate) fn clock_settime(id: ClockId, timespec: Timespec) -> io::Result<()> {
             unsafe {
                 let mut new_timespec = core::mem::zeroed::<LibcTimespec>();
                 new_timespec.tv_sec = timespec.tv_sec;
-                new_timespec.tv_nsec = timespec.tv_nsec as _;
+                new_timespec.tv_nsec = timespec.tv_nsec.try_into().map_err(|_| io::Errno::INVAL)?;
                 return ret(libc_clock_settime(id as c::clockid_t, &new_timespec));
             }
         }
@@ -304,7 +308,7 @@ fn clock_settime_old(id: ClockId, timespec: Timespec) -> io::Result<()> {
             .tv_sec
             .try_into()
             .map_err(|_| io::Errno::OVERFLOW)?,
-        tv_nsec: timespec.tv_nsec as _,
+        tv_nsec: timespec.tv_nsec.try_into().map_err(|_| io::Errno::INVAL)?,
     };
 
     unsafe { ret(c::clock_settime(id as c::clockid_t, &old_timespec)) }
@@ -433,11 +437,11 @@ fn timerfd_settime_old(
         },
         it_value: Timespec {
             tv_sec: old_result
-                .it_interval
+                .it_value
                 .tv_sec
                 .try_into()
                 .map_err(|_| io::Errno::OVERFLOW)?,
-            tv_nsec: old_result.it_interval.tv_nsec as _,
+            tv_nsec: old_result.it_value.tv_nsec as _,
         },
     })
 }
@@ -506,11 +510,11 @@ fn timerfd_gettime_old(fd: BorrowedFd<'_>) -> io::Result<Itimerspec> {
         },
         it_value: Timespec {
             tv_sec: old_result
-                .it_interval
+                .it_value
                 .tv_sec
                 .try_into()
                 .map_err(|_| io::Errno::OVERFLOW)?,
-            tv_nsec: old_result.it_interval.tv_nsec as _,
+            tv_nsec: old_result.it_value.tv_nsec as _,
         },
     })
 }

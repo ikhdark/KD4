@@ -59,6 +59,10 @@ impl ChildWrapper for KillOnDropChild {
 	fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
 		self.inner.as_mut().unwrap().as_mut()
 	}
+	#[cfg(windows)]
+	fn process_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+		self.inner().process_handle()
+	}
 	fn into_inner(mut self: Box<Self>) -> Box<dyn ChildWrapper> {
 		self.inner.take().unwrap()
 	}

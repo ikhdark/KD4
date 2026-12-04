@@ -21,10 +21,77 @@ pub struct Event {
     inner: kevent_t,
 }
 
+#[cfg(target_os = "netbsd")]
+fn netbsd_has_timer_unit_flags() -> bool {
+    use core::mem::MaybeUninit;
+
+    let mut info = MaybeUninit::<c::utsname>::uninit();
+    // SAFETY: uname initializes the output on success.
+    let info = unsafe {
+        if c::uname(info.as_mut_ptr()) != 0 {
+            return false;
+        }
+        info.assume_init()
+    };
+    // The release starts with the decimal major version (e.g. "10.1").
+    let major = info
+        .release
+        .iter()
+        .map(|&byte| byte as u8)
+        .take_while(u8::is_ascii_digit)
+        .fold(0_u32, |n, digit| {
+            n.saturating_mul(10).saturating_add(u32::from(digit - b'0'))
+        });
+    major >= 10
+}
+
+#[cfg(any(apple, target_os = "freebsd", target_os = "netbsd"))]
+fn exact_timer_value(timer: Option<Duration>) -> (u128, u32) {
+    match timer {
+        None => (intptr_t::MAX as u128, c::NOTE_SECONDS),
+        Some(timer) => {
+            let fraction = timer.subsec_nanos();
+            if fraction == 0 {
+                (timer.as_secs().into(), c::NOTE_SECONDS)
+            } else if fraction % 1_000_000 == 0 {
+                (timer.as_millis(), 0) // Default native unit.
+            } else if fraction % 1_000 == 0 {
+                (timer.as_micros(), c::NOTE_USECONDS)
+            } else {
+                (timer.as_nanos(), c::NOTE_NSECONDS)
+            }
+        }
+    }
+}
+
+fn decode_timer_interval(data: u64, flags: u32) -> Option<Duration> {
+    match flags {
+        #[cfg(any(apple, target_os = "freebsd", target_os = "netbsd"))]
+        c::NOTE_SECONDS => Some(Duration::from_secs(data)),
+        #[cfg(any(apple, target_os = "freebsd", target_os = "netbsd"))]
+        c::NOTE_USECONDS => Some(Duration::from_micros(data)),
+        #[cfg(any(apple, target_os = "freebsd", target_os = "netbsd"))]
+        c::NOTE_NSECONDS => Some(Duration::from_nanos(data)),
+        0 => Some(Duration::from_millis(data)),
+        _ => None,
+    }
+}
+
 impl Event {
     /// Create a new `Event`.
-    #[allow(clippy::needless_update)]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the filter is unknown or its timer interval does not fit
+    /// the native event data field. See [`Self::try_new`] to handle errors.
     pub fn new(filter: EventFilter, flags: EventFlags, udata: isize) -> Event {
+        Self::try_new(filter, flags, udata).expect("invalid kqueue event")
+    }
+
+    /// Create a new `Event`, returning `INVAL` for an unknown filter or
+    /// `OVERFLOW` if a timer interval does not fit.
+    #[allow(clippy::needless_update)]
+    pub fn try_new(filter: EventFilter, flags: EventFlags, udata: isize) -> io::Result<Event> {
         let (ident, data, filter, fflags) = match filter {
             EventFilter::Read(fd) => (fd as uintptr_t, 0, c::EVFILT_READ, 0),
             EventFilter::Write(fd) => (fd as _, 0, c::EVFILT_WRITE, 0),
@@ -36,23 +103,19 @@ impl Event {
             }
             EventFilter::Signal { signal, times: _ } => (signal as _, 0, c::EVFILT_SIGNAL, 0),
             EventFilter::Timer { ident, timer } => {
-                #[cfg(any(apple, target_os = "freebsd", target_os = "netbsd"))]
-                let (data, fflags) = match timer {
-                    Some(timer) => {
-                        if timer.subsec_millis() == 0 {
-                            (timer.as_secs() as _, c::NOTE_SECONDS)
-                        } else if timer.subsec_nanos() == 0 {
-                            (timer.as_micros() as _, c::NOTE_USECONDS)
-                        } else {
-                            (timer.as_nanos() as _, c::NOTE_NSECONDS)
-                        }
-                    }
-                    None => (intptr_t::MAX, c::NOTE_SECONDS),
-                };
+                #[cfg(any(apple, target_os = "freebsd"))]
+                let (data, fflags) = exact_timer_value(timer);
                 #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
-                let (data, fflags) = match timer {
-                    Some(timer) => (timer.as_millis() as _, 0),
-                    None => (intptr_t::MAX, 0),
+                let (data, fflags) = (timer.map_or(intptr_t::MAX as u128, |t| t.as_millis()), 0);
+                #[cfg(target_os = "netbsd")]
+                let (data, fflags) = if netbsd_has_timer_unit_flags() {
+                    exact_timer_value(timer)
+                } else {
+                    // NetBSD before 10 uses milliseconds and rejects zero.
+                    let millis = timer.map_or(intptr_t::MAX as u128, |t| {
+                        (t.as_nanos() + 999_999) / 1_000_000
+                    });
+                    (millis, 0)
                 };
 
                 (ident as _, data, c::EVFILT_TIMER, fflags)
@@ -63,19 +126,17 @@ impl Event {
                 flags,
                 user_flags,
             } => (ident as _, 0, c::EVFILT_USER, flags.bits() | user_flags.0),
-            EventFilter::Unknown => panic!("unknown filter"),
+            EventFilter::Unknown => return Err(io::Errno::INVAL),
         };
 
-        Event {
+        Ok(Event {
             inner: kevent_t {
                 ident,
                 filter: filter as _,
                 flags: flags.bits() as _,
                 fflags,
-                data: {
-                    // On OpenBSD, data is an `i64` and not an `isize`.
-                    data as _
-                },
+                // OpenBSD and modern FreeBSD may have data wider than intptr_t.
+                data: data.try_into().map_err(|_| io::Errno::OVERFLOW)?,
                 udata: {
                     // On NetBSD, udata is an `isize` and not a pointer.
                     // TODO: Strict provenance, prevent int-to-ptr cast.
@@ -83,7 +144,7 @@ impl Event {
                 },
                 ..unsafe { zeroed() }
             },
-        }
+        })
     }
 
     /// Get the event flags for this event.
@@ -106,7 +167,33 @@ impl Event {
     }
 
     /// Get the filter of this event.
+    ///
+    /// The interval is not available from a returned timer event. Its
+    /// `timer` field is always `None`; use [`Self::timer_expirations`]
+    /// for the expiration count.
     pub fn filter(&self) -> EventFilter {
+        self.filter_with_timer_interval(false)
+    }
+
+    /// Get the filter of an event created for registration with [`Self::new`]
+    /// or [`Self::try_new`], including its encoded timer interval. Do not
+    /// use this on events retrieved from the kernel.
+    pub fn registration_filter(&self) -> EventFilter {
+        self.filter_with_timer_interval(true)
+    }
+
+    /// Get the expiration count of a timer event retrieved from the kernel.
+    /// Returns `None` for other filters or for error/receipt events.
+    /// This is not meaningful on events created for registration.
+    pub fn timer_expirations(&self) -> Option<u64> {
+        if self.inner.filter == c::EVFILT_TIMER as _ && !self.flags().contains(EventFlags::ERROR) {
+            u64::try_from(self.inner.data).ok()
+        } else {
+            None
+        }
+    }
+
+    fn filter_with_timer_interval(&self, registration: bool) -> EventFilter {
         match self.inner.filter as _ {
             c::EVFILT_READ => EventFilter::Read(self.inner.ident as _),
             c::EVFILT_WRITE => EventFilter::Write(self.inner.ident as _),
@@ -126,22 +213,10 @@ impl Event {
             },
             c::EVFILT_TIMER => EventFilter::Timer {
                 ident: self.inner.ident as _,
-                timer: {
-                    let (data, fflags) = (self.inner.data, self.inner.fflags);
-                    #[cfg(not(any(apple, target_os = "freebsd", target_os = "netbsd")))]
-                    let _ = fflags;
-                    #[cfg(any(apple, target_os = "freebsd", target_os = "netbsd"))]
-                    match fflags as _ {
-                        c::NOTE_SECONDS => Some(Duration::from_secs(data as _)),
-                        c::NOTE_USECONDS => Some(Duration::from_micros(data as _)),
-                        c::NOTE_NSECONDS => Some(Duration::from_nanos(data as _)),
-                        _ => {
-                            // Unknown timer flags.
-                            None
-                        }
-                    }
-                    #[cfg(any(target_os = "dragonfly", target_os = "openbsd"))]
-                    Some(Duration::from_millis(data as _))
+                timer: if registration {
+                    decode_timer_interval(self.inner.data as u64, self.inner.fflags)
+                } else {
+                    None
                 },
             },
             #[cfg(any(apple, freebsdlike))]
@@ -206,7 +281,11 @@ pub enum EventFilter {
         /// The identifier for this event.
         ident: intptr_t,
 
-        /// The duration for this event.
+        /// The requested interval when registering a timer. OpenBSD and
+        /// DragonFly BSD truncate fractional milliseconds (including positive
+        /// durations below 1 ms). Before NetBSD 10, fractional milliseconds
+        /// round up. These platforms use the native default millisecond unit.
+        /// For retrieved events, use [`Event::timer_expirations`] instead.
         timer: Option<Duration>,
     },
 
@@ -401,6 +480,8 @@ pub fn kqueue() -> io::Result<OwnedFd> {
 /// Note: in order to receive events, make sure to allocate capacity in the
 /// eventlist! Otherwise, the function will return immediately.
 ///
+/// Returns [`io::Errno::OVERFLOW`] if the timeout cannot be represented.
+///
 /// # Safety
 ///
 /// The file descriptors referred to by the `Event` structs must be valid for
@@ -424,10 +505,17 @@ pub unsafe fn kevent(
     eventlist: &mut Vec<Event>,
     timeout: Option<Duration>,
 ) -> io::Result<usize> {
-    let timeout = timeout.map(|timeout| backend::c::timespec {
-        tv_sec: timeout.as_secs() as _,
-        tv_nsec: timeout.subsec_nanos() as _,
-    });
+    let timeout = timeout
+        .map(|timeout| {
+            Ok::<_, io::Errno>(backend::c::timespec {
+                tv_sec: timeout
+                    .as_secs()
+                    .try_into()
+                    .map_err(|_| io::Errno::OVERFLOW)?,
+                tv_nsec: timeout.subsec_nanos() as _,
+            })
+        })
+        .transpose()?;
 
     // Populate the event list with events.
     eventlist.set_len(0);

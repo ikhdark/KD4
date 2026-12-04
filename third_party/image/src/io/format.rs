@@ -139,6 +139,9 @@ impl ImageFormat {
 
     /// Return the image format specified by a MIME type.
     ///
+    /// The type and subtype are matched without regard to ASCII case.
+    /// MIME parameters such as `"; charset=utf-8"` are not accepted.
+    ///
     /// # Example
     ///
     /// ```
@@ -151,7 +154,15 @@ impl ImageFormat {
     where
         M: AsRef<str>,
     {
-        match mime_type.as_ref() {
+        let mime_type = mime_type.as_ref();
+        let lower;
+        let mime_type = if mime_type.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lower = mime_type.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            mime_type
+        };
+        match mime_type {
             "image/avif" => Some(ImageFormat::Avif),
             "image/jpeg" => Some(ImageFormat::Jpeg),
             "image/png" => Some(ImageFormat::Png),
@@ -235,7 +246,7 @@ impl ImageFormat {
             ImageFormat::WebP => true,
             ImageFormat::Tiff => true,
             ImageFormat::Tga => true,
-            ImageFormat::Dds => false,
+            ImageFormat::Dds => true,
             ImageFormat::Bmp => true,
             ImageFormat::Ico => true,
             ImageFormat::Hdr => true,
@@ -288,8 +299,8 @@ impl ImageFormat {
     pub fn extensions_str(self) -> &'static [&'static str] {
         // NOTE: when updating this, also update from_extension()
         match self {
-            ImageFormat::Png => &["png"],
-            ImageFormat::Jpeg => &["jpg", "jpeg"],
+            ImageFormat::Png => &["png", "apng"],
+            ImageFormat::Jpeg => &["jpg", "jpeg", "jfif"],
             ImageFormat::Gif => &["gif"],
             ImageFormat::WebP => &["webp"],
             ImageFormat::Pnm => &["pbm", "pam", "ppm", "pgm", "pnm"],
@@ -326,11 +337,11 @@ impl ImageFormat {
             ImageFormat::OpenExr => cfg!(feature = "exr"),
             ImageFormat::Pnm => cfg!(feature = "pnm"),
             ImageFormat::Farbfeld => cfg!(feature = "ff"),
-            ImageFormat::Avif => cfg!(feature = "avif"),
+            ImageFormat::Avif => cfg!(feature = "avif-native"),
             ImageFormat::Qoi => cfg!(feature = "qoi"),
             #[allow(deprecated)]
             ImageFormat::Pcx => false,
-            ImageFormat::Dds => false,
+            ImageFormat::Dds => cfg!(feature = "dds"),
         }
     }
 
@@ -455,7 +466,59 @@ mod tests {
             cfg!(feature = "ff"),
             ImageFormat::Farbfeld.reading_enabled()
         );
-        assert!(!ImageFormat::Dds.reading_enabled());
+        assert!(ImageFormat::Dds.can_read());
+        assert_eq!(cfg!(feature = "dds"), ImageFormat::Dds.reading_enabled());
+        assert_eq!(
+            cfg!(feature = "avif-native"),
+            ImageFormat::Avif.reading_enabled()
+        );
+    }
+
+    #[test]
+    fn mime_lookup_matches_ascii_case_variants() {
+        use ImageFormat::*;
+        for (name, format) in [
+            ("image/avif", Avif),
+            ("image/jpeg", Jpeg),
+            ("image/png", Png),
+            ("image/gif", Gif),
+            ("image/webp", WebP),
+            ("image/tiff", Tiff),
+            ("image/x-targa", Tga),
+            ("image/x-tga", Tga),
+            ("image/vnd-ms.dds", Dds),
+            ("image/bmp", Bmp),
+            ("image/x-icon", Ico),
+            ("image/vnd.microsoft.icon", Ico),
+            ("image/vnd.radiance", Hdr),
+            ("image/x-exr", OpenExr),
+            ("image/x-portable-bitmap", Pnm),
+            ("image/x-portable-graymap", Pnm),
+            ("image/x-portable-pixmap", Pnm),
+            ("image/x-portable-anymap", Pnm),
+            ("image/x-qoi", Qoi),
+        ] {
+            assert_eq!(ImageFormat::from_mime_type(name), Some(format));
+            assert_eq!(
+                ImageFormat::from_mime_type(name.to_ascii_uppercase()),
+                Some(format)
+            );
+            let mixed = name.replacen("image", "Image", 1);
+            assert_eq!(ImageFormat::from_mime_type(mixed), Some(format));
+        }
+        assert_eq!(
+            ImageFormat::from_mime_type("Image/PNG; charset=utf-8"),
+            None
+        );
+        assert_eq!(ImageFormat::from_mime_type("image/unknown"), None);
+    }
+
+    #[test]
+    fn extension_aliases_are_listed_and_parsed() {
+        for (format, ext) in [(ImageFormat::Png, "apng"), (ImageFormat::Jpeg, "jfif")] {
+            assert!(format.extensions_str().contains(&ext));
+            assert_eq!(ImageFormat::from_extension(ext), Some(format));
+        }
     }
 
     #[test]
@@ -466,5 +529,6 @@ mod tests {
             ImageFormat::Farbfeld.writing_enabled()
         );
         assert!(!ImageFormat::Dds.writing_enabled());
+        assert_eq!(cfg!(feature = "avif"), ImageFormat::Avif.writing_enabled());
     }
 }

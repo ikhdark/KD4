@@ -19,6 +19,7 @@ use std::{
 
 pub(crate) struct ItemsArrayValidator<F: Json = SerdeJson> {
     items: Vec<SchemaNode<F>>,
+    annotate_coverage: bool,
 }
 impl ItemsArrayValidator {
     #[inline]
@@ -33,7 +34,10 @@ impl ItemsArrayValidator {
             let validators = compiler::compile(&ictx, ictx.as_resource_ref(item))?;
             items.push(validators);
         }
-        Ok(Box::new(ItemsArrayValidator { items }))
+        Ok(Box::new(ItemsArrayValidator {
+            items,
+            annotate_coverage: ctx.draft() == Draft::Draft201909,
+        }))
     }
 }
 impl<F: Json> Validate<F> for ItemsArrayValidator<F> {
@@ -94,7 +98,17 @@ impl<F: Json> Validate<F> for ItemsArrayValidator<F> {
                 let child = node.evaluate_instance_below(&item, &location.push(idx), tracker, ctx);
                 children.push(&mut ctx.arena, child);
             }
-            EvaluationResult::from_children(children)
+            let applied = children.len();
+            let mut result = EvaluationResult::from_children(children);
+            if self.annotate_coverage && applied != 0 {
+                let coverage = if applied == array.len() {
+                    Value::Bool(true)
+                } else {
+                    Value::from(applied - 1)
+                };
+                result.annotate(Annotations::new(coverage));
+            }
+            result
         } else {
             EvaluationResult::valid_empty()
         }
@@ -118,7 +132,9 @@ fn evaluate_each_item<F: Json>(
         children.push(&mut ctx.arena, child);
     }
     let mut result = EvaluationResult::from_children(children);
-    result.annotate(Annotations::new(serde_json::json!(array.len() != 0)));
+    if array.len() != 0 {
+        result.annotate(Annotations::new(Value::Bool(true)));
+    }
     result
 }
 
@@ -282,9 +298,10 @@ impl<F: Json> Validate<F> for ItemsObjectSkipPrefixValidator<F> {
                         .evaluate_instance_below(&item, &location.push(idx), tracker, ctx);
                 children.push(&mut ctx.arena, child);
             }
-            let schema_was_applied = array.len() > self.skip_prefix;
             let mut result = EvaluationResult::from_children(children);
-            result.annotate(Annotations::new(serde_json::json!(schema_was_applied)));
+            if array.len() > self.skip_prefix {
+                result.annotate(Annotations::new(Value::Bool(true)));
+            }
             result
         } else {
             EvaluationResult::valid_empty()
@@ -583,7 +600,9 @@ impl<T: ItemType, F: Json> Validate<F> for ItemsTypeValidator<T, F> {
             children.push(&mut ctx.arena, child);
         }
         let mut result = EvaluationResult::from_children(children);
-        result.annotate(Annotations::new(serde_json::json!(array.len() != 0)));
+        if array.len() != 0 {
+            result.annotate(Annotations::new(Value::Bool(true)));
+        }
         result
     }
 }
@@ -1059,25 +1078,68 @@ fn simple_item_type<F: Json>(ctx: &compiler::Context<F>, schema: &Value) -> Opti
     }
 }
 
+struct ItemsTrueValidator {
+    skip_prefix: usize,
+}
+
+impl<F: Json> Validate<F> for ItemsTrueValidator {
+    fn is_valid(&self, _: &F::Node<'_>, _: &mut ValidationContext) -> bool {
+        true
+    }
+
+    fn validate<'i>(
+        &self,
+        _: &F::Node<'i>,
+        _: &LazyLocation,
+        _: Option<&RefTracker>,
+        _: &mut ValidationContext,
+    ) -> Result<(), ValidationError<'i>> {
+        Ok(())
+    }
+
+    fn evaluate(
+        &self,
+        instance: &F::Node<'_>,
+        _: &LazyLocation,
+        _: Option<&RefTracker>,
+        _: &mut ValidationContext,
+    ) -> EvaluationResult {
+        let mut result = EvaluationResult::valid_empty();
+        if instance
+            .as_array()
+            .is_some_and(|array| array.len() > self.skip_prefix)
+        {
+            result.annotate(Annotations::new(Value::Bool(true)));
+        }
+        result
+    }
+}
+
 #[inline]
 pub(crate) fn compile<'a, F: Json>(
     ctx: &compiler::Context<F>,
     parent: &'a Map<String, Value>,
     schema: &'a Value,
 ) -> Option<CompilationResult<'a, F>> {
+    let prefix = if ctx.draft().is_known_keyword("prefixItems")
+        && !ctx.is_keyword_overridden("prefixItems")
+    {
+        parent.get("prefixItems").and_then(Value::as_array)
+    } else {
+        None
+    };
     match schema {
         Value::Array(items) => Some(ItemsArrayValidator::compile(ctx, items)),
+        Value::Bool(true) => Some(Ok(Box::new(ItemsTrueValidator {
+            skip_prefix: prefix.map_or(0, Vec::len),
+        }))),
         Value::Object(_) | Value::Bool(false) => {
-            // `prefixItems` arrived in 2020-12; an earlier draft reads it as an unknown keyword,
-            // leaving no prefix for schema-form `items` to skip.
-            if ctx.draft().is_known_keyword("prefixItems") {
-                if let Some(Value::Array(prefix_items)) = parent.get("prefixItems") {
-                    return Some(ItemsObjectSkipPrefixValidator::compile(
-                        schema,
-                        prefix_items.len(),
-                        ctx,
-                    ));
-                }
+            if let Some(prefix_items) = prefix {
+                return Some(ItemsObjectSkipPrefixValidator::compile(
+                    schema,
+                    prefix_items.len(),
+                    ctx,
+                ));
             }
             if let Some(item_type) = simple_item_type(ctx, schema) {
                 return Some(match item_type {
@@ -1102,6 +1164,83 @@ mod tests {
     use referencing::Draft;
     use serde_json::{json, Value};
     use test_case::test_case;
+
+    #[test]
+    fn schema_audit_items_coverage() {
+        fn assert_annotation(
+            draft: Draft,
+            schema: Value,
+            instance: Value,
+            expected: Option<Value>,
+        ) {
+            let validator = crate::options().with_draft(draft).build(&schema).unwrap();
+            let evaluation = validator.evaluate(&instance);
+            let annotation = evaluation
+                .iter_annotations()
+                .find(|entry| entry.schema_location == "/items")
+                .map(|entry| entry.annotations.value());
+            assert_eq!(annotation, expected.as_ref(), "{schema}: {instance}");
+        }
+
+        let tuple = json!({"items": [{"type": "integer"}]});
+        assert_annotation(
+            Draft::Draft201909,
+            tuple.clone(),
+            json!([1, "x"]),
+            Some(json!(0)),
+        );
+        assert_annotation(
+            Draft::Draft201909,
+            tuple.clone(),
+            json!([1]),
+            Some(json!(true)),
+        );
+        assert_annotation(Draft::Draft201909, tuple.clone(), json!([]), None);
+        assert_annotation(Draft::Draft201909, tuple, json!(["x"]), None);
+        assert_annotation(
+            Draft::Draft201909,
+            json!({"items": [true, true]}),
+            json!([1]),
+            Some(json!(true)),
+        );
+
+        for items in [
+            json!(true),
+            json!({"type": "integer"}),
+            json!({"minimum": 0}),
+        ] {
+            let schema = json!({"items": items, "unevaluatedItems": false});
+            assert_annotation(Draft::Draft202012, schema.clone(), json!([]), None);
+            assert_annotation(Draft::Draft202012, schema, json!([1]), Some(json!(true)));
+            let schema = json!({"prefixItems": [true], "items": items, "unevaluatedItems": false});
+            assert_annotation(Draft::Draft202012, schema.clone(), json!([1]), None);
+            assert_annotation(Draft::Draft202012, schema, json!([1, 2]), Some(json!(true)));
+        }
+    }
+
+    #[test]
+    fn schema_audit_override_prefix_items_does_not_claim_coverage() {
+        struct Accept;
+        impl<'i> crate::Keyword<'i> for Accept {
+            fn validate(&self, _: &'i Value) -> Result<(), crate::ValidationError<'i>> {
+                Ok(())
+            }
+            fn is_valid(&self, _: &'i Value) -> bool {
+                true
+            }
+        }
+
+        let opts = crate::options()
+            .with_draft(Draft::Draft202012)
+            .with_keyword("prefixItems", |_, _, _| Ok(Box::new(Accept)));
+        for schema in [
+            json!({"prefixItems": [true], "items": false}),
+            json!({"prefixItems": [true], "unevaluatedItems": false}),
+        ] {
+            let validator = opts.build(&schema).unwrap();
+            tests_util::is_not_valid_with(&validator, &json!([0]));
+        }
+    }
 
     #[test_case(Draft::Draft201909, &json!([]), true; "2019-09 empty array")]
     #[test_case(Draft::Draft201909, &json!([1]), false; "2019-09 items covers the whole array")]
@@ -1527,8 +1666,7 @@ mod tests {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$vocabulary": {
                 "https://json-schema.org/draft/2020-12/vocab/core": true,
-                "https://json-schema.org/draft/2020-12/vocab/applicator": true,
-                "https://json-schema.org/draft/2020-12/vocab/validation": false
+                "https://json-schema.org/draft/2020-12/vocab/applicator": true
             }
         });
         let registry = crate::Registry::new()

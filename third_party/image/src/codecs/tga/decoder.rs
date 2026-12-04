@@ -8,7 +8,7 @@ use crate::{
     ImageDecoder, ImageFormat,
 };
 use byteorder_lite::ReadBytesExt;
-use std::io::{self, Read};
+use std::io::Read;
 
 struct ColorMap {
     /// sizes in bytes
@@ -25,7 +25,11 @@ impl ColorMap {
     }
 }
 
-/// The representation of a TGA decoder
+/// The representation of a TGA decoder.
+///
+/// For 32-bit color, the decoded output has four channels. If the image
+/// descriptor declares no attribute bits, the fourth source byte is ignored
+/// and the decoded alpha is opaque.
 pub struct TgaDecoder<R> {
     r: R,
 
@@ -99,6 +103,16 @@ impl<R: Read> TgaDecoder<R> {
         // Read header
         let header = Header::from_reader(&mut r)?;
         let image_type = ImageType::new(header.image_type);
+        if matches!(image_type, ImageType::NoImageData | ImageType::Unknown) {
+            return Err(ImageError::Unsupported(
+                UnsupportedError::from_format_and_kind(
+                    ImageFormat::Tga.into(),
+                    UnsupportedErrorKind::GenericFeature(format!(
+                        "TGA image type {}", header.image_type
+                    )),
+                ),
+            ));
+        }
         let width = header.image_width as usize;
         let height = header.image_height as usize;
         let raw_bytes_per_pixel = (header.pixel_depth as usize).div_ceil(8);
@@ -122,15 +136,6 @@ impl<R: Read> TgaDecoder<R> {
                     ImageFormat::Tga.into(),
                     "Color map must use 1 or 2 byte indexes",
                 )));
-            } else if header.pixel_depth > header.map_entry_size {
-                return Err(ImageError::Unsupported(
-                    UnsupportedError::from_format_and_kind(
-                        ImageFormat::Tga.into(),
-                        UnsupportedErrorKind::GenericFeature(
-                            "Indices larger than pixel values".into(),
-                        ),
-                    ),
-                ));
             }
         }
 
@@ -211,7 +216,7 @@ impl<R: Read> TgaDecoder<R> {
             if image_type.is_color_mapped() {
                 // Pre-expand 5-bit-per-primary values to simplify later decoding
                 if [15, 16].contains(&header.map_entry_size) {
-                    let mut expanded = Vec::new();
+                    let mut expanded = vec_try_with_capacity(3 * usize::from(header.map_length))?;
                     for &entry in bytes.as_chunks::<2>().0.iter() {
                         expanded.extend_from_slice(&expand_rgb15_to_rgb24(entry));
                     }
@@ -243,82 +248,54 @@ impl<R: Read> TgaDecoder<R> {
         })
     }
 
-    /// Reads a run length encoded data for given number of bytes
-    fn read_encoded_data(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        assert!(self.raw_bytes_per_pixel <= 4);
+    /// Reads run-length encoded data into the exact destination for the raw pixels.
+    fn read_encoded_data(&mut self, buf: &mut [u8]) -> ImageResult<()> {
         let mut repeat_buf = [0; 4];
         let repeat_buf = &mut repeat_buf[..self.raw_bytes_per_pixel];
 
-        let mut index = 0;
-        while index < buf.len() {
-            let run_packet = self.r.read_u8()?;
-            // If the highest bit in `run_packet` is set, then we repeat pixels
-            //
-            // Note: the TGA format adds 1 to both counts because having a count
-            // of 0 would be pointless.
-            if (run_packet & 0x80) != 0 {
-                // high bit set, so we will repeat the data
-                let repeat_count = ((run_packet & !0x80) + 1) as usize;
-                self.r.read_exact(repeat_buf)?;
-
-                for chunk in buf[index..]
-                    .chunks_exact_mut(self.raw_bytes_per_pixel)
-                    .take(repeat_count)
-                {
-                    chunk.copy_from_slice(repeat_buf);
-                }
-                index += repeat_count * self.raw_bytes_per_pixel;
-            } else {
-                // not set, so `run_packet+1` is the number of non-encoded pixels
-                let num_raw_bytes =
-                    ((run_packet + 1) as usize * self.raw_bytes_per_pixel).min(buf.len() - index);
-
-                self.r.read_exact(&mut buf[index..][..num_raw_bytes])?;
-                index += num_raw_bytes;
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let header = self.r.read_u8()?;
+            let count = usize::from(header & 0x7f) + 1;
+            let bytes = count * self.raw_bytes_per_pixel;
+            if bytes > rest.len() {
+                return Err(ImageError::Decoding(DecodingError::new(
+                    ImageFormat::Tga.into(),
+                    "RLE packet exceeds image size",
+                )));
             }
+            let (packet, tail) = rest.split_at_mut(bytes);
+            if header & 0x80 != 0 {
+                self.r.read_exact(repeat_buf)?;
+                for pixel in packet.chunks_exact_mut(self.raw_bytes_per_pixel) {
+                    pixel.copy_from_slice(repeat_buf);
+                }
+            } else {
+                self.r.read_exact(packet)?;
+            }
+            rest = tail;
         }
-
         Ok(())
     }
 
-    /// Expands indices into its mapped color
-    fn expand_color_map(
-        &self,
-        input: &[u8],
-        output: &mut [u8],
-        color_map: &ColorMap,
-    ) -> ImageResult<()> {
-        if self.raw_bytes_per_pixel == 1 {
-            for (&index, chunk) in input
-                .iter()
-                .zip(output.chunks_exact_mut(color_map.entry_size))
-            {
-                if let Some(color) = color_map.get(index as usize) {
-                    chunk.copy_from_slice(color);
-                } else {
-                    return Err(ImageError::Decoding(DecodingError::new(
-                        ImageFormat::Tga.into(),
-                        "Invalid color map index",
-                    )));
-                }
-            }
-        } else if self.raw_bytes_per_pixel == 2 {
-            let input_chunks = input.as_chunks::<2>().0.iter();
-            for (&index, chunk) in input_chunks.zip(output.chunks_exact_mut(color_map.entry_size)) {
-                let index = u16::from_le_bytes(index);
-                if let Some(color) = color_map.get(index as usize) {
-                    chunk.copy_from_slice(color);
-                } else {
-                    return Err(ImageError::Decoding(DecodingError::new(
-                        ImageFormat::Tga.into(),
-                        "Invalid color map index",
-                    )));
-                }
-            }
-        } else {
-            unreachable!("Supported bytes_per_pixel values are checked in TgaDecoder::new");
+    /// Expand the packed input backwards so writes don't overwrite unread pixels.
+    fn expand_color_map(&self, pixels: &mut [u8], color_map: &ColorMap) -> ImageResult<()> {
+        for i in (0..self.width * self.height).rev() {
+            let source = i * self.raw_bytes_per_pixel;
+            let index = if self.raw_bytes_per_pixel == 1 {
+                usize::from(pixels[source])
+            } else {
+                usize::from(u16::from_le_bytes([pixels[source], pixels[source + 1]]))
+            };
+            let color = color_map.get(index).ok_or_else(|| {
+                ImageError::Decoding(DecodingError::new(
+                    ImageFormat::Tga.into(),
+                    "Invalid color map index",
+                ))
+            })?;
+            let dst = i * color_map.entry_size;
+            pixels[dst..dst + color_map.entry_size].copy_from_slice(color);
         }
-
         Ok(())
     }
 
@@ -327,14 +304,16 @@ impl<R: Read> TgaDecoder<R> {
     /// TGA files are stored in the BGRA encoding. This function swaps
     /// the blue and red bytes in the `pixels` array.
     fn reverse_encoding_in_output(&mut self, pixels: &mut [u8]) {
-        // We only need to reverse the encoding of color images
-        match self.color_type {
-            ColorType::Rgb8 | ColorType::Rgba8 => {
-                for chunk in pixels.chunks_mut(self.color_type.bytes_per_pixel().into()) {
-                    chunk.swap(0, 2);
+        let pixel_bytes = usize::from(self.color_type.bytes_per_pixel());
+        let alpha_is_unused =
+            self.color_type == ColorType::Rgba8 && self.header.image_desc & ALPHA_BIT_MASK == 0;
+        if matches!(self.color_type, ColorType::Rgb8 | ColorType::Rgba8) {
+            for pixel in pixels.chunks_exact_mut(pixel_bytes) {
+                pixel.swap(0, 2);
+                if alpha_is_unused {
+                    pixel[3] = u8::MAX;
                 }
             }
-            _ => {}
         }
     }
 
@@ -423,25 +402,13 @@ impl<R: Read> ImageDecoder for TgaDecoder<R> {
 
         self.fixup_orientation(&mut buf[..num_raw_bytes]);
 
-        // Expand the indices using the color map if necessary
         if let Some(ref color_map) = self.color_map {
-            // This allocation could be avoided by expanding each row (or block of pixels) as it is
-            // read, or by doing the color map expansion in-place. But those may be more effort than
-            // it is worth.
-            let mut rawbuf = vec_try_with_capacity(num_raw_bytes)?;
-            rawbuf.extend_from_slice(&buf[..num_raw_bytes]);
-
-            self.expand_color_map(&rawbuf, buf, color_map)?;
+            self.expand_color_map(buf, color_map)?;
         } else if self.original_color_type == Some(ExtendedColorType::Rgb5x1) {
-            // Expand the 15-bit to 24-bit representation for non-color-mapped images;
-            // the expansion for color-mapped 15-bit images was already done in the color map
-            let mut rawbuf = vec_try_with_capacity(num_raw_bytes)?;
-            rawbuf.extend_from_slice(&buf[..num_raw_bytes]);
-
-            let rawbuf_chunks = rawbuf.as_chunks::<2>().0.iter();
-            let buf_chunks = buf.as_chunks_mut::<3>().0.iter_mut();
-            for (&src, dst) in rawbuf_chunks.zip(buf_chunks) {
-                *dst = expand_rgb15_to_rgb24(src);
+            for i in (0..self.width * self.height).rev() {
+                let src = i * 2;
+                let pixel = expand_rgb15_to_rgb24([buf[src], buf[src + 1]]);
+                buf[i * 3..i * 3 + 3].copy_from_slice(&pixel);
             }
         }
 

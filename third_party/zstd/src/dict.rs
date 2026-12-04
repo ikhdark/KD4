@@ -34,12 +34,10 @@ pub struct EncoderDictionary<'a> {
     cdict: CDict<'a>,
 }
 
-/// The error for a dictionary zstd could not load.
-fn invalid_dictionary() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "zstd could not load the dictionary",
-    )
+// Prepared-dictionary constructors report only null, both for rejected
+// contents and for native allocation failure. Do not allocate or guess.
+fn dictionary_load_error() -> std::io::Error {
+    std::io::ErrorKind::Other.into()
 }
 
 impl EncoderDictionary<'static> {
@@ -61,10 +59,13 @@ impl EncoderDictionary<'static> {
     /// Creates a prepared dictionary for compression, or an error if zstd
     /// cannot load it.
     ///
-    /// This will copy the dictionary internally.
+    /// This will copy the dictionary internally. A native load failure is
+    /// reported as [`std::io::ErrorKind::Other`] without an inner error:
+    /// zstd does not distinguish invalid contents from allocation failure
+    /// here.
     pub fn try_copy(dictionary: &[u8], level: i32) -> std::io::Result<Self> {
         let cdict = zstd_safe::CDict::try_create(dictionary, level)
-            .ok_or_else(invalid_dictionary)?;
+            .ok_or_else(dictionary_load_error)?;
         Ok(Self::from_cdict(cdict))
     }
 }
@@ -112,11 +113,13 @@ impl<'a> EncoderDictionary<'a> {
     /// `EncoderDictionary::try_copy` otherwise.
     ///
     /// See [`EncoderDictionary::new`] for what borrowing the bytes means
-    /// with worker threads.
+    /// with worker threads. A native load failure is reported as
+    /// [`std::io::ErrorKind::Other`] without an inner error: zstd does not
+    /// distinguish invalid contents from allocation failure here.
     pub fn try_new(dictionary: &'a [u8], level: i32) -> std::io::Result<Self> {
         let cdict =
             zstd_safe::CDict::try_create_by_reference(dictionary, level)
-                .ok_or_else(invalid_dictionary)?;
+                .ok_or_else(dictionary_load_error)?;
         Ok(Self::from_cdict(cdict))
     }
 
@@ -150,10 +153,13 @@ impl DecoderDictionary<'static> {
     /// Create a prepared dictionary for decompression, or an error if zstd
     /// cannot load it.
     ///
-    /// This will copy the dictionary internally.
+    /// This will copy the dictionary internally. A native load failure is
+    /// reported as [`std::io::ErrorKind::Other`] without an inner error:
+    /// zstd does not distinguish invalid contents from allocation failure
+    /// here.
     pub fn try_copy(dictionary: &[u8]) -> std::io::Result<Self> {
         let ddict = zstd_safe::DDict::try_create(dictionary)
-            .ok_or_else(invalid_dictionary)?;
+            .ok_or_else(dictionary_load_error)?;
         Ok(Self { ddict })
     }
 }
@@ -172,9 +178,13 @@ impl<'a> DecoderDictionary<'a> {
 
     /// Create prepared dictionary for decompression, referencing `dict`
     /// without copying it, or an error if zstd cannot load it.
+    ///
+    /// A native load failure is reported as [`std::io::ErrorKind::Other`]
+    /// without an inner error: zstd does not distinguish invalid contents
+    /// from allocation failure here.
     pub fn try_new(dict: &'a [u8]) -> std::io::Result<Self> {
         let ddict = zstd_safe::DDict::try_create_by_reference(dict)
-            .ok_or_else(invalid_dictionary)?;
+            .ok_or_else(dictionary_load_error)?;
         Ok(Self { ddict })
     }
 
@@ -246,26 +256,17 @@ pub fn from_samples<S: AsRef<[u8]>>(
     samples: &[S],
     max_size: usize,
 ) -> io::Result<Vec<u8>> {
-    // Pre-allocate the entire required size. The samples may overlap (the
-    // same slice given several times), so their total can exceed memory.
-    let total_length = samples
-        .iter()
-        .try_fold(0usize, |total, sample| {
-            total.checked_add(sample.as_ref().len())
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "the samples are too large to copy together",
-            )
-        })?;
+    let mut data = Vec::new();
+    let mut sizes = crate::vec_with_capacity(samples.len())?;
 
-    let mut data = crate::vec_with_capacity(total_length)?;
-
-    // Copy every sample to a big chunk of memory
-    data.extend(samples.iter().flat_map(|s| s.as_ref()).cloned());
-
-    let sizes: Vec<_> = samples.iter().map(|s| s.as_ref().len()).collect();
+    for sample in samples {
+        // A stateful AsRef can return a different slice on each call.
+        let bytes = sample.as_ref();
+        data.try_reserve(bytes.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        data.extend_from_slice(bytes);
+        sizes.push(bytes.len());
+    }
 
     from_continuous(&data, &sizes, max_size)
 }
@@ -321,6 +322,9 @@ where
 
     for sample in samples {
         let mut sample = sample?;
+        sizes
+            .try_reserve(1)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         let len = sample.read_to_end(&mut data)?;
         sizes.push(len);
     }
@@ -348,6 +352,33 @@ where
             .map(|filename| std::fs::File::open(filename)),
         max_size,
     )
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    #[test]
+    fn prepared_dictionary_errors_are_neutral_and_unwrapped() {
+        // A dictionary magic number and ID, without the required tables.
+        let incomplete = b"\x37\xa4\x30\xec\x01\0\0\0";
+        for result in [
+            super::EncoderDictionary::try_copy(incomplete, 0).map(drop),
+            super::DecoderDictionary::try_copy(incomplete).map(drop),
+            super::DecoderDictionary::try_new(incomplete).map(drop),
+            #[cfg(feature = "experimental")]
+            super::EncoderDictionary::try_new(incomplete, 0).map(drop),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            assert!(err.get_ref().is_none());
+        }
+
+        let raw = b"plain content shared by several dictionary samples";
+        assert!(super::EncoderDictionary::try_copy(raw, 0).is_ok());
+        assert!(super::DecoderDictionary::try_copy(raw).is_ok());
+        assert!(super::DecoderDictionary::try_new(raw).is_ok());
+        #[cfg(feature = "experimental")]
+        assert!(super::EncoderDictionary::try_new(raw, 0).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +432,54 @@ mod tests {
 
             assert_eq!(&content, &result);
         }
+    }
+
+    #[test]
+    fn from_samples_pairs_lengths_with_the_same_as_ref_call() {
+        use std::cell::Cell;
+
+        struct Sample {
+            bytes: Vec<u8>,
+            calls: Cell<usize>,
+        }
+        impl AsRef<[u8]> for Sample {
+            fn as_ref(&self) -> &[u8] {
+                let previous = self.calls.get();
+                self.calls.set(previous + 1);
+                if previous == 0 {
+                    &self.bytes
+                } else {
+                    &self.bytes[..1]
+                }
+            }
+        }
+
+        let samples: Vec<_> = (0..128)
+            .map(|n| Sample {
+                bytes: format!(
+                    "sample {n}: varying values and repeated words\n"
+                )
+                .repeat(n % 7 + 3)
+                .into_bytes(),
+                calls: Cell::new(0),
+            })
+            .collect();
+        let data: Vec<_> = samples
+            .iter()
+            .flat_map(|sample| sample.bytes.iter().copied())
+            .collect();
+        let sizes: Vec<_> =
+            samples.iter().map(|sample| sample.bytes.len()).collect();
+
+        let expected = super::from_continuous(&data, &sizes, 1024).unwrap();
+        assert_eq!(super::from_samples(&samples, 1024).unwrap(), expected);
+        assert!(samples.iter().all(|sample| sample.calls.get() == 1));
+
+        let readers = samples.iter().map(|sample| Ok(sample.bytes.as_slice()));
+        assert_eq!(
+            super::from_sample_iterator(readers, 1024).unwrap(),
+            expected
+        );
     }
 
     #[test]

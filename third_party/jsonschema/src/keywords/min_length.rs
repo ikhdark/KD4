@@ -196,7 +196,7 @@ pub(crate) fn compile<'a, F: Json>(
 ) -> Option<CompilationResult<'a, F>> {
     let location = ctx.location().join("minLength");
     let Some(minimum) = size_limit(ctx, schema) else {
-        return Some(Err(fail_on_non_positive_integer(schema, location)));
+        return Some(Err(fail_on_non_positive_integer(schema, location, ctx.supports_integer_valued_numbers())));
     };
     // `max_length::compile` steps aside when it sees this pair
     let maximum = parent

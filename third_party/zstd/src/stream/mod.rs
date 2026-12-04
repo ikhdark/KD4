@@ -134,9 +134,11 @@ macro_rules! encoder_parameters {
             ))
         }
 
-        /// Enables or disabled storing of the contentsize.
+        /// Enables or disables storing the content size in the frame header.
         ///
-        /// Note that this only has an effect if the size is given with `set_pledged_src_size`.
+        /// This only affects frames whose source size is known. Bulk
+        /// compression knows the source length; for streaming compression,
+        /// use `set_pledged_src_size` to supply it in advance.
         pub fn include_contentsize(
             &mut self,
             include_contentsize: bool,

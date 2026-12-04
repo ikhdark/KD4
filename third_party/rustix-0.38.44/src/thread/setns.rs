@@ -127,13 +127,30 @@ pub fn move_into_thread_name_spaces(
     syscalls::setns(fd, allowed_types.bits() as c_int).map(|_r| ())
 }
 
-/// `unshare(flags)`—Disassociate parts of the current thread's execution
-/// context with other threads.
+/// Disassociate parts of the current thread's execution context.
+///
+/// Returns `EINVAL` for [`UnshareFlags::FILES`]. Use [`unshare_unsafe`] if
+/// the file descriptor table must be separated.
+pub fn unshare(flags: UnshareFlags) -> io::Result<()> {
+    if flags.contains(UnshareFlags::FILES) {
+        return Err(io::Errno::INVAL);
+    }
+    syscalls::unshare(flags)
+}
+
+/// Disassociate parts of the current thread's execution context.
+///
+/// # Safety
+///
+/// When separating the file descriptor table, callers must ensure that no
+/// file descriptor is used or dropped in a thread with a different descriptor
+/// identity for that descriptor number.
 ///
 /// # References
 ///  - [Linux]
 ///
 /// [Linux]: https://man7.org/linux/man-pages/man2/unshare.2.html
-pub fn unshare(flags: UnshareFlags) -> io::Result<()> {
+#[allow(unsafe_code)]
+pub unsafe fn unshare_unsafe(flags: UnshareFlags) -> io::Result<()> {
     syscalls::unshare(flags)
 }

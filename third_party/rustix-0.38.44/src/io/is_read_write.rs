@@ -8,8 +8,12 @@ use backend::fd::AsFd;
 /// Returns a pair of booleans indicating whether the file descriptor is
 /// readable and/or writable, respectively.
 ///
-/// Unlike [`is_file_read_write`], this correctly detects whether sockets
-/// have been shutdown, partially or completely.
+/// Unlike [`is_file_read_write`], this probes streams for read- and write-side
+/// shutdown. For message-oriented sockets it reports descriptor access modes,
+/// not shutdown state, and does not send or receive messages. The stream probe
+/// can raise SIGPIPE on platforms without per-send suppression (Apple and Vita).
+///
+/// WASI currently returns [`io::Errno::NOSYS`].
 ///
 /// [`is_file_read_write`]: crate::fs::is_file_read_write
 #[inline]

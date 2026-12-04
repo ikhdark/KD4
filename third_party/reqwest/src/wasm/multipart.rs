@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use http::header::CONTENT_TYPE;
 use http::HeaderMap;
 use mime_guess::Mime;
 use web_sys::FormData;
@@ -11,12 +12,6 @@ use super::Body;
 /// An async multipart/form-data request.
 pub struct Form {
     inner: FormParts<Part>,
-}
-
-impl Form {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.inner.fields.is_empty()
-    }
 }
 
 /// A field in a multipart form.
@@ -95,9 +90,7 @@ impl Form {
             .map_err(crate::error::builder)?;
 
         for (name, part) in self.inner.fields.iter() {
-            part.append_to_form(name, &form)
-                .map_err(crate::error::wasm)
-                .map_err(crate::error::builder)?;
+            part.append_to_form(name, &form)?;
         }
         Ok(form)
     }
@@ -125,6 +118,9 @@ impl Part {
     }
 
     /// Makes a new parameter from arbitrary bytes.
+    ///
+    /// Browser FormData serializes byte parts as files and supplies a default
+    /// filename (typically `blob`) unless you set one.
     pub fn bytes<T>(value: T) -> Part
     where
         T: Into<Cow<'static, [u8]>>,
@@ -136,7 +132,10 @@ impl Part {
         Part::new(body)
     }
 
-    /// Makes a new parameter from an arbitrary stream.
+    /// Makes a new parameter from a body.
+    ///
+    /// Nested multipart bodies are unsupported and produce a builder error
+    /// when the request is sent.
     pub fn stream<T: Into<Body>>(value: T) -> Part {
         Part::new(value.into())
     }
@@ -144,11 +143,15 @@ impl Part {
     fn new(value: Body) -> Part {
         Part {
             meta: PartMetadata::new(),
-            value: value.into_part(),
+            value,
         }
     }
 
-    /// Tries to set the mime of this part.
+    /// Tries to set the MIME type of this part.
+    ///
+    /// A typed text part is encoded as a browser Blob, so it receives a
+    /// default filename unless you set one. Sending returns a builder error
+    /// if browser Blob normalization changes the MIME type.
     pub fn mime_str(self, mime: &str) -> crate::Result<Part> {
         Ok(self.mime(mime.parse().map_err(crate::error::builder)?))
     }
@@ -166,7 +169,12 @@ impl Part {
         self.with_inner(move |inner| inner.file_name(filename))
     }
 
-    /// Sets custom headers for the part.
+    /// Sets the part's `Content-Type` header.
+    ///
+    /// Browser FormData cannot represent arbitrary per-part headers. Sending
+    /// the request returns a builder error if these headers include anything
+    /// other than a single valid `Content-Type`, or if it conflicts with
+    /// [`mime_str`](Self::mime_str). An empty map adds no headers.
     pub fn headers(self, headers: HeaderMap) -> Part {
         self.with_inner(move |inner| inner.headers(headers))
     }
@@ -181,60 +189,85 @@ impl Part {
         }
     }
 
-    fn append_to_form(
-        &self,
-        name: &str,
-        form: &web_sys::FormData,
-    ) -> Result<(), wasm_bindgen::JsValue> {
+    fn append_to_form(&self, name: &str, form: &FormData) -> crate::Result<()> {
+        use super::body::Single;
+
         let single = self
             .value
             .as_single()
-            .expect("A part's body can't be multipart itself");
-
-        let mut mime_type = self.metadata().mime.as_ref();
-
-        // The JS fetch API doesn't support file names and mime types for strings. So we do our best
-        // effort to use `append_with_str` and fallback to `append_with_blob_*` if that's not
-        // possible.
-        if let super::body::Single::Text(text) = single {
-            if mime_type.is_none() || mime_type == Some(&mime_guess::mime::TEXT_PLAIN) {
-                if self.metadata().file_name.is_none() {
-                    return form.append_with_str(name, text);
-                }
-            } else {
-                mime_type = Some(&mime_guess::mime::TEXT_PLAIN);
+            .ok_or_else(|| crate::error::builder("nested multipart bodies are not supported"))?;
+        let meta = self.metadata();
+        let mut mime = meta.mime.as_ref();
+        let header_mime;
+        if !meta.headers.is_empty() {
+            let header = meta
+                .headers
+                .get(CONTENT_TYPE)
+                .filter(|_| meta.headers.len() == 1)
+                .ok_or_else(|| {
+                    crate::error::builder(
+                        "browser multipart parts support only one Content-Type header",
+                    )
+                })?;
+            header_mime = header
+                .to_str()
+                .map_err(crate::error::builder)?
+                .parse::<Mime>()
+                .map_err(crate::error::builder)?;
+            if mime.is_some_and(|mime| mime != &header_mime) {
+                return Err(crate::error::builder(
+                    "multipart Content-Type header conflicts with the part's MIME type",
+                ));
             }
+            mime = Some(&header_mime);
         }
 
-        let blob = self.blob(mime_type)?;
+        // Only a Blob can carry a filename or an explicit MIME type. Keep
+        // bare text as a regular form field rather than promoting it to a file.
+        if let Single::Text(text) = single {
+            if mime.is_none() && meta.file_name.is_none() {
+                return form
+                    .append_with_str(name, text)
+                    .map_err(crate::error::wasm)
+                    .map_err(crate::error::builder);
+            }
+        }
+        let blob = Self::blob(single, mime)?;
 
-        if let Some(file_name) = &self.metadata().file_name {
+        if let Some(file_name) = &meta.file_name {
             form.append_with_blob_and_filename(name, &blob, file_name)
         } else {
             form.append_with_blob(name, &blob)
         }
+        .map_err(crate::error::wasm)
+        .map_err(crate::error::builder)
     }
 
-    fn blob(&self, mime_type: Option<&Mime>) -> crate::Result<web_sys::Blob> {
-        use web_sys::Blob;
-        use web_sys::BlobPropertyBag;
-        let mut properties = BlobPropertyBag::new();
-        if let Some(mime) = mime_type {
-            properties.type_(mime.as_ref());
+    fn blob(single: &super::body::Single, mime: Option<&Mime>) -> crate::Result<web_sys::Blob> {
+        use web_sys::{Blob, BlobPropertyBag};
+
+        let properties = BlobPropertyBag::new();
+        if let Some(mime) = mime {
+            properties.set_type(mime.as_ref());
         }
 
-        let js_value = self
-            .value
-            .as_single()
-            .expect("A part's body can't be set to a multipart body")
-            .to_js_value();
-
         let body_array = js_sys::Array::new();
-        body_array.push(&js_value);
+        body_array.push(&single.to_js_value());
 
-        Blob::new_with_u8_array_sequence_and_options(body_array.as_ref(), &properties)
+        let blob = Blob::new_with_u8_array_sequence_and_options(body_array.as_ref(), &properties)
             .map_err(crate::error::wasm)
-            .map_err(crate::error::builder)
+            .map_err(crate::error::builder)?;
+
+        // Blob normalizes its entire type string to lowercase. This can
+        // change a case-sensitive MIME parameter, not just its spelling.
+        if let Some(mime) = mime {
+            if blob.type_().parse::<Mime>().ok().as_ref() != Some(mime) {
+                return Err(crate::error::builder(
+                    "browser Blob cannot represent the requested multipart MIME type",
+                ));
+            }
+        }
+        Ok(blob)
     }
 }
 

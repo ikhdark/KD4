@@ -23,6 +23,8 @@ use codex_mcp::MCP_TOOL_NAME_DELIMITER;
 use codex_mcp::ToolInfo;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::openai_models::InputModality;
+use codex_protocol::schema_validation::DenyExternalSchemaRetrieval;
+use codex_protocol::schema_validation::check_input_schema;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -220,11 +222,19 @@ impl McpHandler {
         if schema.get("properties").is_some_and(Value::is_null) {
             schema["properties"] = serde_json::json!({});
         }
-        let input_validator = jsonschema::validator_for(&schema).map_err(|error| {
+        check_input_schema(&schema).map_err(|error| {
             <serde_json::Error as serde::de::Error>::custom(format!(
                 "invalid MCP tool input schema: {error}"
             ))
         })?;
+        let input_validator = jsonschema::options()
+            .with_retriever(DenyExternalSchemaRetrieval)
+            .build(&schema)
+            .map_err(|error| {
+                <serde_json::Error as serde::de::Error>::custom(format!(
+                    "invalid MCP tool input schema: {error}"
+                ))
+            })?;
         Ok(Self {
             tool_info,
             tool_name,

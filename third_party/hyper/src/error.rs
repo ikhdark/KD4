@@ -150,6 +150,9 @@ pub(super) enum User {
     #[cfg(feature = "http1")]
     #[cfg(feature = "server")]
     UnsupportedStatusCode,
+    /// User supplied a version unsupported by HTTP/1 serialization.
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+    UnsupportedVersion,
 
     /// User tried polling for an upgrade that doesn't exist.
     NoUpgrade,
@@ -443,6 +446,11 @@ impl Error {
         Error::new_user(User::UnsupportedStatusCode)
     }
 
+    #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+    pub(super) fn new_user_unsupported_version() -> Error {
+        Error::new_user(User::UnsupportedVersion)
+    }
+
     pub(super) fn new_user_no_upgrade() -> Error {
         Error::new_user(User::NoUpgrade)
     }
@@ -587,6 +595,8 @@ impl Error {
             Kind::User(User::UnsupportedStatusCode) => {
                 "response has 1xx status code, not supported by server"
             }
+            #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
+            Kind::User(User::UnsupportedVersion) => "unsupported outgoing HTTP version",
             Kind::User(User::NoUpgrade) => "no upgrade available",
             #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
             Kind::User(User::ManualUpgrade) => "upgrade expected but low level API in use",

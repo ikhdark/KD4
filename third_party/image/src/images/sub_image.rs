@@ -40,6 +40,24 @@ pub struct SubImageInner<I> {
     ystride: u32,
 }
 
+impl<I> SubImageInner<I> {
+    #[track_caller]
+    fn parent_coordinates(&self, x: u32, y: u32) -> (u32, u32) {
+        assert!(
+            x < self.xstride && y < self.ystride,
+            "Subimage pixel out of bounds"
+        );
+        (
+            self.xoffset
+                .checked_add(x)
+                .expect("Subimage x coordinate overflow"),
+            self.yoffset
+                .checked_add(y)
+                .expect("Subimage y coordinate overflow"),
+        )
+    }
+}
+
 /// Alias to access Pixel behind a reference
 type DerefPixel<I> = <<I as Deref>::Target as GenericImageView>::Pixel;
 
@@ -85,7 +103,7 @@ impl<I> SubImage<I> {
 
         for y in 0..self.inner.ystride {
             for x in 0..self.inner.xstride {
-                let p = borrowed.get_pixel(x + self.inner.xoffset, y + self.inner.yoffset);
+                let p = self.inner.get_pixel(x, y);
                 out.put_pixel(x, y, p);
             }
         }
@@ -194,7 +212,8 @@ where
     }
 
     fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
-        self.image.get_pixel(x + self.xoffset, y + self.yoffset)
+        let (x, y) = self.parent_coordinates(x, y);
+        self.image.get_pixel(x, y)
     }
 
     /// Create a buffer with the (color) metadata of the underlying image.
@@ -214,6 +233,11 @@ where
 
         // Now pivot the inner descriptor.
         let mut descriptor = inner.into_inner();
+        if descriptor.layout.width.checked_sub(self.xstride) < Some(self.xoffset)
+            || descriptor.layout.height.checked_sub(self.ystride) < Some(self.yoffset)
+        {
+            return None;
+        }
 
         let offset = descriptor.index(0, self.xoffset, self.yoffset)?;
         descriptor.samples = descriptor.samples.get(offset..)?;
@@ -231,18 +255,19 @@ where
     I::Target: GenericImage + Sized,
 {
     fn get_pixel_mut(&mut self, x: u32, y: u32) -> &mut Self::Pixel {
-        self.image.get_pixel_mut(x + self.xoffset, y + self.yoffset)
+        let (x, y) = self.parent_coordinates(x, y);
+        self.image.get_pixel_mut(x, y)
     }
 
     fn put_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) {
-        self.image
-            .put_pixel(x + self.xoffset, y + self.yoffset, pixel);
+        let (x, y) = self.parent_coordinates(x, y);
+        self.image.put_pixel(x, y, pixel);
     }
 
     /// DEPRECATED: This method will be removed. Blend the pixel directly instead.
     fn blend_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) {
-        self.image
-            .blend_pixel(x + self.xoffset, y + self.yoffset, pixel);
+        let (x, y) = self.parent_coordinates(x, y);
+        self.image.blend_pixel(x, y, pixel);
     }
 
     fn copy_from<O>(&mut self, other: &O, x: u32, y: u32) -> Result<(), crate::ImageError>
@@ -252,8 +277,14 @@ where
         Rect::from_image_at(other, x, y).test_in_bounds(self)?;
         // Dispatch the inner images `copy_from` method with adjusted offsets. this ensures its
         // potentially optimized implementation gets used.
-        self.image
-            .copy_from(other, x + self.xoffset, y + self.yoffset)
+        let mismatch = || {
+            crate::ImageError::Parameter(crate::error::ParameterError::from_kind(
+                crate::error::ParameterErrorKind::DimensionMismatch,
+            ))
+        };
+        let x = self.xoffset.checked_add(x).ok_or_else(mismatch)?;
+        let y = self.yoffset.checked_add(y).ok_or_else(mismatch)?;
+        self.image.copy_from(other, x, y)
     }
 }
 

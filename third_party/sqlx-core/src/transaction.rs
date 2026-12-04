@@ -27,6 +27,17 @@ pub trait TransactionManager {
         statement: Option<SqlStr>,
     ) -> impl Future<Output = Result<(), Error>> + Send + '_;
 
+    /// Capture the logical depth before beginning, for the default scope-aware cleanup.
+    ///
+    /// Return `None` if the manager handles unsuccessful or cancelled BEGIN itself.
+    /// Otherwise, the manager must update the reported depth as soon as an in-flight
+    /// BEGIN may have created a scope, or clean up an in-flight BEGIN itself when its
+    /// server-side outcome cannot yet be inferred from the logical depth.
+    #[doc(hidden)]
+    fn begin_rollback_marker(conn: &<Self::Database as Database>::Connection) -> Option<usize> {
+        Some(Self::get_transaction_depth(conn))
+    }
+
     /// Commit the active transaction or release the most recent savepoint.
     fn commit(
         conn: &mut <Self::Database as Database>::Connection,
@@ -91,6 +102,21 @@ where
     open: bool,
 }
 
+struct BeginGuard<'a, DB: Database> {
+    connection: &'a mut DB::Connection,
+    previous_depth: Option<usize>,
+}
+
+impl<DB: Database> Drop for BeginGuard<'_, DB> {
+    fn drop(&mut self) {
+        if let Some(previous_depth) = self.previous_depth {
+            if DB::TransactionManager::get_transaction_depth(self.connection) > previous_depth {
+                DB::TransactionManager::start_rollback(self.connection);
+            }
+        }
+    }
+}
+
 impl<'c, DB> Transaction<'c, DB>
 where
     DB: Database,
@@ -100,19 +126,23 @@ where
         conn: impl Into<MaybePoolConnection<'c, DB>>,
         statement: Option<SqlStr>,
     ) -> BoxFuture<'c, Result<Self, Error>> {
-        let conn = conn.into();
+        let mut connection = conn.into();
 
         Box::pin(async move {
-            let mut tx = Self {
-                connection: conn,
+            {
+                let mut guard = BeginGuard::<DB> {
+                    previous_depth: DB::TransactionManager::begin_rollback_marker(&connection),
+                    connection: &mut connection,
+                };
 
-                // If the call to `begin` fails or doesn't complete we want to attempt a rollback in case the transaction was started.
+                DB::TransactionManager::begin(guard.connection, statement).await?;
+                guard.previous_depth = None;
+            }
+
+            Ok(Self {
+                connection,
                 open: true,
-            };
-
-            DB::TransactionManager::begin(&mut tx.connection, statement).await?;
-
-            Ok(tx)
+            })
         })
     }
 
@@ -287,7 +317,13 @@ pub fn begin_ansi_transaction_sql(depth: usize) -> SqlStr {
     }
 }
 
+/// Return the ANSI commit statement for an active transaction or savepoint.
+///
+/// # Panics
+/// Panics if `depth` is zero.
 pub fn commit_ansi_transaction_sql(depth: usize) -> SqlStr {
+    assert!(depth > 0, "transaction depth must be nonzero");
+
     if depth == 1 {
         "COMMIT".into_sql_str()
     } else {
@@ -295,7 +331,13 @@ pub fn commit_ansi_transaction_sql(depth: usize) -> SqlStr {
     }
 }
 
+/// Return the ANSI rollback statement for an active transaction or savepoint.
+///
+/// # Panics
+/// Panics if `depth` is zero.
 pub fn rollback_ansi_transaction_sql(depth: usize) -> SqlStr {
+    assert!(depth > 0, "transaction depth must be nonzero");
+
     if depth == 1 {
         "ROLLBACK".into_sql_str()
     } else {

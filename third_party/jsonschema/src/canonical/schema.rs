@@ -2,10 +2,11 @@ use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
-    hash::{Hash, Hasher},
-    sync::Arc,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{Arc, OnceLock},
 };
 
+use ahash::AHashSet;
 use referencing::Draft;
 use serde_json::Value;
 use strum::{IntoStaticStr, VariantArray};
@@ -183,6 +184,8 @@ pub struct CanonicalSchema {
     validate_formats: bool,
     /// Shared with every child handle.
     document: Document,
+    /// Hash only the document slice this node can read, and only when hashed.
+    reachable_hash: OnceLock<u64>,
 }
 
 // Draft, format-assertion policy and pattern engine are part of a schema's identity, not just its
@@ -224,14 +227,22 @@ impl Ord for CanonicalSchema {
     }
 }
 
-// The definition map is left out so a handle does not hash its whole document; handles differing
-// only in their targets collide.
 impl Hash for CanonicalSchema {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.inner.hash(state);
         self.draft.hash(state);
         self.validate_formats.hash(state);
         self.pattern_options.hash(state);
+        self.reachable_hash
+            .get_or_init(|| {
+                if self.reads_no_document() {
+                    return 0;
+                }
+                let mut fingerprint = DefaultHasher::new();
+                document_slice(&self.inner, &self.document).hash(&mut fingerprint);
+                fingerprint.finish()
+            })
+            .hash(state);
     }
 }
 
@@ -256,6 +267,7 @@ impl CanonicalSchema {
             pattern_options,
             validate_formats,
             document,
+            reachable_hash: OnceLock::new(),
         }
     }
 
@@ -273,6 +285,7 @@ impl CanonicalSchema {
             pattern_options,
             validate_formats,
             document,
+            reachable_hash: OnceLock::new(),
         }
     }
 
@@ -300,10 +313,10 @@ impl CanonicalSchema {
     pub fn satisfiability(&self) -> Satisfiability {
         // A pointer and the schema it names accept the same values, so the answer is the target's.
         let mut node = &self.inner;
-        let mut walked: Vec<&Arc<str>> = Vec::new();
+        let mut walked = AHashSet::new();
         while let SchemaKind::Reference(uri) = node.kind() {
             // A chain returning to a pointer it followed would not terminate.
-            if walked.contains(&uri) {
+            if !walked.insert(uri) {
                 return Satisfiability::Unknown;
             }
             let target = if uri.as_ref() == ROOT_DEFINITION_KEY {
@@ -314,7 +327,6 @@ impl CanonicalSchema {
                     None => return Satisfiability::Unknown,
                 }
             };
-            walked.push(uri);
             node = target;
         }
         // Canonicalization reduces what it proves empty to `False`. Every other answer here names a
@@ -570,6 +582,13 @@ impl CanonicalSchema {
             (_, SchemaKind::False) => return Some(taken.clone()),
             _ => {}
         }
+        // A custom predicate's name is not evidence that it constrains the same values in
+        // both operands. Neither an intersection probe nor a negation can decide it here.
+        if algebra::has_uncheckable_string_facet(taken, ctx)
+            || algebra::has_uncheckable_string_facet(removed, ctx)
+        {
+            return None;
+        }
         // Operands that share no value, and one that contains the other, have a difference the form
         // gives directly.
         // Under a probe, so an approximated intersection falls through to the negation below.
@@ -583,14 +602,6 @@ impl CanonicalSchema {
         // through the targets its pointers name.
         if containment::covers(removed, taken, ctx) == Verdict::Admits {
             return Some(Schema::falsy());
-        }
-        // A negation over a facet no checker covers bars the values the algebra reads as meeting
-        // it, so the difference built around it is not the one that checker takes - unless `taken`
-        // demands the same facets, where both sides carry them.
-        if !algebra::uncheckable_string_facets(removed, ctx)
-            .is_subset(&algebra::uncheckable_string_facets(taken, ctx))
-        {
-            return None;
         }
         // On the operation's own context, so the negation reads the same targets; the probe keeps
         // what it approximated deciding only itself. Sharing a document keeps `#` naming the root
@@ -678,6 +689,13 @@ impl CanonicalSchema {
             Containment::Yes,
         ) {
             return Ok(answer);
+        }
+        // The direct proof above preserves checker-independent identities. Do not let a
+        // witness scan or difference below decide a predicate for which we have no checker.
+        if algebra::has_uncheckable_string_facet(&merged.left, &context)
+            || algebra::has_uncheckable_string_facet(&merged.right, &context)
+        {
+            return Ok(Containment::Unknown);
         }
         // Only a value `other` admits and this schema rejects refutes the coverage, so the
         // refutation rests on such a value rather than on the proof above having failed. A form

@@ -25,7 +25,7 @@ impl AnyValueKind {
     fn type_info(&self) -> AnyTypeInfo {
         AnyTypeInfo {
             kind: match self {
-                AnyValueKind::Null(_) => AnyTypeInfoKind::Null,
+                AnyValueKind::Null(kind) => *kind,
                 AnyValueKind::Bool(_) => AnyTypeInfoKind::Bool,
                 AnyValueKind::SmallInt(_) => AnyTypeInfoKind::SmallInt,
                 AnyValueKind::Integer(_) => AnyTypeInfoKind::Integer,
@@ -40,7 +40,16 @@ impl AnyValueKind {
     }
 
     pub(in crate::any) fn unexpected<Expected: Type<Any>>(&self) -> Result<Expected, BoxDynError> {
-        Err(format!("expected {}, got {:?}", Expected::type_info(), self).into())
+        let expected = Expected::type_info();
+        let actual = self.type_info();
+        let error = match self {
+            AnyValueKind::Null(kind) if *kind != AnyTypeInfoKind::Null => {
+                format!("expected {expected}, got NULL of type {actual}")
+            }
+            _ => format!("expected {expected}, got {actual}"),
+        };
+
+        Err(error.into())
     }
 
     pub(in crate::any) fn try_integer<T>(&self) -> Result<T, BoxDynError>
@@ -101,5 +110,52 @@ impl<'a> ValueRef<'a> for AnyValueRef<'a> {
 
     fn is_null(&self) -> bool {
         matches!(self.kind, AnyValueKind::Null(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::Decode;
+
+    #[test]
+    fn typed_null_metadata_does_not_change_nullness() {
+        for kind in [
+            AnyTypeInfoKind::Text,
+            AnyTypeInfoKind::BigInt,
+            AnyTypeInfoKind::Null,
+        ] {
+            let value = AnyValue {
+                kind: AnyValueKind::Null(kind),
+            };
+            let borrowed = value.as_ref();
+            assert_eq!(value.type_info().kind(), kind);
+            assert_eq!(borrowed.type_info().kind(), kind);
+            assert_eq!(ValueRef::to_owned(&borrowed).type_info().kind(), kind);
+            assert!(value.is_null());
+            assert!(borrowed.is_null());
+            assert_eq!(value.try_decode::<Option<String>>().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn unexpected_value_errors_do_not_include_payloads() {
+        let text = AnyValue {
+            kind: AnyValueKind::Text(Arc::new("dummy payload ".repeat(4096))),
+        };
+        let error = <Vec<u8> as Decode<Any>>::decode(text.as_ref()).unwrap_err();
+        assert_eq!(error.to_string(), "expected BLOB, got TEXT");
+
+        let blob = AnyValue {
+            kind: AnyValueKind::Blob(Arc::new(vec![219; 65536])),
+        };
+        let error = <i32 as Decode<Any>>::decode(blob.as_ref()).unwrap_err();
+        assert_eq!(error.to_string(), "expected INTEGER, got BLOB");
+
+        let null = AnyValue {
+            kind: AnyValueKind::Null(AnyTypeInfoKind::Blob),
+        };
+        let error = <Vec<u8> as Decode<Any>>::decode(null.as_ref()).unwrap_err();
+        assert_eq!(error.to_string(), "expected BLOB, got NULL of type BLOB");
     }
 }

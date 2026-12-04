@@ -3,6 +3,8 @@ use crate::parse_tool_input_schema;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
+use codex_protocol::schema_validation::check_input_schema;
+use serde::de::Error as _;
 use std::collections::HashSet;
 
 pub fn validate_dynamic_tools(tools: &[DynamicToolSpec]) -> Result<(), String> {
@@ -101,7 +103,7 @@ fn validate_dynamic_tools_with_seen(
             ));
         }
 
-        if let Err(err) = parse_tool_input_schema(&tool.input_schema) {
+        if let Err(err) = parse_untrusted_tool_input_schema(&tool.input_schema) {
             return Err(format!(
                 "dynamic tool input schema is not supported for {name}: {err}"
             ));
@@ -182,14 +184,40 @@ impl DynamicToolRegistrationValidator {
     }
 }
 
+fn parse_untrusted_tool_input_schema(
+    schema: &serde_json::Value,
+) -> Result<crate::JsonSchema, serde_json::Error> {
+    check_input_schema(schema).map_err(serde_json::Error::custom)?;
+    parse_tool_input_schema(schema)
+}
+
 pub fn parse_dynamic_tool(
     tool: &DynamicToolFunctionSpec,
 ) -> Result<ToolDefinition, serde_json::Error> {
     Ok(ToolDefinition {
         name: tool.name.clone(),
         description: tool.description.clone(),
-        input_schema: parse_tool_input_schema(&tool.input_schema)?,
+        input_schema: parse_untrusted_tool_input_schema(&tool.input_schema)?,
         output_schema: None,
         defer_loading: tool.defer_loading,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dynamic_tool_input_schema_applies_admission_budget() {
+        let mut tool = DynamicToolFunctionSpec {
+            name: "ordinary_tool".into(),
+            description: "A test tool".into(),
+            input_schema: json!({"type": "object", "properties": {"value": {"type": "string"}}}),
+            defer_loading: false,
+        };
+        assert!(parse_dynamic_tool(&tool).is_ok());
+        tool.input_schema["description"] = json!("a".repeat(4 * 1024 * 1024));
+        assert!(parse_dynamic_tool(&tool).unwrap_err().to_string().contains("byte limit"));
+    }
 }

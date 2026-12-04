@@ -3,7 +3,7 @@ use std::{
     future::Future,
     net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock as SyncRwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -36,6 +36,7 @@ mod metadata_resolver;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_OAUTH_REDIRECTS: usize = 10;
+const MAX_AUTHORIZATION_SERVER_CANDIDATES: usize = 64;
 const CLOUD_METADATA_HOSTS: &[&str] = &[
     "metadata",
     "metadata.google.internal",
@@ -63,6 +64,8 @@ pub struct OAuthHttpRequest {
     /// Suggested maximum duration for the operation, or no SDK-specified timeout.
     /// Implementations with their own timeout policy may retain it instead.
     pub timeout: Option<Duration>,
+    /// Whether the caller uses the response body. Return at headers when false.
+    pub read_response_body: bool,
 }
 
 impl OAuthHttpRequest {
@@ -71,6 +74,7 @@ impl OAuthHttpRequest {
             request,
             redirect_policy,
             timeout: Some(DEFAULT_HTTP_TIMEOUT),
+            read_response_body: true,
         }
     }
 }
@@ -100,7 +104,7 @@ pub type OAuthHttpClientFuture<'a> =
 ///
 /// Implementations may route requests through a remote execution environment.
 /// They must honor the request's redirect policy and return the raw response
-/// status, headers, and body.
+/// status and headers, and the body if requested.
 pub trait OAuthHttpClient: Send + Sync {
     /// Execute one OAuth HTTP operation.
     fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_>;
@@ -181,6 +185,7 @@ impl OAuthHttpClient for ReqwestOAuthHttpClient {
             let OAuthHttpRequest {
                 request,
                 redirect_policy,
+                read_response_body,
                 ..
             } = request;
             let client = match redirect_policy {
@@ -206,6 +211,11 @@ impl OAuthHttpClient for ReqwestOAuthHttpClient {
                 .version(response.version());
             for (name, value) in response.headers() {
                 builder = builder.header(name, value);
+            }
+            if !read_response_body {
+                return builder
+                    .body(Vec::new())
+                    .map_err(|error| Box::new(error) as OAuthHttpClientError);
             }
             let mut body = Vec::new();
             let mut body_stream = response.bytes_stream();
@@ -279,6 +289,9 @@ pub struct StoredCredentials {
     pub token_received_at: Option<u64>,
     #[serde(default)]
     pub issuer: Option<String>,
+    /// RFC 8707 resource identifier used to acquire the token, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 impl std::fmt::Debug for StoredCredentials {
@@ -310,11 +323,17 @@ impl StoredCredentials {
             granted_scopes,
             token_received_at,
             issuer: None,
+            resource: None,
         }
     }
 
     pub fn with_issuer(mut self, issuer: Option<String>) -> Self {
         self.issuer = issuer;
+        self
+    }
+
+    pub fn with_resource(mut self, resource: String) -> Self {
+        self.resource = Some(resource);
         self
     }
 }
@@ -348,6 +367,12 @@ impl CredentialRefreshGuard {
 #[async_trait]
 pub trait CredentialStore: Send + Sync {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError>;
+
+    /// Load a current immutable credential snapshot. Stores can share an
+    /// already-owned snapshot rather than deep-copying the token response.
+    async fn load_snapshot(&self) -> Result<Option<Arc<StoredCredentials>>, AuthError> {
+        Ok(self.load().await?.map(Arc::new))
+    }
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError>;
 
@@ -385,13 +410,15 @@ pub trait CredentialStore: Send + Sync {
 /// custom credential store is provided.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryCredentialStore {
-    credentials: Arc<RwLock<Option<StoredCredentials>>>,
+    credentials: Arc<RwLock<Option<Arc<StoredCredentials>>>>,
+    refresh_guard: Arc<Mutex<()>>,
 }
 
 impl InMemoryCredentialStore {
     pub fn new() -> Self {
         Self {
             credentials: Arc::new(RwLock::new(None)),
+            refresh_guard: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -399,11 +426,21 @@ impl InMemoryCredentialStore {
 #[async_trait::async_trait]
 impl CredentialStore for InMemoryCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        Ok(self.credentials.read().await.as_deref().cloned())
+    }
+
+    async fn load_snapshot(&self) -> Result<Option<Arc<StoredCredentials>>, AuthError> {
         Ok(self.credentials.read().await.clone())
     }
 
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        Ok(Some(CredentialRefreshGuard::new(
+            self.refresh_guard.clone().lock_owned().await,
+        )))
+    }
+
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
-        *self.credentials.write().await = Some(credentials);
+        *self.credentials.write().await = Some(Arc::new(credentials));
         Ok(())
     }
 
@@ -414,7 +451,7 @@ impl CredentialStore for InMemoryCredentialStore {
 }
 
 /// Stored authorization state for OAuth2 PKCE flow
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StoredAuthorizationState {
     pub pkce_verifier: String,
@@ -464,9 +501,15 @@ impl std::fmt::Debug for StoredAuthorizationState {
 ///     println!("vendorSpecificField = {value}");
 /// }
 /// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct VendorExtraTokenFields(pub HashMap<String, Value>);
+
+impl std::fmt::Debug for VendorExtraTokenFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VendorExtraTokenFields([REDACTED])")
+    }
+}
 
 impl ExtraTokenFields for VendorExtraTokenFields {}
 
@@ -524,18 +567,45 @@ pub trait StateStore: Send + Sync {
     async fn load(&self, csrf_token: &str) -> Result<Option<StoredAuthorizationState>, AuthError>;
 
     async fn delete(&self, csrf_token: &str) -> Result<(), AuthError>;
+
+    /// Consume the previously validated state, only if unchanged. Implement
+    /// atomically when multiple managers or processes share a backing store.
+    async fn consume(
+        &self,
+        csrf_token: &str,
+        validated: &StoredAuthorizationState,
+    ) -> Result<bool, AuthError> {
+        if self.load(csrf_token).await?.as_ref() != Some(validated) {
+            return Ok(false);
+        }
+        self.delete(csrf_token).await?;
+        Ok(true)
+    }
 }
 
 /// In-memory state store (default implementation)
 ///
 /// This store keeps authorization state in memory only and does not persist
 /// between application restarts or across multiple server instances.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct InMemoryStateStore {
     states: Arc<RwLock<HashMap<String, StoredAuthorizationState>>>,
 }
 
+impl std::fmt::Debug for InMemoryStateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryStateStore").finish_non_exhaustive()
+    }
+}
+
 impl InMemoryStateStore {
+    const TTL_SECS: u64 = 600;
+    const MAX_PENDING: usize = 1024;
+
+    fn is_live(state: &StoredAuthorizationState, now: u64) -> bool {
+        now.saturating_sub(state.created_at) < Self::TTL_SECS
+    }
+
     pub fn new() -> Self {
         Self {
             states: Arc::new(RwLock::new(HashMap::new())),
@@ -550,20 +620,49 @@ impl StateStore for InMemoryStateStore {
         csrf_token: &str,
         state: StoredAuthorizationState,
     ) -> Result<(), AuthError> {
-        self.states
-            .write()
-            .await
-            .insert(csrf_token.to_string(), state);
+        let mut states = self.states.write().await;
+        let now = AuthorizationManager::now_epoch_secs();
+        states.retain(|_, state| Self::is_live(state, now));
+        if states.len() >= Self::MAX_PENDING && !states.contains_key(csrf_token) {
+            return Err(AuthError::AuthorizationFailed(
+                "Too many pending OAuth authorization attempts".into(),
+            ));
+        }
+        states.insert(csrf_token.to_owned(), state);
         Ok(())
     }
 
     async fn load(&self, csrf_token: &str) -> Result<Option<StoredAuthorizationState>, AuthError> {
-        Ok(self.states.read().await.get(csrf_token).cloned())
+        let mut states = self.states.write().await;
+        if states
+            .get(csrf_token)
+            .is_some_and(|state| !Self::is_live(state, AuthorizationManager::now_epoch_secs()))
+        {
+            states.remove(csrf_token);
+            return Ok(None);
+        }
+        Ok(states.get(csrf_token).cloned())
     }
 
     async fn delete(&self, csrf_token: &str) -> Result<(), AuthError> {
         self.states.write().await.remove(csrf_token);
         Ok(())
+    }
+
+    async fn consume(
+        &self,
+        csrf_token: &str,
+        validated: &StoredAuthorizationState,
+    ) -> Result<bool, AuthError> {
+        let mut states = self.states.write().await;
+        if states.get(csrf_token) == Some(validated) {
+            states.remove(csrf_token);
+            return Ok(Self::is_live(
+                validated,
+                AuthorizationManager::now_epoch_secs(),
+            ));
+        }
+        Ok(false)
     }
 }
 
@@ -743,6 +842,8 @@ pub enum ProtectedResourceMetadataInvalidReason {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[non_exhaustive]
 pub struct AuthorizationMetadata {
+    /// Empty when the server does not advertise an interactive authorization endpoint.
+    #[serde(default)]
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub registration_endpoint: Option<String>,
@@ -843,7 +944,7 @@ impl WWWAuthenticateParams {
 }
 
 /// oauth2 client config
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct OAuthClientConfig {
     pub client_id: String,
@@ -851,6 +952,17 @@ pub struct OAuthClientConfig {
     pub scopes: Vec<String>,
     pub redirect_uri: String,
     pub application_type: Option<String>,
+    registered_auth_type: Option<AuthType>,
+}
+
+impl std::fmt::Debug for OAuthClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .field("application_type", &self.application_type)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OAuthClientConfig {
@@ -860,6 +972,7 @@ impl OAuthClientConfig {
             client_secret: None,
             scopes: Vec::new(),
             redirect_uri: redirect_uri.into(),
+            registered_auth_type: None,
             application_type: Some(DEFAULT_APPLICATION_TYPE.to_string()),
         }
     }
@@ -910,7 +1023,7 @@ impl OAuthClientConfig {
 ///     .with_client_name("My MCP Client");
 /// oauth_state.start_authorization(request).await?;
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct AuthorizationRequest {
     /// Redirect URI for the authorization-code flow.
@@ -938,6 +1051,16 @@ pub struct AuthorizationRequest {
     /// `resource_metadata` URL and `scope` hint) instead of probing the
     /// server — the reactive discovery path.
     pub challenge: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorizationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationRequest")
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .field("application_type", &self.application_type)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuthorizationRequest {
@@ -1049,6 +1172,18 @@ type OAuthClient = oauth2::Client<
     OAuthRevocableToken,
     OAuthRevocationError,
     oauth2::EndpointSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointNotSet,
+    oauth2::EndpointSet,
+>;
+type TokenOnlyOAuthClient = oauth2::Client<
+    OAuthErrorResponse,
+    OAuthTokenResponse,
+    OAuthTokenIntrospection,
+    OAuthRevocableToken,
+    OAuthRevocationError,
+    oauth2::EndpointNotSet,
     oauth2::EndpointNotSet,
     oauth2::EndpointNotSet,
     oauth2::EndpointNotSet,
@@ -1234,12 +1369,35 @@ impl Default for ScopeUpgradeConfig {
     }
 }
 
-#[derive(Default)]
-struct InitialScopeState {
-    /// Initial resource challenge only; None means the resource has not been observed yet.
-    challenge_scopes: Option<Vec<String>>,
-    /// Protected resource scopes from the current discovery, including an empty result.
+#[derive(Clone, Default)]
+struct DiscoveryState {
+    /// None means the initial resource challenge has not yet been observed.
+    initial_challenge_scopes: Option<Vec<String>>,
+    challenge_scopes: Vec<String>,
     resource_scopes: Vec<String>,
+    cumulative_resource_scopes: Vec<String>,
+    resource: Option<String>,
+}
+
+impl DiscoveryState {
+    fn record_initial(&mut self, params: Option<&WWWAuthenticateParams>) {
+        if self.initial_challenge_scopes.is_none() {
+            self.initial_challenge_scopes = Some(
+                params
+                    .and_then(|params| params.scope.as_deref())
+                    .map(|scope| scope.split_whitespace().map(str::to_owned).collect())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+
+    fn record_challenge(&mut self, params: &WWWAuthenticateParams) {
+        let Some(scope) = &params.scope else { return };
+        let scopes: Vec<String> = scope.split_whitespace().map(str::to_owned).collect();
+        if !scopes.is_empty() {
+            self.challenge_scopes = scopes;
+        }
+    }
 }
 
 /// oauth2 auth manager
@@ -1249,19 +1407,18 @@ pub struct AuthorizationManager {
     refresh_redirect_policy: OAuthHttpRedirectPolicy,
     metadata: Option<AuthorizationMetadata>,
     oauth_client: Option<OAuthClient>,
+    token_only_client: Option<TokenOnlyOAuthClient>,
+    client_credentials_grant: Option<ClientCredentialsConfig>,
+    configured_issuer: Option<String>,
     credential_store: Arc<dyn CredentialStore>,
     state_store: Arc<dyn StateStore>,
+    callback_guard: Arc<Mutex<()>>,
+    refresh_guard: Arc<Mutex<()>>,
     base_url: Url,
-    current_scopes: RwLock<Vec<String>>,
+    current_scopes: SyncRwLock<Vec<String>>,
     scope_upgrade_attempts: RwLock<u32>,
     scope_upgrade_config: ScopeUpgradeConfig,
-    /// scopes from the initial 401 WWW-Authenticate header, used by select_scopes()
-    www_auth_scopes: RwLock<Vec<String>>,
-    initial_scopes: RwLock<InitialScopeState>,
-    /// scopes_supported from protected resource metadata (RFC 9728)
-    resource_scopes: RwLock<Vec<String>>,
-    /// resource indicator from protected resource metadata, used for RFC 8707 `resource`
-    discovered_resource: RwLock<Option<String>>,
+    discovery: SyncRwLock<DiscoveryState>,
     /// OIDC Dynamic Client Registration `application_type` (SEP-837)
     application_type: Option<String>,
     allow_missing_issuer: bool,
@@ -1283,7 +1440,7 @@ pub(crate) struct ClientRegistrationRequest {
     pub application_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ClientRegistrationResponse {
     pub client_id: String,
@@ -1293,6 +1450,14 @@ pub struct ClientRegistrationResponse {
     // allow additional fields
     #[serde(flatten)]
     pub additional_fields: HashMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ClientRegistrationResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientRegistrationResponse")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientRegistrationResponse {
@@ -1316,7 +1481,6 @@ fn is_https_url(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(feature = "auth-client-credentials-jwt")]
 fn is_allowed_client_credentials_endpoint(resource: &Url, token_endpoint: &Url) -> bool {
     token_endpoint.scheme() == "https"
         || (token_endpoint.scheme() == "http"
@@ -1329,6 +1493,21 @@ fn is_allowed_client_credentials_endpoint(resource: &Url, token_endpoint: &Url) 
 }
 
 impl AuthorizationManager {
+    fn validate_oauth_endpoint(&self, value: &str) -> Result<Url, AuthError> {
+        let endpoint = Url::parse(value)?;
+        if endpoint.host().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
+            || !is_allowed_client_credentials_endpoint(&self.base_url, &endpoint)
+        {
+            return Err(AuthError::OAuthError(
+                "OAuth endpoints must use HTTPS (HTTP is allowed between loopback hosts) and omit userinfo and fragments".into(),
+            ));
+        }
+        Ok(endpoint)
+    }
+
     fn is_http_url(url: &Url) -> bool {
         matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
     }
@@ -1567,16 +1746,18 @@ impl AuthorizationManager {
             refresh_redirect_policy,
             metadata: None,
             oauth_client: None,
+            token_only_client: None,
+            client_credentials_grant: None,
+            configured_issuer: None,
             credential_store: Arc::new(InMemoryCredentialStore::new()),
             state_store: Arc::new(InMemoryStateStore::new()),
+            callback_guard: Arc::new(Mutex::new(())),
+            refresh_guard: Arc::new(Mutex::new(())),
             base_url,
-            current_scopes: RwLock::new(Vec::new()),
+            current_scopes: SyncRwLock::new(Vec::new()),
             scope_upgrade_attempts: RwLock::new(0),
             scope_upgrade_config: ScopeUpgradeConfig::default(),
-            www_auth_scopes: RwLock::new(Vec::new()),
-            initial_scopes: RwLock::new(InitialScopeState::default()),
-            resource_scopes: RwLock::new(Vec::new()),
-            discovered_resource: RwLock::new(None),
+            discovery: SyncRwLock::new(DiscoveryState::default()),
             application_type: Some(DEFAULT_APPLICATION_TYPE.to_string()),
             allow_missing_issuer: false,
             allow_private_metadata_addresses: false,
@@ -1584,6 +1765,45 @@ impl AuthorizationManager {
         };
 
         Ok(manager)
+    }
+
+    // Prepare a state transition without moving the original manager out of its
+    // enum variant across an await. Store and transport identities are shared;
+    // locally mutable configuration is staged and only published on success.
+    async fn stage_transition(&self) -> Self {
+        let scope_upgrade_attempts = *self.scope_upgrade_attempts.read().await;
+        Self {
+            http_client: Arc::clone(&self.http_client),
+            refresh_redirect_policy: self.refresh_redirect_policy,
+            metadata: self.metadata.clone(),
+            oauth_client: self.oauth_client.clone(),
+            token_only_client: self.token_only_client.clone(),
+            client_credentials_grant: self.client_credentials_grant.clone(),
+            configured_issuer: self.configured_issuer.clone(),
+            credential_store: Arc::clone(&self.credential_store),
+            state_store: Arc::clone(&self.state_store),
+            callback_guard: Arc::clone(&self.callback_guard),
+            refresh_guard: Arc::clone(&self.refresh_guard),
+            base_url: self.base_url.clone(),
+            current_scopes: SyncRwLock::new(
+                self.current_scopes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
+            scope_upgrade_attempts: RwLock::new(scope_upgrade_attempts),
+            scope_upgrade_config: self.scope_upgrade_config.clone(),
+            discovery: SyncRwLock::new(
+                self.discovery
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
+            application_type: self.application_type.clone(),
+            allow_missing_issuer: self.allow_missing_issuer,
+            allow_private_metadata_addresses: self.allow_private_metadata_addresses,
+            refresh_scopes: self.refresh_scopes.clone(),
+        }
     }
 
     /// Set the scope upgrade configuration
@@ -1655,7 +1875,8 @@ impl AuthorizationManager {
     ///
     /// This will load credentials from the credential store and configure
     /// the client if credentials are found. Returns `false` when credentials
-    /// are absent or discarded after an authorization-server change.
+    /// are absent or discarded after an authorization-server change. When the
+    /// client is already configured, its secret and callback URI are retained.
     pub async fn initialize_from_store(&mut self) -> Result<bool, AuthError> {
         if let Some(stored) = self.credential_store.load().await?
             && stored.token_response.is_some()
@@ -1665,12 +1886,24 @@ impl AuthorizationManager {
                 self.metadata = Some(resolution.metadata);
             }
 
+            if self
+                .oauth_client
+                .as_ref()
+                .is_some_and(|client| client.client_id().as_str() != stored.client_id)
+                || stored
+                    .resource
+                    .as_deref()
+                    .is_some_and(|resource| resource != self.credential_resource())
+            {
+                return Ok(false);
+            }
+
             if let (Some(stored_issuer), Some(current_issuer)) =
                 (stored.issuer.as_deref(), self.metadata_issuer().as_deref())
             {
                 // A CIMD client ID is the client's metadata URL, so it is
                 // portable across authorization servers and exempt here.
-                if stored_issuer != current_issuer {
+                if !Self::issuer_identifiers_match(stored_issuer, current_issuer) {
                     if is_https_url(&stored.client_id) {
                         // A CIMD client ID is the client's metadata URL, so it is
                         // portable across authorization servers — but the tokens
@@ -1705,7 +1938,21 @@ impl AuthorizationManager {
                 }
             }
 
-            self.configure_client_id(&stored.client_id)?;
+            if self
+                .oauth_client
+                .as_ref()
+                .is_none_or(|client| client.client_id().as_str() != stored.client_id)
+            {
+                self.configure_client_id(&stored.client_id)?;
+            }
+            let token = self.check_stored_token(&stored)?;
+            *self
+                .current_scopes
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = token
+                .scopes()
+                .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
+                .unwrap_or_else(|| stored.granted_scopes.clone());
             return Ok(true);
         }
         Ok(false)
@@ -1773,20 +2020,45 @@ impl AuthorizationManager {
         &self,
         www_authenticate: Option<&str>,
     ) -> Result<AuthorizationMetadataResolution, AuthError> {
-        *self.initial_scopes.write().await = InitialScopeState::default();
+        let mut discovery = DiscoveryState::default();
+        let resolution = self
+            .resolve_metadata_for_run(www_authenticate, &mut discovery)
+            .await?;
+        let mut previous = self.discovery.write().unwrap_or_else(|e| e.into_inner());
+        // Initial login uses only the current hints. Cumulative selection keeps
+        // the last nonempty requirements when the next discovery omits them.
+        discovery.cumulative_resource_scopes = if discovery.resource_scopes.is_empty() {
+            std::mem::take(&mut previous.cumulative_resource_scopes)
+        } else {
+            discovery.resource_scopes.clone()
+        };
+        if discovery.challenge_scopes.is_empty() {
+            discovery.challenge_scopes = std::mem::take(&mut previous.challenge_scopes);
+        }
+        *previous = discovery;
+        Ok(resolution)
+    }
 
+    async fn resolve_metadata_for_run(
+        &self,
+        www_authenticate: Option<&str>,
+        discovery: &mut DiscoveryState,
+    ) -> Result<AuthorizationMetadataResolution, AuthError> {
         if let Some(www_authenticate) = www_authenticate {
             let params = Self::extract_www_authenticate_params(
                 www_authenticate,
                 &self.base_url,
                 self.allow_private_metadata_addresses,
             );
-            self.record_initial_challenge_scope(Some(&params)).await;
-            self.record_challenge_scope(&params).await;
+            discovery.record_initial(Some(&params));
+            discovery.record_challenge(&params);
 
             if let Some(resource_metadata_url) = &params.resource_metadata_url
                 && let Some(metadata) = self
-                    .discover_oauth_server_from_resource_metadata_url(resource_metadata_url)
+                    .discover_oauth_server_from_resource_metadata_url(
+                        resource_metadata_url,
+                        discovery,
+                    )
                     .await?
             {
                 return Ok(AuthorizationMetadataResolution {
@@ -1796,7 +2068,10 @@ impl AuthorizationManager {
             }
         }
 
-        if let Some(metadata) = self.discover_oauth_server_via_resource_metadata().await? {
+        if let Some(metadata) = self
+            .discover_oauth_server_via_resource_metadata(discovery)
+            .await?
+        {
             return Ok(AuthorizationMetadataResolution {
                 metadata,
                 source: AuthorizationMetadataSource::ProtectedResourceMetadata,
@@ -1815,31 +2090,6 @@ impl AuthorizationManager {
             metadata: Self::legacy_authorization_metadata(&self.base_url),
             source: AuthorizationMetadataSource::LegacyEndpointFallback,
         })
-    }
-
-    async fn record_initial_challenge_scope(&self, params: Option<&WWWAuthenticateParams>) {
-        let mut initial_scopes = self.initial_scopes.write().await;
-        if initial_scopes.challenge_scopes.is_none() {
-            initial_scopes.challenge_scopes = Some(
-                params
-                    .and_then(|params| params.scope.as_deref())
-                    .map(|scope| scope.split_whitespace().map(str::to_string).collect())
-                    .unwrap_or_default(),
-            );
-        }
-    }
-
-    /// Store a challenge's `scope` hint for later scope selection.
-    async fn record_challenge_scope(&self, params: &WWWAuthenticateParams) {
-        let Some(scope) = &params.scope else {
-            return;
-        };
-        let scopes: Vec<String> = scope.split_whitespace().map(str::to_string).collect();
-        if scopes.is_empty() {
-            return;
-        }
-        debug!("WWW-Authenticate challenge contains scope: {scope}");
-        *self.www_auth_scopes.write().await = scopes;
     }
 
     fn legacy_authorization_metadata(base_url: &Url) -> AuthorizationMetadata {
@@ -1879,18 +2129,13 @@ impl AuthorizationManager {
             return Err(AuthError::NoAuthorizationSupport);
         }
 
-        // SEP-837: only override application_type when the config sets one
-        if let Some(application_type) = &config.application_type {
-            self.application_type = Some(application_type.clone());
-        }
-
-        let metadata = self.metadata.as_ref().unwrap();
-
-        let auth_url = AuthUrl::new(metadata.authorization_endpoint.clone())
-            .map_err(|e| AuthError::OAuthError(format!("Invalid authorization URL: {}", e)))?;
-
-        let token_url = TokenUrl::new(metadata.token_endpoint.clone())
-            .map_err(|e| AuthError::OAuthError(format!("Invalid token URL: {}", e)))?;
+        let metadata = self
+            .metadata
+            .as_ref()
+            .ok_or(AuthError::NoAuthorizationSupport)?;
+        let auth_url =
+            AuthUrl::from_url(self.validate_oauth_endpoint(&metadata.authorization_endpoint)?);
+        let token_url = TokenUrl::from_url(self.validate_oauth_endpoint(&metadata.token_endpoint)?);
 
         let client_id = ClientId::new(config.client_id);
         let redirect_url = RedirectUrl::new(config.redirect_uri.clone())
@@ -1918,11 +2163,18 @@ impl AuthorizationManager {
             })
             .unwrap_or(false);
 
-        if uses_secret_post {
-            client_builder = client_builder.set_auth_type(AuthType::RequestBody);
+        let auth_type = config.registered_auth_type.unwrap_or(if uses_secret_post {
+            AuthType::RequestBody
+        } else {
+            AuthType::BasicAuth
+        });
+        self.oauth_client = Some(client_builder.set_auth_type(auth_type));
+        self.token_only_client = None;
+        self.client_credentials_grant = None;
+        self.configured_issuer = metadata.issuer.clone();
+        if config.application_type.is_some() {
+            self.application_type = config.application_type;
         }
-
-        self.oauth_client = Some(client_builder);
         Ok(())
     }
     /// validate authorization server metadata before starting authorization.
@@ -1976,6 +2228,7 @@ impl AuthorizationManager {
             ));
         };
         self.validate_server_metadata("code")?;
+        self.validate_oauth_endpoint(registration_url)?;
 
         let application_type = self.application_type.clone();
         let registration_request = ClientRegistrationRequest {
@@ -2023,12 +2276,7 @@ impl AuthorizationManager {
 
         if !response.status().is_success() {
             let status = response.status();
-            let error_text = String::from_utf8_lossy(response.body());
-
-            return Err(AuthError::RegistrationFailed(format!(
-                "HTTP {}: {}",
-                status, error_text
-            )));
+            return Err(AuthError::RegistrationFailed(format!("HTTP {status}")));
         }
 
         debug!("registration response status: {:?}", response.status());
@@ -2043,19 +2291,34 @@ impl AuthorizationManager {
                 }
             };
 
+        // Some providers send an empty secret for public client registration.
+        let client_secret = reg_response
+            .client_secret
+            .filter(|secret| !secret.is_empty());
+        let registered_auth_type = match reg_response
+            .additional_fields
+            .get("token_endpoint_auth_method")
+        {
+            None => None, // preserve legacy providers that omit the per-client method
+            Some(value) => match (value.as_str(), client_secret.is_some()) {
+                (Some("none"), false) => Some(AuthType::RequestBody),
+                (Some("client_secret_basic"), true) => Some(AuthType::BasicAuth),
+                (Some("client_secret_post"), true) => Some(AuthType::RequestBody),
+                _ => {
+                    return Err(AuthError::RegistrationFailed(
+                        "Unsupported or inconsistent registered client authentication method"
+                            .into(),
+                    ));
+                }
+            },
+        };
         let config = OAuthClientConfig {
             client_id: reg_response.client_id,
-            // Some IdP returns a response where the field 'client_secret' is present but with empty string value.
-            // In that case, the interpretation is that the client is a public client and does not have a secret during the
-            // registration phase here, e.g. dynamic client registrations.
-            //
-            // Even though whether or not the empty string is valid is outside of the scope of Oauth2 spec,
-            // we should treat it as no secret since otherwise we end up authenticating with a valid client_id with an empty client_secret
-            // as a password, which is not a goal of the client secret.
-            client_secret: reg_response.client_secret.filter(|s| !s.is_empty()),
+            client_secret,
             redirect_uri: redirect_uri.to_string(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             application_type,
+            registered_auth_type,
         };
 
         self.configure_client(config.clone())?;
@@ -2070,6 +2333,7 @@ impl AuthorizationManager {
             client_secret: None,
             scopes: vec![],
             redirect_uri: self.base_url.to_string(),
+            registered_auth_type: None,
             // keep the manager's current application_type
             application_type: None,
         };
@@ -2091,7 +2355,7 @@ impl AuthorizationManager {
         let mut auth_request = oauth_client
             .authorize_url(CsrfToken::new_random)
             .set_pkce_challenge(pkce_challenge)
-            .add_extra_param("resource", self.oauth_resource().await);
+            .add_extra_param("resource", self.oauth_resource());
 
         // add request scopes
         for scope in scopes {
@@ -2129,17 +2393,24 @@ impl AuthorizationManager {
         Ok(auth_url.to_string())
     }
 
-    async fn oauth_resource(&self) -> String {
-        self.discovered_resource
+    fn oauth_resource(&self) -> String {
+        self.discovery
             .read()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
+            .resource
             .clone()
-            .unwrap_or_else(|| self.base_url.to_string())
+            .unwrap_or_else(|| {
+                let mut url = self.base_url.clone();
+                url.set_fragment(None);
+                url.to_string()
+            })
     }
 
-    /// get the current granted scopes
     pub async fn get_current_scopes(&self) -> Vec<String> {
-        self.current_scopes.read().await.clone()
+        self.current_scopes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// compute the union of current scopes and required scopes
@@ -2242,9 +2513,9 @@ impl AuthorizationManager {
     /// ```
     pub async fn select_initial_scopes(&self, default_scopes: &[&str]) -> Vec<String> {
         let mut scopes = {
-            let initial_scopes = self.initial_scopes.read().await;
+            let initial_scopes = self.discovery.read().unwrap_or_else(|e| e.into_inner());
             initial_scopes
-                .challenge_scopes
+                .initial_challenge_scopes
                 .as_ref()
                 .filter(|scopes| !scopes.is_empty())
                 .unwrap_or(&initial_scopes.resource_scopes)
@@ -2287,23 +2558,20 @@ impl AuthorizationManager {
     ) -> Vec<String> {
         let mut accumulated: Vec<String> = Vec::new();
 
-        // previously requested scopes
-        if let Ok(guard) = self.current_scopes.try_read() {
-            accumulated.extend(guard.iter().cloned());
-        }
-
-        // newly challenged scopes for the current operation (RFC 6750 §3.1)
+        // These synchronous guards cover only in-memory accesses, never an await.
+        accumulated.extend(
+            self.current_scopes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
         if let Some(scope) = www_authenticate_scope {
-            accumulated.extend(scope.split_whitespace().map(|s| s.to_string()));
+            accumulated.extend(scope.split_whitespace().map(str::to_owned));
         }
-        if let Ok(guard) = self.www_auth_scopes.try_read() {
-            accumulated.extend(guard.iter().cloned());
-        }
-
-        // scopes required for the current operation per protected resource metadata (RFC 9728)
-        if let Ok(guard) = self.resource_scopes.try_read() {
-            accumulated.extend(guard.iter().cloned());
-        }
+        let discovery = self.discovery.read().unwrap_or_else(|e| e.into_inner());
+        accumulated.extend(discovery.challenge_scopes.iter().cloned());
+        accumulated.extend(discovery.cumulative_resource_scopes.iter().cloned());
 
         if !accumulated.is_empty() {
             return Self::dedup_scopes(accumulated);
@@ -2350,10 +2618,11 @@ impl AuthorizationManager {
             )));
         }
 
-        *attempts += 1;
-        drop(attempts);
-
-        let current_scopes = self.current_scopes.read().await.clone();
+        let current_scopes = self
+            .current_scopes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut upgraded_scopes = Self::compute_scope_union(&current_scopes, required_scope);
         self.add_offline_access_if_supported(&mut upgraded_scopes);
 
@@ -2363,7 +2632,9 @@ impl AuthorizationManager {
         );
 
         let scope_refs: Vec<&str> = upgraded_scopes.iter().map(|s| s.as_str()).collect();
-        self.get_authorization_url(&scope_refs).await
+        let url = self.get_authorization_url(&scope_refs).await?;
+        *attempts += 1;
+        Ok(url)
     }
 
     /// reset scope upgrade attempt counter
@@ -2429,13 +2700,16 @@ impl AuthorizationManager {
         csrf_token: &str,
         received_issuer: Option<&str>,
     ) -> Result<OAuthTokenResponse, AuthError> {
-        debug!("start exchange code for token: {:?}", code);
+        debug!("Exchanging OAuth authorization code");
         let oauth_client = self
             .oauth_client
             .as_ref()
             .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
 
-        // Load state from state store using CSRF token as key
+        // Serialize custom stores' default consume implementation within this
+        // manager. The default memory store also makes consumption atomic across
+        // managers sharing it.
+        let callback_guard = self.callback_guard.lock().await;
         let stored_state =
             self.state_store.load(csrf_token).await?.ok_or_else(|| {
                 AuthError::InternalError("Authorization state not found".to_string())
@@ -2446,7 +2720,12 @@ impl AuthorizationManager {
         // Consume state only after the callback is bound to the expected issuer.
         // A callback with the correct state but a forged or missing required `iss`
         // must not discard the PKCE verifier needed by the legitimate callback.
-        self.state_store.delete(csrf_token).await?;
+        if !self.state_store.consume(csrf_token, &stored_state).await? {
+            return Err(AuthError::InternalError(
+                "Authorization state not found".into(),
+            ));
+        }
+        drop(callback_guard);
 
         // capture requested scopes before the state is consumed
         let requested_scopes = stored_state.requested_scopes.clone();
@@ -2457,10 +2736,11 @@ impl AuthorizationManager {
         debug!("client_id: {:?}", oauth_client.client_id());
 
         // exchange token
+        let resource = self.oauth_resource();
         let token_result = match oauth_client
             .exchange_code(AuthorizationCode::new(code.to_string()))
             .set_pkce_verifier(pkce_verifier)
-            .add_extra_param("resource", self.oauth_resource().await)
+            .add_extra_param("resource", &resource)
             .request_async(&OAuth2HttpClient {
                 client: self.http_client.as_ref(),
                 redirect_policy: OAuthHttpRedirectPolicy::Stop,
@@ -2468,47 +2748,42 @@ impl AuthorizationManager {
             .await
         {
             Ok(token) => token,
-            Err(RequestTokenError::Parse(_, body)) => {
-                match serde_json::from_slice::<OAuthTokenResponse>(&body) {
-                    Ok(parsed) => {
-                        warn!(
-                            "token exchange failed to parse completely but included a valid token response. Accepting it."
-                        );
-                        parsed
-                    }
-                    Err(parse_err) => {
-                        return Err(AuthError::TokenExchangeFailed(parse_err.to_string()));
-                    }
-                }
-            }
             Err(e) => {
-                return Err(AuthError::TokenExchangeFailed(e.to_string()));
+                return Err(AuthError::TokenExchangeFailed(
+                    Self::token_error_summary(&e).into(),
+                ));
             }
         };
-
-        debug!("exchange token result: {:?}", token_result);
+        Self::validate_token_type(&token_result)?;
 
         // SEP-2350: an omitted `scope` means the grant equals the request (RFC 6749 §5.1).
         let response_scopes = token_result
             .scopes()
             .map(|scopes| scopes.iter().map(|s| s.to_string()).collect());
         let granted_scopes = {
-            let current = self.current_scopes.read().await;
+            let current = self
+                .current_scopes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             Self::resolve_granted_scopes(response_scopes, &requested_scopes, &current)
         };
 
-        *self.current_scopes.write().await = granted_scopes.clone();
-        *self.scope_upgrade_attempts.write().await = 0;
-
+        let mut attempts = self.scope_upgrade_attempts.write().await;
         let client_id = oauth_client.client_id().to_string();
         let stored = StoredCredentials {
             client_id,
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
+            resource: Some(resource),
         };
         self.credential_store.save(stored).await?;
+        *self
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = granted_scopes;
+        *attempts = 0;
 
         Ok(token_result)
     }
@@ -2548,37 +2823,93 @@ impl AuthorizationManager {
 
     async fn get_access_token_with_clock(
         &self,
-        now_epoch_secs: impl FnOnce() -> u64 + Send,
+        clock: impl Fn() -> u64 + Sync + Send,
     ) -> Result<String, AuthError> {
-        let stored = self.credential_store.load().await?;
-        let Some(stored_creds) = stored else {
-            return Err(AuthError::AuthorizationRequired);
-        };
-        let Some(creds) = stored_creds.token_response.as_ref() else {
-            return Err(AuthError::AuthorizationRequired);
-        };
-
-        if let (Some(expires_in), Some(received_at)) =
-            (creds.expires_in(), stored_creds.token_received_at)
-        {
-            // Loading credentials can take long enough to cross the refresh boundary.
-            let elapsed = now_epoch_secs().saturating_sub(received_at);
-            let remaining = expires_in.as_secs().saturating_sub(elapsed);
-
-            let buffer = Self::REFRESH_BUFFER_SECS.min(expires_in.as_secs() / 2);
-            if remaining < buffer.max(1) {
-                tracing::info!(
-                    remaining_secs = remaining,
-                    "Access token expired or nearly expired, refreshing."
-                );
-                return self.try_refresh_or_reauth().await;
-            }
+        let stored = self
+            .credential_store
+            .load_snapshot()
+            .await?
+            .ok_or(AuthError::AuthorizationRequired)?;
+        let token = self.check_stored_token(&stored)?;
+        if Self::needs_refresh(token, stored.token_received_at, clock()) {
+            return self.refresh_or_reauth(Some(&clock)).await;
         }
+        Ok(token.access_token().secret().to_owned())
+    }
 
-        // When expiry info is unavailable (e.g., credentials stored before
-        // token_received_at was tracked), skip the expiry check and return
-        // the token as-is.
-        Ok(creds.access_token().secret().to_string())
+    fn check_stored_token<'a>(
+        &self,
+        stored: &'a StoredCredentials,
+    ) -> Result<&'a OAuthTokenResponse, AuthError> {
+        let client_id = self
+            .oauth_client
+            .as_ref()
+            .map(|client| client.client_id())
+            .or_else(|| {
+                self.token_only_client
+                    .as_ref()
+                    .map(|client| client.client_id())
+            });
+        if client_id.is_some_and(|id| id.as_str() != stored.client_id)
+            || (client_id.is_some() && self.configured_issuer != self.metadata_issuer())
+            || stored
+                .resource
+                .as_deref()
+                .is_some_and(|resource| resource != self.credential_resource())
+            || stored.issuer.as_deref().is_some_and(|issuer| {
+                self.metadata_issuer()
+                    .is_none_or(|current| !Self::issuer_identifiers_match(issuer, &current))
+            })
+        {
+            return Err(AuthError::AuthorizationRequired);
+        }
+        let token = stored
+            .token_response
+            .as_ref()
+            .ok_or(AuthError::AuthorizationRequired)?;
+        Self::validate_token_type(token)?;
+        Ok(token)
+    }
+
+    fn credential_resource(&self) -> String {
+        self.client_credentials_grant
+            .as_ref()
+            .and_then(ClientCredentialsConfig::resource)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.oauth_resource())
+    }
+
+    fn validate_token_type(token: &OAuthTokenResponse) -> Result<(), AuthError> {
+        if token.token_type() == &BasicTokenType::Bearer {
+            Ok(())
+        } else {
+            Err(AuthError::InvalidTokenType("expected Bearer".into()))
+        }
+    }
+
+    fn token_error_summary<E>(error: &RequestTokenError<E, OAuthErrorResponse>) -> &'static str
+    where
+        E: std::error::Error + 'static,
+    {
+        match error {
+            RequestTokenError::ServerResponse(_) => {
+                "authorization server rejected the token request"
+            }
+            RequestTokenError::Request(_) => "token HTTP request failed",
+            RequestTokenError::Parse(..) => "invalid token response",
+            RequestTokenError::Other(_) => "could not complete token request",
+        }
+    }
+
+    fn needs_refresh(token: &OAuthTokenResponse, received_at: Option<u64>, now: u64) -> bool {
+        let (Some(expires), Some(received_at)) = (token.expires_in(), received_at) else {
+            // Maintain compatibility with persisted credentials without age information.
+            return false;
+        };
+        let remaining = expires
+            .as_secs()
+            .saturating_sub(now.saturating_sub(received_at));
+        remaining < Self::REFRESH_BUFFER_SECS.min(expires.as_secs() / 2).max(1)
     }
 
     /// Attempt to refresh the token. If refresh fails because there is no
@@ -2586,7 +2917,14 @@ impl AuthorizationManager {
     /// so the caller can re-prompt the user. Infrastructure errors (e.g. store
     /// I/O failures, misconfigured client) are propagated as-is.
     pub(crate) async fn try_refresh_or_reauth(&self) -> Result<String, AuthError> {
-        match self.refresh_token().await {
+        self.refresh_or_reauth(None).await
+    }
+
+    async fn refresh_or_reauth(
+        &self,
+        clock: Option<&(dyn Fn() -> u64 + Sync)>,
+    ) -> Result<String, AuthError> {
+        match self.refresh_token_inner(clock).await {
             Ok(new_creds) => {
                 tracing::info!("Refreshed access token.");
                 Ok(new_creds.access_token().secret().to_string())
@@ -2601,41 +2939,52 @@ impl AuthorizationManager {
 
     /// refresh access token
     pub async fn refresh_token(&self) -> Result<OAuthTokenResponse, AuthError> {
+        self.refresh_token_inner(None).await
+    }
+
+    async fn refresh_token_inner(
+        &self,
+        clock: Option<&(dyn Fn() -> u64 + Sync)>,
+    ) -> Result<OAuthTokenResponse, AuthError> {
+        // Keep the load, exchange and save inside both the per-manager section
+        // and (where supported) the store's cross-manager section.
+        let _manager_guard = self.refresh_guard.lock().await;
+        let _store_guard = self.credential_store.acquire_refresh_guard().await?;
+        let stored_credentials = self
+            .credential_store
+            .load_snapshot()
+            .await?
+            .ok_or(AuthError::AuthorizationRequired)?;
+        let current_credentials = self.check_stored_token(&stored_credentials)?;
+        if let Some(clock) = clock
+            && !Self::needs_refresh(
+                current_credentials,
+                stored_credentials.token_received_at,
+                clock(),
+            )
+        {
+            return Ok(current_credentials.clone());
+        }
+
+        if let Some(grant) = &self.client_credentials_grant {
+            return self.exchange_client_credentials(grant).await;
+        }
+
         let oauth_client = self
             .oauth_client
             .as_ref()
             .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
-
-        // Held for the rest of this function so the load, the exchange, and the
-        // save stay inside one guarded section.
-        let _refresh_guard = self.credential_store.acquire_refresh_guard().await?;
-        let stored = self.credential_store.load().await?;
-        let stored_credentials = stored.ok_or(AuthError::AuthorizationRequired)?;
-        // Refreshing with another client's stored token would put that token on a
-        // request authenticated as this client.
-        if stored_credentials.client_id != oauth_client.client_id().as_str() {
-            tracing::warn!(
-                stored_client_id = stored_credentials.client_id.as_str(),
-                configured_client_id = oauth_client.client_id().as_str(),
-                "stored credentials belong to a different client; reauthorization required"
-            );
-            return Err(AuthError::AuthorizationRequired);
-        }
-        let current_credentials = stored_credentials
-            .token_response
-            .as_ref()
-            .ok_or(AuthError::AuthorizationRequired)?;
-
         let refresh_token = current_credentials
             .refresh_token()
             .ok_or(AuthError::AuthorizationRequired)?;
         debug!("refresh token present, attempting refresh");
 
         let refresh_token_value = RefreshToken::new(refresh_token.secret().to_string());
+        let resource = self.oauth_resource();
         let mut refresh_request = oauth_client
             .exchange_refresh_token(&refresh_token_value)
             // RFC 8707: the resource indicator is required on token requests, including refreshes
-            .add_extra_param("resource", self.oauth_resource().await);
+            .add_extra_param("resource", &resource);
         // RFC 6749 §6: `scope` is optional on refresh and must not exceed the
         // original grant. Omit it unless the caller set scopes explicitly.
         let granted_scopes = stored_credentials.granted_scopes.clone();
@@ -2675,11 +3024,17 @@ impl AuthorizationManager {
                             "Failed to handle rejected refresh token"
                         );
                     }
-                    return Err(AuthError::TokenRefreshRejected(error.to_string()));
+                    return Err(AuthError::TokenRefreshRejected("invalid_grant".into()));
                 }
-                _ => return Err(AuthError::TokenRefreshFailed(error.to_string())),
+                _ => {
+                    return Err(AuthError::TokenRefreshFailed(
+                        Self::token_error_summary(&error).into(),
+                    ));
+                }
             },
         };
+
+        Self::validate_token_type(&token_result)?;
 
         // RFC 6749 section 6: issuing a new refresh token on refresh is optional.
         // When the response omits one, keep the existing refresh token rather than
@@ -2692,11 +3047,12 @@ impl AuthorizationManager {
             .scopes()
             .map(|scopes| scopes.iter().map(|s| s.to_string()).collect());
         let granted_scopes = {
-            let current = self.current_scopes.read().await;
+            let current = self
+                .current_scopes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             Self::resolve_granted_scopes(response_scopes, &requested_scopes, &current)
         };
-
-        *self.current_scopes.write().await = granted_scopes.clone();
 
         // RFC 6749 §6: a refresh never changes the refresh token's scope, even
         // when the access token comes back narrower. Keep the original grant so
@@ -2704,7 +3060,7 @@ impl AuthorizationManager {
         // or legacy credentials) stays unknown after a refresh that asked for a
         // subset, since that response only shows the subset.
         let stored_grant = if original_grant.is_empty() && !asked_for_subset {
-            granted_scopes
+            granted_scopes.clone()
         } else {
             original_grant
         };
@@ -2716,8 +3072,13 @@ impl AuthorizationManager {
             granted_scopes: stored_grant,
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
+            resource: Some(resource),
         };
         self.credential_store.save(stored).await?;
+        *self
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = granted_scopes;
 
         Ok(token_result)
     }
@@ -2728,7 +3089,13 @@ impl AuthorizationManager {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, AuthError> {
         let token = self.get_access_token().await?;
-        Ok(request.header(AUTHORIZATION, format!("Bearer {}", token)))
+        let (client, request) = request.build_split();
+        let mut request = request?;
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| AuthError::InvalidTokenType("invalid bearer header value".into()))?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, value);
+        Ok(reqwest::RequestBuilder::from_parts(client, request))
     }
 
     /// handle response, check if need to re-authorize or scope upgrade
@@ -2826,7 +3193,7 @@ impl AuthorizationManager {
         }
 
         match serde_json::from_slice::<AuthorizationMetadata>(response.body()) {
-            Ok(metadata) => {
+            Ok(metadata) if !metadata.token_endpoint.is_empty() => {
                 self.validate_authorization_metadata_issuer(
                     discovery_url,
                     expected_issuer,
@@ -2834,6 +3201,7 @@ impl AuthorizationManager {
                 )?;
                 Ok(Some(metadata))
             }
+            Ok(_) => Ok(None),
             Err(err) => {
                 debug!("Failed to parse metadata for {}: {}", discovery_url, err);
                 Ok(None) // malformed JSON ⇒ try next candidate
@@ -2921,15 +3289,17 @@ impl AuthorizationManager {
 
     async fn discover_oauth_server_via_resource_metadata(
         &self,
+        discovery: &mut DiscoveryState,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         let Some((resource_metadata_url, resource_metadata)) =
-            self.discover_resource_metadata().await?
+            self.discover_resource_metadata(discovery).await?
         else {
             return Ok(None);
         };
         self.authorization_metadata_from_resource_metadata(
             &resource_metadata_url,
             resource_metadata,
+            discovery,
         )
         .await
     }
@@ -2939,6 +3309,7 @@ impl AuthorizationManager {
     async fn discover_oauth_server_from_resource_metadata_url(
         &self,
         resource_metadata_url: &Url,
+        discovery: &mut DiscoveryState,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
         let Some(resource_metadata) = self
             .fetch_resource_metadata_from_url(
@@ -2950,8 +3321,12 @@ impl AuthorizationManager {
             return Ok(None);
         };
 
-        self.authorization_metadata_from_resource_metadata(resource_metadata_url, resource_metadata)
-            .await
+        self.authorization_metadata_from_resource_metadata(
+            resource_metadata_url,
+            resource_metadata,
+            discovery,
+        )
+        .await
     }
 
     /// Walk the authorization servers a protected resource metadata document
@@ -2965,48 +3340,35 @@ impl AuthorizationManager {
         &self,
         resource_metadata_url: &Url,
         resource_metadata: ResourceServerMetadata,
+        discovery: &mut DiscoveryState,
     ) -> Result<Option<AuthorizationMetadata>, AuthError> {
-        self.discovered_resource
-            .write()
-            .await
-            .replace(resource_metadata.resource.clone().unwrap_or_default());
-
-        self.initial_scopes.write().await.resource_scopes = resource_metadata
-            .scopes_supported
-            .clone()
-            .unwrap_or_default();
-        // store scopes_supported from protected resource metadata for select_scopes()
-        if let Some(scopes) = resource_metadata.scopes_supported
-            && !scopes.is_empty()
-        {
-            *self.resource_scopes.write().await = scopes;
-        }
-
-        // A server naming the same authorization server in both the singular draft
-        // field and the list would otherwise have each of that server's well-known
-        // forms requested twice.
-        let mut candidates: Vec<String> = Vec::new();
-        let mut push_candidate = |candidate: String| {
-            let candidate = candidate.trim();
-            if !candidate.is_empty() && !candidates.iter().any(|kept| kept == candidate) {
-                candidates.push(candidate.to_string());
-            }
-        };
-
-        if let Some(single) = resource_metadata.authorization_server {
-            push_candidate(single);
-        }
-        for candidate in resource_metadata.authorization_servers.unwrap_or_default() {
-            push_candidate(candidate);
+        let resource = resource_metadata.resource;
+        let scopes = resource_metadata.scopes_supported.unwrap_or_default();
+        let mut seen = HashSet::new();
+        let candidates: Vec<_> = resource_metadata
+            .authorization_server
+            .iter()
+            .chain(resource_metadata.authorization_servers.iter().flatten())
+            .map(|candidate| candidate.trim())
+            .filter(|candidate| !candidate.is_empty() && seen.insert(*candidate))
+            .take(MAX_AUTHORIZATION_SERVER_CANDIDATES + 1)
+            .collect();
+        if candidates.len() > MAX_AUTHORIZATION_SERVER_CANDIDATES {
+            return Err(AuthError::MetadataError(format!(
+                "Protected resource metadata lists more than {MAX_AUTHORIZATION_SERVER_CANDIDATES} authorization servers"
+            )));
         }
 
         if candidates.is_empty() {
+            discovery.resource = resource;
+            discovery.resource_scopes = scopes;
             debug!(
                 "protected resource metadata at {resource_metadata_url} names no authorization server"
             );
             return Ok(None);
         }
 
+        let mut first_error = None;
         for candidate in &candidates {
             let candidate_url = match Url::parse(candidate) {
                 Ok(url) => url,
@@ -3028,32 +3390,35 @@ impl AuthorizationManager {
                 continue;
             }
 
-            if candidate_url.path().contains("/.well-known/") {
-                if let Some(metadata) = self
-                    .fetch_authorization_metadata(&candidate_url, None)
-                    .await?
-                {
+            let result = if candidate_url.path().contains("/.well-known/") {
+                self.fetch_authorization_metadata(&candidate_url, None)
+                    .await
+            } else {
+                // Keep the exact advertised issuer, including a non-root trailing slash.
+                self.try_discover_oauth_server(&candidate_url, Some(candidate_url.as_str()))
+                    .await
+            };
+            match result {
+                Ok(Some(metadata)) => {
+                    discovery.resource = resource;
+                    discovery.resource_scopes = scopes;
                     return Ok(Some(metadata));
                 }
-                continue;
-            }
-
-            // Discovery URL construction removes a non-root trailing slash. Keep the issuer
-            // advertised by protected resource metadata for the exact RFC 8414 comparison.
-            if let Some(metadata) = self
-                .try_discover_oauth_server(&candidate_url, Some(candidate_url.as_str()))
-                .await?
-            {
-                return Ok(Some(metadata));
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(%candidate_url, "authorization server candidate was unsuccessful");
+                    first_error.get_or_insert(error);
+                }
             }
         }
 
-        // Falling back to the base url would send the user somewhere the resource
-        // never named.
-        Err(AuthError::AuthorizationServersUnavailable {
-            resource_metadata_url: resource_metadata_url.clone(),
-            authorization_servers: candidates,
-        })
+        // Do not fall back to a server the resource never named.
+        Err(
+            first_error.unwrap_or_else(|| AuthError::AuthorizationServersUnavailable {
+                resource_metadata_url: resource_metadata_url.clone(),
+                authorization_servers: candidates.into_iter().map(str::to_owned).collect(),
+            }),
+        )
     }
 
     fn validate_resource_metadata_resource(
@@ -3124,11 +3489,15 @@ impl AuthorizationManager {
     /// candidate.
     async fn discover_resource_metadata(
         &self,
+        discovery: &mut DiscoveryState,
     ) -> Result<Option<(Url, ResourceServerMetadata)>, AuthError> {
         // A url the resource points at can also be one of the candidates below.
         let mut requested = HashSet::new();
 
-        if let Some(advertised_url) = self.probe_resource_endpoint_for_challenge().await? {
+        if let Some(advertised_url) = self
+            .probe_resource_endpoint_for_challenge(discovery)
+            .await?
+        {
             requested.insert(advertised_url.clone());
             if let Some(metadata) = self
                 .fetch_resource_metadata_from_url(
@@ -3176,8 +3545,7 @@ impl AuthorizationManager {
                 }
                 StatusCode::UNAUTHORIZED => {
                     let Some(pointer_url) = self
-                        .extract_www_authenticate_challenge(&response)
-                        .await
+                        .extract_www_authenticate_challenge(&response, discovery)
                         .and_then(|params| params.resource_metadata_url)
                     else {
                         continue;
@@ -3212,20 +3580,22 @@ impl AuthorizationManager {
     /// resource answering its own GET is not the document and must not end
     /// discovery before the well-known candidates are tried.
     /// https://www.rfc-editor.org/rfc/rfc9728.html#name-use-of-www-authenticate-for
-    async fn probe_resource_endpoint_for_challenge(&self) -> Result<Option<Url>, AuthError> {
+    async fn probe_resource_endpoint_for_challenge(
+        &self,
+        discovery: &mut DiscoveryState,
+    ) -> Result<Option<Url>, AuthError> {
         let response = self
-            .discovery_get(&self.base_url)
+            .discovery_get_with_body(&self.base_url, false)
             .await
             .map_err(|error| Self::discovery_failed(&self.base_url, error))?;
 
         if response.status() == StatusCode::UNAUTHORIZED {
-            let challenge = self.extract_www_authenticate_challenge(&response).await;
-            self.record_initial_challenge_scope(challenge.as_ref())
-                .await;
+            let challenge = self.extract_www_authenticate_challenge(&response, discovery);
+            discovery.record_initial(challenge.as_ref());
             return Ok(challenge.and_then(|params| params.resource_metadata_url));
         }
 
-        self.record_initial_challenge_scope(None).await;
+        discovery.record_initial(None);
         debug!(
             "resource endpoint probe returned {}, no WWW-Authenticate pointer to follow",
             response.status()
@@ -3233,9 +3603,10 @@ impl AuthorizationManager {
         Ok(None)
     }
 
-    async fn extract_www_authenticate_challenge(
+    fn extract_www_authenticate_challenge(
         &self,
         response: &HttpResponse,
+        discovery: &mut DiscoveryState,
     ) -> Option<WWWAuthenticateParams> {
         let mut scope_only_challenge = None;
         for value in response.headers().get_all(WWW_AUTHENTICATE).iter() {
@@ -3248,7 +3619,7 @@ impl AuthorizationManager {
                 self.allow_private_metadata_addresses,
             );
             if params.resource_metadata_url.is_some() {
-                self.record_challenge_scope(&params).await;
+                discovery.record_challenge(&params);
                 return Some(params);
             }
             // Scope-only challenges guide initial selection, but do not seed the
@@ -3384,20 +3755,25 @@ impl AuthorizationManager {
     }
 
     async fn discovery_get(&self, url: &Url) -> Result<HttpResponse, OAuthHttpClientError> {
+        self.discovery_get_with_body(url, true).await
+    }
+
+    async fn discovery_get_with_body(
+        &self,
+        url: &Url,
+        read_response_body: bool,
+    ) -> Result<HttpResponse, OAuthHttpClientError> {
         let mut current_url = url.clone();
-        for _ in 0..MAX_OAUTH_REDIRECTS {
+        for followed in 0..=MAX_OAUTH_REDIRECTS {
             let request = oauth2::http::Request::builder()
                 .method("GET")
                 .uri(current_url.as_str())
                 .header(HEADER_MCP_PROTOCOL_VERSION, "2024-11-05")
                 .body(Vec::new())
                 .map_err(|error| Box::new(error) as OAuthHttpClientError)?;
-            let response = self
-                .discovery_request(OAuthHttpRequest::new(
-                    request,
-                    OAuthHttpRedirectPolicy::Stop,
-                ))
-                .await?;
+            let mut request = OAuthHttpRequest::new(request, OAuthHttpRedirectPolicy::Stop);
+            request.read_response_body = read_response_body;
+            let response = self.discovery_request(request).await?;
 
             if !response.status().is_redirection() {
                 return Ok(response);
@@ -3406,6 +3782,9 @@ impl AuthorizationManager {
             let Some(location) = response.headers().get(LOCATION) else {
                 return Ok(response);
             };
+            if followed == MAX_OAUTH_REDIRECTS {
+                break;
+            }
             let location = location
                 .to_str()
                 .map_err(|error| Box::new(error) as OAuthHttpClientError)?;
@@ -3432,60 +3811,90 @@ impl AuthorizationManager {
         base_url: &Url,
         allow_private: bool,
     ) -> WWWAuthenticateParams {
+        fn token_end(s: &str) -> usize {
+            s.bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(c))
+                .count()
+        }
+
+        // Commas delimit both parameters and challenges. Ignore delimiters
+        // inside quoted strings, and distinguish a parameter by its '='.
+        // Also tolerate semicolons as used by some existing providers.
+        let mut parts = Vec::new();
+        let mut start = 0;
+        let mut quoted = false;
+        let mut escaped = false;
+        for (i, c) in header.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if quoted && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = !quoted;
+            } else if !quoted && matches!(c, ',' | ';') {
+                parts.push(&header[start..i]);
+                start = i + 1;
+            }
+        }
+        parts.push(&header[start..]);
+
+        let mut bearer = false;
+        let mut first_bearer = None;
         let mut params = WWWAuthenticateParams::default();
-        let header_lowercase = header.to_ascii_lowercase();
-
-        // extract resource_metadata
-        let mut search_offset = 0;
-        let resource_key = "resource_metadata=";
-        while let Some(pos) = header_lowercase[search_offset..].find(resource_key) {
-            let global_pos = search_offset + pos + resource_key.len();
-            let value_slice = &header[global_pos..];
-            if let Some((value, consumed)) = Self::parse_next_header_value(value_slice) {
-                if let Some(url) =
-                    Self::resolve_resource_metadata_url(&value, base_url, allow_private)
-                {
-                    params.resource_metadata_url = Some(url);
-                    break;
-                }
-                search_offset = global_pos + consumed;
+        for part in parts {
+            let part = part.trim();
+            let end = token_end(part);
+            if end == 0 {
                 continue;
-            } else {
-                break;
+            }
+            let mut rest = part[end..].trim_start();
+            let mut name = &part[..end];
+            if !rest.starts_with('=') {
+                if bearer {
+                    if params.resource_metadata_url.is_some() {
+                        return params;
+                    }
+                    first_bearer.get_or_insert(std::mem::take(&mut params));
+                    params = WWWAuthenticateParams::default();
+                }
+                bearer = name.eq_ignore_ascii_case("Bearer");
+                if !bearer {
+                    continue;
+                }
+                let end = token_end(rest);
+                name = &rest[..end];
+                rest = rest[end..].trim_start();
+            }
+            if !bearer {
+                continue;
+            }
+            let Some(raw) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let Some((value, consumed)) = Self::parse_next_header_value(raw) else {
+                continue;
+            };
+            if value.is_empty() || !raw[consumed..].trim().is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("resource_metadata")
+                && params.resource_metadata_url.is_none()
+            {
+                params.resource_metadata_url =
+                    Self::resolve_resource_metadata_url(&value, base_url, allow_private);
+            } else if name.eq_ignore_ascii_case("scope") {
+                params.scope.get_or_insert(value);
+            } else if name.eq_ignore_ascii_case("error") {
+                params.error.get_or_insert(value);
+            } else if name.eq_ignore_ascii_case("error_description") {
+                params.error_description.get_or_insert(value);
             }
         }
-
-        // extract scope
-        let scope_key = "scope=";
-        if let Some(pos) = header_lowercase.find(scope_key) {
-            let global_pos = pos + scope_key.len();
-            let value_slice = &header[global_pos..];
-            if let Some((value, _consumed)) = Self::parse_next_header_value(value_slice) {
-                params.scope = Some(value);
-            }
+        if bearer && (params.resource_metadata_url.is_some() || first_bearer.is_none()) {
+            params
+        } else {
+            first_bearer.unwrap_or_default()
         }
-
-        // extract error
-        let error_key = "error=";
-        if let Some(pos) = header_lowercase.find(error_key) {
-            let global_pos = pos + error_key.len();
-            let value_slice = &header[global_pos..];
-            if let Some((value, _consumed)) = Self::parse_next_header_value(value_slice) {
-                params.error = Some(value);
-            }
-        }
-
-        // extract error_description
-        let desc_key = "error_description=";
-        if let Some(pos) = header_lowercase.find(desc_key) {
-            let global_pos = pos + desc_key.len();
-            let value_slice = &header[global_pos..];
-            if let Some((value, _consumed)) = Self::parse_next_header_value(value_slice) {
-                params.error_description = Some(value);
-            }
-        }
-
-        params
     }
 
     /// Parses an authentication parameter value from a `WWW-Authenticate` header fragment.
@@ -3596,10 +4005,8 @@ impl AuthorizationManager {
 
     /// Configure the OAuth2 client for the client credentials flow.
     ///
-    /// Selects `client_secret_post` (request body) by default. Switches to
-    /// `client_secret_basic` (HTTP Basic) only when the server advertises that
-    /// method exclusively. For `PrivateKeyJwt`, no OAuth client state is needed
-    /// here; the token request is built manually in `exchange_client_credentials_jwt`.
+    /// An explicit advertisement of `client_secret_post` takes precedence.
+    /// If the metadata omits the field, RFC 8414 defaults to HTTP Basic.
     pub fn configure_client_credentials(
         &mut self,
         config: &ClientCredentialsConfig,
@@ -3608,54 +4015,36 @@ impl AuthorizationManager {
             .metadata
             .as_ref()
             .ok_or(AuthError::NoAuthorizationSupport)?;
-
-        let token_url = TokenUrl::new(metadata.token_endpoint.clone())
-            .map_err(|e| AuthError::OAuthError(format!("Invalid token URL: {}", e)))?;
-
-        // auth_url is required by the type but won't be used for client credentials
-        let auth_url = AuthUrl::new(metadata.authorization_endpoint.clone())
-            .map_err(|e| AuthError::OAuthError(format!("Invalid authorization URL: {}", e)))?;
-
-        let client_id = ClientId::new(config.client_id().to_string());
-
-        let mut client_builder: OAuthClient = oauth2::Client::new(client_id)
-            .set_auth_uri(auth_url)
-            .set_token_uri(token_url);
+        self.validate_client_credentials_metadata(config)?;
+        let token_url = TokenUrl::from_url(self.validate_oauth_endpoint(&metadata.token_endpoint)?);
+        let client_id = ClientId::new(config.client_id().to_owned());
+        let mut client: TokenOnlyOAuthClient =
+            oauth2::Client::new(client_id).set_token_uri(token_url);
 
         match config {
             ClientCredentialsConfig::ClientSecret { client_secret, .. } => {
-                client_builder =
-                    client_builder.set_client_secret(ClientSecret::new(client_secret.clone()));
-                // Use client_secret_basic (HTTP Basic) when that is the only method
-                // the server advertises; fall back to client_secret_post (request body).
-                let only_basic = metadata
+                client = client.set_client_secret(ClientSecret::new(client_secret.clone()));
+                if metadata
                     .additional_fields
                     .get("token_endpoint_auth_methods_supported")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        let (has_basic, has_post) =
-                            arr.iter()
-                                .fold((false, false), |(b, p), m| match m.as_str() {
-                                    Some("client_secret_basic") => (true, p),
-                                    Some("client_secret_post") => (b, true),
-                                    _ => (b, p),
-                                });
-                        has_basic && !has_post
+                    .and_then(Value::as_array)
+                    .is_some_and(|methods| {
+                        methods
+                            .iter()
+                            .any(|method| method.as_str() == Some("client_secret_post"))
                     })
-                    .unwrap_or_default();
-                if !only_basic {
-                    client_builder = client_builder.set_auth_type(AuthType::RequestBody);
+                {
+                    client = client.set_auth_type(AuthType::RequestBody);
                 }
             }
             #[cfg(feature = "auth-client-credentials-jwt")]
-            ClientCredentialsConfig::PrivateKeyJwt { .. } => {
-                // For JWT, client identity comes from the assertion's `sub` claim.
-                // The request is built manually in exchange_client_credentials_jwt to
-                // ensure client_id is not included in the body per RFC 7523 §3.
-            }
+            ClientCredentialsConfig::PrivateKeyJwt { .. } => {}
         }
 
-        self.oauth_client = Some(client_builder);
+        self.oauth_client = None;
+        self.token_only_client = Some(client);
+        self.client_credentials_grant = Some(config.clone());
+        self.configured_issuer = metadata.issuer.clone();
         Ok(())
     }
 
@@ -3668,6 +4057,21 @@ impl AuthorizationManager {
         &self,
         config: &ClientCredentialsConfig,
     ) -> Result<OAuthTokenResponse, AuthError> {
+        let oauth_client = self.token_only_client.as_ref().ok_or_else(|| {
+            AuthError::InternalError("Client credentials flow is not configured".into())
+        })?;
+        let metadata = self
+            .metadata
+            .as_ref()
+            .ok_or(AuthError::NoAuthorizationSupport)?;
+        if oauth_client.client_id().as_str() != config.client_id()
+            || self.configured_issuer != metadata.issuer
+            || oauth_client.token_uri().url()
+                != &self.validate_oauth_endpoint(&metadata.token_endpoint)?
+        {
+            return Err(AuthError::AuthorizationRequired);
+        }
+
         // The MCP auth spec requires the `resource` parameter in all token requests.
         if config.resource().is_none() {
             return Err(AuthError::ClientCredentialsError(
@@ -3682,11 +4086,6 @@ impl AuthorizationManager {
             return self.exchange_client_credentials_jwt(config).await;
         }
 
-        let oauth_client = self
-            .oauth_client
-            .as_ref()
-            .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
-
         let mut request = oauth_client.exchange_client_credentials();
 
         for scope in config.scopes() {
@@ -3697,56 +4096,39 @@ impl AuthorizationManager {
             request = request.add_extra_param("resource", resource);
         }
 
-        let token_result = match request
+        let token_result = request
             .request_async(&OAuth2HttpClient {
                 client: self.http_client.as_ref(),
                 redirect_policy: OAuthHttpRedirectPolicy::Stop,
             })
             .await
-        {
-            Ok(token) => token,
-            Err(RequestTokenError::Parse(_, body)) => {
-                match serde_json::from_slice::<OAuthTokenResponse>(&body) {
-                    Ok(parsed) => {
-                        warn!(
-                            "client credentials token exchange failed to parse completely but included a valid token response. Accepting it."
-                        );
-                        parsed
-                    }
-                    Err(parse_err) => {
-                        return Err(AuthError::ClientCredentialsError(format!(
-                            "Token exchange parse error: {}",
-                            parse_err
-                        )));
-                    }
-                }
-            }
-            Err(e) => {
-                return Err(AuthError::ClientCredentialsError(format!(
-                    "Token exchange failed: {}",
-                    e
-                )));
-            }
-        };
+            .map_err(|error| {
+                AuthError::ClientCredentialsError(Self::token_error_summary(&error).into())
+            })?;
+        Self::validate_token_type(&token_result)?;
 
-        debug!("client credentials token result: {:?}", token_result);
-
-        let granted_scopes: Vec<String> = token_result
-            .scopes()
-            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-
-        *self.current_scopes.write().await = granted_scopes.clone();
+        let granted_scopes = Self::resolve_granted_scopes(
+            token_result
+                .scopes()
+                .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect()),
+            config.scopes(),
+            &[],
+        );
 
         let client_id = config.client_id().to_string();
         let stored = StoredCredentials {
             client_id,
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
+            resource: config.resource().map(str::to_owned),
         };
         self.credential_store.save(stored).await?;
+        *self
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = granted_scopes;
 
         Ok(token_result)
     }
@@ -3779,17 +4161,7 @@ impl AuthorizationManager {
             .as_ref()
             .ok_or(AuthError::NoAuthorizationSupport)?;
 
-        let token_endpoint_url = url::Url::parse(&metadata.token_endpoint).map_err(|e| {
-            AuthError::ClientCredentialsError(format!(
-                "Invalid token endpoint URL in authorization metadata: {e}"
-            ))
-        })?;
-        if !is_allowed_client_credentials_endpoint(&self.base_url, &token_endpoint_url) {
-            return Err(AuthError::ClientCredentialsError(
-                "Insecure token endpoint URL: HTTPS is required for client credentials flow"
-                    .to_string(),
-            ));
-        }
+        let token_endpoint_url = self.validate_oauth_endpoint(&metadata.token_endpoint)?;
 
         let audience =
             client_authentication_audience(metadata, token_endpoint_audience.as_deref())?;
@@ -3797,21 +4169,23 @@ impl AuthorizationManager {
         let assertion =
             Self::build_jwt_assertion(client_id, audience, signing_key, *signing_algorithm)?;
 
-        let scope_str = scopes.join(" ");
-        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        serializer.append_pair("grant_type", "client_credentials");
-        serializer.append_pair(
-            "client_assertion_type",
-            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-        );
-        serializer.append_pair("client_assertion", &assertion);
-        if !scope_str.is_empty() {
-            serializer.append_pair("scope", &scope_str);
-        }
-        if let Some(res) = resource.as_deref() {
-            serializer.append_pair("resource", res);
-        }
-        let body_str = serializer.finish();
+        let body_str = {
+            let scope_str = scopes.join(" ");
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            serializer.append_pair("grant_type", "client_credentials");
+            serializer.append_pair(
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            );
+            serializer.append_pair("client_assertion", &assertion);
+            if !scope_str.is_empty() {
+                serializer.append_pair("scope", &scope_str);
+            }
+            if let Some(res) = resource.as_deref() {
+                serializer.append_pair("resource", res);
+            }
+            serializer.finish()
+        };
 
         let request = oauth2::http::Request::builder()
             .method("POST")
@@ -3834,40 +4208,36 @@ impl AuthorizationManager {
         let body = response.body();
 
         if !status.is_success() {
-            let msg = if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-                let error = v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
-                let desc = v
-                    .get("error_description")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("");
-                format!("Token exchange failed: {error}: {desc}")
-            } else {
-                format!("Token exchange failed: HTTP {status}")
-            };
-            return Err(AuthError::ClientCredentialsError(msg));
+            return Err(AuthError::ClientCredentialsError(format!(
+                "Token exchange failed: HTTP {status}"
+            )));
         }
 
-        let token_result = serde_json::from_slice::<OAuthTokenResponse>(body).map_err(|e| {
-            AuthError::ClientCredentialsError(format!("Failed to parse token response: {e}"))
-        })?;
+        let token_result = serde_json::from_slice::<OAuthTokenResponse>(body)
+            .map_err(|_| AuthError::ClientCredentialsError("Invalid token response".into()))?;
+        Self::validate_token_type(&token_result)?;
 
-        debug!("client credentials JWT token result: {:?}", token_result);
-
-        let granted_scopes: Vec<String> = token_result
-            .scopes()
-            .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-
-        *self.current_scopes.write().await = granted_scopes.clone();
+        let granted_scopes = Self::resolve_granted_scopes(
+            token_result
+                .scopes()
+                .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect()),
+            scopes,
+            &[],
+        );
 
         let stored = StoredCredentials {
             client_id: client_id.clone(),
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
+            resource: resource.clone(),
         };
         self.credential_store.save(stored).await?;
+        *self
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = granted_scopes;
 
         Ok(token_result)
     }
@@ -3911,12 +4281,20 @@ impl AuthorizationManager {
 }
 
 /// Parameters returned by an OAuth authorization redirect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AuthorizationCallback {
     pub code: String,
     pub csrf_token: String,
     pub issuer: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorizationCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationCallback")
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuthorizationCallback {
@@ -4029,6 +4407,7 @@ impl AuthorizationSession {
                 scopes: scopes.clone(),
                 redirect_uri: redirect_uri.clone(),
                 application_type: request.application_type.clone(),
+                registered_auth_type: None,
             }
         // 2. CIMD (SEP-991), when the server advertises support and the client hosts a metadata document
         } else if let Some(client_metadata_url) = request.client_metadata_url.as_deref()
@@ -4048,6 +4427,7 @@ impl AuthorizationSession {
             OAuthClientConfig {
                 client_id: client_metadata_url.to_string(),
                 client_secret: None,
+                registered_auth_type: None,
                 scopes: scopes.clone(),
                 redirect_uri: redirect_uri.clone(),
                 application_type: Some(
@@ -4271,50 +4651,111 @@ impl OAuthState {
         }
     }
 
-    /// Manually set credentials and move into authorized state
-    /// Useful if you're caching credentials externally and wish to reuse them
+    /// Install a freshly received token and move into authorized state.
+    ///
+    /// This method has no issuer or original timestamp input. To reuse cached
+    /// tokens, call [`Self::restore_credentials`] with their original provenance.
     pub async fn set_credentials(
         &mut self,
         client_id: &str,
         credentials: OAuthTokenResponse,
     ) -> Result<(), AuthError> {
-        if let OAuthState::Unauthorized(manager) = self {
-            let replacement = AuthorizationManager::new_inner(
-                DEFAULT_EXCHANGE_URL,
-                Arc::clone(&manager.http_client),
-                manager.refresh_redirect_policy,
-            )
-            .await?;
-            let mut manager = std::mem::replace(manager, replacement);
+        let scopes = credentials
+            .scopes()
+            .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
+            .unwrap_or_default();
+        self.install_credentials(
+            StoredCredentials::new(
+                client_id.to_owned(),
+                Some(credentials),
+                scopes,
+                Some(AuthorizationManager::now_epoch_secs()),
+            ),
+            false,
+        )
+        .await
+    }
 
-            let granted_scopes: Vec<String> = credentials
-                .scopes()
-                .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_default();
+    /// Export the credential record for later restoration without discarding
+    /// the token's age, resource or issuer. Treat this record as a secret.
+    pub async fn get_stored_credentials(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        let manager = match self {
+            OAuthState::Unauthorized(manager) | OAuthState::Authorized(manager) => manager,
+            OAuthState::Session(session) => &session.auth_manager,
+            OAuthState::AuthorizedHttpClient(client) => &client.auth_manager,
+        };
+        manager.credential_store.load().await
+    }
 
-            *manager.current_scopes.write().await = granted_scopes.clone();
+    /// Restore cached credentials without resetting their age or reassigning
+    /// their issuer. The record must include issuer and resource provenance,
+    /// and expiring credentials require the original receipt time.
+    pub async fn restore_credentials(
+        &mut self,
+        stored: StoredCredentials,
+    ) -> Result<(), AuthError> {
+        self.install_credentials(stored, true).await
+    }
 
-            let resolution = manager.resolve_metadata().await?;
-            manager.metadata = Some(resolution.metadata);
-
-            let stored = StoredCredentials {
-                client_id: client_id.to_string(),
-                token_response: Some(credentials),
-                granted_scopes,
-                token_received_at: Some(AuthorizationManager::now_epoch_secs()),
-                issuer: manager.metadata_issuer(),
-            };
-            manager.credential_store.save(stored).await?;
-
-            manager.configure_client_id(client_id)?;
-
-            *self = OAuthState::Authorized(manager);
-            Ok(())
-        } else {
-            Err(AuthError::InternalError(
+    async fn install_credentials(
+        &mut self,
+        mut stored: StoredCredentials,
+        restore: bool,
+    ) -> Result<(), AuthError> {
+        let OAuthState::Unauthorized(manager) = self else {
+            return Err(AuthError::InternalError(
                 "Cannot set credentials in this state".to_string(),
-            ))
+            ));
+        };
+        let token = stored
+            .token_response
+            .as_ref()
+            .ok_or(AuthError::AuthorizationRequired)?;
+        AuthorizationManager::validate_token_type(token)?;
+        if restore && token.expires_in().is_some() && stored.token_received_at.is_none() {
+            return Err(AuthError::AuthorizationRequired);
         }
+        let mut next = manager.stage_transition().await;
+        if next.metadata.is_none() {
+            let resolution = next.resolve_metadata().await?;
+            next.metadata = Some(resolution.metadata);
+        }
+        let issuer = next.metadata_issuer();
+        let resource = next.oauth_resource();
+        if restore {
+            if next
+                .oauth_client
+                .as_ref()
+                .is_some_and(|client| client.client_id().as_str() != stored.client_id)
+                || !matches!(
+                    (stored.issuer.as_deref(), issuer.as_deref()),
+                    (Some(stored), Some(current)) if AuthorizationManager::issuer_identifiers_match(stored, current)
+                )
+                || stored.resource.as_deref() != Some(resource.as_str())
+            {
+                return Err(AuthError::AuthorizationRequired);
+            }
+        } else {
+            stored.issuer = issuer;
+            stored.resource = Some(resource);
+        }
+        if next
+            .oauth_client
+            .as_ref()
+            .is_none_or(|client| client.client_id().as_str() != stored.client_id)
+        {
+            next.configure_client_id(&stored.client_id)?;
+        }
+        *next
+            .current_scopes
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = token
+            .scopes()
+            .map(|scopes| scopes.iter().map(|scope| scope.to_string()).collect())
+            .unwrap_or_else(|| stored.granted_scopes.clone());
+        next.credential_store.save(stored).await?;
+        *self = OAuthState::Authorized(next);
+        Ok(())
     }
 
     /// Start authorization.
@@ -4340,63 +4781,51 @@ impl OAuthState {
         &mut self,
         request: AuthorizationRequest,
     ) -> Result<(), AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        let old = std::mem::replace(self, placeholder);
-        let OAuthState::Unauthorized(mut manager) = old else {
-            *self = old;
+        let OAuthState::Unauthorized(manager) = self else {
             return Err(AuthError::InternalError(
                 "Already in session state".to_string(),
             ));
         };
+        let mut manager = manager.stage_transition().await;
         debug!("start discovery");
         let resolution = manager
             .resolve_metadata_from_challenge(request.challenge.as_deref())
-            .await;
-        let metadata = match resolution {
-            Ok(resolution) => resolution.metadata,
-            Err(e) => {
-                *self = OAuthState::Unauthorized(manager);
-                return Err(e);
-            }
-        };
-        manager.metadata = Some(metadata);
+            .await?;
+        manager.metadata = Some(resolution.metadata);
         debug!("start session");
-        match AuthorizationSession::new(manager, request).await {
-            Ok(session) => {
-                *self = OAuthState::Session(session);
-                Ok(())
-            }
-            Err((manager, e)) => {
-                *self = OAuthState::Unauthorized(manager);
-                Err(e)
-            }
-        }
+        let session = AuthorizationSession::new(manager, request)
+            .await
+            .map_err(|(_, error)| error)?;
+        *self = OAuthState::Session(session);
+        Ok(())
     }
 
     /// complete authorization
     pub async fn complete_authorization(&mut self) -> Result<(), AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        if let OAuthState::Session(session) = std::mem::replace(self, placeholder) {
-            *self = OAuthState::Authorized(session.auth_manager);
-            Ok(())
-        } else {
-            Err(AuthError::InternalError("Not in session state".to_string()))
+        if !matches!(self, OAuthState::Session(_)) {
+            return Err(AuthError::InternalError("Not in session state".to_string()));
         }
+        let placeholder = self.placeholder_state().await?;
+        let OAuthState::Session(session) = std::mem::replace(self, placeholder) else {
+            unreachable!("state cannot change with exclusive access");
+        };
+        *self = OAuthState::Authorized(session.auth_manager);
+        Ok(())
     }
     /// convert to authorized http client
     pub async fn to_authorized_http_client(&mut self) -> Result<(), AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        if let OAuthState::Authorized(manager) = std::mem::replace(self, placeholder) {
-            *self = OAuthState::AuthorizedHttpClient(AuthorizedHttpClient::new(
-                Arc::new(manager),
-                None,
-            ));
-            Ok(())
-        } else {
-            Err(AuthError::InternalError(
+        if !matches!(self, OAuthState::Authorized(_)) {
+            return Err(AuthError::InternalError(
                 "Not in authorized state".to_string(),
-            ))
+            ));
         }
+        let placeholder = self.placeholder_state().await?;
+        let OAuthState::Authorized(manager) = std::mem::replace(self, placeholder) else {
+            unreachable!("state cannot change with exclusive access");
+        };
+        *self =
+            OAuthState::AuthorizedHttpClient(AuthorizedHttpClient::new(Arc::new(manager), None));
+        Ok(())
     }
 
     /// request scope upgrade (Authorized -> Session); returns auth URL to open
@@ -4405,21 +4834,20 @@ impl OAuthState {
         required_scope: &str,
         redirect_uri: &str,
     ) -> Result<String, AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        let old = std::mem::replace(self, placeholder);
-        let OAuthState::Authorized(manager) = old else {
-            *self = old;
+        let OAuthState::Authorized(manager) = self else {
             return Err(AuthError::InternalError(
                 "Not in authorized state".to_string(),
             ));
         };
-        let auth_url = match manager.request_scope_upgrade(required_scope).await {
-            Ok(url) => url,
-            Err(e) => {
-                *self = OAuthState::Authorized(manager);
-                return Err(e);
-            }
-        };
+        let redirect = RedirectUrl::new(redirect_uri.to_owned())
+            .map_err(|e| AuthError::OAuthError(format!("Invalid redirect URL: {e}")))?;
+        let mut manager = manager.stage_transition().await;
+        let client = manager
+            .oauth_client
+            .take()
+            .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
+        manager.oauth_client = Some(client.set_redirect_uri(redirect));
+        let auth_url = manager.request_scope_upgrade(required_scope).await?;
         let session =
             AuthorizationSession::for_scope_upgrade(manager, auth_url.clone(), redirect_uri);
         *self = OAuthState::Session(session);
@@ -4489,15 +4917,14 @@ impl OAuthState {
     /// get access token
     pub async fn get_access_token(&self) -> Result<String, AuthError> {
         match self {
-            OAuthState::Unauthorized(manager) => manager.get_access_token().await,
+            OAuthState::Unauthorized(manager) | OAuthState::Authorized(manager) => {
+                manager.get_access_token().await
+            }
             OAuthState::Session(_) => {
                 Err(AuthError::InternalError("Not in manager state".to_string()))
             }
-            OAuthState::Authorized(_) => {
-                Err(AuthError::InternalError("Already authorized".to_string()))
-            }
-            OAuthState::AuthorizedHttpClient(_) => {
-                Err(AuthError::InternalError("Already authorized".to_string()))
+            OAuthState::AuthorizedHttpClient(client) => {
+                client.auth_manager.get_access_token().await
             }
         }
     }
@@ -4537,12 +4964,12 @@ impl OAuthState {
         &mut self,
         config: ClientCredentialsConfig,
     ) -> Result<(), AuthError> {
-        let placeholder = self.placeholder_state().await?;
-        let OAuthState::Unauthorized(mut manager) = std::mem::replace(self, placeholder) else {
+        let OAuthState::Unauthorized(manager) = self else {
             return Err(AuthError::InternalError(
                 "Client credentials flow requires Unauthorized state".to_string(),
             ));
         };
+        let mut manager = manager.stage_transition().await;
 
         // Discover metadata
         let resolution = manager.resolve_metadata().await?;
@@ -4579,8 +5006,8 @@ mod tests {
     use super::{
         AuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
         AuthorizationMetadataSource, AuthorizationRequest, AuthorizationSession,
-        CredentialRefreshGuard, CredentialStore, InMemoryCredentialStore, InMemoryStateStore,
-        InitialScopeState, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError,
+        CredentialRefreshGuard, CredentialStore, DiscoveryState, InMemoryCredentialStore,
+        InMemoryStateStore, OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError,
         OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
         ProtectedResourceMetadataInvalidReason, ResourceMetadataUrlOrigin, ScopeUpgradeConfig,
         StateStore, StoredAuthorizationState, is_https_url,
@@ -4655,6 +5082,306 @@ mod tests {
             .status(status)
             .body(Vec::new())
             .unwrap()
+    }
+
+    fn test_token() -> super::OAuthTokenResponse {
+        super::OAuthTokenResponse::new(
+            oauth2::AccessToken::new("synthetic-token".into()),
+            oauth2::basic::BasicTokenType::Bearer,
+            VendorExtraTokenFields::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn restored_state_keeps_token_age_configuration_and_authorized_access() {
+        let mut manager = manager_with_metadata(Some(AuthorizationMetadata {
+            authorization_endpoint: "http://localhost/authorize".into(),
+            token_endpoint: "http://localhost/token".into(),
+            issuer: Some("http://localhost/".into()),
+            ..Default::default()
+        }))
+        .await;
+        manager
+            .configure_client(
+                OAuthClientConfig::new("configured-client", "http://localhost:49152/callback")
+                    .with_client_secret("synthetic"),
+            )
+            .unwrap();
+        let issued_at = AuthorizationManager::now_epoch_secs().saturating_sub(30);
+        let stored = super::StoredCredentials::new(
+            "configured-client".into(),
+            Some(test_token()),
+            vec!["read".into()],
+            Some(issued_at),
+        )
+        .with_issuer(Some("http://localhost/".into()))
+        .with_resource(manager.oauth_resource());
+
+        let mut state = super::OAuthState::Unauthorized(manager);
+        state.restore_credentials(stored).await.unwrap();
+        assert_eq!(state.get_access_token().await.unwrap(), "synthetic-token");
+        assert!(state.complete_authorization().await.is_err());
+        let super::OAuthState::Authorized(manager) = &state else {
+            panic!("lost manager")
+        };
+        let configured = manager.oauth_client.as_ref().unwrap();
+        assert_eq!(
+            configured.redirect_uri().unwrap().as_str(),
+            "http://localhost:49152/callback"
+        );
+        assert_eq!(manager.get_current_scopes().await, ["read"]);
+        let request = reqwest::Client::new()
+            .get("http://localhost/")
+            .header(reqwest::header::AUTHORIZATION, "Bearer placeholder")
+            .header(reqwest::header::AUTHORIZATION, "Bearer older");
+        let request = manager
+            .prepare_request(request)
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        let values = request
+            .headers()
+            .get_all(reqwest::header::AUTHORIZATION)
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], "Bearer synthetic-token");
+        assert!(values[0].is_sensitive());
+        assert_eq!(
+            manager
+                .credential_store
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .token_received_at,
+            Some(issued_at)
+        );
+        state.to_authorized_http_client().await.unwrap();
+        assert_eq!(state.get_access_token().await.unwrap(), "synthetic-token");
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_discovery_preserves_authorization_state() {
+        struct PendingHttp;
+        impl OAuthHttpClient for PendingHttp {
+            fn execute(&self, _: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let mut state = super::OAuthState::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(PendingHttp),
+        )
+        .await
+        .unwrap();
+        let mut operation = Box::pin(
+            state.start_authorization(
+                AuthorizationRequest::new("http://localhost:49152/callback")
+                    .with_preregistered_client("configured-client"),
+            ),
+        );
+        assert!(futures::poll!(&mut operation).is_pending());
+        drop(operation);
+        let super::OAuthState::Unauthorized(manager) = &state else {
+            panic!("lost manager")
+        };
+        assert_eq!(manager.base_url.as_str(), "https://mcp.example.com/mcp");
+        assert!(manager.metadata.is_none());
+    }
+
+    #[test]
+    fn bearer_challenge_parameters_do_not_cross_boundaries() {
+        let params = super::WWWAuthenticateParams::parse(
+            r#"Digest realm="Mixed, scope=wrong", Bearer x_scope="other", Scope = "read", Basic realm="example""#,
+            &Url::parse("https://mcp.example.com/").unwrap(),
+        );
+        assert_eq!(params.scope.as_deref(), Some("read"));
+        assert!(params.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn automatic_refresh_coalesces_across_managers_and_preserves_a_fresh_result() {
+        let mut store = refresh_store().await;
+        let mut expired = store.credentials.load().await.unwrap().unwrap();
+        expired
+            .token_response
+            .as_mut()
+            .unwrap()
+            .set_expires_in(Some(&std::time::Duration::ZERO));
+        store.credentials.save(expired).await.unwrap();
+
+        let save_gate = Arc::new(Semaphore::new(0));
+        store.save_gate = Some(save_gate.clone());
+        let http_client = refresh_http_client(&store);
+        let first = refresh_manager(store.clone(), http_client.clone()).await;
+        let second = refresh_manager(store.clone(), http_client.clone()).await;
+        let first = tokio::spawn(async move { first.get_access_token().await });
+        wait_for_permits(&store.save_started, 1).await;
+        let second = tokio::spawn(async move { second.get_access_token().await });
+        wait_for_permits(&store.guard_requested, 2).await;
+        save_gate.add_permits(2);
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap().unwrap(), "new-token");
+        assert_eq!(second.unwrap().unwrap(), "new-token");
+        assert_eq!(http_client.recording.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_continues_to_later_advertised_issuers() {
+        let first = "https://first.example.com/.well-known/oauth-authorization-server";
+        let second = "https://second.example.com/.well-known/oauth-authorization-server";
+        let http = RecordingOAuthHttpClient::with_responses(vec![
+            challenge_response(r#"Bearer resource_metadata="/metadata""#),
+            http_response(
+                200,
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": [first, second, second],
+                }),
+            ),
+            empty_response(503),
+            http_response(
+                200,
+                serde_json::json!({
+                    "issuer": "https://second.example.com/",
+                    "authorization_endpoint": "https://second.example.com/authorize",
+                    "token_endpoint": "https://second.example.com/token"
+                }),
+            ),
+        ]);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(http.clone()),
+        )
+        .await
+        .unwrap();
+        let result = manager.resolve_metadata().await.unwrap();
+        assert_eq!(
+            result.metadata.issuer.as_deref(),
+            Some("https://second.example.com/")
+        );
+        assert_eq!(http.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn default_state_store_consumes_once_and_discards_expired_state() {
+        let store = InMemoryStateStore::new();
+        let state = StoredAuthorizationState::new(
+            &PkceCodeVerifier::new("synthetic-verifier".into()),
+            &CsrfToken::new("synthetic-state".into()),
+        );
+        store.save("synthetic-state", state.clone()).await.unwrap();
+        let (a, b) = tokio::join!(
+            store.consume("synthetic-state", &state),
+            store.consume("synthetic-state", &state),
+        );
+        assert_ne!(a.unwrap(), b.unwrap());
+        let expired = StoredAuthorizationState {
+            created_at: 0,
+            ..state
+        };
+        store.save("synthetic-state", expired).await.unwrap();
+        assert!(store.load("synthetic-state").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn discovery_traverses_the_full_redirect_budget() {
+        let mut responses = (0..super::MAX_OAUTH_REDIRECTS)
+            .map(|index| redirect_response(&format!("/test/{index}")))
+            .collect::<Vec<_>>();
+        responses.push(empty_response(200));
+        let http = RecordingOAuthHttpClient::with_responses(responses);
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(http.clone()),
+        )
+        .await
+        .unwrap();
+        let result = manager.discovery_get(&manager.base_url).await.unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(http.requests().len(), super::MAX_OAUTH_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn resource_probe_does_not_wait_for_the_body() {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            response::Response,
+            routing::get,
+        };
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/mcp",
+            get(|| async {
+                Response::new(Body::from_stream(futures::stream::pending::<
+                    Result<Bytes, std::io::Error>,
+                >()))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let manager = AuthorizationManager::new(url).await.unwrap();
+        let mut discovery = DiscoveryState::default();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.probe_resource_endpoint_for_challenge(&mut discovery),
+        )
+        .await;
+        server.abort();
+        assert!(response.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn token_only_grant_is_renewed_with_original_requested_scope() {
+        let response = |token| {
+            http_response(
+                200,
+                serde_json::json!({
+                    "access_token": token, "token_type": "Bearer", "expires_in": 60
+                }),
+            )
+        };
+        let http = RecordingOAuthHttpClient::with_responses(vec![
+            response("initial"),
+            response("renewed"),
+        ]);
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example.com/mcp",
+            Arc::new(http.clone()),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(
+            serde_json::from_value(serde_json::json!({
+                "issuer": "https://issuer.example.com/",
+                "token_endpoint": "https://issuer.example.com/token",
+                "grant_types_supported": ["client_credentials"]
+            }))
+            .unwrap(),
+        );
+        let config = super::ClientCredentialsConfig::ClientSecret {
+            client_id: "test-client".into(),
+            client_secret: "synthetic".into(),
+            scopes: vec!["read".into()],
+            resource: Some("https://mcp.example.com/mcp".into()),
+        };
+        manager.configure_client_credentials(&config).unwrap();
+        manager.exchange_client_credentials(&config).await.unwrap();
+        assert_eq!(manager.get_current_scopes().await, ["read"]);
+        let now = AuthorizationManager::now_epoch_secs();
+        assert_eq!(
+            manager.get_access_token_at(now + 60).await.unwrap(),
+            "renewed"
+        );
+        assert_eq!(manager.get_current_scopes().await, ["read"]);
+        assert_eq!(http.requests().len(), 2);
     }
 
     #[test]
@@ -4758,15 +5485,17 @@ mod tests {
             "unexpected discovery error: {error}"
         );
         let mut sources = Vec::new();
+        let mut refused = false;
         let mut source = error.source();
         while let Some(cause) = source {
             sources.push(cause.to_string());
+            refused |= cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused);
             source = cause.source();
         }
         assert!(
-            sources
-                .iter()
-                .any(|source| source.to_ascii_lowercase().contains("connection refused")),
+            refused,
             "connection failure source should remain available: {sources:?}"
         );
     }
@@ -4943,7 +5672,7 @@ mod tests {
 
         assert_eq!(metadata.token_endpoint, "https://auth.example.com/token");
         assert_eq!(
-            manager.discovered_resource.read().await.as_deref(),
+            manager.discovery.read().unwrap().resource.as_deref(),
             Some("https://mcp.example.com")
         );
         assert_eq!(
@@ -7978,6 +8707,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: None,
             issuer: None,
+            resource: None,
         };
         let debug_output = format!("{:?}", creds);
 
@@ -8173,6 +8903,7 @@ mod tests {
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: Some("https://old.example.com".to_string()),
+                resource: None,
             })
             .await
             .unwrap();
@@ -8193,6 +8924,7 @@ mod tests {
 
     fn test_client_config() -> OAuthClientConfig {
         OAuthClientConfig {
+            registered_auth_type: None,
             client_id: "my-client".to_string(),
             client_secret: Some("my-secret".to_string()),
             scopes: vec![],
@@ -8464,7 +9196,7 @@ mod tests {
         };
         manager.set_metadata(metadata);
         manager.configure_client_id("test-client-id").unwrap();
-        *manager.discovered_resource.write().await = Some("https://mcp.example.com".to_string());
+        manager.discovery.write().unwrap().resource = Some("https://mcp.example.com".to_string());
 
         let auth_url = manager.get_authorization_url(&["read"]).await.unwrap();
         let parsed = Url::parse(&auth_url).unwrap();
@@ -8933,11 +9665,15 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        *manager.initial_scopes.write().await = InitialScopeState {
-            challenge_scopes: Some(strings(challenge)),
+        *manager.discovery.write().unwrap() = DiscoveryState {
+            initial_challenge_scopes: Some(strings(challenge)),
             resource_scopes: strings(resource),
+            ..Default::default()
         };
-        *manager.current_scopes.write().await = vec!["previous".to_string()];
+        *manager
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["previous".to_string()];
 
         assert_eq!(manager.select_initial_scopes(defaults).await, expected);
     }
@@ -9031,7 +9767,7 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        *mgr.resource_scopes.write().await = vec!["profile".to_string()];
+        mgr.discovery.write().unwrap().cumulative_resource_scopes = vec!["profile".to_string()];
 
         let scopes = mgr.select_scopes(None, &[]);
         assert!(
@@ -9050,7 +9786,7 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        *mgr.resource_scopes.write().await = vec!["profile".to_string()];
+        mgr.discovery.write().unwrap().cumulative_resource_scopes = vec!["profile".to_string()];
 
         let scopes = mgr.select_scopes(None, &[]);
         assert!(
@@ -9099,7 +9835,7 @@ mod tests {
             ..Default::default()
         }))
         .await;
-        *mgr.www_auth_scopes.write().await = vec!["profile".to_string()];
+        mgr.discovery.write().unwrap().challenge_scopes = vec!["profile".to_string()];
 
         let scopes = mgr.select_scopes(None, &[]);
         assert!(scopes.contains(&"offline_access".to_string()));
@@ -9127,7 +9863,9 @@ mod tests {
     #[tokio::test]
     async fn select_scopes_unions_challenge_with_previously_requested() {
         let mgr = manager_with_metadata(None).await;
-        *mgr.current_scopes.write().await = vec!["read".to_string()];
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["read".to_string()];
 
         let scopes = mgr.select_scopes(Some("write"), &[]);
 
@@ -9137,7 +9875,9 @@ mod tests {
     #[tokio::test]
     async fn select_scopes_does_not_replace_previously_requested_with_challenge() {
         let mgr = manager_with_metadata(None).await;
-        *mgr.current_scopes.write().await = vec!["read".to_string(), "profile".to_string()];
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["read".to_string(), "profile".to_string()];
 
         let scopes = mgr.select_scopes(Some("write"), &[]);
 
@@ -9149,12 +9889,16 @@ mod tests {
     #[tokio::test]
     async fn select_scopes_accumulates_across_multiple_step_up_rounds() {
         let mgr = manager_with_metadata(None).await;
-        *mgr.current_scopes.write().await = vec!["read".to_string()];
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["read".to_string()];
 
         // round one: server challenges for "write"
         let round_one = mgr.select_scopes(Some("write"), &[]);
         assert_eq!(round_one, vec!["read".to_string(), "write".to_string()]);
-        *mgr.current_scopes.write().await = round_one;
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = round_one;
 
         // round two: server challenges for "admin", earlier scopes are retained
         let round_two = mgr.select_scopes(Some("admin"), &[]);
@@ -9167,7 +9911,9 @@ mod tests {
     #[tokio::test]
     async fn select_scopes_deduplicates_challenge_already_requested() {
         let mgr = manager_with_metadata(None).await;
-        *mgr.current_scopes.write().await = vec!["read".to_string(), "write".to_string()];
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["read".to_string(), "write".to_string()];
 
         let scopes = mgr.select_scopes(Some("write admin"), &[]);
 
@@ -9180,8 +9926,10 @@ mod tests {
     #[tokio::test]
     async fn select_scopes_unions_resource_metadata_as_operational_requirement() {
         let mgr = manager_with_metadata(None).await;
-        *mgr.current_scopes.write().await = vec!["read".to_string()];
-        *mgr.resource_scopes.write().await = vec!["profile".to_string()];
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["read".to_string()];
+        mgr.discovery.write().unwrap().cumulative_resource_scopes = vec!["profile".to_string()];
 
         let scopes = mgr.select_scopes(Some("write"), &[]);
 
@@ -9263,7 +10011,9 @@ mod tests {
         }))
         .await;
         mgr.configure_client_id("my-client").unwrap();
-        *mgr.current_scopes.write().await = vec!["profile".to_string()];
+        *mgr.current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["profile".to_string()];
 
         let auth_url = mgr.request_scope_upgrade("email").await.unwrap();
         let parsed = Url::parse(&auth_url).unwrap();
@@ -9354,6 +10104,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -9372,6 +10123,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs() - 7200),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -9391,6 +10143,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: None,
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -9409,6 +10162,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs() - 3590),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -9430,6 +10184,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(SHORT_LIVED_NOW - age_secs),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
         manager
@@ -9622,6 +10377,7 @@ mod tests {
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs() - stored_age_secs),
                 issuer: None,
+                resource: None,
             })
             .await
             .unwrap();
@@ -9654,6 +10410,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs() - 7200),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -9826,7 +10583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configure_client_credentials_uses_request_body_auth_for_client_secret() {
+    async fn configure_client_credentials_defaults_to_basic_without_auth_methods() {
         let mut mgr = manager_with_metadata(None).await;
         let config = super::ClientCredentialsConfig::ClientSecret {
             client_id: "my-m2m-client".to_string(),
@@ -9835,8 +10592,8 @@ mod tests {
             resource: None,
         };
         mgr.configure_client_credentials(&config).unwrap();
-        let oauth_client = mgr.oauth_client.as_ref().unwrap();
-        assert!(matches!(oauth_client.auth_type(), AuthType::RequestBody));
+        let oauth_client = mgr.token_only_client.as_ref().unwrap();
+        assert!(matches!(oauth_client.auth_type(), AuthType::BasicAuth));
     }
 
     #[test]
@@ -9883,7 +10640,7 @@ mod tests {
             resource: None,
         };
         mgr.configure_client_credentials(&config).unwrap();
-        let oauth_client = mgr.oauth_client.as_ref().unwrap();
+        let oauth_client = mgr.token_only_client.as_ref().unwrap();
         assert_eq!(oauth_client.client_id().as_str(), "my-m2m-client");
     }
 
@@ -9988,7 +10745,7 @@ mod tests {
             resource: None,
         };
         mgr.configure_client_credentials(&config).unwrap();
-        let oauth_client = mgr.oauth_client.as_ref().unwrap();
+        let oauth_client = mgr.token_only_client.as_ref().unwrap();
         assert!(
             !matches!(oauth_client.auth_type(), AuthType::RequestBody),
             "expected HTTP Basic auth when server only supports client_secret_basic"
@@ -10070,6 +10827,7 @@ mod tests {
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: None,
+                resource: None,
             })
             .await
             .unwrap();
@@ -10099,6 +10857,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: None,
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10120,6 +10879,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10217,6 +10977,7 @@ mod tests {
                 granted_scopes: vec![],
                 token_received_at: Some(AuthorizationManager::now_epoch_secs()),
                 issuer: None,
+                resource: None,
             })
             .await
             .unwrap();
@@ -10430,6 +11191,7 @@ mod tests {
             granted_scopes: vec!["read".to_string(), "write".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10468,6 +11230,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10507,6 +11270,7 @@ mod tests {
             granted_scopes: vec!["read".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10547,6 +11311,7 @@ mod tests {
             granted_scopes: vec!["read".to_string(), "offline_access".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10585,6 +11350,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10624,6 +11390,7 @@ mod tests {
             granted_scopes: vec!["mcp_api".to_string(), "refresh_token".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10656,6 +11423,7 @@ mod tests {
             granted_scopes: grant.iter().map(|s| s.to_string()).collect(),
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
         manager
@@ -10694,7 +11462,10 @@ mod tests {
             vec!["read".to_string(), "write".to_string()]
         );
         assert_eq!(
-            *manager.current_scopes.read().await,
+            *manager
+                .current_scopes
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
             vec!["read".to_string()]
         );
     }
@@ -10744,6 +11515,7 @@ mod tests {
             granted_scopes: vec!["read".to_string(), "write".to_string()],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10791,6 +11563,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -10855,6 +11628,7 @@ mod tests {
             granted_scopes: vec![],
             token_received_at: Some(AuthorizationManager::now_epoch_secs()),
             issuer: None,
+            resource: None,
         };
         manager.credential_store.save(stored).await.unwrap();
 
@@ -11028,7 +11802,10 @@ mod tests {
         });
         manager.configure_client(test_client_config()).unwrap();
         manager.set_credential_store(store);
-        *manager.current_scopes.write().await = vec!["cached".into()];
+        *manager
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["cached".into()];
         manager
     }
 
@@ -11267,7 +12044,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        *manager.current_scopes.write().await = vec!["stale".into()];
+        *manager
+            .current_scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = vec!["stale".into()];
 
         manager.refresh_token().await.unwrap();
 

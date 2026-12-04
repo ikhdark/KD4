@@ -44,6 +44,7 @@ struct EventLoop {
     event_loop_tx: Sender<EventLoopMsg>,
     event_loop_rx: Receiver<EventLoopMsg>,
     kqueue: kqueue::Watcher,
+    registration_pending: bool,
     event_handler: Box<dyn EventHandler>,
     watches: HashMap<PathBuf, Watch>,
     /// The paths in `watches`, ordered so that removing a directory finds the watches below it
@@ -53,7 +54,7 @@ struct EventLoop {
     event_kinds: EventKindMask,
 }
 
-/// Watcher implementation based on inotify
+/// Watcher implementation based on kqueue
 #[derive(Debug)]
 pub struct KqueueWatcher {
     channel: Sender<EventLoopMsg>,
@@ -117,6 +118,7 @@ impl EventLoop {
             event_loop_tx,
             event_loop_rx,
             kqueue,
+            registration_pending: false,
             event_handler,
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
@@ -139,22 +141,20 @@ impl EventLoop {
         loop {
             // Wait for something to happen.
             match self.poll.poll(&mut events, None) {
-                Err(ref e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => {
-                    // System call was interrupted, we will retry
-                    // TODO: Not covered by tests (to reproduce likely need to setup signal handlers)
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.event_handler.handle_event(Err(Error::io(e)));
+                    break;
                 }
-                Err(e) => panic!("poll failed: {e}"),
                 Ok(()) => {}
             }
 
             // Process whatever happened.
             for event in &events {
                 self.handle_event(event);
-            }
-
-            // Stop, if we're done.
-            if !self.running {
-                break;
+                if !self.running {
+                    return;
+                }
             }
         }
     }
@@ -182,6 +182,13 @@ impl EventLoop {
                     // Handle the pending events first: a watch that is about to end would
                     // otherwise make the request skip the file that its path names now.
                     self.handle_kqueue();
+                    if !self.running {
+                        let _ = tx.send(Err(
+                            Error::generic("kqueue worker stopped after polling failed")
+                                .add_path(path.requested),
+                        ));
+                        break;
+                    }
                     let _ = tx.send(self.add_watch(path, recursive_mode.is_recursive(), true));
                 }
                 EventLoopMsg::RemoveWatch(path, tx) => {
@@ -366,13 +373,35 @@ impl EventLoop {
                         }
                     }
                 }
-                // as we don't add any other EVFILTER to kqueue we should never get here
-                kqueue::Event { ident: _, data: _ } => unreachable!(),
+                kqueue::Event {
+                    data: EventData::Error(error),
+                    ..
+                } => {
+                    let kind = error.kind();
+                    if kind == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    errors.errors.push(Error::io(error));
+                    // The dependency also reports malformed events and unknown descriptors
+                    // through this variant. Those errors do not make the queue unusable.
+                    if matches!(kind, io::ErrorKind::InvalidData | io::ErrorKind::NotFound) {
+                        continue;
+                    }
+                    self.running = false;
+                    abort_additions = true;
+                    break;
+                }
+                event => log::debug!("ignoring unexpected kqueue event: {event:?}"),
             }
         }
 
         for (path, remove_recursive) in remove_watches {
-            self.remove_watch(path, remove_recursive).ok();
+            // A prior removal in this batch may already have removed this path.
+            if self.watches.contains_key(&path)
+                && let Err(err) = self.remove_watch(path, remove_recursive)
+            {
+                errors.errors.push(err);
+            }
         }
 
         // Until the removals above run, an entry that was removed and created again under the
@@ -415,10 +444,11 @@ impl EventLoop {
 
         // watch() registers all watches, so call it once for the batch, including any watches
         // added before a walk failed.
-        if self.watches.len() > watch_count
-            && let Err(err) = self.kqueue.watch()
+        if self.running
+            && self.watches.len() > watch_count
+            && let Err(err) = self.register_watches()
         {
-            errors.errors.push(map_kqueue_io_error(err));
+            errors.errors.push(err);
         }
 
         // Apply recursive watch changes before reporting the events that caused them. Event
@@ -490,15 +520,23 @@ impl EventLoop {
         // Register the watches that were added even if adding failed partway. A watch that is in
         // `self.watches` but not registered never reports the deletion of its path, so it would
         // never be removed.
-        let registration = if matches!(result, Ok(false)) {
-            Ok(())
+        let registration = if self.registration_pending || !matches!(result, Ok(false)) {
+            self.register_watches()
         } else {
-            self.kqueue.watch().map_err(map_kqueue_io_error)
+            Ok(())
         };
         for error in errors.errors {
             self.event_handler.handle_event(Err(error));
         }
         registration.and(result.map(|_| ()))
+    }
+
+    fn register_watches(&mut self) -> Result<()> {
+        let result = self.kqueue.watch().map_err(map_kqueue_io_error);
+        // Failed kevent registration can leave descriptors in the dependency's map.
+        // A subsequent identical watch must retry even without a new descriptor.
+        self.registration_pending = result.is_err();
+        result
     }
 
     /// Returns whether the caller needs to register the watches with kqueue.
@@ -808,13 +846,16 @@ impl EventLoop {
             .remove(&path)
             .ok_or_else(Error::watch_not_found)?;
         self.watch_paths.remove(&path);
-        self.kqueue
+        let removal = self
+            .kqueue
             .remove_filename(&path, EventFilter::EVFILT_VNODE)
-            .map_err(|e| Error::io(e).add_path(path.clone()))?;
-        if watch.is_recursive || remove_recursive {
-            self.remove_descendants(&path, remove_recursive)?;
-        }
-        Ok(())
+            .map_err(|e| Error::io(e).add_path(path.clone()));
+        let descendants = if watch.is_recursive || remove_recursive {
+            self.remove_descendants(&path, remove_recursive)
+        } else {
+            Ok(())
+        };
+        removal.and(descendants)
     }
 
     fn descendants<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a Watch)> {
@@ -828,21 +869,23 @@ impl EventLoop {
     fn remove_descendants(&mut self, path: &Path, remove_recursive: bool) -> Result<()> {
         let (remove_list, reset_list) =
             watch_removal_paths(remove_recursive, self.descendants(path));
-        for p in &remove_list {
-            self.kqueue
-                .remove_filename(p, EventFilter::EVFILT_VNODE)
-                .map_err(|e| Error::io(e).add_path(p.clone()))?;
-        }
+        let mut first_error = None;
         for p in remove_list {
+            // The dependency removes its entry and closes its descriptor even if
+            // kevent deletion fails; keeping our local entry cannot recover it.
+            let removal = self.kqueue.remove_filename(&p, EventFilter::EVFILT_VNODE);
             self.watches.remove(&p);
             self.watch_paths.remove(&p);
+            if let Err(error) = removal {
+                first_error.get_or_insert_with(|| Error::io(error).add_path(p));
+            }
         }
         for p in reset_list {
             if let Some(watch) = self.watches.get_mut(&p) {
                 watch.is_recursive = watch.user_is_recursive;
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -947,9 +990,10 @@ impl Watcher for KqueueWatcher {
 
 impl Drop for KqueueWatcher {
     fn drop(&mut self) {
-        // we expect the event loop to live => unwrap must not panic
-        self.channel.send(EventLoopMsg::Shutdown).unwrap();
-        self.waker.wake().unwrap();
+        // The worker may have already stopped. Cleanup must not panic.
+        if self.channel.send(EventLoopMsg::Shutdown).is_ok() {
+            let _ = self.waker.wake();
+        }
     }
 }
 

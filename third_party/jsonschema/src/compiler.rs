@@ -5,8 +5,6 @@ use crate::{
         self,
         custom::{CustomKeyword, KeywordFactory},
         format::Format,
-        unevaluated_items::PendingItemsValidators,
-        unevaluated_properties::PendingPropertyValidators,
         BoxedValidator, BuiltinKeyword, Keyword,
     },
     node::{PendingSchemaNode, SchemaNode},
@@ -35,7 +33,7 @@ pub(crate) const DEFAULT_SCHEME: &str = "json-schema";
 pub(crate) const DEFAULT_BASE_URI: &str = "json-schema:///";
 
 /// `base` with `pointer` as its fragment.
-fn resolve_absolute_location(
+pub(crate) fn resolve_absolute_location(
     base: &Uri<String>,
     pointer: &str,
     buffer: &mut uri::EncodedBuffer,
@@ -138,6 +136,9 @@ pub(crate) struct LocationCacheKey {
     pub(crate) base_uri: Arc<Uri<String>>,
     location: Arc<str>,
     dynamic_scope: List<Uri<String>>,
+    resource_base: Location,
+    resource_start: usize,
+    draft: Draft,
 }
 
 /// Named anchors can share a base URI and output location without naming the same schema.
@@ -147,32 +148,6 @@ pub(crate) struct LocationCacheKey {
 pub(crate) struct NodeCacheKey {
     location: LocationCacheKey,
     schema_ptr: usize,
-}
-
-#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
-struct PropertyValidatorsPendingKey {
-    schema_ptr: usize,
-}
-
-impl PropertyValidatorsPendingKey {
-    fn new(schema: &Map<String, Value>) -> Self {
-        Self {
-            schema_ptr: std::ptr::from_ref(schema) as usize,
-        }
-    }
-}
-
-#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
-struct ItemsValidatorsPendingKey {
-    schema_ptr: usize,
-}
-
-impl ItemsValidatorsPendingKey {
-    fn new(schema: &Map<String, Value>) -> Self {
-        Self {
-            schema_ptr: std::ptr::from_ref(schema) as usize,
-        }
-    }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Debug)]
@@ -218,7 +193,67 @@ struct DeferredTarget<'a, F: Json> {
     placeholder: PendingSchemaNode<F>,
     /// Placeholders in progress when this target was deferred, restored while it compiles so cycles
     /// through them close as on the call stack.
-    in_progress: AHashMap<Arc<Uri<String>>, PendingSchemaNode<F>>,
+    in_progress: Option<usize>,
+}
+
+/// One immutable entry in a deferred target's ancestry. Indices keep snapshots and their
+/// destruction stack-safe, without copying ancestors or recursively dropping linked owners.
+struct AliasAncestor<F: Json> {
+    alias: Arc<Uri<String>>,
+    node: PendingSchemaNode<F>,
+    parent: Option<usize>,
+}
+
+struct AliasPlaceholders<F: Json> {
+    active: Vec<(Arc<Uri<String>>, PendingSchemaNode<F>)>,
+    ancestors: Vec<AliasAncestor<F>>,
+    ancestry_head: Option<usize>,
+    snapshotted: AHashSet<Arc<Uri<String>>>,
+}
+
+impl<F: Json> AliasPlaceholders<F> {
+    fn new() -> Self {
+        Self {
+            active: Vec::new(),
+            ancestors: Vec::new(),
+            ancestry_head: None,
+            snapshotted: AHashSet::new(),
+        }
+    }
+
+    fn get(&self, alias: &Arc<Uri<String>>) -> Option<PendingSchemaNode<F>> {
+        if let Some((_, node)) = self.active.iter().rev().find(|(key, _)| key == alias) {
+            return Some(node.clone());
+        }
+        // An alias never seen at a deferral boundary cannot be in any inherited chain.
+        if self.snapshotted.contains(alias) {
+            let mut cursor = self.ancestry_head;
+            while let Some(index) = cursor {
+                let entry = &self.ancestors[index];
+                if entry.alias == *alias {
+                    return Some(entry.node.clone());
+                }
+                cursor = entry.parent;
+            }
+        }
+        None
+    }
+
+    fn snapshot(&mut self) -> Option<usize> {
+        let mut parent = self.ancestry_head;
+        // Only the bounded on-stack portion is copied, never earlier rounds.
+        for (alias, node) in &self.active {
+            self.snapshotted.insert(Arc::clone(alias));
+            let index = self.ancestors.len();
+            self.ancestors.push(AliasAncestor {
+                alias: Arc::clone(alias),
+                node: node.clone(),
+                parent,
+            });
+            parent = Some(index);
+        }
+        parent
+    }
 }
 
 /// A cached node, the round that compiled it, and whether it is settled.
@@ -241,6 +276,15 @@ impl<F: Json> Clone for CachedNode<F> {
             settled: self.settled,
         }
     }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct PendingCoverageKey {
+    schema: usize,
+    base: Arc<Uri<String>>,
+    draft: Draft,
+    dynamic_scope: Vec<Uri<String>>,
+    recursive_target: Option<usize>,
 }
 
 /// A node found for a `$ref` target and whether its referrer may own it.
@@ -280,13 +324,10 @@ struct SharedContextState<'a, F: Json = SerdeJson> {
     seen: SharedSet<Arc<Uri<String>>>,
     location_nodes: SharedCache<NodeCacheKey, CachedNode<F>>,
     alias_nodes: SharedCache<AliasCacheKey, CachedNode<F>>,
-    alias_placeholders: SharedCache<Arc<Uri<String>>, PendingSchemaNode<F>>,
+    alias_placeholders: RefCell<AliasPlaceholders<F>>,
+    pending_coverage: RefCell<AHashMap<PendingCoverageKey, PendingSchemaNode<F>>>,
     /// Deferred targets whose round has not started, one per dynamic scope.
     deferred_placeholders: SharedCache<AliasCacheKey, PendingSchemaNode<F>>,
-    pending_property_validators_by_schema:
-        SharedCache<PropertyValidatorsPendingKey, PendingPropertyValidators<F>>,
-    pending_items_validators_by_schema:
-        SharedCache<ItemsValidatorsPendingKey, PendingItemsValidators<F>>,
     pattern_cache: SharedCache<Arc<str>, PatternCacheEntry>,
     ref_targets: SharedCache<BaseUriKey, AHashMap<Box<str>, RefTarget>>,
     /// Locations of anchor-bearing schemas, keyed by their resource root's address and then
@@ -317,16 +358,14 @@ struct PatternCacheEntry {
 }
 
 impl<F: Json> SharedContextState<'_, F> {
-    /// `capacity` pre-sizes the per-location node cache to avoid rehashing during a build.
-    fn new(capacity: usize) -> Self {
+    fn new() -> Self {
         Self {
             seen: RefCell::new(AHashSet::new()),
-            location_nodes: RefCell::new(AHashMap::with_capacity(capacity)),
+            location_nodes: RefCell::new(AHashMap::new()),
             alias_nodes: RefCell::new(AHashMap::new()),
-            alias_placeholders: RefCell::new(AHashMap::new()),
+            alias_placeholders: RefCell::new(AliasPlaceholders::new()),
+            pending_coverage: RefCell::new(AHashMap::new()),
             deferred_placeholders: RefCell::new(AHashMap::new()),
-            pending_property_validators_by_schema: RefCell::new(AHashMap::new()),
-            pending_items_validators_by_schema: RefCell::new(AHashMap::new()),
             pattern_cache: RefCell::new(AHashMap::new()),
             ref_targets: RefCell::new(AHashMap::new()),
             anchor_locations: RefCell::new(AHashMap::new()),
@@ -392,7 +431,6 @@ impl<'a, F: Json> Context<'a, F> {
         vocabularies: VocabularySet,
         draft: Draft,
         location: Location,
-        capacity: usize,
     ) -> Self {
         Context {
             config,
@@ -402,7 +440,7 @@ impl<'a, F: Json> Context<'a, F> {
             location,
             vocabularies,
             draft,
-            shared: Rc::new(SharedContextState::new(capacity)),
+            shared: Rc::new(SharedContextState::new()),
         }
     }
     pub(crate) fn draft(&self) -> Draft {
@@ -419,15 +457,28 @@ impl<'a, F: Json> Context<'a, F> {
     pub(crate) fn in_subresource(
         &self,
         resource: ResourceRef<'_>,
-    ) -> Result<Context<'a, F>, referencing::Error> {
+    ) -> Result<Context<'a, F>, ValidationError<'static>> {
+        let contents = resource.contents();
+        let mut draft = resource.draft();
+        let dialect = contents.get("$schema").and_then(Value::as_str);
+        let new_dialect =
+            draft != self.draft || (!self.location.as_str().is_empty() && dialect.is_some());
+        if new_dialect && draft == Draft::Unknown {
+            if let Some(uri) = dialect {
+                draft = crate::meta::walk_meta_schema_chain(uri.trim_end_matches('#'), |uri| {
+                    Ok(self.resolver.lookup(uri)?.contents().clone())
+                })?;
+            }
+        }
+        let resource = draft.create_resource_ref(contents);
         let resolver = self.resolver.in_subresource(resource)?;
-        let draft = resource.draft();
-        // A `$schema` below the root switches the draft, and its vocabularies with it: Draft 4-7
-        // roots have none, so a nested Draft 2019-09+ subschema would compile no keywords.
-        let vocabularies = if draft == self.draft {
-            self.vocabularies.clone()
+        let vocabularies = if new_dialect {
+            // Different custom dialects may share the same underlying Draft value.
+            let vocabularies = resolver.find_vocabularies(draft, contents);
+            ensure_vocabularies_supported(self.config, &vocabularies)?;
+            vocabularies
         } else {
-            resolver.find_vocabularies(draft, resource.contents())
+            self.vocabularies.clone()
         };
         let resource_start = if resource.id().is_some() {
             self.location.as_str().len()
@@ -472,6 +523,9 @@ impl<'a, F: Json> Context<'a, F> {
             base_uri: self.resolver.base_uri(),
             location: self.location.as_arc(),
             dynamic_scope: self.resolver.dynamic_scope(),
+            resource_base: self.resource_base.clone(),
+            resource_start: self.resource_start,
+            draft: self.draft,
         }
     }
 
@@ -548,7 +602,7 @@ impl<'a, F: Json> Context<'a, F> {
         // Not `has_vocabulary`: that reports every vocabulary as present below Draft 2019-09.
         // Draft 2019-09 writes the requirement as its Format vocabulary declared `true`.
         self.vocabularies.contains(&Vocabulary::FormatAssertion)
-            || self.vocabularies.contains(&Vocabulary::Format)
+            || self.vocabularies.requires_legacy_format_assertion()
     }
     /// Enter a referenced resource, which may follow a meta-schema of its own.
     ///
@@ -645,7 +699,7 @@ impl<'a, F: Json> Context<'a, F> {
             .entry(std::ptr::from_ref(root) as usize)
             .or_insert_with(|| {
                 let mut index = AHashMap::new();
-                index_anchors(root, &mut Vec::new(), &mut index);
+                index_anchors(root, &mut index);
                 index
             })
             .get(&(std::ptr::from_ref(target) as usize))
@@ -734,118 +788,11 @@ impl<'a, F: Json> Context<'a, F> {
         self.shared.alias_nodes.borrow_mut().insert(key, node);
     }
 
-    fn property_schema_key(schema: &Map<String, Value>) -> PropertyValidatorsPendingKey {
-        PropertyValidatorsPendingKey::new(schema)
-    }
-
-    pub(crate) fn get_pending_property_validators_for_schema(
-        &self,
-        schema: &Map<String, Value>,
-    ) -> Option<PendingPropertyValidators<F>> {
-        let key = Self::property_schema_key(schema);
-        let pending = self
-            .shared
-            .pending_property_validators_by_schema
-            .borrow()
-            .get(&key)
-            .cloned();
-        self.reach_pending(pending)
-    }
-
-    /// Register `pending` as the node compiled for `schema`, returning the node it shadows.
-    ///
-    /// The same schema may start compiling again while it is still pending (a reference cycle
-    /// through a full subschema compilation), so entries nest and must be restored in order.
-    pub(crate) fn cache_pending_property_validators_for_schema(
-        &self,
-        schema: &Map<String, Value>,
-        pending: PendingPropertyValidators<F>,
-    ) -> Option<PendingPropertyValidators<F>> {
-        let key = Self::property_schema_key(schema);
-        self.shared
-            .pending_property_validators_by_schema
-            .borrow_mut()
-            .insert(key, pending)
-    }
-
-    /// Finish compiling `schema`, putting back the node returned when it was cached.
-    pub(crate) fn restore_pending_property_validators_for_schema(
-        &self,
-        schema: &Map<String, Value>,
-        shadowed: Option<PendingPropertyValidators<F>>,
-    ) {
-        let key = Self::property_schema_key(schema);
-        let mut pending = self
-            .shared
-            .pending_property_validators_by_schema
-            .borrow_mut();
-        match shadowed {
-            Some(shadowed) => pending.insert(key, shadowed),
-            None => pending.remove(&key),
-        };
-    }
-
-    fn items_schema_key(schema: &Map<String, Value>) -> ItemsValidatorsPendingKey {
-        ItemsValidatorsPendingKey::new(schema)
-    }
-
-    pub(crate) fn get_pending_items_validators_for_schema(
-        &self,
-        schema: &Map<String, Value>,
-    ) -> Option<PendingItemsValidators<F>> {
-        let key = Self::items_schema_key(schema);
-        let pending = self
-            .shared
-            .pending_items_validators_by_schema
-            .borrow()
-            .get(&key)
-            .cloned();
-        self.reach_pending(pending)
-    }
-
-    /// Register `pending` as the node compiled for `schema`, returning the node it shadows.
-    ///
-    /// The same schema may start compiling again while it is still pending (a reference cycle
-    /// through a full subschema compilation), so entries nest and must be restored in order.
-    pub(crate) fn cache_pending_items_validators_for_schema(
-        &self,
-        schema: &Map<String, Value>,
-        pending: PendingItemsValidators<F>,
-    ) -> Option<PendingItemsValidators<F>> {
-        let key = Self::items_schema_key(schema);
-        self.shared
-            .pending_items_validators_by_schema
-            .borrow_mut()
-            .insert(key, pending)
-    }
-
-    /// Finish compiling `schema`, putting back the node returned when it was cached.
-    pub(crate) fn restore_pending_items_validators_for_schema(
-        &self,
-        schema: &Map<String, Value>,
-        shadowed: Option<PendingItemsValidators<F>>,
-    ) {
-        let key = Self::items_schema_key(schema);
-        let mut pending = self.shared.pending_items_validators_by_schema.borrow_mut();
-        match shadowed {
-            Some(shadowed) => pending.insert(key, shadowed),
-            None => pending.remove(&key),
-        };
-    }
-
-    /// Validators found here are still compiling.
-    fn reach_pending<T>(&self, pending: Option<T>) -> Option<T> {
-        if pending.is_some() {
-            self.reach_unsettled();
-        }
-        pending
-    }
-
     pub(crate) fn cached_alias_placeholder(
         &self,
         alias: &Arc<Uri<String>>,
     ) -> Option<PendingSchemaNode<F>> {
-        self.shared.alias_placeholders.borrow().get(alias).cloned()
+        self.shared.alias_placeholders.borrow().get(alias)
     }
 
     pub(crate) fn set_alias_placeholder(
@@ -856,11 +803,13 @@ impl<'a, F: Json> Context<'a, F> {
         self.shared
             .alias_placeholders
             .borrow_mut()
-            .insert(alias, node);
+            .active
+            .push((alias, node));
     }
 
     pub(crate) fn remove_alias_placeholder(&self, alias: &Arc<Uri<String>>) {
-        self.shared.alias_placeholders.borrow_mut().remove(alias);
+        let entry = self.shared.alias_placeholders.borrow_mut().active.pop();
+        debug_assert!(entry.is_some_and(|(key, _)| key == *alias));
     }
 
     /// Get a cached compiled regex, or compile and cache it if not present.
@@ -1013,7 +962,7 @@ impl<'a, F: Json> Context<'a, F> {
             .deferred_placeholders
             .borrow_mut()
             .insert(key.clone(), placeholder.clone());
-        let in_progress = self.shared.alias_placeholders.borrow().clone();
+        let in_progress = self.shared.alias_placeholders.borrow_mut().snapshot();
         self.shared
             .deferred_targets
             .borrow_mut()
@@ -1043,11 +992,10 @@ impl<'a, F: Json> Context<'a, F> {
         Some(target)
     }
 
-    fn replace_alias_placeholders(
-        &self,
-        placeholders: AHashMap<Arc<Uri<String>>, PendingSchemaNode<F>>,
-    ) {
-        *self.shared.alias_placeholders.borrow_mut() = placeholders;
+    fn restore_alias_ancestry(&self, head: Option<usize>) {
+        let mut placeholders = self.shared.alias_placeholders.borrow_mut();
+        debug_assert!(placeholders.active.is_empty());
+        placeholders.ancestry_head = head;
     }
 
     pub(crate) fn location(&self) -> &Location {
@@ -1193,14 +1141,6 @@ pub(crate) async fn build_validator_async<F: Json>(
 ///
 /// Over-counts (data objects in `enum`/`const` are not subschemas), but it only sizes a transient
 /// build cache, so over-provisioning is cheap and under-provisioning would reintroduce rehashing.
-fn estimate_subschema_count(schema: &Value) -> usize {
-    match schema {
-        Value::Object(map) => 1 + map.values().map(estimate_subschema_count).sum::<usize>(),
-        Value::Array(items) => items.iter().map(estimate_subschema_count).sum(),
-        _ => 0,
-    }
-}
-
 /// A meta-schema that requires a vocabulary this crate does not implement cannot be honored,
 /// so the schemas written against it are refused.
 fn ensure_vocabularies_supported<F: Json>(
@@ -1233,16 +1173,26 @@ fn build_validator_with_registry<R, F: Json>(
     let vocabularies = registry.find_vocabularies(draft, schema);
     ensure_vocabularies_supported(config, &vocabularies)?;
     let resolver = registry.resolver(base_uri);
-    let capacity = estimate_subschema_count(schema);
-    let ctx: Context<'_, F> = Context::new(
-        config,
-        resolver,
-        vocabularies,
-        draft,
-        Location::new(),
-        capacity,
-    );
+    let ctx: Context<'_, F> = Context::new(config, resolver, vocabularies, draft, Location::new());
     compile_validator(&ctx, resource, draft)
+}
+
+/// Compile a registry-selected meta-schema without replacing its document root.
+pub(crate) fn build_resolved_meta_validator<F: Json>(
+    config: &ValidationOptions<'_, Arc<dyn referencing::Retrieve>, F>,
+    resolved: referencing::Resolved<'_>,
+    draft: Draft,
+) -> Result<Validator<F>, ValidationError<'static>> {
+    let (schema, resolver, _) = resolved.into_inner();
+    let vocabularies = resolver.find_vocabularies(draft, schema);
+    ensure_vocabularies_supported(config, &vocabularies)?;
+    let ctx = Context::new(config, resolver, vocabularies, draft, Location::new());
+    // The resolver is already scoped to this resource. In particular, do not
+    // resolve a relative $id a second time from the base it just established.
+    let root = compile_with_internal(&ctx, draft.create_resource_ref(schema), None)
+        .map(TargetNode::into_node)
+        .map_err(ValidationError::into_build_error)?;
+    finish_validator(&ctx, root, draft)
 }
 
 /// Compile `resource`, then the `$ref` targets it deferred.
@@ -1254,10 +1204,18 @@ fn compile_validator<F: Json>(
     draft: Draft,
 ) -> Result<Validator<F>, ValidationError<'static>> {
     let root = compile(ctx, resource).map_err(ValidationError::into_build_error)?;
+    finish_validator(ctx, root, draft)
+}
+
+fn finish_validator<F: Json>(
+    ctx: &Context<'_, F>,
+    root: SchemaNode<F>,
+    draft: Draft,
+) -> Result<Validator<F>, ValidationError<'static>> {
     let targets = compile_deferred_targets(ctx)?;
     Ok(Validator {
         root,
-        targets,
+        targets: targets.into(),
         draft,
     })
 }
@@ -1271,7 +1229,7 @@ fn compile_deferred_targets<F: Json>(
 ) -> Result<Vec<SchemaNode<F>>, ValidationError<'static>> {
     let mut targets = Vec::new();
     while let Some(target) = ctx.next_deferred_target() {
-        ctx.replace_alias_placeholders(target.in_progress);
+        ctx.restore_alias_ancestry(target.in_progress);
         let vocabularies = target
             .resolver
             .find_vocabularies(target.draft, target.contents);
@@ -1293,7 +1251,7 @@ fn compile_deferred_targets<F: Json>(
             }
             TargetNode::Shared(node) => target.placeholder.initialize(&node),
         }
-        ctx.replace_alias_placeholders(AHashMap::new());
+        ctx.restore_alias_ancestry(None);
     }
     Ok(targets)
 }
@@ -1337,8 +1295,8 @@ pub(crate) fn validate_schema(
     draft: Draft,
     schema: &Value,
 ) -> Result<(), ValidationError<'static>> {
-    // Boolean schemas are always valid per the spec, skip validation
-    if schema.is_boolean() {
+    // Draft 4 permits booleans as keyword values, but not as schema documents.
+    if draft != Draft::Draft4 && schema.is_boolean() {
         return Ok(());
     }
 
@@ -1349,148 +1307,227 @@ pub(crate) fn validate_schema(
         }
     }
 
-    let mut embedded = Vec::new();
-    if declares_nested_schema(schema) {
-        collect_embedded_resources(draft, draft, schema, &mut embedded);
-    }
-    let validator = crate::meta::validator_for_draft(draft);
-    if embedded.is_empty() {
-        return validator
-            .validate(schema)
-            .map_err(ValidationError::to_owned);
-    }
-    // Each embedded resource with its own dialect is validated against its own meta-schema
-    // (JSON Schema 2020-12 Core, Section 9.3.3), so the enclosing one sees it as `{}`.
-    let mut resources = Vec::with_capacity(embedded.len());
-    let enclosing = without_embedded_resources(schema, &embedded, &Location::new(), &mut resources);
-    validator
-        .validate(&enclosing)
-        .map_err(ValidationError::to_owned)?;
-    for (location, draft, contents) in resources {
-        validate_schema(draft, contents)
-            .map_err(|error| error.with_instance_path_prefix(&location))?;
+    let mut pending = vec![(Location::new(), draft, schema)];
+    while let Some((prefix, draft, contents)) = pending.pop() {
+        let embedded = if declares_nested_schema(contents) {
+            collect_embedded_resources(draft, contents)
+        } else {
+            AHashMap::new()
+        };
+        let validator = crate::meta::validator_for_draft(draft);
+        let result = if embedded.is_empty() {
+            validator
+                .validate(contents)
+                .map_err(ValidationError::to_owned)
+        } else {
+            // The enclosing meta-schema sees each distinct embedded resource as `{}`.
+            let mut resources = Vec::with_capacity(embedded.len());
+            let enclosing = without_embedded_resources(contents, &embedded, &mut resources);
+            let result = validator
+                .validate(&enclosing)
+                .map_err(ValidationError::to_owned);
+            pending.extend(
+                resources
+                    .into_iter()
+                    .rev()
+                    .map(|(location, draft, schema)| {
+                        (prefix.join_raw_suffix(location.as_str()), draft, schema)
+                    }),
+            );
+            result
+        };
+        result.map_err(|error| {
+            if prefix.as_str().is_empty() {
+                error
+            } else {
+                error.with_instance_path_prefix(&prefix)
+            }
+        })?;
     }
     Ok(())
 }
 
-/// Whether `$schema` appears anywhere below the root. This structural scan is several times
-/// cheaper than the schema-aware traversal, which a single-dialect document never needs.
+/// Whether `$schema` appears anywhere below the root. This structural scan is cheaper than
+/// the schema-aware traversal, which a single-dialect document never needs.
 fn declares_nested_schema(schema: &Value) -> bool {
-    fn contains_schema_keyword(value: &Value) -> bool {
+    let Some(root) = schema.as_object() else {
+        return false;
+    };
+    let mut pending: Vec<_> = root.values().collect();
+    while let Some(value) = pending.pop() {
         match value {
-            Value::Object(map) => map
-                .iter()
-                .any(|(key, child)| key == "$schema" || contains_schema_keyword(child)),
-            Value::Array(items) => items.iter().any(contains_schema_keyword),
-            _ => false,
+            Value::Object(map) => {
+                if map.contains_key("$schema") {
+                    return true;
+                }
+                pending.extend(map.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
         }
     }
-    schema
-        .as_object()
-        .is_some_and(|map| map.values().any(contains_schema_keyword))
+    false
 }
 
-/// Embedded resources below `schema` whose `$schema` names a draft other than `meta_draft`, the
-/// draft whose meta-schema the enclosing resource is validated against.
-///
-/// Only a resource root may declare `$schema` (2019-09 and 2020-12 Core, Section 8.1.1), so a
-/// subschema without an identifier stays under the enclosing meta-schema.
-fn collect_embedded_resources<'a>(
-    draft: Draft,
-    meta_draft: Draft,
-    schema: &'a Value,
-    embedded: &mut Vec<(&'a Value, Draft)>,
+/// Index identified resources below `schema` that use another draft, by borrowed value address.
+/// As with the compilation cache, the key is used only as identity and never dereferenced.
+fn collect_embedded_resources(meta_draft: Draft, schema: &Value) -> AHashMap<usize, Draft> {
+    let mut embedded = AHashMap::new();
+    let mut pending = vec![(meta_draft, schema)];
+    while let Some((draft, schema)) = pending.pop() {
+        for subresource in draft.subresources_of(schema) {
+            let child_draft = draft.detect(subresource);
+            let own_dialect = child_draft != meta_draft && child_draft != Draft::Unknown;
+            if own_dialect
+                && (draft.create_resource_ref(subresource).id().is_some()
+                    || child_draft.create_resource_ref(subresource).id().is_some())
+            {
+                embedded.insert(std::ptr::from_ref(subresource) as usize, child_draft);
+            } else {
+                pending.push((child_draft, subresource));
+            }
+        }
+    }
+    embedded
+}
+
+/// Iterative depth-first traversal of a JSON document. Visits before descent and allows the
+/// visitor to prune children. Paths are materialized only by matching visitors, not each step.
+fn walk_document<'a>(
+    root: &'a Value,
+    mut enter: impl FnMut(&'a Value, &[LocationSegment<'a>]) -> bool,
 ) {
-    for subresource in draft.subresources_of(schema) {
-        let subresource_draft = draft.detect(subresource);
-        let own_dialect = subresource_draft != meta_draft && subresource_draft != Draft::Unknown;
-        // A resource written against an older draft may name itself with that draft's `id`.
-        if own_dialect
-            && (draft.create_resource_ref(subresource).id().is_some()
-                || subresource_draft
-                    .create_resource_ref(subresource)
-                    .id()
-                    .is_some())
-        {
-            embedded.push((subresource, subresource_draft));
-        } else {
-            collect_embedded_resources(subresource_draft, meta_draft, subresource, embedded);
+    enum Step<'a> {
+        Enter(&'a Value, Option<LocationSegment<'a>>),
+        Leave,
+    }
+    let mut pending = vec![Step::Enter(root, None)];
+    let mut path = Vec::new();
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Enter(value, segment) => {
+                if let Some(segment) = segment {
+                    path.push(segment);
+                    pending.push(Step::Leave);
+                }
+                if enter(value, &path) {
+                    match value {
+                        Value::Object(map) => pending.extend(
+                            map.iter()
+                                .rev()
+                                .map(|(key, child)| Step::Enter(child, Some(key.into()))),
+                        ),
+                        Value::Array(items) => pending.extend(
+                            items
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .map(|(index, child)| Step::Enter(child, Some(index.into()))),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            Step::Leave => {
+                path.pop();
+            }
         }
     }
 }
 
-/// Copy of `value` with every `embedded` resource replaced by `{}`, which every draft accepts.
-/// The replaced resources are recorded with their location.
+fn path_location(path: &[LocationSegment<'_>]) -> Location {
+    let mut pointer = String::new();
+    for segment in path {
+        pointer.push('/');
+        match segment {
+            LocationSegment::Property(property) => write_escaped_str(&mut pointer, property),
+            LocationSegment::Index(index) => pointer.push_str(itoa::Buffer::new().format(*index)),
+        }
+    }
+    Location::from_escaped(&pointer)
+}
+
+/// Copy a document, replacing each indexed resource with the universal empty object schema.
+/// A `Value` owns its JSON payload, so this meta-validation copy still owns literal contents.
 fn without_embedded_resources<'a>(
-    value: &'a Value,
-    embedded: &[(&'a Value, Draft)],
-    location: &Location,
+    root: &'a Value,
+    embedded: &AHashMap<usize, Draft>,
     replaced: &mut Vec<(Location, Draft, &'a Value)>,
 ) -> Value {
-    if let Some((_, draft)) = embedded
-        .iter()
-        .find(|(resource, _)| std::ptr::eq(*resource, value))
-    {
-        replaced.push((location.clone(), *draft, value));
-        return Value::Object(Map::new());
+    enum Step<'a> {
+        Enter(&'a Value, Option<LocationSegment<'a>>),
+        Array(usize),
+        Object(&'a Map<String, Value>),
+        Leave,
     }
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, child)| {
-                    let child =
-                        without_embedded_resources(child, embedded, &location.join(key), replaced);
-                    (key.clone(), child)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .enumerate()
-                .map(|(idx, child)| {
-                    without_embedded_resources(child, embedded, &location.join(idx), replaced)
-                })
-                .collect(),
-        ),
-        _ => value.clone(),
+    let mut pending = vec![Step::Enter(root, None)];
+    let mut path = Vec::new();
+    let mut built = Vec::new();
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Enter(value, segment) => {
+                if let Some(segment) = segment {
+                    path.push(segment);
+                    pending.push(Step::Leave);
+                }
+                if let Some(draft) = embedded.get(&(std::ptr::from_ref(value) as usize)) {
+                    replaced.push((path_location(&path), *draft, value));
+                    built.push(Value::Object(Map::new()));
+                    continue;
+                }
+                match value {
+                    Value::Object(map) => {
+                        pending.push(Step::Object(map));
+                        pending.extend(
+                            map.iter()
+                                .rev()
+                                .map(|(key, child)| Step::Enter(child, Some(key.into()))),
+                        );
+                    }
+                    Value::Array(items) => {
+                        pending.push(Step::Array(items.len()));
+                        pending.extend(
+                            items
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .map(|(index, child)| Step::Enter(child, Some(index.into()))),
+                        );
+                    }
+                    _ => built.push(value.clone()),
+                }
+            }
+            Step::Array(len) => {
+                let items = built.split_off(built.len() - len);
+                built.push(Value::Array(items));
+            }
+            Step::Object(map) => {
+                let start = built.len() - map.len();
+                let entries = map.keys().cloned().zip(built.drain(start..)).collect();
+                built.push(Value::Object(entries));
+            }
+            Step::Leave => {
+                path.pop();
+            }
+        }
     }
+    built.pop().expect("document clone has a root")
 }
 
 /// Keywords that can name the schema holding them, across all drafts.
 const ANCHOR_KEYWORDS: [&str; 4] = ["$anchor", "$dynamicAnchor", "$id", "id"];
 
-fn index_anchors<'v>(
-    value: &'v Value,
-    path: &mut Vec<LocationSegment<'v>>,
-    index: &mut AHashMap<usize, Location>,
-) {
-    match value {
-        Value::Object(map) => {
-            if ANCHOR_KEYWORDS
+fn index_anchors(root: &Value, index: &mut AHashMap<usize, Location>) {
+    walk_document(root, |value, path| {
+        if value.as_object().is_some_and(|map| {
+            ANCHOR_KEYWORDS
                 .iter()
                 .any(|keyword| map.contains_key(*keyword))
-            {
-                let location = path.iter().fold(Location::new(), |location, segment| {
-                    location.join(segment.clone())
-                });
-                index.insert(std::ptr::from_ref(value) as usize, location);
-            }
-            for (key, child) in map {
-                path.push(key.into());
-                index_anchors(child, path, index);
-                path.pop();
-            }
+        }) {
+            index.insert(std::ptr::from_ref(value) as usize, path_location(path));
         }
-        Value::Array(items) => {
-            for (idx, child) in items.iter().enumerate() {
-                path.push(idx.into());
-                index_anchors(child, path, index);
-                path.pop();
-            }
-        }
-        _ => {}
-    }
+        true
+    });
 }
 
 /// Compile a JSON Schema instance to a tree of nodes.
@@ -1500,6 +1537,57 @@ pub(crate) fn compile<'a, F: Json>(
 ) -> Result<SchemaNode<F>, ValidationError<'a>> {
     let ctx = ctx.in_subresource(resource)?;
     compile_with_internal(&ctx, resource, None).map(TargetNode::into_node)
+}
+
+/// Compile the full branch needed for an unevaluated coverage decision. The
+/// coverage graph can reach the same branch while its validator is being
+/// built (for example, branch -> reference to parent -> the same branch).
+/// A back edge borrows its validator; the containing graph owns the node.
+pub(crate) fn compile_coverage_branch<'a, F: Json>(
+    ctx: &Context<F>,
+    resource: ResourceRef<'a>,
+) -> Result<Box<dyn Validate<F>>, ValidationError<'a>> {
+    let ctx = ctx.in_subresource(resource)?;
+    let scope = ctx.resolver().dynamic_scope();
+    let scope = scope.iter().collect::<Vec<_>>();
+    // Dynamic references prefer the outermost occurrence of an anchor.
+    // Recursive references instead stop at the first missing recursive anchor.
+    let mut seen = ahash::AHashSet::new();
+    let recursive_target = if ctx.draft() == Draft::Draft201909 && !scope.is_empty() {
+        ctx.lookup_recursive_reference()
+            .ok()
+            .map(|resolved| std::ptr::from_ref(resolved.contents()) as usize)
+    } else {
+        None
+    };
+    let key = PendingCoverageKey {
+        schema: std::ptr::from_ref(resource.contents()) as usize,
+        base: ctx.resolver().base_uri(),
+        draft: ctx.draft(),
+        dynamic_scope: scope
+            .into_iter()
+            .rev()
+            .filter(|uri| seen.insert(*uri))
+            .cloned()
+            .collect(),
+        recursive_target,
+    };
+    let existing = ctx.shared.pending_coverage.borrow().get(&key).cloned();
+    if let Some(existing) = existing {
+        ctx.reach_unsettled();
+        return Ok(Box::new(existing));
+    }
+
+    let pending = PendingSchemaNode::new();
+    ctx.shared
+        .pending_coverage
+        .borrow_mut()
+        .insert(key.clone(), pending.clone());
+    let node = compile_with_internal(&ctx, resource, None);
+    ctx.shared.pending_coverage.borrow_mut().remove(&key);
+    let node = node?.into_node();
+    pending.initialize(&node);
+    Ok(Box::new(node))
 }
 
 /// Compile the target of `alias`, or reuse the compiled one.
@@ -1647,7 +1735,9 @@ fn compile_without_cache<'a, F: Json>(
                     .and_then(|(keyword, f)| f(ctx, schema, value).map(|v| (keyword, v)))
                 {
                     validators.push((keyword, validator.map_err(ValidationError::to_owned)?));
-                } else if !ctx.is_known_keyword(keyword) {
+                } else if !ctx.is_known_keyword(keyword)
+                    && !(ctx.draft() >= Draft::Draft7 && keyword == "$comment")
+                {
                     // Treat all non-validation keywords as annotations
                     annotations.insert(keyword.clone(), value.clone());
                 }
@@ -1677,53 +1767,53 @@ fn compile_without_cache<'a, F: Json>(
     }
 }
 
-/// Iteratively traverse a schema document and compile a [`Validator`] for every
-/// reachable subschema, keyed by URI-fragment JSON pointer.
-///
-/// Each subschema is compiled with its own fresh [`Context`] so that caches from
-/// sibling compilations do not interfere. Nodes that fail to compile (e.g.
-/// unresolvable `$ref`) are silently skipped.
-fn collect_validators<'a, F: Json>(
-    config: &'a dyn CompilationOptions<F>,
-    resolver: &Resolver<'a>,
-    vocabularies: &VocabularySet,
-    schema: &'a Value,
+/// Walk positions recognized by the referencing draft. Recover the enclosing keyword and
+/// optional container key/index, which the dependency's iterator does not expose.
+/// A custom keyword factory does not register new schema positions.
+fn for_each_schema_child<'a>(
     draft: Draft,
-) -> AHashMap<String, Validator<F>> {
-    let mut validators: AHashMap<String, Validator<F>> = AHashMap::new();
-    let mut stack: Vec<(&'a Value, String)> = vec![(schema, "#".to_string())];
-    while let Some((current, pointer)) = stack.pop() {
-        if matches!(current, Value::Object(_) | Value::Bool(_)) {
-            let ctx: Context<'_, F> = Context::new(
-                config,
-                resolver.clone(),
-                vocabularies.clone(),
-                draft,
-                Location::new(),
-                estimate_subschema_count(current),
-            );
-            let resource_ref = ctx.as_resource_ref(current);
-            if let Ok(validator) = compile_validator(&ctx, resource_ref, draft) {
-                validators.insert(pointer.clone(), validator);
-            }
+    schema: &'a Value,
+    mut visit: impl FnMut(&'a str, Option<LocationSegment<'a>>, &'a Value),
+) {
+    let Some(object) = schema.as_object() else {
+        return;
+    };
+    let mut children = draft.subresources_of(schema).peekable();
+    let mut matches = |keyword: &'a str, segment, value: &'a Value| {
+        if children
+            .peek()
+            .is_some_and(|candidate| std::ptr::eq(*candidate, value))
+        {
+            children.next();
+            visit(keyword, segment, value);
+            true
+        } else {
+            false
         }
-        match current {
-            Value::Object(obj) => {
-                for (key, value) in obj {
-                    let mut escaped = String::new();
-                    write_escaped_str(&mut escaped, key);
-                    stack.push((value, format!("{pointer}/{escaped}")));
+    };
+    for (keyword, value) in object {
+        if matches(keyword, None, value) {
+            continue;
+        }
+        match (keyword.as_str(), value) {
+            (
+                "$defs" | "definitions" | "dependencies" | "dependentSchemas" | "properties"
+                | "patternProperties",
+                Value::Object(children),
+            ) => {
+                for (key, value) in children {
+                    matches(keyword, Some(key.into()), value);
                 }
             }
-            Value::Array(arr) => {
-                for (idx, item) in arr.iter().enumerate() {
-                    stack.push((item, format!("{pointer}/{idx}")));
+            ("allOf" | "anyOf" | "oneOf" | "prefixItems" | "items", Value::Array(children)) => {
+                for (index, value) in children.iter().enumerate() {
+                    matches(keyword, Some(index.into()), value);
                 }
             }
             _ => {}
         }
     }
-    validators
+    debug_assert!(children.next().is_none(), "unhandled schema container");
 }
 
 fn build_validator_map_with_registry<R, F: Json>(
@@ -1737,8 +1827,54 @@ fn build_validator_map_with_registry<R, F: Json>(
     let base_uri = normalize_base_uri(registry, &requested_base_uri);
     let vocabularies = registry.find_vocabularies(draft, schema);
     ensure_vocabularies_supported(config, &vocabularies)?;
-    let resolver = registry.resolver(base_uri);
-    let validators = collect_validators::<F>(config, &resolver, &vocabularies, schema, draft);
+    let ctx = Context::new(
+        config,
+        registry.resolver(base_uri),
+        vocabularies,
+        draft,
+        Location::new(),
+    );
+    let mut roots = Vec::new();
+    let mut stack = vec![(ctx.clone(), resource)];
+    // Compile all entry roots in the same round. Applicator children already compiled by an
+    // enclosing node can then be reused at the same document location and resolver scope.
+    while let Some((parent, resource)) = stack.pop() {
+        let current = parent.in_subresource(resource)?;
+        let root = compile_with_internal(&current, resource, None)
+            .map_err(ValidationError::into_build_error)?
+            .into_node();
+        roots.push((format!("#{}", current.location()), root, current.draft()));
+        for_each_schema_child(
+            current.draft(),
+            resource.contents(),
+            |keyword, segment, child| {
+                // In Draft 4 a boolean keyword value is not a separately usable schema.
+                if current.draft() == Draft::Draft4 && child.is_boolean() {
+                    return;
+                }
+                let mut parent = current.new_at_location(keyword);
+                if let Some(segment) = segment {
+                    parent = parent.new_at_location(segment);
+                }
+                let resource = parent.as_resource_ref(child);
+                stack.push((parent, resource));
+            },
+        );
+    }
+    let targets: Arc<[SchemaNode<F>]> = compile_deferred_targets(&ctx)?.into();
+    let validators = roots
+        .into_iter()
+        .map(|(pointer, root, draft)| {
+            (
+                pointer,
+                Validator {
+                    root,
+                    targets: Arc::clone(&targets),
+                    draft,
+                },
+            )
+        })
+        .collect();
     Ok(ValidatorMap { validators })
 }
 
@@ -1788,4 +1924,84 @@ pub(crate) async fn build_validator_map_async<F: Json>(
 
     let (registry, _) = build_registry_async(config, draft, resource, resource.id()).await?;
     build_validator_map_with_registry(config, schema, draft, resource, &registry)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn audit_compiler_cache_capacity_ignores_literal_value_count() {
+        let options = crate::options();
+        for objects in [0, 1_024, 16_384] {
+            let schema = json!({"const": vec![json!({}); objects]});
+            let draft = Draft::default();
+            let resource = draft.create_resource_ref(&schema);
+            let (registry, base) = build_registry(&options, draft, resource, None).unwrap();
+            let ctx = Context::new(
+                &options,
+                registry.resolver(base),
+                registry.find_vocabularies(draft, &schema),
+                draft,
+                Location::new(),
+            );
+            let node = compile(&ctx, resource).unwrap();
+            let locations = ctx.shared.location_nodes.borrow();
+            assert_eq!(locations.len(), 1);
+            assert!(locations.capacity() <= 3, "literal object count: {objects}");
+            assert!(node.is_valid(&&schema["const"], &mut crate::ValidationContext::new()));
+        }
+    }
+
+    #[test]
+    fn audit_compiler_deferral_snapshots_only_local_aliases() {
+        let mut placeholders = AliasPlaceholders::<SerdeJson>::new();
+        let mut head = None;
+        let first = Arc::new(uri::from_str("https://example.test/ref/0/0").unwrap());
+        for round in 0..128 {
+            placeholders.ancestry_head = head;
+            for index in 0..MAX_NESTED_REF_COMPILATIONS {
+                let alias = Arc::new(
+                    uri::from_str(&format!("https://example.test/ref/{round}/{index}")).unwrap(),
+                );
+                placeholders.active.push((alias, PendingSchemaNode::new()));
+            }
+            head = placeholders.snapshot();
+            placeholders.active.clear();
+            assert_eq!(
+                placeholders.ancestors.len(),
+                (round + 1) * MAX_NESTED_REF_COMPILATIONS
+            );
+        }
+        placeholders.ancestry_head = head;
+        assert!(placeholders.get(&first).is_some());
+        // The previous full-map snapshots copied 8 + 16 + ... + 1024 = 66,048 entries.
+        assert_eq!(placeholders.ancestors.len(), 1_024);
+    }
+
+    #[test]
+    fn audit_compiler_structural_walk_and_mask_deep_documents_iteratively() {
+        let depth = 4_096;
+        let mut document = json!({"$schema": "http://json-schema.org/draft-07/schema#", "$id": "https://example.test/inner"});
+        for _ in 0..depth {
+            document = Value::Object(Map::from_iter([("not".to_string(), document)]));
+        }
+        assert!(declares_nested_schema(&document));
+        let embedded = collect_embedded_resources(Draft::Draft202012, &document);
+        assert_eq!(embedded.len(), 1);
+        let mut replacements = Vec::new();
+        let mut masked = without_embedded_resources(&document, &embedded, &mut replacements);
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(replacements[0].0.as_str(), "/not".repeat(depth));
+        let mut anchors = AHashMap::new();
+        index_anchors(&document, &mut anchors);
+        assert_eq!(anchors.values().next(), Some(&replacements[0].0));
+        // Release deep fixture trees iteratively as well.
+        for _ in 0..depth {
+            document = document["not"].take();
+            masked = masked["not"].take();
+        }
+        assert_eq!(masked, json!({}));
+    }
 }

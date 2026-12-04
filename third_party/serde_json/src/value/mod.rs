@@ -92,6 +92,7 @@
 
 use crate::error::Error;
 use crate::io;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Debug, Display};
@@ -112,7 +113,16 @@ pub use crate::raw::{to_raw_value, RawValue};
 /// Represents any valid JSON value.
 ///
 /// See the [`serde_json::value` module documentation](self) for usage examples.
-#[derive(Clone, Eq, PartialEq, Hash)]
+///
+/// Deeply nested values can exhaust the stack during ordinary drop. Cloning
+/// does not use an unbounded call stack. Serializing a `Value` and
+/// deserializing through `&Value` or [`from_value`] return an error after
+/// 128 nested levels instead of recursing indefinitely.
+///
+/// Numeric comparisons to Rust primitives preserve the equality rules of
+/// [`Number`]. In particular, an integer JSON number is not equal to a Rust
+/// float, and with `arbitrary_precision` the decimal representation matters.
+#[derive(Eq, PartialEq, Hash)]
 pub enum Value {
     /// Represents a JSON null value.
     ///
@@ -173,6 +183,97 @@ pub enum Value {
     /// let v = json!({ "an": "object" });
     /// ```
     Object(Map<String, Value>),
+}
+
+// Match the textual parser's stack budget. In-memory conversions do not
+// inherit the text deserializer's optional configuration.
+const VALUE_CONVERSION_DEPTH: u8 = 128;
+
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        // Keep shallow copies on the normal iterator paths. Once the number of
+        // nested calls reaches this small bound, keep traversal state on the heap.
+        clone_value(self, 8)
+    }
+}
+
+fn clone_value(value: &Value, remaining: u8) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::Bool(value) => Value::Bool(*value),
+        Value::Number(value) => Value::Number(value.clone()),
+        Value::String(value) => Value::String(value.clone()),
+        Value::Array(values) if remaining > 0 => Value::Array(
+            values
+                .iter()
+                .map(|value| clone_value(value, remaining - 1))
+                .collect(),
+        ),
+        Value::Object(values) if remaining > 0 => {
+            let mut result = Map::with_capacity(values.len());
+            for (key, value) in values {
+                result.insert(key.clone(), clone_value(value, remaining - 1));
+            }
+            Value::Object(result)
+        }
+        Value::Array(_) | Value::Object(_) => clone_nested_value(value),
+    }
+}
+
+fn clone_nested_value(mut input: &Value) -> Value {
+    enum Frame<'a> {
+        Array(core::slice::Iter<'a, Value>, Vec<Value>),
+        Object(crate::map::Iter<'a>, &'a String, Map<String, Value>),
+    }
+
+    let mut pending = Vec::new();
+    loop {
+        let mut cloned = match input {
+            Value::Array(values) => {
+                let mut rest = values.iter();
+                if let Some(first) = rest.next() {
+                    pending.push(Frame::Array(rest, Vec::with_capacity(values.len())));
+                    input = first;
+                    continue;
+                }
+                Value::Array(Vec::new())
+            }
+            Value::Object(values) => {
+                let mut rest = values.iter();
+                if let Some((key, first)) = rest.next() {
+                    pending.push(Frame::Object(rest, key, Map::with_capacity(values.len())));
+                    input = first;
+                    continue;
+                }
+                Value::Object(Map::new())
+            }
+            leaf => clone_value(leaf, 0),
+        };
+
+        loop {
+            match pending.last_mut() {
+                Some(Frame::Array(rest, array)) => {
+                    array.push(cloned);
+                    if let Some(next) = rest.next() {
+                        input = next;
+                        break;
+                    }
+                    cloned = Value::Array(mem::take(array));
+                }
+                Some(Frame::Object(rest, key, object)) => {
+                    object.insert((*key).clone(), cloned);
+                    if let Some((next_key, next_value)) = rest.next() {
+                        *key = next_key;
+                        input = next_value;
+                        break;
+                    }
+                    cloned = Value::Object(mem::take(object));
+                }
+                None => return cloned,
+            }
+            let _ = pending.pop();
+        }
+    }
 }
 
 impl Debug for Value {
@@ -252,6 +353,36 @@ impl Display for Value {
         } else {
             // {}
             super::ser::to_writer(&mut wr, self).map_err(|_| fmt::Error)
+        }
+    }
+}
+
+// Decode one RFC 6901 reference token without allocating for unescaped keys.
+fn decode_pointer_token(token: &str) -> Option<Cow<'_, str>> {
+    let (prefix, mut remaining) = match token.split_once('~') {
+        Some(parts) => parts,
+        None => return Some(Cow::Borrowed(token)),
+    };
+
+    let mut decoded = String::with_capacity(token.len() - 1);
+    decoded.push_str(prefix);
+    loop {
+        let escaped = match remaining.as_bytes().first() {
+            Some(b'0') => '~',
+            Some(b'1') => '/',
+            _ => return None,
+        };
+        decoded.push(escaped);
+        let rest = &remaining[1..];
+        match rest.split_once('~') {
+            Some((prefix, suffix)) => {
+                decoded.push_str(prefix);
+                remaining = suffix;
+            }
+            None => {
+                decoded.push_str(rest);
+                return Some(Cow::Owned(decoded));
+            }
         }
     }
 }
@@ -757,8 +888,8 @@ impl Value {
     ///
     /// A Pointer is a Unicode string with the reference tokens separated by `/`.
     /// Inside tokens `/` is replaced by `~1` and `~` is replaced by `~0`. The
-    /// addressed value is returned and if there is no such value `None` is
-    /// returned.
+    /// addressed value is returned, or `None` if the pointer is malformed or
+    /// does not address a value.
     ///
     /// For more information read [RFC6901](https://tools.ietf.org/html/rfc6901).
     ///
@@ -783,15 +914,13 @@ impl Value {
         if !pointer.starts_with('/') {
             return None;
         }
-        pointer
-            .split('/')
-            .skip(1)
-            .map(|x| x.replace("~1", "/").replace("~0", "~"))
-            .try_fold(self, |target, token| match target {
-                Value::Object(map) => map.get(&token),
+        pointer.split('/').skip(1).try_fold(self, |target, token| {
+            decode_pointer_token(token).and_then(|token| match target {
+                Value::Object(map) => map.get(&*token),
                 Value::Array(list) => parse_index(&token).and_then(|x| list.get(x)),
                 _ => None,
             })
+        })
     }
 
     /// Looks up a value by a JSON Pointer and returns a mutable reference to
@@ -802,8 +931,8 @@ impl Value {
     ///
     /// A Pointer is a Unicode string with the reference tokens separated by `/`.
     /// Inside tokens `/` is replaced by `~1` and `~` is replaced by `~0`. The
-    /// addressed value is returned and if there is no such value `None` is
-    /// returned.
+    /// addressed value is returned, or `None` if the pointer is malformed or
+    /// does not address a value.
     ///
     /// For more information read [RFC6901](https://tools.ietf.org/html/rfc6901).
     ///
@@ -838,15 +967,13 @@ impl Value {
         if !pointer.starts_with('/') {
             return None;
         }
-        pointer
-            .split('/')
-            .skip(1)
-            .map(|x| x.replace("~1", "/").replace("~0", "~"))
-            .try_fold(self, |target, token| match target {
-                Value::Object(map) => map.get_mut(&token),
+        pointer.split('/').skip(1).try_fold(self, |target, token| {
+            decode_pointer_token(token).and_then(|token| match target {
+                Value::Object(map) => map.get_mut(&*token),
                 Value::Array(list) => parse_index(&token).and_then(move |x| list.get_mut(x)),
                 _ => None,
             })
+        })
     }
 
     /// Takes the value out of the `Value`, leaving a `Null` in its place.
@@ -1038,5 +1165,127 @@ pub fn from_value<T>(value: Value) -> Result<T, Error>
 where
     T: DeserializeOwned,
 {
+    if !within_conversion_depth(&value, VALUE_CONVERSION_DEPTH) {
+        // Owning a rejected value must not trade a deserialization overflow
+        // for another one while recursively dropping its children.
+        drop_nested_value(value);
+        return Err(Error::syntax(
+            crate::error::ErrorCode::RecursionLimitExceeded,
+            0,
+            0,
+        ));
+    }
     T::deserialize(value)
+}
+
+fn within_conversion_depth(value: &Value, remaining: u8) -> bool {
+    match value {
+        Value::Array(values) if remaining > 0 => values
+            .iter()
+            .all(|value| within_conversion_depth(value, remaining - 1)),
+        Value::Object(values) if remaining > 0 => values
+            .values()
+            .all(|value| within_conversion_depth(value, remaining - 1)),
+        Value::Array(_) | Value::Object(_) => false,
+        _ => true,
+    }
+}
+
+fn drop_nested_value(value: Value) {
+    let mut pending = Vec::new();
+    pending.push(value);
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(values) => pending.extend(values),
+            Value::Object(values) => pending.extend(values.into_iter().map(|(_, value)| value)),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Value;
+    use core::fmt;
+
+    #[test]
+    fn clone_of_deep_mixed_value_preserves_siblings_and_key_order() {
+        const LEVELS: usize = 4096;
+        let mut value = Value::from("leaf");
+        for i in 0..LEVELS {
+            let mut object = crate::Map::new();
+            object.insert("z".into(), value);
+            object.insert("a".into(), Value::from(i));
+            value = Value::Array(alloc::vec![Value::Object(object), Value::Bool(true)]);
+        }
+        let mut copy = value.clone();
+
+        // Inspect and consume both chains without using recursive equality or drop.
+        for i in (0..LEVELS).rev() {
+            let (Value::Array(mut source), Value::Array(mut cloned)) = (value, copy) else {
+                panic!("expected arrays");
+            };
+            assert_eq!(source.pop(), Some(Value::Bool(true)));
+            assert_eq!(cloned.pop(), Some(Value::Bool(true)));
+            let (Some(Value::Object(mut source)), Some(Value::Object(mut cloned))) =
+                (source.pop(), cloned.pop())
+            else {
+                panic!("expected objects");
+            };
+            assert!(source.keys().eq(cloned.keys()));
+            assert_eq!(source.get("a"), Some(&Value::from(i)));
+            assert_eq!(cloned.get("a"), Some(&Value::from(i)));
+            value = source.remove("z").unwrap();
+            copy = cloned.remove("z").unwrap();
+        }
+        assert_eq!(value, copy);
+    }
+
+    #[test]
+    fn value_format_propagates_writer_errors() {
+        struct RejectAfter(usize);
+        impl fmt::Write for RejectAfter {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                if self.0 == 0 {
+                    return Err(fmt::Error);
+                }
+                self.0 -= 1;
+                Ok(())
+            }
+        }
+
+        assert_eq!(
+            fmt::write(&mut RejectAfter(0), format_args!("{}", Value::Bool(true))),
+            Err(fmt::Error),
+        );
+        assert_eq!(
+            fmt::write(
+                &mut RejectAfter(2),
+                format_args!("{:#}", crate::json!([true]))
+            ),
+            Err(fmt::Error),
+        );
+    }
+
+    #[test]
+    fn pointer_validates_tilde_escapes() {
+        let mut value = crate::json!({"x":[7], "~": 0, "~1": 1, "~2": 2, "/~é": 3, "": 4});
+        assert_eq!(value.pointer(""), Some(&value));
+        for invalid in ["/~", "/~2", "/~0~", "/x/00", "/x/+0", "#/x"] {
+            assert!(value.pointer(invalid).is_none());
+            assert!(value.pointer_mut(invalid).is_none());
+        }
+        for (pointer, expected) in [
+            ("/x/0", 7),
+            ("/~0", 0),
+            ("/~01", 1),
+            ("/~02", 2),
+            ("/~1~0é", 3),
+            ("/", 4),
+        ] {
+            assert_eq!(*value.pointer(pointer).unwrap(), expected);
+            *value.pointer_mut(pointer).unwrap() = (expected + 10).into();
+            assert_eq!(*value.pointer(pointer).unwrap(), expected + 10);
+        }
+    }
 }

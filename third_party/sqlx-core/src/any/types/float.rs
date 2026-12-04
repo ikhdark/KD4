@@ -35,6 +35,10 @@ impl Type<Any> for f64 {
             kind: AnyTypeInfoKind::Double,
         }
     }
+
+    fn compatible(ty: &AnyTypeInfo) -> bool {
+        matches!(ty.kind(), AnyTypeInfoKind::Real | AnyTypeInfoKind::Double)
+    }
 }
 
 impl Encode<'_, Any> for f64 {
@@ -55,5 +59,47 @@ impl<'r> Decode<'r, Any> for f64 {
             AnyValueKind::Double(d) => Ok(*d),
             other => other.unexpected(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::any::{AnyColumn, AnyRow, AnyTypeInfo, AnyTypeInfoKind, AnyValue, AnyValueKind};
+    use crate::row::Row;
+    use crate::value::Value;
+
+    fn row(kind: AnyTypeInfoKind, value: AnyValueKind) -> AnyRow {
+        AnyRow {
+            column_names: Default::default(),
+            columns: vec![AnyColumn {
+                ordinal: 0,
+                name: "value".into(),
+                type_info: AnyTypeInfo { kind },
+            }],
+            values: vec![AnyValue { kind: value }],
+        }
+    }
+
+    #[test]
+    fn checked_float_reads_match_supported_decodes() {
+        let real = row(AnyTypeInfoKind::Real, AnyValueKind::Real(1.5));
+        assert_eq!(real.try_get::<f32, _>(0).unwrap(), 1.5);
+        assert_eq!(real.try_get::<f64, _>(0).unwrap(), 1.5);
+        assert_eq!(real.try_get::<Option<f64>, _>(0).unwrap(), Some(1.5));
+        assert_eq!(real.values[0].try_decode::<f64>().unwrap(), 1.5);
+
+        let double = row(AnyTypeInfoKind::Double, AnyValueKind::Double(2.25));
+        assert_eq!(double.try_get::<f64, _>(0).unwrap(), 2.25);
+        assert!(double.try_get::<f32, _>(0).is_err());
+
+        let null = row(
+            AnyTypeInfoKind::Real,
+            AnyValueKind::Null(AnyTypeInfoKind::Real),
+        );
+        assert_eq!(null.try_get::<Option<f64>, _>(0).unwrap(), None);
+        assert!(null.try_get::<f64, _>(0).is_err());
+
+        let integer = row(AnyTypeInfoKind::Integer, AnyValueKind::Integer(1));
+        assert!(integer.try_get::<f64, _>(0).is_err());
     }
 }

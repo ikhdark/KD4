@@ -6,7 +6,11 @@
 //! ## Example client
 //!
 //! ```no_run
-//! # #[cfg(all(feature = "rustls-native-certs", feature = "http1"))]
+//! # #[cfg(all(
+//! #     feature = "rustls-native-certs",
+//! #     feature = "http1",
+//! #     any(feature = "ring", feature = "aws-lc-rs"),
+//! # ))]
 //! # fn main() {
 //! use http::StatusCode;
 //! use http_body_util::Empty;
@@ -28,7 +32,11 @@
 //! let res = rt.block_on(client.get(url)).unwrap();
 //! assert_eq!(res.status(), StatusCode::OK);
 //! # }
-//! # #[cfg(not(all(feature = "rustls-native-certs", feature = "http1")))]
+//! # #[cfg(not(all(
+//! #     feature = "rustls-native-certs",
+//! #     feature = "http1",
+//! #     any(feature = "ring", feature = "aws-lc-rs"),
+//! # )))]
 //! # fn main() {}
 //! ```
 

@@ -261,7 +261,15 @@ pub(crate) fn dup(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
 #[allow(clippy::needless_pass_by_ref_mut)]
 #[cfg(not(target_os = "wasi"))]
 pub(crate) fn dup2(fd: BorrowedFd<'_>, new: &mut OwnedFd) -> io::Result<()> {
-    unsafe { ret_discarded_fd(c::dup2(borrowed_fd(fd), borrowed_fd(new.as_fd()))) }
+    // SAFETY: An exclusive borrow of the owned target authorizes replacement.
+    unsafe { dup2_raw(fd, borrowed_fd(new.as_fd()) as RawFd) }
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[inline]
+pub(crate) unsafe fn dup2_raw(fd: BorrowedFd<'_>, target: RawFd) -> io::Result<()> {
+    // The caller controls the target descriptor slot, which may be closed.
+    unsafe { ret_discarded_fd(c::dup2(borrowed_fd(fd), target as _)) }
 }
 
 #[allow(clippy::needless_pass_by_ref_mut)]
@@ -295,7 +303,12 @@ pub(crate) fn dup3(fd: BorrowedFd<'_>, new: &mut OwnedFd, flags: DupFlags) -> io
     target_os = "haiku",
     target_os = "redox",
 ))]
-pub(crate) fn dup3(fd: BorrowedFd<'_>, new: &mut OwnedFd, _flags: DupFlags) -> io::Result<()> {
+pub(crate) fn dup3(fd: BorrowedFd<'_>, new: &mut OwnedFd, flags: DupFlags) -> io::Result<()> {
+    // dup2 cannot set close-on-exec atomically. Do not replace new on error.
+    if !flags.is_empty() {
+        return Err(io::Errno::OPNOTSUPP);
+    }
+
     // Android 5.0 has `dup3`, but libc doesn't have bindings. Emulate it
     // using `dup2`. We don't need to worry about the difference between
     // `dup2` and `dup3` when the file descriptors are equal because we

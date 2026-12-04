@@ -31,7 +31,7 @@ const NAME_FROM_URI: &[&str] = &[
 const NAME_FROM_TASK_ID: &[&str] = &["tasks/get", "tasks/update", "tasks/cancel"];
 
 /// Returns the `Mcp-Name` value for a request, if the method carries one.
-fn extract_name(method: &str, params: Option<&Value>) -> Option<String> {
+pub(crate) fn extract_name<'a>(method: &str, params: Option<&'a Value>) -> Option<&'a str> {
     let params = params?;
     let key = if NAME_FROM_NAME.contains(&method) {
         "name"
@@ -42,7 +42,7 @@ fn extract_name(method: &str, params: Option<&Value>) -> Option<String> {
     } else {
         return None;
     };
-    params.get(key)?.as_str().map(str::to_owned)
+    params.get(key)?.as_str()
 }
 
 /// Converts a JSON primitive to its SEP-2243 string form. Non-primitives yield `None`.
@@ -53,6 +53,72 @@ fn primitive_to_string(value: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// Parse an exact decimal integer without rounding an unsafe or fractional value through f64.
+fn safe_mirrored_integer(text: &str) -> Option<i64> {
+    const MAX: i64 = (1_i64 << 53) - 1;
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(unsigned) => (true, unsigned),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        None => (text, 0_i128),
+        Some((mantissa, exponent)) => (mantissa, exponent.parse().ok()?),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) if !fraction.is_empty() => (integer, fraction),
+        Some(_) => return None,
+        None => (mantissa, ""),
+    };
+    if integer.is_empty() {
+        return None;
+    }
+    let digits = || integer.bytes().chain(fraction.bytes());
+    let mut first = None;
+    let mut last = 0;
+    for (index, digit) in digits().enumerate() {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        if digit != b'0' {
+            first.get_or_insert(index);
+            last = index;
+        }
+    }
+    let Some(first) = first else {
+        return Some(0);
+    };
+    let zeros = exponent.saturating_add(integer.len() as i128 - 1 - last as i128);
+    if !(0..=15).contains(&zeros) || (last - first + 1) as i128 + zeros > 16 {
+        return None;
+    }
+    let mut value = digits()
+        .skip(first)
+        .take(last - first + 1)
+        .fold(0, |n, b| n * 10 + i64::from(b - b'0'));
+    for _ in 0..zeros {
+        value *= 10;
+    }
+    (value <= MAX).then_some(if negative { -value } else { value })
+}
+
+fn mirrored_value(
+    value: Option<&Value>,
+    integer: bool,
+    header: &str,
+) -> Result<Option<String>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if integer {
+        return value
+            .as_number()
+            .and_then(|value| safe_mirrored_integer(&value.to_string()))
+            .map(|integer| Some(integer.to_string()))
+            .ok_or_else(|| format!("{header} requires an integer in the safe JSON integer range"));
+    }
+    Ok(primitive_to_string(value))
 }
 
 /// True if `value` must be Base64-wrapped to survive as an HTTP header value:
@@ -137,15 +203,29 @@ fn collect_property_annotations<'a>(
     }
 }
 
-/// Well-formed annotations as `(path, header)` pairs, for header emission and checks.
-fn param_header_annotations(input_schema: &JsonObject) -> Vec<(Vec<&str>, &str)> {
+struct ParamHeader<'a> {
+    path: Vec<&'a str>,
+    header: &'a str,
+    integer: bool,
+}
+
+/// The annotation path, header name, and whether to use integer comparison.
+fn param_header_annotations(input_schema: &JsonObject) -> impl Iterator<Item = ParamHeader<'_>> {
     property_annotations(input_schema)
         .into_iter()
         .filter_map(|annotation| match annotation.header {
-            Value::String(header) if !header.is_empty() => Some((annotation.path, header.as_str())),
+            Value::String(header) if !header.is_empty() => Some(ParamHeader {
+                path: annotation.path,
+                header,
+                integer: annotation.schema.get("type").and_then(Value::as_str) == Some("integer"),
+            }),
             _ => None,
         })
-        .collect()
+}
+
+#[cfg(feature = "client-side-sse")]
+pub(crate) fn has_param_header_annotations(schema: &JsonObject) -> bool {
+    param_header_annotations(schema).next().is_some()
 }
 
 /// The instance value at `path` in `arguments`, if every step is present.
@@ -275,15 +355,31 @@ fn decode_header_value(value: &str) -> Option<String> {
 pub(crate) fn standard_request_headers(
     request: &Value,
     tool_schema: Option<&JsonObject>,
-) -> Vec<(http::HeaderName, http::HeaderValue)> {
+) -> Result<Vec<(http::HeaderName, http::HeaderValue)>, String> {
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let params = request.get("params");
+    standard_headers(
+        method,
+        extract_name(method, params),
+        params
+            .and_then(|p| p.get("arguments"))
+            .and_then(Value::as_object),
+        tool_schema,
+    )
+}
+
+#[cfg(feature = "client-side-sse")]
+pub(crate) fn standard_headers(
+    method: &str,
+    name: Option<&str>,
+    arguments: Option<&JsonObject>,
+    tool_schema: Option<&JsonObject>,
+) -> Result<Vec<(http::HeaderName, http::HeaderValue)>, String> {
     use http::{HeaderName, HeaderValue};
 
     let mut out = Vec::new();
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return out;
-    };
-    let params = request.get("params");
-
     let mut push = |name: &str, value: &str| {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
@@ -294,25 +390,30 @@ pub(crate) fn standard_request_headers(
     };
 
     push(HEADER_MCP_METHOD, method);
-    if let Some(name) = extract_name(method, params) {
-        push(HEADER_MCP_NAME, &encode_header_value(&name));
+    if let Some(name) = name {
+        push(HEADER_MCP_NAME, &encode_header_value(name));
     }
 
     if method == "tools/call"
-        && let (Some(schema), Some(arguments)) =
-            (tool_schema, params.and_then(|p| p.get("arguments")))
+        && let (Some(schema), Some(arguments)) = (tool_schema, arguments)
     {
-        for (path, header) in param_header_annotations(schema) {
-            let Some(arg) = value_at(arguments, &path) else {
+        for ParamHeader {
+            path,
+            header,
+            integer,
+        } in param_header_annotations(schema)
+        {
+            let Some((first, rest)) = path.split_first() else {
                 continue;
             };
-            let Some(encoded) = primitive_to_string(arg).map(|s| encode_header_value(&s)) else {
-                continue;
-            };
-            push(&format!("{HEADER_MCP_PARAM_PREFIX}{header}"), &encoded);
+            let arg = arguments.get(*first).and_then(|v| value_at(v, rest));
+            let full = format!("{HEADER_MCP_PARAM_PREFIX}{header}");
+            if let Some(value) = mirrored_value(arg, integer, &full)? {
+                push(&full, &encode_header_value(&value));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Validates incoming SEP-2243 headers against the request body.
@@ -359,12 +460,17 @@ pub(crate) fn validate_request_headers(
         && let Some(schema) = tool_schema
     {
         let arguments = params.and_then(|p| p.get("arguments"));
-        for (path, header) in param_header_annotations(schema) {
+        for ParamHeader {
+            path,
+            header,
+            integer,
+        } in param_header_annotations(schema)
+        {
             let prop = path.join(".");
             let full = format!("{HEADER_MCP_PARAM_PREFIX}{header}");
             let header_value = header_str(headers, &full)?;
             let arg = arguments.and_then(|a| value_at(a, &path));
-            let body_value = arg.filter(|v| !v.is_null()).and_then(primitive_to_string);
+            let body_value = mirrored_value(arg, integer, &full)?;
 
             match (header_value, body_value) {
                 (None, None) => {}
@@ -379,10 +485,14 @@ pub(crate) fn validate_request_headers(
                 (Some(raw), Some(expected)) => {
                     let decoded = decode_header_value(raw)
                         .ok_or_else(|| format!("{full} header is not valid Base64"))?;
-                    if decoded != expected {
-                        return Err(format!(
-                            "{full} header `{decoded}` does not match body value `{expected}`"
-                        ));
+                    let matches = if integer {
+                        safe_mirrored_integer(&decoded)
+                            .is_some_and(|value| expected.parse::<i64>().ok() == Some(value))
+                    } else {
+                        decoded == expected
+                    };
+                    if !matches {
+                        return Err(format!("{full} header does not match the body value"));
                     }
                 }
             }
@@ -426,6 +536,44 @@ mod tests {
             .as_object()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn integer_header_uses_exact_safe_value_not_spelling() {
+        let schema = schema_with(json!({
+            "count": {"type": "integer", "x-mcp-header": "count"},
+            "label": {"type": "string", "x-mcp-header": "label"}
+        }));
+        let request = json!({
+            "method": "tools/call",
+            "params": {"name": "tool", "arguments": {"count": 42.0, "label": "42"}}
+        });
+        let mut headers = header_map(&[
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "tool"),
+            ("mcp-param-count", "42"),
+            ("mcp-param-label", "42"),
+        ]);
+        assert!(validate_request_headers(&headers, &request, Some(&schema)).is_ok());
+        headers.insert("mcp-param-count", HeaderValue::from_static("42.0"));
+        assert!(validate_request_headers(&headers, &request, Some(&schema)).is_ok());
+        headers.insert("mcp-param-label", HeaderValue::from_static("42.0"));
+        assert!(validate_request_headers(&headers, &request, Some(&schema)).is_err());
+
+        for text in ["9007199254740991", "-9007199254740991", "4.2e1"] {
+            assert!(safe_mirrored_integer(text).is_some());
+        }
+        for text in [
+            "9007199254740992",
+            "-9007199254740992",
+            "9007199254740990.1",
+            "42.9",
+        ] {
+            assert!(safe_mirrored_integer(text).is_none());
+        }
+        let mut invalid = request;
+        invalid["params"]["arguments"]["count"] = json!(9_007_199_254_740_992_i64);
+        assert!(standard_request_headers(&invalid, Some(&schema)).is_err());
     }
 
     fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -875,6 +1023,7 @@ mod tests {
                 "params": { "name": "deploy", "arguments": { "region": "us-west1" } }
             });
             super::super::standard_request_headers(&request, Some(&schema))
+                .unwrap()
                 .into_iter()
                 .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap().to_owned()))
                 .collect()
@@ -918,6 +1067,7 @@ mod tests {
                 "params": { "name": "deploy", "arguments": arguments }
             });
             super::super::standard_request_headers(&request, Some(&schema))
+                .unwrap()
                 .into_iter()
                 .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap().to_owned()))
                 .collect()
@@ -948,7 +1098,7 @@ mod tests {
                     "arguments": { "image": "app:1", "location": { "region": "eu" } }
                 }
             });
-            let headers = super::super::standard_request_headers(&request, Some(&schema));
+            let headers = super::super::standard_request_headers(&request, Some(&schema)).unwrap();
             assert_eq!(
                 headers
                     .iter()

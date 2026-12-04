@@ -1,7 +1,7 @@
 use crate::fmt::format::Writer;
 use crate::fmt::time::FormatTime;
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{string::String, sync::Arc};
 
 /// Formats [local time]s and [UTC time]s with `FormatTime` implementations
 /// that use the [`chrono` crate].
@@ -54,9 +54,7 @@ impl FormatTime for ChronoLocal {
                     t.format_with_items(core::iter::once(Item::Fixed(Fixed::RFC3339)))
                 )
             }
-            ChronoFmtType::Custom(fmt) => {
-                write!(w, "{}", t.format(fmt))
-            }
+            ChronoFmtType::Custom(fmt) => write!(w, "{}", t.format(fmt)),
         }
     }
 }
@@ -98,7 +96,7 @@ impl FormatTime for ChronoUtc {
         let t = chrono::Utc::now();
         match self.format.as_ref() {
             ChronoFmtType::Rfc3339 => w.write_str(&t.to_rfc3339()),
-            ChronoFmtType::Custom(fmt) => w.write_str(&format!("{}", t.format(fmt))),
+            ChronoFmtType::Custom(fmt) => write!(w, "{}", t.format(fmt)),
         }
     }
 }
@@ -133,8 +131,9 @@ mod tests {
         let mut buf = String::new();
         let mut dst: Writer<'_> = Writer::new(&mut buf);
         assert!(FormatTime::format_time(&ChronoUtc::default(), &mut dst).is_ok());
-        // e.g. `buf` contains "2023-08-18T19:05:08.662499+00:00"
-        assert!(chrono::DateTime::parse_from_str(&buf, "%FT%H:%M:%S%.6f%z").is_ok());
+        // RFC 3339 permits variable fractional precision, including no fraction.
+        let parsed = chrono::DateTime::parse_from_rfc3339(&buf).unwrap();
+        assert_eq!(parsed.offset().local_minus_utc(), 0);
     }
 
     #[test]
@@ -150,12 +149,49 @@ mod tests {
     }
 
     #[test]
+    fn chrono_custom_format_errors_are_returned() {
+        for pattern in ["%", "%Q"] {
+            let mut buf = String::new();
+            let mut dst = Writer::new(&mut buf);
+            assert_eq!(
+                ChronoUtc::new(pattern.to_owned()).format_time(&mut dst),
+                Err(alloc::fmt::Error)
+            );
+            assert_eq!(
+                ChronoLocal::new(pattern.to_owned()).format_time(&mut dst),
+                Err(alloc::fmt::Error)
+            );
+        }
+    }
+
+    #[test]
+    fn chrono_propagates_output_errors() {
+        struct Reject;
+        impl alloc::fmt::Write for Reject {
+            fn write_str(&mut self, _: &str) -> alloc::fmt::Result {
+                Err(alloc::fmt::Error)
+            }
+        }
+
+        let mut buf = Reject;
+        let mut dst = Writer::new(&mut buf);
+        assert_eq!(
+            ChronoUtc::new("%Y".to_owned()).format_time(&mut dst),
+            Err(alloc::fmt::Error)
+        );
+        assert_eq!(
+            ChronoUtc::rfc_3339().format_time(&mut dst),
+            Err(alloc::fmt::Error)
+        );
+    }
+
+    #[test]
     fn test_chrono_format_time_local_default() {
         let mut buf = String::new();
         let mut dst: Writer<'_> = Writer::new(&mut buf);
         assert!(FormatTime::format_time(&ChronoLocal::default(), &mut dst).is_ok());
         // e.g. `buf` contains "2023-08-18T14:59:08.662499-04:00".
-        assert!(chrono::DateTime::parse_from_str(&buf, "%FT%H:%M:%S%.6f%z").is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&buf).is_ok());
     }
 
     #[test]

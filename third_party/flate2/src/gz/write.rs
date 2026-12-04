@@ -96,6 +96,8 @@ impl<W: Write> GzEncoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
+    /// This does not call [`Write::flush`] on the underlying writer.
+    ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. After this function is called then further
     /// calls to `write` may result in a panic.
@@ -135,6 +137,9 @@ impl<W: Write> GzEncoder<W> {
     /// Finish encoding this stream, returning the underlying writer once the
     /// encoding is done.
     ///
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
+    ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream
     /// the `try_finish` (or `shutdown`) method should be used instead. To
@@ -169,8 +174,13 @@ impl<W: Write> Write for GzEncoder<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        assert_eq!(self.crc_bytes_written, 0);
-        self.write_header()?;
+        if self.inner.is_finished() {
+            // If a preceding try_finish was interrupted during the trailer,
+            // resume it before flushing the sink.
+            self.try_finish()?;
+        } else {
+            self.write_header()?;
+        }
         self.inner.flush()
     }
 }
@@ -230,6 +240,11 @@ impl<W: Write> Drop for GzEncoder<W> {
 ///    Ok(return_string)
 /// }
 /// ```
+///
+/// Always call [`finish`](Self::finish) or [`try_finish`](Self::try_finish) to
+/// check stream completion. If a write accepts input before a late decoding error,
+/// it reports the accepted byte count and surfaces the codec error on the next
+/// write, flush, or finish. Output from earlier writes is not rolled back.
 #[derive(Debug)]
 pub struct GzDecoder<W: Write> {
     inner: zio::Writer<CrcWriter<W>, Decompress>,
@@ -281,6 +296,8 @@ impl<W: Write> GzDecoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
+    /// This does not call [`Write::flush`] on the underlying writer.
+    ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. After this function is called then further
     /// calls to `write` may result in a panic.
@@ -299,10 +316,10 @@ impl<W: Write> GzDecoder<W> {
         Ok(())
     }
 
-    /// Consumes this decoder, flushing the output stream.
+    /// Finishes decoding, writes pending output, and returns the writer.
     ///
-    /// This will flush the underlying data stream and then return the contained
-    /// writer if the flush succeeded.
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
     ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream
@@ -444,6 +461,8 @@ impl<W: Write> MultiGzDecoder<W> {
 
     /// Attempt to finish this output stream, writing out final chunks of data.
     ///
+    /// This does not call [`Write::flush`] on the underlying writer.
+    ///
     /// Note that this function can only be used once data has finished being
     /// written to the output stream. After this function is called then further
     /// calls to `write` may result in a panic.
@@ -461,10 +480,10 @@ impl<W: Write> MultiGzDecoder<W> {
         self.inner.try_finish()
     }
 
-    /// Consumes this decoder, flushing the output stream.
+    /// Finishes decoding, writes pending output, and returns the writer.
     ///
-    /// This will flush the underlying data stream and then return the contained
-    /// writer if the flush succeeded.
+    /// This does not call [`Write::flush`] on the underlying writer. Flush the
+    /// returned writer explicitly if it may still buffer output.
     ///
     /// Note that this function may not be suitable to call in a situation where
     /// the underlying stream is an asynchronous I/O stream. To finish a stream

@@ -2,7 +2,7 @@ use crate::event_stream::EventStream;
 use futures_core::stream::Stream;
 
 /// Main entrypoint for creating [`crate::Event`] streams
-pub trait Eventsource: Sized {
+pub trait Eventsource: Stream + Sized {
     /// Create an event stream from a stream of bytes
     fn eventsource(self) -> EventStream<Self>;
 }

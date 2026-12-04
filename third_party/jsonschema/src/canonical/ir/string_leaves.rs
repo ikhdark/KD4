@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use crate::canonical::ir::{Bounds, LengthBounds, StringFormat, StringLeaf};
+use crate::canonical::ir::{drop_subsumed as prune, Bounds, LengthBounds, StringFormat, StringLeaf};
 
-/// String leaves merged per pattern set and free of subsumed windows. Inserts are batched; the form
+/// String leaves merged per pattern set, with bounded pruning of subsumed windows. Inserts are batched; the form
 /// is restored before any read, so the order in which leaves arrive cannot change the result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct StringLeaves {
     leaves: Vec<StringLeaf>,
     canonical: bool,
@@ -205,62 +205,57 @@ fn flush_group(
 ///         {"type": "string", "minLength": 2, "pattern": "^a"}
 ///       ]  =>  {"type": "string", "minLength": 2}
 fn drop_subsumed(leaves: &mut Vec<StringLeaf>) {
-    if leaves.len() < 2 {
+    // Even with the window index, every pair can have the same window but incomparable facets.
+    // Pruning is optional; retain the already sorted and merged leaves above the pair allowance.
+    const SUBSUMPTION_PAIRS: usize = 65_536;
+    let count = leaves.len();
+    if count.saturating_mul(count.saturating_sub(1)) > SUBSUMPTION_PAIRS {
         return;
     }
-    let mut keep = vec![true; leaves.len()];
-    for (index, leaf) in leaves.iter().enumerate() {
-        for (other_index, other) in leaves.iter().enumerate() {
-            if index == other_index || !keep[other_index] || !keep[index] {
-                continue;
+    let facets = |leaf: &StringLeaf| {
+        leaf.patterns.len()
+            + leaf.excluded_patterns.len()
+            + leaf.formats.len()
+            + leaf.excluded_formats.len()
+            + leaf.content_media_types.len()
+            + leaf.content_encodings.len()
+            + leaf.excluded.len()
+    };
+    prune(
+        leaves,
+        |leaf| Some((leaf.lengths.minimum.clone(), leaf.lengths.maximum.clone())),
+        |other_index, other, index, leaf| {
+            if index <= other_index && facets(other) >= facets(leaf) {
+                return false;
             }
-            let wider = other.lengths.covers(&leaf.lengths)
-                && other
+            other
                     .patterns
                     .iter()
-                    .all(|pattern| leaf.patterns.contains(pattern))
+                    .all(|pattern| leaf.patterns.binary_search(pattern).is_ok())
                 && other
                     .excluded_patterns
                     .iter()
-                    .all(|pattern| leaf.excluded_patterns.contains(pattern))
+                    .all(|pattern| leaf.excluded_patterns.binary_search(pattern).is_ok())
                 && other
                     .formats
                     .iter()
-                    .all(|format| leaf.formats.contains(format))
+                    .all(|format| leaf.formats.binary_search(format).is_ok())
                 && other
                     .excluded_formats
                     .iter()
-                    .all(|format| leaf.excluded_formats.contains(format))
+                    .all(|format| leaf.excluded_formats.binary_search(format).is_ok())
                 && other
                     .content_media_types
                     .iter()
-                    .all(|media_type| leaf.content_media_types.contains(media_type))
+                    .all(|media_type| leaf.content_media_types.binary_search(media_type).is_ok())
                 && other
                     .content_encodings
                     .iter()
-                    .all(|encoding| leaf.content_encodings.contains(encoding))
+                    .all(|encoding| leaf.content_encodings.binary_search(encoding).is_ok())
                 && other
                     .excluded
                     .iter()
-                    .all(|value| leaf.excluded.contains(value));
-            let facets = |leaf: &StringLeaf| {
-                leaf.patterns.len()
-                    + leaf.excluded_patterns.len()
-                    + leaf.formats.len()
-                    + leaf.excluded_formats.len()
-                    + leaf.content_media_types.len()
-                    + leaf.content_encodings.len()
-                    + leaf.excluded.len()
-            };
-            if wider && (facets(other) < facets(leaf) || index > other_index) {
-                keep[index] = false;
-            }
-        }
-    }
-    let mut index = 0;
-    leaves.retain(|_| {
-        let keeps = keep[index];
-        index += 1;
-        keeps
-    });
+                    .all(|value| leaf.excluded.binary_search(value).is_ok())
+        },
+    );
 }

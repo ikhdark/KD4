@@ -2,11 +2,14 @@
 //!
 //! The real outcome of such a match is either `true` or `false`, so validation runs again under
 //! each combination of outcomes, and only what every combination agrees on is reported.
-use std::borrow::Cow;
+use std::{borrow::Cow, mem, ops::ControlFlow, sync::Arc};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
+use referencing::Uri;
+use serde_json::Value;
 
 use crate::{
+    error::{TypeKind, ValidationErrorKind},
     paths::{LazyEvaluationPath, LazyLocation, Location, RefTracker},
     regex::{RegexError, RegexFailureReason},
     LazyInstance, ValidationError,
@@ -15,23 +18,29 @@ use crate::{
 /// Runs past which the outcome of unfinished regex matches is reported as undecided.
 const MAX_ASSUMED_RUNS: usize = 64;
 
-#[derive(Clone, PartialEq, Eq)]
-struct UnfinishedMatch {
-    /// The compiled pattern, so every keyword sharing it assumes the same outcome.
-    pattern: Box<str>,
-    subject: Box<str>,
+/// Identifies a compiled pattern and subject within one recovery search.
+type MatchId = usize;
+
+struct AssumedMatch {
+    id: MatchId,
+    matches: bool,
 }
 
-#[derive(Clone)]
-struct AssumedMatch {
-    unfinished: UnfinishedMatch,
-    matches: bool,
+#[cfg(feature = "macros")]
+#[derive(Clone, Copy)]
+pub(crate) struct GeneratedLocations {
+    pub(crate) from: &'static str,
+    pub(crate) to: &'static str,
+    pub(crate) resource: Option<(&'static str, usize)>,
 }
 
 /// Where a regex match happens, for reporting it when the engine cannot finish it.
 pub(crate) struct MatchSite {
     schema_path: Location,
     evaluation_path: LazyEvaluationPath,
+    absolute_keyword_location: Option<Arc<Uri<String>>>,
+    #[cfg(feature = "macros")]
+    generated_locations: Box<[GeneratedLocations]>,
     /// `None` where validation does not track the instance location, as in `is_valid`.
     instance_path: Option<Location>,
     /// The `pattern` keyword's source pattern.
@@ -43,6 +52,9 @@ impl MatchSite {
         MatchSite {
             schema_path: schema_path.clone(),
             evaluation_path: LazyEvaluationPath::SameAsSchemaPath,
+            absolute_keyword_location: None,
+            #[cfg(feature = "macros")]
+            generated_locations: Box::default(),
             instance_path: None,
             pattern: None,
         }
@@ -56,33 +68,52 @@ impl MatchSite {
         MatchSite {
             schema_path: schema_path.clone(),
             evaluation_path: crate::paths::capture_evaluation_path(tracker, schema_path),
+            absolute_keyword_location: None,
+            #[cfg(feature = "macros")]
+            generated_locations: Box::default(),
             instance_path: Some(instance_path.into()),
             pattern: None,
         }
     }
 
+    pub(crate) fn schema_node<F: crate::Json>(node: &crate::node::SchemaNode<F>) -> Self {
+        Self::schema(node.location()).with_absolute_location(node.absolute_path())
+    }
+
+    pub(crate) fn located_node<F: crate::Json>(
+        node: &crate::node::SchemaNode<F>,
+        tracker: Option<&RefTracker>,
+        instance_path: &LazyLocation,
+    ) -> Self {
+        Self::located(node.location(), tracker, instance_path)
+            .with_absolute_location(node.absolute_path())
+    }
+
     /// A site in generated code, whose schema path arrives escaped.
     #[cfg(feature = "macros")]
-    pub(crate) fn escaped(schema_path: &str, instance_path: Option<Location>) -> Self {
+    pub(crate) fn escaped(
+        schema_path: &str,
+        instance_path: Option<Location>,
+        generated_locations: Box<[GeneratedLocations]>,
+    ) -> Self {
         MatchSite {
             schema_path: Location::from_escaped(schema_path),
             evaluation_path: LazyEvaluationPath::SameAsSchemaPath,
+            absolute_keyword_location: None,
+            generated_locations,
             instance_path,
             pattern: None,
         }
     }
 
-    pub(crate) fn pattern(mut self, pattern: &str) -> Self {
-        self.pattern = Some(pattern.to_owned());
+    pub(crate) fn with_absolute_location(mut self, location: Option<&Arc<Uri<String>>>) -> Self {
+        self.absolute_keyword_location = location.cloned();
         self
     }
 
-    /// Takes `other`'s location when only `other` knows the instance location.
-    fn prefer_located(&mut self, other: MatchSite) {
-        if self.instance_path.is_none() && other.instance_path.is_some() {
-            let pattern = other.pattern.or(self.pattern.take());
-            *self = MatchSite { pattern, ..other };
-        }
+    pub(crate) fn pattern(mut self, pattern: &str) -> Self {
+        self.pattern = Some(pattern.to_owned());
+        self
     }
 }
 
@@ -91,42 +122,54 @@ pub(crate) struct MatchFailure {
     site: MatchSite,
     /// The compiled pattern, named when the site has no `pattern` keyword source.
     compiled: Box<str>,
+    /// The string instance of a `pattern` keyword, including synthetic property names.
+    subject: Box<str>,
 }
 
 impl MatchFailure {
-    fn into_error<'i>(self, root: impl FnOnce() -> LazyInstance<'i>) -> ValidationError<'i> {
+    fn prefer_located(&mut self, site: MatchSite) {
+        if self.site.instance_path.is_none() && site.instance_path.is_some() {
+            self.site = site;
+        }
+    }
+
+    fn into_error<'i>(
+        self,
+        instance_at: impl FnOnce(&Location) -> LazyInstance<'i>,
+    ) -> ValidationError<'i> {
         let MatchSite {
             schema_path,
             evaluation_path,
+            absolute_keyword_location,
+            #[cfg(feature = "macros")]
+            generated_locations,
             instance_path,
             pattern,
         } = self.site;
-        let root = root().into_cow();
-        let (instance_path, instance) = match instance_path {
-            Some(path) => {
-                let instance = match root {
-                    Cow::Borrowed(root) => Cow::Borrowed(
-                        root.pointer(path.as_str())
-                            .expect("the match site is inside the instance"),
-                    ),
-                    Cow::Owned(root) => Cow::Owned(
-                        root.pointer(path.as_str())
-                            .expect("the match site is inside the instance")
-                            .clone(),
-                    ),
-                };
-                (path, instance)
-            }
-            None => (Location::new(), root),
+        let instance_path = instance_path.unwrap_or_else(Location::new);
+        let instance = if pattern.is_some() {
+            LazyInstance::Ready(Cow::Owned(Value::String(self.subject.into())))
+        } else {
+            instance_at(&instance_path)
         };
-        let instance = LazyInstance::Ready(instance);
-        match self.reason {
-            RegexFailureReason::FancyRegex(error) => ValidationError::backtrack_limit(
+        let error = match self.reason {
+            RegexFailureReason::FancyRegex(
+                error @ fancy_regex::Error::RuntimeError(
+                    fancy_regex::RuntimeError::BacktrackLimitExceeded,
+                ),
+            ) => ValidationError::backtrack_limit(
                 schema_path,
                 evaluation_path,
                 instance_path,
                 instance,
                 error,
+            ),
+            RegexFailureReason::FancyRegex(error) => ValidationError::regex_engine_failure(
+                schema_path,
+                evaluation_path,
+                instance_path,
+                instance,
+                error.to_string(),
             ),
             RegexFailureReason::Panicked => ValidationError::regex_engine_failure(
                 schema_path,
@@ -138,8 +181,78 @@ impl MatchFailure {
                     pattern.as_deref().unwrap_or(&self.compiled)
                 ),
             ),
+        };
+        let error = error.with_absolute_keyword_location(absolute_keyword_location);
+        #[cfg(feature = "macros")]
+        let error = {
+            let mut error = error;
+            for locations in generated_locations.iter().rev() {
+                ValidationError::update_generated_locations(
+                    std::slice::from_mut(&mut error),
+                    locations.from,
+                    locations.to,
+                    locations.resource,
+                );
+            }
+            error
+        };
+        if pattern.is_some() {
+            error
+        } else {
+            error.with_keyword_override("patternProperties")
         }
     }
+}
+
+/// Select the failure's actual native node before turning it into an error instance.
+pub(crate) fn native_instance_at<'i, F: crate::Json>(
+    root: &F::Node<'i>,
+    path: &Location,
+) -> LazyInstance<'i> {
+    use crate::{Array, Node, Object};
+
+    let mut node = root.clone();
+    if !path.is_empty() {
+        for segment in path.as_str().split('/').skip(1) {
+            let next = if let Some(object) = node.as_object() {
+                let key = if segment.contains('~') {
+                    Cow::Owned(segment.replace("~1", "/").replace("~0", "~"))
+                } else {
+                    Cow::Borrowed(segment)
+                };
+                object.get(&F::prepare_key(&key))
+            } else if let Some(array) = node.as_array() {
+                segment
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| array.elements().nth(index))
+            } else {
+                None
+            };
+            let Some(next) = next else {
+                return LazyInstance::Ready(Cow::Owned(Value::Null));
+            };
+            node = next;
+        }
+    }
+    node.lazy_value()
+}
+
+/// Older generated callers pass a materialization thunk rather than native traversal.
+pub(crate) fn materialized_instance_at<'i>(
+    path: &Location,
+    root: impl FnOnce() -> LazyInstance<'i>,
+) -> LazyInstance<'i> {
+    let instance = root();
+    if path.is_empty() {
+        return instance;
+    }
+    // A custom materializer may be lossy. Do not panic while reporting the original failure.
+    let selected = match instance.into_cow() {
+        Cow::Borrowed(root) => root.pointer(path.as_str()).map(Cow::Borrowed),
+        Cow::Owned(root) => root.pointer(path.as_str()).cloned().map(Cow::Owned),
+    };
+    LazyInstance::Ready(selected.unwrap_or(Cow::Owned(Value::Null)))
 }
 
 /// Outcomes one run assumes for unfinished matches, and the first one it met without an outcome.
@@ -148,14 +261,15 @@ pub(crate) struct MatchAssumptions {
     assumed: Vec<AssumedMatch>,
     unassumed: Option<Unassumed>,
     /// The match the error reports, and where this run met it with its instance location.
-    reported: Option<UnfinishedMatch>,
+    reported: Option<MatchId>,
     reported_site: Option<MatchSite>,
-    /// Patterns the engine could not finish, by subject, kept across runs so later runs skip it.
-    known_unfinished: AHashMap<Box<str>, Vec<Box<str>>>,
+    /// Interned pairs, kept across runs so later runs skip the matching engine.
+    known_unfinished: AHashMap<Box<str>, AHashMap<Box<str>, MatchId>>,
+    next_id: MatchId,
 }
 
 struct Unassumed {
-    unfinished: UnfinishedMatch,
+    id: MatchId,
     /// `None` when met without the engine, in a later run whose failure goes unreported.
     failure: Option<MatchFailure>,
 }
@@ -163,9 +277,11 @@ struct Unassumed {
 impl MatchAssumptions {
     /// Whether a run could not finish matching `pattern` against `subject`.
     pub(crate) fn is_unfinished(&self, pattern: &str, subject: &str) -> bool {
-        self.known_unfinished
-            .get(subject)
-            .is_some_and(|patterns| patterns.iter().any(|known| &**known == pattern))
+        self.match_id(pattern, subject).is_some()
+    }
+
+    fn match_id(&self, pattern: &str, subject: &str) -> Option<MatchId> {
+        self.known_unfinished.get(subject)?.get(pattern).copied()
     }
 
     /// The outcome this run assumes for a match the engine could not finish, or `false` while
@@ -177,14 +293,37 @@ impl MatchAssumptions {
         error: impl RegexError,
         site: impl FnOnce() -> MatchSite,
     ) -> bool {
-        let pattern: Box<str> = error.pattern().into();
-        if !self.is_unfinished(&pattern, subject) {
-            self.known_unfinished
-                .entry(subject.into())
-                .or_default()
-                .push(pattern.clone());
+        let pattern = error.pattern();
+        let id = if let Some(patterns) = self.known_unfinished.get_mut(subject) {
+            *patterns.entry(pattern.into()).or_insert_with(|| {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            })
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.known_unfinished.insert(
+                subject.into(),
+                std::iter::once((pattern.into(), id)).collect(),
+            );
+            id
+        };
+        if self.reported.is_none() && self.unassumed.is_none() {
+            let site = site();
+            let failure = MatchFailure {
+                compiled: pattern.into(),
+                subject: subject.into(),
+                reason: error.into_failure_reason(),
+                site,
+            };
+            self.unassumed = Some(Unassumed {
+                id,
+                failure: Some(failure),
+            });
+            return false;
         }
-        self.outcome(&pattern, subject, Some(error.into_failure_reason()), site)
+        self.outcome(id, site)
     }
 
     /// [`Self::resolve`] for a match an earlier run could not finish, without the engine.
@@ -195,20 +334,15 @@ impl MatchAssumptions {
         subject: &str,
         site: impl FnOnce() -> MatchSite,
     ) -> bool {
-        self.outcome(pattern, subject, None, site)
+        let id = self
+            .match_id(pattern, subject)
+            .expect("a known unfinished match has an ID");
+        self.outcome(id, site)
     }
 
-    fn outcome(
-        &mut self,
-        pattern: &str,
-        subject: &str,
-        reason: Option<RegexFailureReason>,
-        site: impl FnOnce() -> MatchSite,
-    ) -> bool {
-        if let Some(assumed) = self.assumed.iter().find(|assumed| {
-            &*assumed.unfinished.pattern == pattern && &*assumed.unfinished.subject == subject
-        }) {
-            if self.reported_site.is_none() && self.reported.as_ref() == Some(&assumed.unfinished) {
+    fn outcome(&mut self, id: MatchId, site: impl FnOnce() -> MatchSite) -> bool {
+        if let Some(assumed) = self.assumed.iter().find(|assumed| assumed.id == id) {
+            if self.reported_site.is_none() && self.reported == Some(id) {
                 let site = site();
                 if site.instance_path.is_some() {
                     self.reported_site = Some(site);
@@ -217,28 +351,13 @@ impl MatchAssumptions {
             return assumed.matches;
         }
         match &mut self.unassumed {
-            None => {
-                self.unassumed = Some(Unassumed {
-                    unfinished: UnfinishedMatch {
-                        pattern: pattern.into(),
-                        subject: subject.into(),
-                    },
-                    failure: reason.map(|reason| MatchFailure {
-                        compiled: pattern.into(),
-                        reason,
-                        site: site(),
-                    }),
-                });
-            }
+            None => self.unassumed = Some(Unassumed { id, failure: None }),
             // `is_valid` may meet the match before `validate` meets it again with its instance.
             Some(Unassumed {
-                unfinished,
+                id: unfinished,
                 failure: Some(failure),
-            }) if failure.site.instance_path.is_none()
-                && &*unfinished.pattern == pattern
-                && &*unfinished.subject == subject =>
-            {
-                failure.site.prefer_located(site());
+            }) if failure.site.instance_path.is_none() && *unfinished == id => {
+                failure.prefer_located(site());
             }
             Some(_) => {}
         }
@@ -246,84 +365,317 @@ impl MatchAssumptions {
     }
 }
 
-pub(crate) enum Outcomes<T> {
-    /// One result per combination of outcomes for the unfinished matches.
-    Assumed {
-        results: Vec<T>,
-        failure: MatchFailure,
-    },
+pub(crate) enum RecoveryEnd {
+    /// Every possible outcome was visited and the failure is available if no result is shared.
+    Complete(MatchFailure),
     /// Too many combinations to try.
     Undecided(MatchFailure),
 }
 
-/// Runs `run` under each combination of outcomes for the regex matches the engine could not
-/// finish, starting from the first one a run met. The real outcome is one of the combinations, so
-/// results shared by all are exact.
-///
-/// `run` receives the outcomes to assume and leaves the ones it met.
+/// Visits only completed outcomes, keeping one path of interned match IDs. A partial run
+/// discovering another unresolved match splits its path; its result is never observed.
 #[cold]
-pub(crate) fn assume_each_outcome<T>(
+pub(crate) fn visit_outcomes<T, B>(
     mut run: impl FnMut(&mut Option<Box<MatchAssumptions>>) -> T,
     first: MatchAssumptions,
-) -> Outcomes<T> {
+    mut observe: impl FnMut(T) -> ControlFlow<B>,
+) -> ControlFlow<B, RecoveryEnd> {
     let MatchAssumptions {
         unassumed,
         mut known_unfinished,
+        mut next_id,
         ..
     } = first;
     let Unassumed {
-        unfinished,
+        id: reported,
         failure,
     } = unassumed.expect("assumptions exist once a run meets an unfinished match");
     let mut failure =
         failure.expect("the first run meets its first unfinished match in the engine");
-    let mut pending = Vec::new();
-    push_both_outcomes(&mut pending, &[], &unfinished);
-    let mut results = Vec::new();
-    let mut runs = 1;
-    while let Some(assumed) = pending.pop() {
-        if runs == MAX_ASSUMED_RUNS {
-            return Outcomes::Undecided(failure);
-        }
-        runs += 1;
-        // A run may meet the match with its instance location where the first run met it only
-        // through `is_valid`, e.g. when `validate` returned an earlier error first.
+    let mut assumed = vec![AssumedMatch {
+        id: reported,
+        matches: false,
+    }];
+    for _ in 1..MAX_ASSUMED_RUNS {
         let mut slot = Some(Box::new(MatchAssumptions {
             assumed,
-            reported: Some(unfinished.clone()),
-            known_unfinished: std::mem::take(&mut known_unfinished),
+            reported: Some(reported),
+            known_unfinished,
+            next_id,
             ..MatchAssumptions::default()
         }));
         let result = run(&mut slot);
         let mut matches = slot.expect("a run keeps its assumptions");
-        known_unfinished = std::mem::take(&mut matches.known_unfinished);
+        assumed = mem::take(&mut matches.assumed);
+        known_unfinished = mem::take(&mut matches.known_unfinished);
+        next_id = matches.next_id;
         if let Some(site) = matches.reported_site.take() {
-            failure.site.prefer_located(site);
+            failure.prefer_located(site);
         }
-        match matches.unassumed.take() {
-            None => results.push(result),
-            Some(next) => push_both_outcomes(&mut pending, &matches.assumed, &next.unfinished),
+        if let Some(next) = matches.unassumed.take() {
+            assumed.push(AssumedMatch {
+                id: next.id,
+                matches: false,
+            });
+        } else {
+            observe(result)?;
+            // False is explored first (as in validation's first pass). After a complete leaf,
+            // backtrack to the closest still-unexplored true branch.
+            while assumed.last().is_some_and(|item| item.matches) {
+                assumed.pop();
+            }
+            let Some(next) = assumed.last_mut() else {
+                return ControlFlow::Continue(RecoveryEnd::Complete(failure));
+            };
+            next.matches = true;
         }
     }
-    Outcomes::Assumed { results, failure }
+    ControlFlow::Continue(RecoveryEnd::Undecided(failure))
 }
 
-fn push_both_outcomes(
-    pending: &mut Vec<Vec<AssumedMatch>>,
-    assumed: &[AssumedMatch],
-    unfinished: &UnfinishedMatch,
+/// Valid only when every completed outcome is valid and there are no unexplored outcomes.
+#[cold]
+pub(crate) fn validity_under_outcomes(
+    run: impl FnMut(&mut Option<Box<MatchAssumptions>>) -> bool,
+    first: MatchAssumptions,
+) -> bool {
+    matches!(
+        visit_outcomes(run, first, |valid| {
+            if valid {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }),
+        ControlFlow::Continue(RecoveryEnd::Complete(_))
+    )
+}
+
+/// Intersect errors as each outcome completes, rather than retaining every result.
+#[derive(Default)]
+pub(crate) struct ErrorIntersection<'i> {
+    shared: Option<Vec<ValidationError<'i>>>,
+    no_consensus: bool,
+}
+
+impl<'i> ErrorIntersection<'i> {
+    pub(crate) fn observe(&mut self, mut next: Vec<ValidationError<'i>>) {
+        if self.no_consensus {
+            return;
+        }
+        if let Some(shared) = &self.shared {
+            if shared.is_empty() && next.is_empty() {
+                return;
+            }
+            let mut by_site =
+                AHashMap::<_, (&ValidationError<'_>, Vec<&ValidationError<'_>>)>::with_capacity(
+                    shared.len(),
+                );
+            for error in shared {
+                by_site
+                    .entry(error_site(error))
+                    .and_modify(|(_, duplicates)| duplicates.push(error))
+                    .or_insert_with(|| (error, Vec::new()));
+            }
+            // Keep the most recent outcome's order (and duplicate occurrences).
+            next.retain(|error| {
+                by_site
+                    .get(&error_site(error))
+                    .is_some_and(|(first, duplicates)| {
+                        same_error_payload(error, first)
+                            || duplicates
+                                .iter()
+                                .any(|candidate| same_error_payload(error, candidate))
+                    })
+            });
+            if next.is_empty() {
+                self.no_consensus = true;
+                self.shared = None;
+                return;
+            }
+        }
+        self.shared = Some(next);
+    }
+
+    pub(crate) fn finish(
+        self,
+        end: RecoveryEnd,
+        instance: impl FnOnce(&Location) -> LazyInstance<'i>,
+    ) -> Vec<ValidationError<'i>> {
+        match end {
+            RecoveryEnd::Complete(_) if !self.no_consensus => self.shared.unwrap_or_default(),
+            RecoveryEnd::Complete(failure) | RecoveryEnd::Undecided(failure) => {
+                vec![failure.into_error(instance)]
+            }
+        }
+    }
+}
+
+#[cold]
+pub(crate) fn errors_under_outcomes<'i>(
+    run: impl FnMut(&mut Option<Box<MatchAssumptions>>) -> Vec<ValidationError<'i>>,
+    first: MatchAssumptions,
+    instance: impl FnOnce(&Location) -> LazyInstance<'i>,
+) -> Vec<ValidationError<'i>> {
+    let mut intersection = ErrorIntersection::default();
+    let ControlFlow::Continue(end) = visit_outcomes(run, first, |errors| {
+        intersection.observe(errors);
+        ControlFlow::<std::convert::Infallible>::Continue(())
+    });
+    intersection.finish(end, instance)
+}
+
+fn error_site<'e>(
+    error: &'e ValidationError<'_>,
+) -> (
+    &'e Location,
+    &'e Location,
+    &'e Location,
+    Option<&'e str>,
+    mem::Discriminant<ValidationErrorKind>,
 ) {
-    for matches in [true, false] {
-        let mut next = assumed.to_vec();
-        next.push(AssumedMatch {
-            unfinished: unfinished.clone(),
-            matches,
-        });
-        pending.push(next);
+    (
+        error.instance_path(),
+        error.schema_path(),
+        error.evaluation_path(),
+        error.absolute_keyword_location().map(Uri::as_str),
+        mem::discriminant(error.kind()),
+    )
+}
+
+/// Nested schema errors have their own paths, payloads and sometimes synthetic instances.
+fn same_nested_error(left: &ValidationError<'_>, right: &ValidationError<'_>) -> bool {
+    error_site(left) == error_site(right) && same_error_payload(left, right)
+}
+
+fn same_context(
+    left: &[Vec<ValidationError<'static>>],
+    right: &[Vec<ValidationError<'static>>],
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_nested_error(left, right))
+        })
+}
+
+fn same_error_payload(left: &ValidationError<'_>, right: &ValidationError<'_>) -> bool {
+    use ValidationErrorKind as K;
+
+    match (left.kind(), right.kind()) {
+        (K::AdditionalItems { limit: a }, K::AdditionalItems { limit: b }) => a == b,
+        (K::AdditionalProperties { unexpected: a }, K::AdditionalProperties { unexpected: b })
+        | (K::UnevaluatedItems { unexpected: a }, K::UnevaluatedItems { unexpected: b })
+        | (
+            K::UnevaluatedProperties { unexpected: a },
+            K::UnevaluatedProperties { unexpected: b },
+        ) => a == b,
+        (K::AnyOf { context: a }, K::AnyOf { context: b })
+        | (K::OneOfMultipleValid { context: a }, K::OneOfMultipleValid { context: b })
+        | (K::OneOfNotValid { context: a }, K::OneOfNotValid { context: b }) => same_context(a, b),
+        (K::BacktrackLimitExceeded { error: a }, K::BacktrackLimitExceeded { error: b }) => {
+            a.to_string() == b.to_string()
+        }
+        (K::RegexEngineFailure { message: a }, K::RegexEngineFailure { message: b })
+        | (
+            K::ContentEncoding {
+                content_encoding: a,
+            },
+            K::ContentEncoding {
+                content_encoding: b,
+            },
+        )
+        | (
+            K::ContentMediaType {
+                content_media_type: a,
+            },
+            K::ContentMediaType {
+                content_media_type: b,
+            },
+        )
+        | (K::Format { format: a }, K::Format { format: b })
+        | (K::Pattern { pattern: a }, K::Pattern { pattern: b }) => a == b,
+        (K::Constant { expected_value: a }, K::Constant { expected_value: b })
+        | (K::Enum { options: a }, K::Enum { options: b }) => a == b,
+        (K::Contains, K::Contains)
+        | (K::FalseSchema, K::FalseSchema)
+        | (K::UniqueItems, K::UniqueItems) => true,
+        (
+            K::Custom {
+                keyword: a,
+                message: ma,
+            },
+            K::Custom {
+                keyword: b,
+                message: mb,
+            },
+        ) => a == b && ma == mb && left.instance() == right.instance(),
+        (K::ExclusiveMaximum { limit: a }, K::ExclusiveMaximum { limit: b })
+        | (K::ExclusiveMinimum { limit: a }, K::ExclusiveMinimum { limit: b })
+        | (K::Maximum { limit: a }, K::Maximum { limit: b })
+        | (K::Minimum { limit: a }, K::Minimum { limit: b })
+        | (K::Not { schema: a }, K::Not { schema: b })
+        | (K::Required { property: a }, K::Required { property: b }) => a == b,
+        (K::FromUtf8 { error: a }, K::FromUtf8 { error: b }) => a == b,
+        (K::MaxItems { limit: a }, K::MaxItems { limit: b })
+        | (K::MaxLength { limit: a }, K::MaxLength { limit: b })
+        | (K::MaxProperties { limit: a }, K::MaxProperties { limit: b })
+        | (K::MinItems { limit: a }, K::MinItems { limit: b })
+        | (K::MinLength { limit: a }, K::MinLength { limit: b })
+        | (K::MinProperties { limit: a }, K::MinProperties { limit: b }) => a == b,
+        (K::MultipleOf { multiple_of: a }, K::MultipleOf { multiple_of: b }) => a == b,
+        (K::PropertyNames { error: a }, K::PropertyNames { error: b }) => {
+            a.instance() == b.instance() && same_nested_error(a, b)
+        }
+        (
+            K::Type {
+                kind: TypeKind::Single(a),
+            },
+            K::Type {
+                kind: TypeKind::Single(b),
+            },
+        ) => a == b,
+        (
+            K::Type {
+                kind: TypeKind::Multiple(a),
+            },
+            K::Type {
+                kind: TypeKind::Multiple(b),
+            },
+        ) => a == b,
+        (K::Referencing(a), K::Referencing(b)) => a.to_string() == b.to_string(),
+        _ => false,
     }
 }
 
-/// Valid only when every outcome is valid.
+// Compatibility for generated and runtime entrypoints until both are migrated to visitors.
+pub(crate) enum Outcomes<T> {
+    Assumed {
+        results: Vec<T>,
+        failure: MatchFailure,
+    },
+    Undecided(MatchFailure),
+}
+
+#[cold]
+pub(crate) fn assume_each_outcome<T>(
+    run: impl FnMut(&mut Option<Box<MatchAssumptions>>) -> T,
+    first: MatchAssumptions,
+) -> Outcomes<T> {
+    let mut results = Vec::new();
+    let ControlFlow::Continue(end) = visit_outcomes(run, first, |result| {
+        results.push(result);
+        ControlFlow::<std::convert::Infallible>::Continue(())
+    });
+    match end {
+        RecoveryEnd::Complete(failure) => Outcomes::Assumed { results, failure },
+        RecoveryEnd::Undecided(failure) => Outcomes::Undecided(failure),
+    }
+}
+
 pub(crate) fn validity(outcomes: Outcomes<bool>) -> bool {
     match outcomes {
         Outcomes::Assumed { results, .. } => results.into_iter().all(|valid| valid),
@@ -331,46 +683,21 @@ pub(crate) fn validity(outcomes: Outcomes<bool>) -> bool {
     }
 }
 
-/// Errors present under every outcome, or the engine failure when the outcomes disagree on
-/// validity or share no error.
 pub(crate) fn errors<'i>(
     outcomes: Outcomes<Vec<ValidationError<'i>>>,
     instance: impl FnOnce() -> LazyInstance<'i>,
 ) -> Vec<ValidationError<'i>> {
-    match outcomes {
+    let mut intersection = ErrorIntersection::default();
+    let end = match outcomes {
         Outcomes::Assumed { results, failure } => {
-            shared_errors(results).unwrap_or_else(|| vec![failure.into_error(instance)])
+            for errors in results {
+                intersection.observe(errors);
+            }
+            RecoveryEnd::Complete(failure)
         }
-        Outcomes::Undecided(failure) => vec![failure.into_error(instance)],
-    }
-}
-
-fn shared_errors(mut results: Vec<Vec<ValidationError<'_>>>) -> Option<Vec<ValidationError<'_>>> {
-    let mut shared = results.pop().unwrap_or_default();
-    if shared.is_empty() {
-        return results.iter().all(Vec::is_empty).then_some(shared);
-    }
-    let others: Vec<AHashSet<ErrorKey>> = results
-        .iter()
-        .map(|errors| errors.iter().map(error_key).collect())
-        .collect();
-    shared.retain(|error| {
-        let key = error_key(error);
-        others.iter().all(|errors| errors.contains(&key))
-    });
-    (!shared.is_empty()).then_some(shared)
-}
-
-/// What makes two runs' errors the same error.
-type ErrorKey = (Location, Location, Location, String);
-
-fn error_key(error: &ValidationError<'_>) -> ErrorKey {
-    (
-        error.instance_path().clone(),
-        error.schema_path().clone(),
-        error.evaluation_path().clone(),
-        error.to_string(),
-    )
+        Outcomes::Undecided(failure) => RecoveryEnd::Undecided(failure),
+    };
+    intersection.finish(end, |path| materialized_instance_at(path, instance))
 }
 
 #[cfg(test)]
@@ -414,6 +741,259 @@ mod tests {
                     .collect(),
             ),
         )
+    }
+
+    #[test]
+    fn validity_stops_at_the_first_complete_invalid_leaf() {
+        use super::{validity_under_outcomes, MatchAssumptions, MatchSite};
+        use crate::{paths::Location, regex::FancyRegexError};
+
+        const SUBJECTS: [&str; 5] = ["one", "two", "three", "four", "five"];
+        let location = Location::new();
+        let mut first = MatchAssumptions::default();
+        for subject in SUBJECTS {
+            first.resolve(
+                subject,
+                FancyRegexError::Engine {
+                    error: fancy_regex::Error::RuntimeError(
+                        fancy_regex::RuntimeError::BacktrackLimitExceeded,
+                    ),
+                    pattern: MATCHES.into(),
+                },
+                || MatchSite::schema(&location),
+            );
+        }
+        let mut retries = 0;
+        let valid = validity_under_outcomes(
+            |slot| {
+                retries += 1;
+                let matches = slot.as_mut().expect("initialized");
+                for subject in SUBJECTS {
+                    matches.resolve_unfinished(MATCHES, subject, || MatchSite::schema(&location));
+                }
+                false
+            },
+            first,
+        );
+        assert!(!valid);
+        // A false return before all five matches were assigned was not a complete leaf.
+        assert_eq!(retries, SUBJECTS.len());
+    }
+
+    #[test]
+    fn recovery_work_keeps_one_compact_path_and_one_subject_entry() {
+        use super::{visit_outcomes, MatchAssumptions, MatchSite, RecoveryEnd};
+        use crate::{paths::Location, regex::FancyRegexError};
+        use std::ops::ControlFlow;
+
+        let location = Location::new();
+        let subject = "s".repeat(1024);
+        let patterns: Vec<_> = (0..256).map(|number| format!("pattern {number}")).collect();
+        let mut first = MatchAssumptions::default();
+        for pattern in &patterns {
+            first.resolve(
+                &subject,
+                FancyRegexError::Engine {
+                    error: fancy_regex::Error::RuntimeError(
+                        fancy_regex::RuntimeError::BacktrackLimitExceeded,
+                    ),
+                    pattern: pattern.as_str().into(),
+                },
+                || MatchSite::schema(&location),
+            );
+        }
+        assert_eq!(first.known_unfinished.len(), 1);
+        assert_eq!(
+            first.known_unfinished[subject.as_str()].len(),
+            patterns.len()
+        );
+
+        let mut retries = 0;
+        let mut complete = 0;
+        let mut max_path = 0;
+        let end = visit_outcomes(
+            |slot| {
+                retries += 1;
+                let matches = slot.as_mut().expect("initialized");
+                max_path = max_path.max(matches.assumed.len());
+                for pattern in &patterns[..5] {
+                    matches.resolve_unfinished(pattern, &subject, || MatchSite::schema(&location));
+                }
+            },
+            first,
+            |()| {
+                complete += 1;
+                ControlFlow::<std::convert::Infallible>::Continue(())
+            },
+        );
+        assert!(matches!(
+            end,
+            ControlFlow::Continue(RecoveryEnd::Complete(_))
+        ));
+        assert_eq!((retries, complete, max_path), (62, 32, 5));
+    }
+
+    #[test]
+    fn keeps_only_consistent_nested_branch_errors() {
+        // Both outcomes fail anyOf with the same message, but not the same inner error.
+        let schema = json!({"anyOf": [{
+            "if": {"pattern": MATCHES}, "then": {"const": "one"}, "else": {"const": "two"}
+        }]});
+        let instance = json!("abc");
+        let validator = validator(&schema);
+        assert!(matches!(
+            validator.validate(&instance).expect_err("invalid").kind(),
+            crate::error::ValidationErrorKind::BacktrackLimitExceeded { .. },
+        ));
+        assert_eq!(validator.iter_errors(&instance).count(), 1);
+
+        // Identical nested errors are still kept with their structured context.
+        let schema = json!({
+            "pattern": MATCHES,
+            "anyOf": [{"type": "integer"}, {"type": "array"}],
+        });
+        let stable = self::validator(&schema);
+        let error = stable.validate(&instance).expect_err("invalid");
+        let crate::error::ValidationErrorKind::AnyOf { context } = error.kind() else {
+            panic!("expected the shared anyOf error");
+        };
+        assert_eq!(context.len(), 2);
+        assert!(context.iter().all(|branch| branch.len() == 1));
+    }
+
+    #[test_case(json!({"propertyNames": {"pattern": MATCHES}}) ; "direct")]
+    #[test_case(json!({"not": {"propertyNames": {"pattern": MATCHES}}}) ; "not")]
+    #[test_case(json!({"anyOf": [{"propertyNames": {"pattern": MATCHES}}, false]}) ; "anyOf")]
+    #[test_case(json!({
+        "$defs": {"name": {"pattern": MATCHES}},
+        "propertyNames": {"$ref": "#/$defs/name"}
+    }) ; "reference")]
+    fn unresolved_property_name_reports_the_synthetic_string(schema: Value) {
+        let instance = json!({"abc/~": "not the property name"});
+        let validator = validator(&schema);
+        let error = validator.validate(&instance).expect_err("unresolved");
+        assert_eq!(error.to_string(), UNDECIDED);
+        assert_eq!(error.instance().as_ref(), &json!("abc/~"));
+        assert_eq!(error.instance_path().as_str(), "");
+    }
+
+    #[test]
+    fn recovery_keeps_root_and_shared_error_resource_locations() {
+        let instance = json!("abc");
+        let schema = json!({
+            "$id": "https://example.test/root",
+            "pattern": MATCHES,
+            "maxLength": 1,
+        });
+        let evaluation = validator(&schema).evaluate(&instance);
+        let output = serde_json::to_value(evaluation.list()).expect("serializes");
+        assert!(output["details"][0]["schemaLocation"]
+            .as_str()
+            .expect("root location")
+            .starts_with("https://example.test/root"));
+        let entry = evaluation.iter_errors().next().expect("shared error");
+        assert_eq!(
+            entry.schema_location,
+            "https://example.test/root#/maxLength"
+        );
+        assert_eq!(
+            entry.absolute_keyword_location.expect("absolute").as_str(),
+            "https://example.test/root#/maxLength"
+        );
+    }
+
+    #[test]
+    fn synthesized_error_has_the_external_resource_location() {
+        let instance = json!({"x": "abc"});
+        let schema = json!({"properties": {"x": {"$ref": "part"}}});
+        let registry = crate::Registry::new()
+            .add(
+                "https://example.test/part",
+                crate::Resource::from_contents(json!({"pattern": MATCHES})),
+            )
+            .expect("resource accepted")
+            .prepare()
+            .expect("registry builds");
+        let validator = crate::options()
+            .with_registry(&registry)
+            .with_base_uri("https://example.test/root")
+            .with_pattern_options(PatternOptions::fancy_regex().backtrack_limit(1))
+            .build(&schema)
+            .expect("schema builds");
+        let error = validator.validate(&instance).expect_err("unresolved");
+        assert_eq!(
+            error.evaluation_path().as_str(),
+            "/properties/x/$ref/pattern"
+        );
+        assert_eq!(
+            error
+                .absolute_keyword_location()
+                .expect("absolute")
+                .as_str(),
+            "https://example.test/part#/pattern"
+        );
+        let evaluation = validator.evaluate(&instance);
+        let entry = evaluation.iter_errors().next().expect("engine error");
+        assert_eq!(entry.schema_location, "https://example.test/part#/pattern");
+    }
+
+    #[test]
+    fn evaluation_keeps_invariant_annotations_without_speculative_ones() {
+        let schema = json!({
+            "title": "root",
+            "allOf": [{"title": "independent"}],
+            "anyOf": [
+                {"title": "uncertain", "pattern": MATCHES},
+                {"title": "stable branch", "type": "string"},
+            ],
+        });
+        let evaluation = validator(&schema).evaluate(&json!("abc"));
+        assert!(evaluation.is_valid());
+        let mut titles: Vec<_> = evaluation
+            .iter_annotations()
+            .filter_map(|entry| entry.annotations.value().get("title")?.as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["independent", "root", "stable branch"]);
+    }
+
+    #[test]
+    fn recovery_looks_up_the_selected_node_with_an_escaped_path() {
+        let instance = json!({"a~/": [{"key": "value"}]});
+        let path = crate::paths::Location::new()
+            .join("a~/")
+            .join(0)
+            .join("key");
+        let selected = super::native_instance_at::<crate::SerdeJson>(&&instance, &path);
+        assert_eq!(selected.get().as_ref(), &json!("value"));
+    }
+
+    #[test]
+    fn lossy_materialized_instance_does_not_panic_during_error_recovery() {
+        let path = crate::paths::Location::new().join("missing");
+        let selected =
+            super::materialized_instance_at(&path, || crate::LazyInstance::from(&Value::Null));
+        assert_eq!(selected.get().as_ref(), &Value::Null);
+    }
+
+    #[test]
+    fn regex_runtime_errors_keep_their_actual_classification() {
+        use super::{MatchFailure, MatchSite};
+        use crate::{paths::Location, regex::RegexFailureReason};
+
+        let failure = MatchFailure {
+            reason: RegexFailureReason::FancyRegex(fancy_regex::Error::RuntimeError(
+                fancy_regex::RuntimeError::StackOverflow,
+            )),
+            site: MatchSite::schema(&Location::new()).pattern(MATCHES),
+            compiled: MATCHES.into(),
+            subject: "abc".into(),
+        };
+        let error = failure.into_error(|_| panic!("a pattern already knows the instance"));
+        assert!(matches!(
+            error.kind(),
+            crate::error::ValidationErrorKind::RegexEngineFailure { .. }
+        ));
     }
 
     fn undecided() -> Outcomes {

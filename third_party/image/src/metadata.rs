@@ -171,6 +171,23 @@ pub enum LoopCount {
 }
 
 #[cfg(all(test, feature = "jpeg"))]
+pub(crate) fn jpeg_with_test_orientation() -> Vec<u8> {
+    use crate::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageEncoder};
+
+    let mut jpeg = Vec::new();
+    JpegEncoder::new(&mut jpeg)
+        .write_image(&[125, 63, 8], 1, 1, ExtendedColorType::Rgb8)
+        .unwrap();
+    // One little-endian TIFF IFD entry: orientation tag (SHORT) = 2.
+    let exif = b"Exif\0\0II\x2A\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x02\0\0\0\0\0\0\0";
+    let mut app1 = vec![0xFF, 0xE1];
+    app1.extend_from_slice(&u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
+    app1.extend_from_slice(exif);
+    jpeg.splice(2..2, app1);
+    jpeg
+}
+
+#[cfg(all(test, feature = "jpeg"))]
 mod tests {
     use crate::{codecs::jpeg::JpegDecoder, ImageDecoder as _};
 
@@ -178,11 +195,9 @@ mod tests {
     // so you can directly use `add` instead of `super::add`.
     use super::*;
 
-    const TEST_IMAGE: &[u8] = include_bytes!("../tests/images/jpg/portrait_2.jpg");
-
-    #[test] // This attribute marks the function as a test function.
+    #[test]
     fn test_extraction_and_clearing() {
-        let reader = Cursor::new(TEST_IMAGE);
+        let reader = Cursor::new(jpeg_with_test_orientation());
         let mut decoder = JpegDecoder::new(reader).expect("Failed to decode test image");
         let mut exif_chunk = decoder
             .exif_metadata()

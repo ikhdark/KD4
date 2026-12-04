@@ -637,7 +637,10 @@ impl<'a> Arg for Cow<'a, str> {
         Self: Sized,
         F: FnOnce(&CStr) -> io::Result<T>,
     {
-        with_c_str(self.as_bytes(), f)
+        match self {
+            Cow::Owned(s) if s.len() >= SMALL_PATH_BUFFER_SIZE => s.into_with_c_str(f),
+            s => with_c_str(s.as_bytes(), f),
+        }
     }
 }
 
@@ -684,7 +687,10 @@ impl<'a> Arg for Cow<'a, OsStr> {
         Self: Sized,
         F: FnOnce(&CStr) -> io::Result<T>,
     {
-        with_c_str(self.as_bytes(), f)
+        match self {
+            Cow::Owned(s) if s.len() >= SMALL_PATH_BUFFER_SIZE => s.into_with_c_str(f),
+            s => with_c_str(s.as_bytes(), f),
+        }
     }
 }
 
@@ -1108,6 +1114,55 @@ where
         {
             Ok(s) => f(s),
             Err(_) => Err(io::Errno::INVAL),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std", feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cow_callbacks_preserve_owned_and_borrowed_path_bytes() {
+        for len in [255, 256, 4096] {
+            let mut path = String::with_capacity(len + 1);
+            path.extend(core::iter::repeat('x').take(len));
+            let expected = path.clone();
+            let callback = |cstr: &CStr| {
+                assert_eq!(cstr.to_bytes(), expected.as_bytes());
+                Err::<(), _>(io::Errno::NOENT)
+            };
+            assert_eq!(
+                Cow::Borrowed(path.as_str()).into_with_c_str(callback),
+                Err(io::Errno::NOENT)
+            );
+            assert_eq!(
+                Cow::<str>::Owned(path).into_with_c_str(callback),
+                Err(io::Errno::NOENT)
+            );
+
+            let mut os_path = OsString::with_capacity(len + 1);
+            os_path.push(&expected);
+            assert_eq!(
+                Cow::Borrowed(os_path.as_os_str()).into_with_c_str(callback),
+                Err(io::Errno::NOENT)
+            );
+            assert_eq!(
+                Cow::<OsStr>::Owned(os_path).into_with_c_str(callback),
+                Err(io::Errno::NOENT)
+            );
+
+            let invalid = alloc::format!("{expected}\0x");
+            let os_invalid = OsString::from(invalid.as_str());
+            let never = |_: &CStr| -> io::Result<()> { panic!("interior NUL reached callback") };
+            assert_eq!(
+                Cow::<str>::Owned(invalid).into_with_c_str(never),
+                Err(io::Errno::INVAL)
+            );
+            assert_eq!(
+                Cow::<OsStr>::Owned(os_invalid).into_with_c_str(never),
+                Err(io::Errno::INVAL)
+            );
         }
     }
 }

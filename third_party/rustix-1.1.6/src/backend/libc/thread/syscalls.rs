@@ -477,14 +477,11 @@ pub(crate) unsafe fn futex_val2(
     uaddr2: *const AtomicU32,
     val3: u32,
 ) -> io::Result<usize> {
-    // Pass `val2` in the least-significant bytes of the `timeout` argument.
-    // [“the kernel casts the timeout value first to unsigned long, then to
-    // uint32_t”], so we perform that exact conversion in reverse to create
-    // the pointer.
-    //
-    // [“the kernel casts the timeout value first to unsigned long, then to uint32_t”]: https://man7.org/linux/man-pages/man2/futex.2.html
-    let timeout = val2 as usize as *const Timespec;
-
+    // Operation bits must come only from the typed operation, not retained flag bits.
+    let allowed = futex::Flags::PRIVATE | futex::Flags::CLOCK_REALTIME;
+    if flags.bits() & !allowed.bits() != 0 {
+        return Err(io::Errno::INVAL);
+    }
     #[cfg(all(
         target_pointer_width = "32",
         not(any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -499,20 +496,42 @@ pub(crate) unsafe fn futex_val2(
                 uaddr: *const AtomicU32,
                 futex_op: c::c_int,
                 val: u32,
-                timeout: *const Timespec,
+                val2: u32,
                 uaddr2: *const AtomicU32,
                 val3: u32
             ) via SYS_futex_time64 -> c::ssize_t
         }
 
-        ret_usize(futex_time64(
-            uaddr,
-            op as i32 | flags.bits() as i32,
-            val,
-            timeout,
-            uaddr2,
-            val3,
-        ))
+        let futex_op = op as i32 | flags.bits() as i32;
+        let result = ret_usize(futex_time64(uaddr, futex_op, val, val2, uaddr2, val3));
+
+        // 32-bit RISC-V has no legacy futex syscall.
+        #[cfg(not(target_arch = "riscv32"))]
+        let result = result.or_else(|err| {
+            if err != io::Errno::NOSYS {
+                return Err(err);
+            }
+
+            // Use the legacy number explicitly: libc's SYS_futex may name the
+            // time64 syscall instead.
+            #[allow(non_upper_case_globals)]
+            const SYS_futex_legacy: c::c_long = linux_raw_sys::general::__NR_futex as c::c_long;
+            syscall! {
+                fn futex_legacy(
+                    uaddr: *const AtomicU32,
+                    futex_op: c::c_int,
+                    val: u32,
+                    val2: u32,
+                    uaddr2: *const AtomicU32,
+                    val3: u32
+                ) via SYS_futex_legacy -> c::c_long
+            }
+
+            // Pass the numeric value unchanged; it is not a timespec pointer.
+            ret_usize(futex_legacy(uaddr, futex_op, val, val2, uaddr2, val3) as isize)
+        });
+
+        result
     }
 
     #[cfg(any(
@@ -521,6 +540,14 @@ pub(crate) unsafe fn futex_val2(
         target_arch = "x86_64"
     ))]
     {
+        // Pass `val2` in the least-significant bytes of the `timeout` argument.
+        // [“the kernel casts the timeout value first to unsigned long, then to
+        // uint32_t”], so we perform that exact conversion in reverse to create
+        // the pointer.
+        //
+        // [“the kernel casts the timeout value first to unsigned long, then to uint32_t”]: https://man7.org/linux/man-pages/man2/futex.2.html
+        let timeout = val2 as usize as *const Timespec;
+
         syscall! {
             fn futex(
                 uaddr: *const AtomicU32,
@@ -556,6 +583,11 @@ pub(crate) unsafe fn futex_timeout(
     uaddr2: *const AtomicU32,
     val3: u32,
 ) -> io::Result<usize> {
+    // Operation bits must come only from the typed operation, not retained flag bits.
+    let allowed = futex::Flags::PRIVATE | futex::Flags::CLOCK_REALTIME;
+    if flags.bits() & !allowed.bits() != 0 {
+        return Err(io::Errno::INVAL);
+    }
     #[cfg(all(
         target_pointer_width = "32",
         not(any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -719,7 +751,11 @@ pub(crate) fn setgroups_thread(groups: &[crate::ugid::Gid]) -> io::Result<()> {
 #[inline]
 pub(crate) fn sched_getcpu() -> usize {
     let r = unsafe { c::sched_getcpu() };
-    debug_assert!(r >= 0);
+    assert!(
+        r >= 0,
+        "sched_getcpu failed: {:?}",
+        io::Errno::last_os_error()
+    );
     r as usize
 }
 

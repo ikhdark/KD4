@@ -112,7 +112,7 @@ pin_project! {
         #[pin]
         conn: C,
         #[pin]
-        cancel: F,
+        cancel: Option<F>,
         #[pin]
         // If cancelled, this is held until the inner conn is done.
         cancelled_guard: Option<F::Output>,
@@ -123,7 +123,7 @@ impl<C, F: Future> GracefulConnectionFuture<C, F> {
     fn new(conn: C, cancel: F) -> Self {
         Self {
             conn,
-            cancel,
+            cancel: Some(cancel),
             cancelled_guard: None,
         }
     }
@@ -144,13 +144,19 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        if this.cancelled_guard.is_none() {
-            if let Poll::Ready(guard) = this.cancel.poll(cx) {
+        if let Some(cancel) = this.cancel.as_mut().as_pin_mut() {
+            if let Poll::Ready(guard) = cancel.poll(cx) {
+                this.cancel.set(None);
                 this.cancelled_guard.set(Some(guard));
                 this.conn.as_mut().graceful_shutdown();
             }
         }
-        this.conn.poll(cx)
+        let result = this.conn.poll(cx);
+        if result.is_ready() {
+            this.cancel.set(None);
+            this.cancelled_guard.set(None);
+        }
+        result
     }
 }
 
@@ -180,6 +186,22 @@ where
     }
 }
 
+#[cfg(feature = "http1")]
+impl<I, B, S> GracefulConnection for hyper::server::conn::http1::UpgradeableConnection<I, S>
+where
+    S: hyper::service::HttpService<hyper::body::Incoming, ResBody = B>,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    type Error = hyper::Error;
+
+    fn graceful_shutdown(self: Pin<&mut Self>) {
+        hyper::server::conn::http1::UpgradeableConnection::graceful_shutdown(self);
+    }
+}
+
 #[cfg(feature = "http2")]
 impl<I, B, S, E> GracefulConnection for hyper::server::conn::http2::Connection<I, S, E>
 where
@@ -197,7 +219,7 @@ where
     }
 }
 
-#[cfg(feature = "server-auto")]
+#[cfg(any(feature = "http1", feature = "http2"))]
 impl<I, B, S, E> GracefulConnection for crate::server::conn::auto::Connection<'_, I, S, E>
 where
     S: hyper::service::Service<http::Request<hyper::body::Incoming>, Response = http::Response<B>>,
@@ -206,7 +228,7 @@ where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     B: hyper::body::Body + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    E: hyper::rt::bounds::Http2ServerConnExec<S::Future, B>,
+    E: crate::server::conn::auto::HttpServerConnExec<S::Future, B>,
 {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -215,7 +237,7 @@ where
     }
 }
 
-#[cfg(feature = "server-auto")]
+#[cfg(any(feature = "http1", feature = "http2"))]
 impl<I, B, S, E> GracefulConnection
     for crate::server::conn::auto::UpgradeableConnection<'_, I, S, E>
 where
@@ -225,7 +247,7 @@ where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     B: hyper::body::Body + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    E: hyper::rt::bounds::Http2ServerConnExec<S::Future, B>,
+    E: crate::server::conn::auto::HttpServerConnExec<S::Future, B>,
 {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -253,7 +275,7 @@ mod private {
     where
         S: hyper::service::HttpService<hyper::body::Incoming, ResBody = B>,
         S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
         B: hyper::body::Body + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
@@ -271,7 +293,7 @@ mod private {
     {
     }
 
-    #[cfg(feature = "server-auto")]
+    #[cfg(any(feature = "http1", feature = "http2"))]
     impl<I, B, S, E> Sealed for crate::server::conn::auto::Connection<'_, I, S, E>
     where
         S: hyper::service::Service<
@@ -283,11 +305,11 @@ mod private {
         I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
         B: hyper::body::Body + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        E: hyper::rt::bounds::Http2ServerConnExec<S::Future, B>,
+        E: crate::server::conn::auto::HttpServerConnExec<S::Future, B>,
     {
     }
 
-    #[cfg(feature = "server-auto")]
+    #[cfg(any(feature = "http1", feature = "http2"))]
     impl<I, B, S, E> Sealed for crate::server::conn::auto::UpgradeableConnection<'_, I, S, E>
     where
         S: hyper::service::Service<
@@ -299,7 +321,7 @@ mod private {
         I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
         B: hyper::body::Body + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        E: hyper::rt::bounds::Http2ServerConnExec<S::Future, B>,
+        E: crate::server::conn::auto::HttpServerConnExec<S::Future, B>,
     {
     }
 }

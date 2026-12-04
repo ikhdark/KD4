@@ -10,5 +10,7 @@
 mod decoder;
 mod encoder;
 
+const RLE_WIDTHS: std::ops::RangeInclusive<usize> = 8..=32_767;
+
 pub use self::decoder::*;
 pub use self::encoder::*;

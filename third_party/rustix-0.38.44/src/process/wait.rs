@@ -318,6 +318,8 @@ pub fn waitpid(pid: Option<Pid>, waitopts: WaitOptions) -> io::Result<Option<Wai
 /// to change state.
 ///
 /// The call will wait for any child process with the given pgid.
+/// Process group 1 is not supported and returns [`io::Errno::INVAL`], since
+/// `waitpid(-1, ...)` would select a child from any process group.
 ///
 /// On Success, returns the status of the selected process.
 ///

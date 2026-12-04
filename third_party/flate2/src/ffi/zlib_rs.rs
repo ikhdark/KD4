@@ -170,6 +170,10 @@ impl Backend for Inflate {
 }
 
 impl Inflate {
+    pub fn at_sync_point(&mut self) -> bool {
+        self.inner.at_sync_point()
+    }
+
     fn decompress_error<T>(&self) -> Result<T, DecompressError> {
         decompress_failed(ErrorMessage(self.inner.error_message()))
     }

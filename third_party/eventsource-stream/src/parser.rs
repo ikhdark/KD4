@@ -1,118 +1,273 @@
-use nom::branch::alt;
-use nom::bytes::streaming::{tag, take_while, take_while1, take_while_m_n};
-use nom::combinator::opt;
-use nom::sequence::{preceded, terminated, tuple};
-use nom::IResult;
+#[cfg(not(feature = "std"))]
+use alloc::string::{String, ToString};
 
-/// ; ABNF definition from HTML spec
-///
-/// stream        = [ bom ] *event
-/// event         = *( comment / field ) end-of-line
-/// comment       = colon *any-char end-of-line
-/// field         = 1*name-char [ colon [ space ] *any-char ] end-of-line
-/// end-of-line   = ( cr lf / cr / lf )
-///
-/// ; characters
-/// lf            = %x000A ; U+000A LINE FEED (LF)
-/// cr            = %x000D ; U+000D CARRIAGE RETURN (CR)
-/// space         = %x0020 ; U+0020 SPACE
-/// colon         = %x003A ; U+003A COLON (:)
-/// bom           = %xFEFF ; U+FEFF BYTE ORDER MARK
-/// name-char     = %x0000-0009 / %x000B-000C / %x000E-0039 / %x003B-10FFFF
-///                 ; a scalar value other than U+000A LINE FEED (LF), U+000D CARRIAGE RETURN (CR), or U+003A COLON (:)
-/// any-char      = %x0000-0009 / %x000B-000C / %x000E-10FFFF
-///                 ; a scalar value other than U+000A LINE FEED (LF) or U+000D CARRIAGE RETURN (CR)
+use crate::Event;
+use core::mem;
+use core::time::Duration;
 
-#[derive(Debug)]
-pub enum RawEventLine<'a> {
-    Comment(&'a str),
-    Field(&'a str, Option<&'a str>),
-    Empty,
+#[derive(Default)]
+pub(crate) struct Parser {
+    started: bool,
+    skip_lf: bool,
+    block: Block,
+    line: Line,
+    last_event_id: String,
+    retry_delay: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) scanned_bytes: usize,
 }
 
-#[inline]
-pub fn is_lf(c: char) -> bool {
-    c == '\u{000A}'
+#[derive(Default)]
+struct Block {
+    event: String,
+    data: String,
+    id: Option<String>,
+    retry: Option<Duration>,
 }
 
-#[inline]
-pub fn is_cr(c: char) -> bool {
-    c == '\u{000D}'
+enum Line {
+    // No recognized name is longer than five ASCII bytes. Do not buffer the
+    // remainder of an unknown field or a comment, even across chunks.
+    Name { bytes: [u8; 5], len: usize },
+    Value { field: Field, skip_space: bool },
 }
 
-#[inline]
-pub fn is_space(c: char) -> bool {
-    c == '\u{0020}'
+impl Default for Line {
+    fn default() -> Self {
+        Self::Name {
+            bytes: [0; 5],
+            len: 0,
+        }
+    }
 }
 
-#[inline]
-pub fn is_colon(c: char) -> bool {
-    c == '\u{003A}'
+enum Field {
+    Event,
+    Data,
+    Id(Option<String>),
+    Retry { millis: Option<u64>, nonempty: bool },
+    Ignored,
 }
 
-#[inline]
-pub fn is_bom(c: char) -> bool {
-    c == '\u{feff}'
+impl Field {
+    fn start(name: &[u8], block: &mut Block) -> Self {
+        match name {
+            b"event" => {
+                block.event.clear();
+                Self::Event
+            }
+            b"data" => Self::Data,
+            b"id" => Self::Id(Some(String::new())),
+            b"retry" => Self::Retry {
+                millis: Some(0),
+                nonempty: false,
+            },
+            _ => Self::Ignored,
+        }
+    }
+
+    fn append(&mut self, value: &str, block: &mut Block) {
+        match self {
+            Self::Event => block.event.push_str(value),
+            Self::Data => block.data.push_str(value),
+            Self::Id(id) => {
+                if let Some(text) = id {
+                    if value.contains('\0') {
+                        *id = None;
+                    } else {
+                        text.push_str(value);
+                    }
+                }
+            }
+            Self::Retry { millis, nonempty } => {
+                *nonempty |= !value.is_empty();
+                *millis = millis.and_then(|initial| {
+                    value.bytes().try_fold(initial, |num, byte| {
+                        if !byte.is_ascii_digit() {
+                            return None;
+                        }
+                        num.checked_mul(10)?.checked_add(u64::from(byte - b'0'))
+                    })
+                });
+            }
+            Self::Ignored => {}
+        }
+    }
+
+    fn finish(self, block: &mut Block, retry_delay: &mut Option<Duration>) {
+        match self {
+            Self::Data => block.data.push('\n'),
+            Self::Id(Some(id)) => block.id = Some(id),
+            Self::Retry {
+                millis: Some(millis),
+                nonempty: true,
+            } => {
+                let delay = Some(Duration::from_millis(millis));
+                *retry_delay = delay;
+                block.retry = delay;
+            }
+            _ => {}
+        }
+    }
 }
 
-#[inline]
-pub fn is_name_char(c: char) -> bool {
-    matches!(c, '\u{0000}'..='\u{0009}'
-        | '\u{000B}'..='\u{000C}'
-        | '\u{000E}'..='\u{0039}'
-        | '\u{003B}'..='\u{10FFFF}')
+impl Line {
+    fn append(&mut self, mut text: &str, block: &mut Block) {
+        if text.is_empty() {
+            return;
+        }
+        if let Self::Name { bytes, len } = self {
+            let room = bytes.len() - *len;
+            let prefix = &text.as_bytes()[..text.len().min(room + 1)];
+            if let Some(colon) = prefix.iter().position(|&b| b == b':') {
+                bytes[*len..*len + colon].copy_from_slice(&prefix[..colon]);
+                let field = Field::start(&bytes[..*len + colon], block);
+                *self = Self::Value {
+                    field,
+                    skip_space: true,
+                };
+                text = &text[colon + 1..];
+            } else if text.len() > room {
+                *self = Self::Value {
+                    field: Field::Ignored,
+                    skip_space: false,
+                };
+                return;
+            } else {
+                bytes[*len..*len + text.len()].copy_from_slice(text.as_bytes());
+                *len += text.len();
+                return;
+            }
+        }
+        if let Self::Value { field, skip_space } = self {
+            if !text.is_empty() && mem::take(skip_space) {
+                text = text.strip_prefix(' ').unwrap_or(text);
+            }
+            field.append(text, block);
+        }
+    }
 }
 
-#[inline]
-pub fn is_any_char(c: char) -> bool {
-    matches!(c, '\u{0000}'..='\u{0009}'
-        | '\u{000B}'..='\u{000C}'
-        | '\u{000E}'..='\u{10FFFF}')
+impl Parser {
+    pub(crate) fn set_last_event_id(&mut self, id: String) {
+        self.last_event_id = id;
+        self.block.id = None;
+    }
+
+    pub(crate) fn last_event_id(&self) -> &str {
+        &self.last_event_id
+    }
+
+    pub(crate) fn retry_delay(&self) -> Option<Duration> {
+        self.retry_delay
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        self.block = Block::default();
+        self.line = Line::default();
+    }
+
+    /// Process a UTF-8 fragment, returning the prefix consumed and at most one event.
+    pub(crate) fn consume(&mut self, text: &str) -> (usize, Option<Event>) {
+        let mut rest = text;
+        if !self.started && !rest.is_empty() {
+            self.started = true;
+            rest = rest.strip_prefix('\u{feff}').unwrap_or(rest);
+        }
+        while !rest.is_empty() {
+            if mem::take(&mut self.skip_lf) {
+                if let Some(after_lf) = rest.strip_prefix('\n') {
+                    rest = after_lf;
+                    continue;
+                }
+            }
+            let terminator = rest.bytes().position(|byte| matches!(byte, b'\r' | b'\n'));
+            #[cfg(test)]
+            {
+                self.scanned_bytes += terminator.map_or(rest.len(), |pos| pos + 1);
+            }
+            let len = terminator.unwrap_or(rest.len());
+            self.line.append(&rest[..len], &mut self.block);
+            let Some(pos) = terminator else {
+                return (text.len(), None);
+            };
+            // CR terminates the line immediately. A following LF belongs to
+            // that terminator even if the source or consumer yields in between.
+            self.skip_lf = rest.as_bytes()[pos] == b'\r';
+            rest = &rest[pos + 1..];
+            if let Some(event) = self.finish_line() {
+                return (text.len() - rest.len(), Some(event));
+            }
+        }
+        (text.len(), None)
+    }
+
+    fn finish_line(&mut self) -> Option<Event> {
+        let field = match mem::take(&mut self.line) {
+            Line::Name { len: 0, .. } => return self.dispatch(),
+            Line::Name { bytes, len } => Field::start(&bytes[..len], &mut self.block),
+            Line::Value { field, .. } => field,
+        };
+        field.finish(&mut self.block, &mut self.retry_delay);
+        None
+    }
+
+    fn dispatch(&mut self) -> Option<Event> {
+        let Block {
+            event,
+            mut data,
+            id,
+            retry,
+        } = mem::take(&mut self.block);
+        // Publish ID on every completed block, including blocks with no data.
+        if let Some(id) = id {
+            self.last_event_id = id;
+        }
+        if data.pop().is_none() {
+            return None;
+        }
+        Some(Event {
+            event: if event.is_empty() {
+                "message".to_string()
+            } else {
+                event
+            },
+            data,
+            id: self.last_event_id.clone(),
+            retry,
+        })
+    }
 }
 
-#[inline]
-fn crlf(input: &str) -> IResult<&str, &str> {
-    tag("\u{000D}\u{000A}")(input)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[inline]
-fn end_of_line(input: &str) -> IResult<&str, &str> {
-    alt((
-        crlf,
-        take_while_m_n(1, 1, is_cr),
-        take_while_m_n(1, 1, is_lf),
-    ))(input)
-}
-
-#[inline]
-fn comment(input: &str) -> IResult<&str, RawEventLine> {
-    preceded(
-        take_while_m_n(1, 1, is_colon),
-        terminated(take_while(is_any_char), end_of_line),
-    )(input)
-    .map(|(input, comment)| (input, RawEventLine::Comment(comment)))
-}
-
-#[inline]
-fn field(input: &str) -> IResult<&str, RawEventLine> {
-    terminated(
-        tuple((
-            take_while1(is_name_char),
-            opt(preceded(
-                take_while_m_n(1, 1, is_colon),
-                preceded(opt(take_while_m_n(1, 1, is_space)), take_while(is_any_char)),
-            )),
-        )),
-        end_of_line,
-    )(input)
-    .map(|(input, (field, data))| (input, RawEventLine::Field(field, data)))
-}
-
-#[inline]
-fn empty(input: &str) -> IResult<&str, RawEventLine> {
-    end_of_line(input).map(|(i, _)| (i, RawEventLine::Empty))
-}
-
-pub fn line(input: &str) -> IResult<&str, RawEventLine> {
-    alt((comment, field, empty))(input)
+    #[test]
+    fn discard_releases_incomplete_lines_and_events_but_keeps_control_state() {
+        let mut parser = Parser::default();
+        let text = format!(
+            "id:visible\nretry:10\n\nid:uncommitted\ndata:{}\nevent:{}\nid:{}",
+            "a".repeat(8192),
+            "b".repeat(8192),
+            "c".repeat(8192)
+        );
+        assert_eq!(parser.consume(&text), (text.len(), None));
+        assert!(parser.block.data.capacity() >= 8192);
+        assert!(parser.block.event.capacity() >= 8192);
+        assert!(matches!(
+            &parser.line,
+            Line::Value {
+                field: Field::Id(Some(partial)),
+                ..
+            } if partial.capacity() >= 8192
+        ));
+        parser.discard_pending();
+        assert_eq!(parser.block.data.capacity(), 0);
+        assert_eq!(parser.block.event.capacity(), 0);
+        assert!(parser.block.id.is_none());
+        assert!(matches!(parser.line, Line::Name { len: 0, .. }));
+        assert_eq!(parser.last_event_id(), "visible");
+        assert_eq!(parser.retry_delay(), Some(Duration::from_millis(10)));
+    }
 }

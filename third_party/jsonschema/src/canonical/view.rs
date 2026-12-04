@@ -164,7 +164,8 @@ pub struct ObjectView {
     pub properties: BTreeMap<String, CanonicalSchema>,
     /// The schema every key matching the pattern satisfies when the object carries it.
     pub pattern_properties: BTreeMap<String, CanonicalSchema>,
-    /// The schema every key `properties` does not name satisfies.
+    /// The schema every key neither named by `properties` nor matched by
+    /// `pattern_properties` satisfies.
     pub additional_properties: Option<CanonicalSchema>,
     /// The object must break each of these rules: negation stores the rule itself, so emitting
     /// wraps it in `not` verbatim.

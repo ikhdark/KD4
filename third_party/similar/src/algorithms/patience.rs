@@ -17,22 +17,25 @@ use core::hash::Hash;
 use core::ops::{Index, Range};
 
 use crate::algorithms::{DiffHook, NoFinishHook, Replace, myers, preflight};
-use crate::deadline_support::Instant;
+use crate::deadline_support::{Instant, deadline_exceeded};
 
-use super::utils::{UniqueItem, common_prefix_len, unique};
+use super::utils::{UniqueItem, check_deadline, common_edge_len, emit_unmatched, unique_at_deadline};
 
 #[derive(Clone, Copy)]
 struct DiffOptions {
     run_preflight: bool,
+    shared_hash: bool,
     use_raw_myers: bool,
 }
 
 const HEURISTIC_OPTIONS: DiffOptions = DiffOptions {
     run_preflight: true,
+    shared_hash: false,
     use_raw_myers: false,
 };
 const RAW_OPTIONS: DiffOptions = DiffOptions {
     run_preflight: false,
+    shared_hash: false,
     use_raw_myers: true,
 };
 
@@ -88,6 +91,34 @@ where
     )
 }
 
+pub(crate) fn diff_deadline_same<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+{
+    diff_deadline_impl(
+        d,
+        old,
+        old_range,
+        new,
+        new_range,
+        deadline,
+        DiffOptions {
+            shared_hash: true,
+            ..HEURISTIC_OPTIONS
+        },
+    )
+}
+
 /// Raw patience diff algorithm with deadline and without shared heuristics.
 pub fn diff_deadline_raw<Old, New, D>(
     d: &mut D,
@@ -124,6 +155,7 @@ where
     D: DiffHook,
 {
     if options.run_preflight
+        && options.shared_hash
         && preflight::maybe_emit_replace_fast_path(
             d,
             old,
@@ -146,22 +178,26 @@ where
         return d.finish();
     }
 
-    // Uniqueness must be computed over the complete ranges: values repeated
-    // in a common edge still are not valid Patience anchors in the middle.
-    // Identical input is the one case where the maps can be skipped safely,
-    // but do not add an unbudgeted prefix pass when a deadline is active.
-    if deadline.is_none() {
-        let prefix = common_prefix_len(old, old_range.clone(), new, new_range.clone());
-        if old_range.len() == new_range.len() && prefix == old_range.len() {
-            if prefix > 0 {
-                d.equal(old_range.start, new_range.start, prefix)?;
-            }
+    if old_range.len().min(new_range.len()) == 1 {
+        return myers::diff_deadline_raw(d, old, old_range, new, new_range, deadline);
+    }
+
+    // Uniqueness is computed over complete ranges: a common edge can
+    // disqualify an otherwise unique interior anchor.
+    if old_range.len() == new_range.len() {
+        let prefix = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
+        if prefix == old_range.len() {
+            d.equal(old_range.start, new_range.start, prefix)?;
             return d.finish();
         }
     }
 
-    let old_indexes = unique(old, old_range.clone());
-    let new_indexes = unique(new, new_range.clone());
+    let anchors = unique_at_deadline(old, old_range.clone(), deadline)
+        .and_then(|old| Some((old, unique_at_deadline(new, new_range.clone(), deadline)?)));
+    let Some((old_indexes, new_indexes)) = anchors else {
+        emit_unmatched(d, old_range, new_range)?;
+        return d.finish();
+    };
 
     let mut patience_d = Replace::new(Patience {
         d,
@@ -175,6 +211,7 @@ where
         new_indexes: &new_indexes,
         deadline,
         use_raw_myers: options.use_raw_myers,
+        shared_hash: options.shared_hash,
     });
 
     if options.use_raw_myers {
@@ -187,13 +224,15 @@ where
             deadline,
         )?;
     } else {
-        myers::diff_deadline(
+        // Anchor hash implementations use the underlying lookup output.
+        myers::diff_deadline_with_hash(
             &mut patience_d,
             &old_indexes,
             0..old_indexes.len(),
             &new_indexes,
             0..new_indexes.len(),
             deadline,
+            options.shared_hash,
         )?;
     }
     Ok(())
@@ -211,6 +250,7 @@ struct Patience<'old, 'new, 'd, Old: ?Sized, New: ?Sized, D> {
     new_indexes: &'new [UniqueItem<'new, New>],
     deadline: Option<Instant>,
     use_raw_myers: bool,
+    shared_hash: bool,
 }
 
 impl<'old, 'new, 'd, Old, New, D> DiffHook for Patience<'old, 'new, 'd, Old, New, D>
@@ -222,47 +262,57 @@ where
     New::Output: PartialEq<Old::Output> + Hash + Eq,
 {
     type Error = D::Error;
-    fn equal(&mut self, old: usize, new: usize, len: usize) -> Result<(), D::Error> {
-        for (old, new) in (old..old + len).zip(new..new + len) {
-            let a0 = self.old_current;
-            let b0 = self.new_current;
-            while self.old_current < self.old_indexes[old].original_index()
-                && self.new_current < self.new_indexes[new].original_index()
-                && self.new[self.new_current] == self.old[self.old_current]
+    fn equal(&mut self, old_base: usize, new_base: usize, len: usize) -> Result<(), D::Error> {
+        let mut i = 0;
+        while i < len {
+            if deadline_exceeded(self.deadline) {
+                break;
+            }
+            let old_start = self.old_indexes[old_base + i].original_index();
+            let new_start = self.new_indexes[new_base + i].original_index();
+            let mut run = 1;
+            while i + run < len
+                && !check_deadline(self.deadline, run)
+                && self.old_indexes[old_base + i + run].original_index() == old_start + run
+                && self.new_indexes[new_base + i + run].original_index() == new_start + run
             {
-                self.old_current += 1;
-                self.new_current += 1;
+                run += 1;
             }
-            if self.old_current > a0 {
-                self.d.equal(a0, b0, self.old_current - a0)?;
-            }
-            let mut no_finish_d = NoFinishHook::new(&mut self.d);
-            if self.use_raw_myers {
-                myers::diff_deadline_raw(
-                    &mut no_finish_d,
-                    self.old,
-                    self.old_current..self.old_indexes[old].original_index(),
-                    self.new,
-                    self.new_current..self.new_indexes[new].original_index(),
-                    self.deadline,
-                )?;
+
+            let prefix = common_edge_len(
+                self.old, self.old_current..old_start, self.new, self.new_current..new_start,
+                self.deadline, false,
+            );
+            let old_gap = self.old_current + prefix..old_start;
+            let new_gap = self.new_current + prefix..new_start;
+            if old_gap.is_empty() && new_gap.is_empty() {
+                self.d.equal(self.old_current, self.new_current, prefix + run)?;
             } else {
-                myers::diff_deadline(
-                    &mut no_finish_d,
-                    self.old,
-                    self.old_current..self.old_indexes[old].original_index(),
-                    self.new,
-                    self.new_current..self.new_indexes[new].original_index(),
-                    self.deadline,
-                )?;
+                if prefix > 0 {
+                    self.d.equal(self.old_current, self.new_current, prefix)?;
+                }
+                let mut no_finish = NoFinishHook::new(&mut self.d);
+                if self.use_raw_myers {
+                    myers::diff_deadline_raw(&mut no_finish, self.old, old_gap, self.new, new_gap, self.deadline)?;
+                } else {
+                    myers::diff_deadline_with_hash(
+                        &mut no_finish, self.old, old_gap, self.new, new_gap, self.deadline,
+                        self.shared_hash,
+                    )?;
+                }
+                self.d.equal(old_start, new_start, run)?;
             }
-            self.old_current = self.old_indexes[old].original_index();
-            self.new_current = self.new_indexes[new].original_index();
+            self.old_current = old_start + run;
+            self.new_current = new_start + run;
+            i += run;
         }
         Ok(())
     }
 
     fn finish(&mut self) -> Result<(), D::Error> {
+        if self.old_current == self.old_end && self.new_current == self.new_end {
+            return self.d.finish();
+        }
         if self.use_raw_myers {
             myers::diff_deadline_raw(
                 self.d,
@@ -282,6 +332,33 @@ where
                 self.deadline,
             )
         }
+    }
+}
+
+#[test]
+fn test_patience_coalesces_contiguous_anchors() {
+    use crate::algorithms::Capture;
+
+    let old: alloc::vec::Vec<_> = (0..4096).collect();
+    let mut new = old.clone();
+    new[4095] = 4096;
+    let mut d = Capture::new();
+    diff_deadline_raw(&mut d, &old, 0..old.len(), &new, 0..new.len(), None).unwrap();
+    assert_eq!(d.ops().len(), 3);
+    assert_eq!(d.ops()[0].old_range(), 0..4095);
+    assert_eq!(d.ops()[0].new_range(), 0..4095);
+    assert_eq!(d.ops()[0].tag(), crate::DiffTag::Equal);
+
+    #[cfg(feature = "std")]
+    {
+        let mut d = Capture::new();
+        diff_deadline(
+            &mut d, &old, 0..old.len(), &old, 0..old.len(),
+            Some(Instant::now() + core::time::Duration::from_secs(60)),
+        ).unwrap();
+        assert_eq!(d.ops().len(), 1);
+        assert_eq!(d.ops()[0].old_range(), 0..old.len());
+        assert_eq!(d.ops()[0].tag(), crate::DiffTag::Equal);
     }
 }
 

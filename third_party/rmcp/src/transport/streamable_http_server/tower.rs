@@ -4,7 +4,7 @@ use std::{
     convert::Infallible,
     fmt::Display,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -15,12 +15,13 @@ use http::{HeaderMap, Method, Request, Response, header::ALLOW};
 use http_body::Body;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use pin_project_lite::pin_project;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use super::session::{
     EventStore, EventStoreError, RestoreOutcome, SessionId, SessionManager, SessionRestoreMarker,
-    SessionState, SessionStore,
+    SessionLease, SessionState, SessionStore,
 };
 use crate::{
     RoleServer,
@@ -31,7 +32,8 @@ use crate::{
         ProtocolVersion, RequestId, ServerConfig, ServerJsonRpcMessage, ServerResult,
     },
     service::{
-        NotificationContext, RequestContext, Service, negotiate_protocol_version,
+        AtomicU32RequestIdProvider, NotificationContext, Peer, RequestContext, Service,
+        negotiate_protocol_version,
         serve_directly_with_ct, serve_server_with_ct, uses_legacy_lifecycle,
     },
     transport::{
@@ -53,6 +55,7 @@ use crate::{
 /// Default maximum POST request body size (4 MiB).
 pub(crate) const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const STATELESS_STREAM_CHANNEL_CAPACITY: usize = 16;
+const DEFAULT_MAX_CONCURRENT_REQUEST_STREAMS: usize = 256;
 
 // HTTP lists and parameter lists may contain delimiters in quoted strings.
 // A quoted-pair keeps an escaped quote from ending the string.
@@ -211,8 +214,81 @@ impl From<BoxResponse> for ErrorResponse {
 }
 
 type HttpResult<T> = Result<T, ErrorResponse>;
-type RestoreResultSender = tokio::sync::watch::Sender<Option<bool>>;
-type PendingRestores = Arc<tokio::sync::RwLock<HashMap<SessionId, RestoreResultSender>>>;
+// Services constructed independently can still share a manager or durable
+// store. One process-wide gate per opaque session ID serializes readiness and
+// deletion across them; the table retains only live workers and operations.
+static SESSION_GATES: LazyLock<Mutex<HashMap<SessionId, Weak<SessionGateState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Default)]
+struct SessionGateState {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    revoked: CancellationToken,
+}
+
+#[derive(Clone)]
+struct SessionGate {
+    id: SessionId,
+    state: Arc<SessionGateState>,
+}
+
+struct SessionOperation {
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    gate: SessionGate,
+    store_revoked: Option<CancellationToken>,
+}
+
+impl SessionOperation {
+    fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let local = self.gate.state.revoked.clone();
+        let durable = self.store_revoked.clone();
+        async move {
+            if let Some(durable) = durable {
+                tokio::select! {
+                    _ = local.cancelled() => {}
+                    _ = durable.cancelled() => {}
+                }
+            } else {
+                local.cancelled().await;
+            }
+        }
+    }
+
+    async fn while_live<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => None,
+            value = work => Some(value),
+        }
+    }
+}
+
+impl SessionGate {
+    fn get(id: &SessionId) -> Self {
+        let mut gates = SESSION_GATES.lock().expect("session gates mutex");
+        let state = gates.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let state = Arc::new(SessionGateState::default());
+            gates.insert(id.clone(), Arc::downgrade(&state));
+            state
+        });
+        Self { id: id.clone(), state }
+    }
+
+    async fn acquire(id: &SessionId) -> SessionOperation {
+        let gate = Self::get(id);
+        let lock = gate.state.lock.clone().lock_owned().await;
+        SessionOperation { _lock: lock, gate, store_revoked: None }
+    }
+}
+
+impl Drop for SessionGate {
+    fn drop(&mut self) {
+        let mut gates = SESSION_GATES.lock().expect("session gates mutex");
+        if Arc::strong_count(&self.state) == 1 {
+            gates.remove(&self.id);
+        }
+    }
+}
 
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -251,8 +327,8 @@ pub struct StreamableHttpServerConfig {
     pub allowed_hosts: Vec<String>,
     /// Allowed browser origins for inbound `Origin` validation.
     ///
-    /// Defaults to an empty list, which disables Origin validation for backward
-    /// compatibility. A non-empty list enables validation. Requests carrying
+    /// Defaults to an empty list, which rejects requests carrying an Origin.
+    /// For browser clients, list their trusted origins. Requests carrying
     /// an `Origin` header must match per RFC 6454 `(scheme, host, port)`;
     /// missing-`Origin` requests still pass. Entries must include a scheme;
     /// `"null"` matches the browser's `Origin: null`.
@@ -265,8 +341,8 @@ pub struct StreamableHttpServerConfig {
     ///   deprecated: a future release will match only the scheme default
     ///   port. Use `:*` or an explicit port instead.
     ///
-    /// Call [`StreamableHttpServerConfig::enforce_origin_validation`] to enable
-    /// validation with an empty list, rejecting every present Origin value.
+    /// If trusted middleware already validates Origin, it can explicitly call
+    /// [`StreamableHttpServerConfig::disable_allowed_origins`] to delegate this check.
     /// examples:
     ///     allowed_origins = ["https://app.example.com:443", "http://localhost:*"]
     pub allowed_origins: Vec<String>,
@@ -274,11 +350,13 @@ pub struct StreamableHttpServerConfig {
     /// Optional external session store for cross-instance recovery.
     ///
     /// When set, [`SessionState`] (the client's `initialize` parameters) is
-    /// persisted after a successful handshake and deleted when the session
-    /// closes. On any subsequent request that arrives at an instance with no
-    /// in-memory session, the store is consulted: if an entry is found the
-    /// session is transparently restored so the client does not need to
-    /// re-initialize.
+    /// persisted after a successful initialize response and revoked on HTTP
+    /// DELETE. Local worker exit (including shutdown) does not revoke a
+    /// recoverable session; use a store retention policy to expire records.
+    /// A live load allows restoring a session without re-initializing it, and
+    /// registers a revocation observer before admitting work. Configured
+    /// stores must implement the atomic revocation and observation contract in
+    /// [`SessionStore`].
     ///
     /// # Example
     /// ```rust,ignore
@@ -299,6 +377,12 @@ pub struct StreamableHttpServerConfig {
     /// chunked transfer encoding, or HTTP version. Oversized payloads receive
     /// a `413 Payload Too Large` response.
     pub max_request_body_bytes: usize,
+    /// Maximum admitted JSON-RPC request POSTs, and independently the maximum
+    /// admitted SSE GETs, for this service. Slots are shared across clones and
+    /// held until the response completes or is dropped. Client notifications,
+    /// callback replies, and DELETE remain usable when quotas are full.
+    /// Defaults to 256 for each class; zero acts as one.
+    pub max_concurrent_request_streams: usize,
     /// Require stateless JSON-RPC request POSTs to carry per-request protocol
     /// signals before handler dispatch.
     ///
@@ -343,9 +427,10 @@ impl Default for StreamableHttpServerConfig {
             cancellation_token: CancellationToken::new(),
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
             allowed_origins: vec![],
-            validate_empty_origin_allowlist: false,
+            validate_empty_origin_allowlist: true,
             session_store: None,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_concurrent_request_streams: DEFAULT_MAX_CONCURRENT_REQUEST_STREAMS,
             stateless_protocol_metadata_required: false,
         }
     }
@@ -1058,6 +1143,17 @@ fn validate_standard_headers(
     Ok(())
 }
 
+fn status_response(status: http::StatusCode, message: &'static str) -> BoxResponse {
+    Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::from_static(message.as_bytes())).boxed())
+        .expect("valid response")
+}
+
+fn session_not_found_response() -> BoxResponse {
+    status_response(http::StatusCode::NOT_FOUND, "Not Found: Session not found")
+}
+
 fn forbidden_response(message: impl Into<String>) -> BoxResponse {
     Response::builder()
         .status(http::StatusCode::FORBIDDEN)
@@ -1129,16 +1225,35 @@ fn parse_origin_value(value: &str) -> Option<NormalizedOrigin> {
     if value.is_empty() {
         return None;
     }
-    if value.eq_ignore_ascii_case("null") {
+    if value == "null" {
         return Some(NormalizedOrigin::Null);
+    }
+    let (_, serialized_authority) = value.split_once("://")?;
+    // An Origin is a serialized scheme/host/port tuple, not a URL. Validate
+    // the original spelling before Uri can normalize any components.
+    if serialized_authority.contains(['/', '?', '#', '@', ','])
+        || serialized_authority.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return None;
     }
     let uri = http::Uri::try_from(value).ok()?;
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
     let authority = uri.authority()?;
+    let host = authority.host();
+    let suffix = serialized_authority.strip_prefix(host)?;
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let explicit = suffix.strip_prefix(':')?;
+        if explicit.is_empty() || !explicit.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(explicit.parse::<u16>().ok()?)
+    };
     Some(NormalizedOrigin::Tuple {
         scheme,
-        host: normalize_host(authority.host()),
-        port: authority.port_u16(),
+        host: normalize_host(host),
+        port,
     })
 }
 
@@ -1361,9 +1476,13 @@ fn validate_origin_header(
     if !config.validate_empty_origin_allowlist && config.allowed_origins.is_empty() {
         return Ok(());
     }
-    let Some(origin_header) = headers.get(http::header::ORIGIN) else {
+    let mut origins = headers.get_all(http::header::ORIGIN).iter();
+    let Some(origin_header) = origins.next() else {
         return Ok(());
     };
+    if origins.next().is_some() {
+        return Err(forbidden_response("Forbidden: Multiple Origin headers").into());
+    }
     let origin_str = origin_header
         .to_str()
         .inspect_err(|_| {
@@ -1473,12 +1592,9 @@ fn validate_origin_header(
 pub struct StreamableHttpService<S, M> {
     pub config: StreamableHttpServerConfig,
     session_manager: Arc<M>,
+    request_stream_slots: Arc<Semaphore>,
+    get_stream_slots: Arc<Semaphore>,
     service_factory: Arc<dyn Fn() -> Result<S, std::io::Error> + Send + Sync>,
-    /// Tracks in-progress session restores so that concurrent requests for the
-    /// same unknown session ID wait for the first restore to complete rather
-    /// than racing to replay the initialize handshake. `None` when no external
-    /// session store is configured (avoids allocating the map).
-    pending_restores: Option<PendingRestores>,
 }
 
 impl<S, M> Clone for StreamableHttpService<S, M> {
@@ -1486,8 +1602,9 @@ impl<S, M> Clone for StreamableHttpService<S, M> {
         Self {
             config: self.config.clone(),
             session_manager: self.session_manager.clone(),
+            request_stream_slots: self.request_stream_slots.clone(),
+            get_stream_slots: self.get_stream_slots.clone(),
             service_factory: self.service_factory.clone(),
-            pending_restores: self.pending_restores.clone(),
         }
     }
 }
@@ -1518,34 +1635,6 @@ where
     }
 }
 
-/// Guard used inside [`StreamableHttpService::try_restore_from_store`].
-///
-/// Ensures the `pending_restores` map entry is always cleaned up — even when
-/// the future is cancelled mid-await.
-///
-/// `result` defaults to `false` (failure / cancellation). Only the success path
-/// needs to set it to `true` before returning.
-struct PendingRestoreGuard {
-    pending_restores: PendingRestores,
-    session_id: SessionId,
-    watch_tx: RestoreResultSender,
-    /// The value that will be broadcast to waiting tasks on drop.
-    result: bool,
-}
-
-impl Drop for PendingRestoreGuard {
-    fn drop(&mut self) {
-        // `send` is synchronous — unblocks waiters immediately, no lock needed.
-        let _ = self.watch_tx.send(Some(self.result));
-        // Remove the map entry asynchronously (requires the async write lock).
-        let pending_restores = self.pending_restores.clone();
-        let session_id = self.session_id.clone();
-        tokio::spawn(async move {
-            pending_restores.write().await.remove(&session_id);
-        });
-    }
-}
-
 impl<S, M> StreamableHttpService<S, M>
 where
     S: crate::ServerHandler + Send + 'static,
@@ -1557,17 +1646,31 @@ where
         config: StreamableHttpServerConfig,
     ) -> Self {
         warn_on_portless_allowed_origins(&config.allowed_origins);
-        let pending_restores = config
-            .session_store
-            .is_some()
-            .then(|| Arc::new(tokio::sync::RwLock::new(HashMap::new())));
+        let limit = config
+            .max_concurrent_request_streams
+            .clamp(1, Semaphore::MAX_PERMITS);
         Self {
+            request_stream_slots: Arc::new(Semaphore::new(limit)),
+            get_stream_slots: Arc::new(Semaphore::new(limit)),
             config,
             session_manager,
             service_factory: Arc::new(service_factory),
-            pending_restores,
         }
     }
+    fn try_admit_request_stream(slots: &Arc<Semaphore>) -> HttpResult<Arc<OwnedSemaphorePermit>> {
+        slots
+            .clone()
+            .try_acquire_owned()
+            .map(Arc::new)
+            .map_err(|_| {
+                status_response(
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "Too many active MCP request streams",
+                )
+                .into()
+            })
+    }
+
     fn get_service(&self) -> Result<S, std::io::Error> {
         (self.service_factory)()
     }
@@ -1578,56 +1681,57 @@ where
         mut receiver: tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
         request_ct: CancellationToken,
         event_store: Arc<dyn EventStore>,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> ReceiverStream<ServerSseMessage> {
         let (sender, output) = tokio::sync::mpsc::channel(STATELESS_STREAM_CHANNEL_CAPACITY);
         let stream_id = uuid::Uuid::new_v4().to_string();
         let retry = self.config.sse_retry;
-        let server_ct = self.config.cancellation_token.child_token();
-
         tokio::spawn(async move {
-            let mut sender = Some(sender);
-            if let Some(retry) = retry
-                && let Err(error) = persist_and_forward_event(
-                    event_store.as_ref(),
-                    &stream_id,
-                    ServerSseMessage::retry(retry),
-                    &mut sender,
-                )
-                .await
-            {
-                tracing::error!(%stream_id, %error, "failed to persist SSE priming event");
-                request_ct.cancel();
-                return;
-            }
+            // Disconnected legacy clients can leave this producer running for
+            // resumption. Account for the original work until it completes.
+            let _permit = permit;
+            // Observe shutdown even while persistence or the bounded response
+            // queue is pending. A disconnected legacy client is different: it
+            // may resume, so losing the sender alone does not stop persistence.
+            let forward = async {
+                let mut sender = Some(sender);
+                if let Some(retry) = retry {
+                    persist_and_forward_event(
+                        event_store.as_ref(),
+                        &stream_id,
+                        ServerSseMessage::retry(retry),
+                        &mut sender,
+                    )
+                    .await?;
+                }
 
-            let mut first = first;
-            loop {
-                let message = if let Some(message) = first.take() {
-                    Some(message)
-                } else {
-                    tokio::select! {
-                        message = receiver.recv() => message,
-                        _ = server_ct.cancelled() => {
-                            request_ct.cancel();
-                            None
-                        }
+                let mut first = first;
+                loop {
+                    let message = match first.take() {
+                        Some(first) => Some(first),
+                        None => receiver.recv().await,
+                    };
+                    let Some(message) = message else { return Ok(()); };
+                    tracing::trace!(?message);
+                    persist_and_forward_event(
+                        event_store.as_ref(),
+                        &stream_id,
+                        ServerSseMessage::from_message(message),
+                        &mut sender,
+                    )
+                    .await?;
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = request_ct.cancelled() => {}
+                result = forward => {
+                    if let Err(error) = result {
+                        let error: EventStoreError = error;
+                        tracing::error!(%stream_id, %error, "failed to persist SSE event");
+                        request_ct.cancel();
                     }
-                };
-                let Some(message) = message else {
-                    break;
-                };
-                tracing::trace!(?message);
-                if let Err(error) = persist_and_forward_event(
-                    event_store.as_ref(),
-                    &stream_id,
-                    ServerSseMessage::from_message(message),
-                    &mut sender,
-                )
-                .await
-                {
-                    tracing::error!(%stream_id, %error, "failed to persist SSE event");
-                    request_ct.cancel();
-                    break;
                 }
             }
         });
@@ -1640,9 +1744,11 @@ where
         first: Option<ServerJsonRpcMessage>,
         receiver: tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
         request_ct: CancellationToken,
+        allow_legacy_resume: bool,
+        permit: Option<&Arc<OwnedSemaphorePermit>>,
     ) -> BoxResponse {
-        if let Some(event_store) = self.session_manager.event_store() {
-            let stream = self.persisted_stateless_stream(first, receiver, request_ct, event_store);
+        if allow_legacy_resume && let Some(event_store) = self.session_manager.event_store() {
+            let stream = self.persisted_stateless_stream(first, receiver, request_ct, event_store, permit.cloned());
             sse_stream_response(
                 stream,
                 self.config.sse_keep_alive,
@@ -1669,6 +1775,8 @@ where
         service: S,
         mut request: crate::model::JsonRpcRequest<ClientRequest>,
         parts: http::request::Parts,
+        allow_legacy_resume: bool,
+        permit: Option<&Arc<OwnedSemaphorePermit>>,
     ) -> HttpResult<BoxResponse> {
         let request_meta_malformed = !request
             .request
@@ -1682,7 +1790,7 @@ where
         // Give this stateless request its own cancellation token so a client
         // disconnect can cancel the in-flight handler (#857), as in the
         // non-negotiated stateless path below.
-        let request_ct = CancellationToken::new();
+        let request_ct = self.config.cancellation_token.child_token();
         let service = serve_directly_with_ct(
             NegotiatingStatelessHttpService(service),
             transport,
@@ -1731,7 +1839,7 @@ where
             return jsonrpc_message_response(first, status);
         }
 
-        Ok(self.stateless_sse_response(Some(first), receiver, request_ct))
+        Ok(self.stateless_sse_response(Some(first), receiver, request_ct, allow_legacy_resume, permit))
     }
 
     /// Looks up `name`'s input schema for SEP-2243 `Mcp-Param-*` validation.
@@ -1750,8 +1858,11 @@ where
     ///
     /// `init_done_tx`: when `Some`, the sender is fired after the handshake
     /// completes successfully, signalling to the caller that the session is
-    /// ready. Used by `try_restore_from_store` to synchronise with the restore
-    /// `initialize` replay; `handle_post` passes `None`.
+    /// ready. Used to synchronise with the restored `initialize` replay;
+    /// `handle_post` passes `None` for a new session.
+    ///
+    /// `store_revocation` completes when a durable observer signals revocation,
+    /// or stays pending for a session without an external store.
     fn spawn_session_worker(
         session_manager: Arc<M>,
         session_id: SessionId,
@@ -1759,28 +1870,50 @@ where
         transport: M::Transport,
         init_done_tx: Option<tokio::sync::oneshot::Sender<()>>,
         cancellation_token: CancellationToken,
-    ) where
+        gate: Option<SessionGate>,
+        store_revocation: impl Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> where
         S: crate::ServerHandler + Send + 'static,
         M: SessionManager,
     {
         tokio::spawn(async move {
-            let svc = serve_server_with_ct::<S, M::Transport, _, TransportAdapterIdentity>(
-                service,
-                transport,
-                cancellation_token,
-            )
-            .await;
-            match svc {
-                Ok(svc) => {
-                    if let Some(tx) = init_done_tx {
-                        let _ = tx.send(());
+            let worker_ct = cancellation_token.clone();
+            let serve = async move {
+                let svc = serve_server_with_ct::<S, M::Transport, _, TransportAdapterIdentity>(
+                    service, transport, worker_ct,
+                )
+                .await;
+                match svc {
+                    Ok(svc) => {
+                        if let Some(tx) = init_done_tx {
+                            let _ = tx.send(());
+                        }
+                        let _ = svc.waiting().await;
                     }
-                    let _ = svc.waiting().await;
+                    Err(e) => {
+                        tracing::error!("Failed to serve session: {e}");
+                        // Dropping init_done_tx (if Some) signals failure to the caller.
+                    }
                 }
-                Err(e) => {
-                    tracing::error!("Failed to serve session: {e}");
-                    // Dropping init_done_tx (if Some) signals failure to the caller.
+            };
+
+            tokio::pin!(serve);
+            if let Some(gate) = &gate {
+                let revoked = tokio::select! {
+                    biased;
+                    _ = gate.state.revoked.cancelled() => true,
+                    _ = store_revocation => {
+                        gate.state.revoked.cancel();
+                        true
+                    }
+                    _ = &mut serve => false,
+                };
+                if revoked {
+                    cancellation_token.cancel();
+                    serve.await;
                 }
+            } else {
+                serve.await;
             }
             let _ = session_manager
                 .close_session(&session_id)
@@ -1788,108 +1921,95 @@ where
                 .inspect_err(|e| {
                     tracing::error!("Failed to close session {session_id}: {e}");
                 });
-        });
+        })
     }
 
-    /// Attempt to restore a session from the external store.
-    ///
-    /// Returns `true` when the session is available and ready to serve the
-    /// current request (either just restored or already in memory). Returns
-    /// `false` when no store is configured or the session ID is unknown.
-    ///
-    /// Concurrent requests for the same unknown session ID are serialized: the
-    /// first caller performs the full restore and handshake replay while others
-    /// subscribe to a `watch` channel and wait, avoiding duplicate handshakes.
-    async fn try_restore_from_store(
+    /// Check durable validity and wait for a ready in-memory session. Return
+    /// the gate to the routing caller, keeping local DELETE ordered with
+    /// the operation that opens a response stream or dispatches a message.
+    async fn route_session(
         &self,
         session_id: &SessionId,
         parts: &http::request::Parts,
-    ) -> Result<bool, std::io::Error>
-    where
-        S: crate::ServerHandler + Send + 'static,
-        M: SessionManager,
-    {
-        // Both fields are Some iff a session store is configured.
-        let (Some(pending_restores), Some(store)) =
-            (&self.pending_restores, &self.config.session_store)
-        else {
-            return Ok(false);
+    ) -> Result<Option<SessionOperation>, std::io::Error> {
+        let mut operation = SessionGate::acquire(session_id).await;
+        let has_session = self.session_manager.has_session(session_id).await
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let Some(store) = &self.config.session_store else {
+            return Ok(has_session.then_some(operation));
         };
 
-        // Serialize concurrent restores for the same session ID.
-        // Write-lock once: if another task is already restoring, subscribe and wait;
-        // otherwise, register ourselves as the restoring task.
-        // Channel value: None = in progress, Some(true) = restored, Some(false) = not found/failed.
-        let (watch_tx, _watch_rx) = tokio::sync::watch::channel(None::<bool>);
-        {
-            let mut pending = pending_restores.write().await;
-            if let Some(tx) = pending.get(session_id) {
-                let mut rx = tx.subscribe();
-                drop(pending);
-                // Wait for the restore to finish, then propagate the outcome.
-                let result = rx
-                    .wait_for(|r| r.is_some())
-                    .await
-                    .map(|r| r.unwrap_or(false))
-                    .unwrap_or(false);
-                return Ok(result);
+        // A valid durable load is the admission boundary, even for a worker
+        // that is already running. Its lease also protects the pending request.
+        let lease = store.load(session_id).await.map_err(std::io::Error::other)?;
+        let Some(lease) = lease.filter(|lease| {
+            !lease.revoked.is_cancelled() && !operation.gate.state.revoked.is_cancelled()
+        }) else {
+            operation.gate.state.revoked.cancel();
+            if has_session {
+                self.session_manager.close_session(session_id).await
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
             }
-            pending.insert(session_id.clone(), watch_tx.clone());
+            return Ok(None);
+        };
+        operation.store_revoked = Some(lease.revoked.clone());
+        if has_session {
+            return Ok(Some(operation));
         }
 
-        // Guard: signals waiters and cleans up the map entry on drop
-        let mut guard = PendingRestoreGuard {
-            pending_restores: pending_restores.clone(),
-            session_id: session_id.clone(),
-            watch_tx: watch_tx.clone(),
-            result: false,
-        };
+        let service = self.get_service()?;
+        let parts = parts.clone();
+        let service_transport = self.clone();
+        // Once allocation starts, cleanup must outlive the HTTP request. If the
+        // initiator disconnects, other requests still wait on the same gate.
+        tokio::spawn(async move {
+            let ready = service_transport
+                .restore_session(&operation.gate, lease, parts, service)
+                .await?;
+            Ok(ready.then_some(operation))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
 
-        // --- Step 3: load from external store ---
-        let state = match store.load(session_id.as_ref()).await {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                return Ok(false);
-            }
-            Err(e) => {
-                tracing::error!(
-                    session_id = session_id.as_ref(),
-                    error = %e,
-                    "session store load failed during restore"
-                );
-                return Err(std::io::Error::other(e));
-            }
-        };
-
-        // --- Step 4: ask the session manager to allocate an in-memory worker ---
-        let transport = match self
-            .session_manager
-            .restore_session(session_id.clone())
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))
+    async fn restore_session(
+        &self,
+        gate: &SessionGate,
+        lease: SessionLease,
+        parts: http::request::Parts,
+        service: S,
+    ) -> Result<bool, std::io::Error> {
+        let session_id = &gate.id;
+        let server_ct = &self.config.cancellation_token;
+        if server_ct.is_cancelled() {
+            return Ok(false);
+        }
+        let store = self.config.session_store.as_ref().expect("restore has a store");
+        let SessionLease { state, revoked } = lease;
+        let transport = match self.session_manager.restore_session(session_id.clone()).await
+            .map_err(|error| std::io::Error::other(error.to_string()))?
         {
-            Ok(RestoreOutcome::Restored(t)) => t,
-            Ok(RestoreOutcome::AlreadyPresent) => {
-                // Invariant violation: pending_restores ensures only one task can call
-                // restore_session per session ID, so AlreadyPresent is impossible here.
-                return Err(std::io::Error::other(
-                    "restore_session returned AlreadyPresent unexpectedly; session manager might have modified the session store outside of the restore_session API",
-                ));
-            }
-            Ok(RestoreOutcome::NotSupported) => {
+            RestoreOutcome::Restored(transport) => transport,
+            RestoreOutcome::AlreadyPresent => {
+                // Allocation raced another manager. Its local handle is not
+                // evidence that the durable session is still live.
+                let live = tokio::select! {
+                    biased;
+                    _ = revoked.cancelled() => false,
+                    record = store.load(session_id) => record.map_err(std::io::Error::other)?
+                        .is_some_and(|lease| !lease.revoked.is_cancelled()),
+                };
+                if live {
+                    return Ok(true);
+                }
+                gate.state.revoked.cancel();
+                self.session_manager
+                    .close_session(session_id)
+                    .await
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
                 return Ok(false);
             }
-            Err(e) => {
-                return Err(e);
-            }
-        };
-
-        // --- Step 5: replay the MCP initialize handshake ---
-        let service = match self.get_service() {
-            Ok(s) => s,
-            Err(e) => {
-                return Err(e);
-            }
+            RestoreOutcome::NotSupported => return Ok(false),
         };
 
         // `serve_server` requires both the `initialize` request and the
@@ -1918,41 +2038,71 @@ where
         // Signal from the spawned task once serve_server finishes initialising.
         let (init_done_tx, init_done_rx) = tokio::sync::oneshot::channel::<()>();
 
-        Self::spawn_session_worker(
+        let request_ct = server_ct.child_token();
+        let worker = Self::spawn_session_worker(
             self.session_manager.clone(),
             session_id.clone(),
             service,
             transport,
             Some(init_done_tx),
-            self.config.cancellation_token.child_token(),
+            request_ct.clone(),
+            Some(gate.clone()),
+            revoked.clone().cancelled_owned(),
         );
 
-        self.session_manager
-            .initialize_session(session_id, restore_init)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        self.session_manager
-            .accept_message(session_id, restore_initialized)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        if init_done_rx.await.is_err() {
-            return Err(std::io::Error::other(
-                "serve_server initialization failed during restore",
-            ));
+        let handshake = async {
+            self.session_manager
+                .initialize_session(session_id, restore_init)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.session_manager
+                .accept_message(session_id, restore_initialized)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            init_done_rx.await.map_err(|_| {
+                std::io::Error::other("serve_server initialization failed during restore")
+            })?;
+            // An independent process can delete the record during the
+            // handshake. Do not route the held request after that deletion.
+            store.load(session_id).await
+                .map(|lease| lease.is_some_and(|lease| !lease.revoked.is_cancelled()))
+                .map_err(std::io::Error::other)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = revoked.cancelled() => {
+                gate.state.revoked.cancel();
+                Ok(false)
+            }
+            _ = request_ct.cancelled() => Ok(false),
+            result = handshake => result,
+        };
+        if !matches!(result, Ok(true)) {
+            request_ct.cancel();
+            // The worker owns map cleanup; do not release readiness until it
+            // has closed the old handle.
+            worker.await.map_err(std::io::Error::other)?;
         }
-
-        // Restore complete — wake any waiting concurrent requests.
-        guard.result = true;
-
-        tracing::debug!(
-            session_id = session_id.as_ref(),
-            "session restored from external store"
-        );
-        Ok(true)
+        result
     }
+
     pub async fn handle<B>(&self, request: Request<B>) -> Response<BoxBody<Bytes, Infallible>>
+    where
+        B: Body + Send + 'static,
+        B::Error: Display,
+    {
+        let unavailable = || status_response(http::StatusCode::SERVICE_UNAVAILABLE, "Server shutting down");
+        if self.config.cancellation_token.is_cancelled() {
+            return unavailable();
+        }
+        tokio::select! {
+            biased;
+            _ = self.config.cancellation_token.cancelled() => unavailable(),
+            response = self.handle_while_running(request) => response,
+        }
+    }
+
+    async fn handle_while_running<B>(&self, request: Request<B>) -> BoxResponse
     where
         B: Body + Send + 'static,
         B::Error: Display,
@@ -1972,7 +2122,10 @@ where
         let result = match method {
             Method::POST => self.handle_post(request).await,
             Method::GET if self.config.legacy_session_mode || supports_stateless_replay => {
-                self.handle_get(request).await
+                match Self::try_admit_request_stream(&self.get_stream_slots) {
+                    Ok(permit) => self.handle_get(request).await.map(|response| hold_sse_permit(response, permit)),
+                    Err(response) => Err(response),
+                }
             }
             Method::DELETE if self.config.legacy_session_mode => self.handle_delete(request).await,
             _ => {
@@ -2010,8 +2163,10 @@ where
                 .expect("valid response"));
         }
         let request_uses_legacy_protocol = is_legacy_request(None, request.headers())?;
-        let legacy_request = self.config.legacy_session_mode && request_uses_legacy_protocol;
-        if !legacy_request {
+        if !request_uses_legacy_protocol {
+            return Ok(method_not_allowed_response());
+        }
+        if !self.config.legacy_session_mode {
             let Some(last_event_id) = request
                 .headers()
                 .get(HEADER_LAST_EVENT_ID)
@@ -2025,8 +2180,15 @@ where
             let stream = match event_store.replay_events_after(last_event_id).await {
                 Ok(stream) => stream,
                 Err(error) => {
-                    tracing::warn!(%error, "stateless SSE resume failed, returning empty stream");
-                    Box::pin(futures::stream::empty())
+                    tracing::warn!(%error, "stateless SSE resume failed");
+                    let status = if error.downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        http::StatusCode::GONE
+                    } else {
+                        http::StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    return Ok(status_response(status, "SSE resume is unavailable"));
                 }
             };
             return Ok(sse_stream_response(
@@ -2044,27 +2206,12 @@ where
         let Some(session_id) = session_id else {
             return Ok(session_id_required_response());
         };
-        // check if session exists
-        let has_session = self
-            .session_manager
-            .has_session(&session_id)
-            .await
-            .map_err(internal_error_response("check session"))?;
         let (parts, _) = request.into_parts();
-        if !has_session {
-            // Attempt transparent cross-instance restore from external store.
-            let restored = self
-                .try_restore_from_store(&session_id, &parts)
-                .await
-                .map_err(internal_error_response("restore session"))?;
-            if !restored {
-                // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                return Ok(Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                    .expect("valid response"));
-            }
-        }
+        let Some(operation) = self.route_session(&session_id, &parts).await
+            .map_err(internal_error_response("route session"))?
+        else {
+            return Ok(session_not_found_response());
+        };
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(&parts.headers, false)?;
         // check if last event id is provided
@@ -2074,53 +2221,39 @@ where
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_owned());
         if let Some(last_event_id) = last_event_id {
-            match self
-                .session_manager
-                .resume(&session_id, last_event_id)
+            let Some(result) = operation
+                .while_live(self.session_manager.resume(&session_id, last_event_id))
                 .await
-            {
+            else {
+                return Ok(session_not_found_response());
+            };
+            match result {
                 Ok(stream) => {
                     return Ok(sse_stream_response(
-                        stream,
+                        stream.take_until(operation.cancelled()),
                         self.config.sse_keep_alive,
                         self.config.cancellation_token.child_token(),
                     ));
                 }
                 Err(e) => {
-                    // Return 200 with an immediately-closed empty stream.
-                    // Returning an HTTP error would cause EventSource to retry
-                    // with the same Last-Event-ID in an infinite loop. An empty
-                    // 200 cleanly terminates the EventSource without delivering
-                    // events from a different stream.
-                    tracing::warn!("Resume failed ({e}), returning empty stream");
-                    return Ok(sse_stream_response(
-                        futures::stream::empty(),
-                        None,
-                        self.config.cancellation_token.child_token(),
-                    ));
+                    tracing::warn!("Resume failed: {e}");
+                    return Ok(status_response(http::StatusCode::GONE, "SSE resume is unavailable"));
                 }
             }
         }
         // No Last-Event-ID — create standalone stream
-        let stream = self
-            .session_manager
-            .create_standalone_stream(&session_id)
+        let Some(result) = operation
+            .while_live(
+                self.session_manager
+                    .create_standalone_stream_with_retry(&session_id, self.config.sse_retry),
+            )
             .await
-            .map_err(internal_error_response("create standalone stream"))?;
-        let stream = if let Some(retry) = self.config.sse_retry {
-            let priming = if self.session_manager.event_store().is_some() {
-                ServerSseMessage::retry(retry)
-            } else {
-                ServerSseMessage::priming("0", retry)
-            };
-            futures::stream::once(async move { priming })
-                .chain(stream)
-                .left_stream()
-        } else {
-            stream.right_stream()
+        else {
+            return Ok(session_not_found_response());
         };
+        let stream = result.map_err(internal_error_response("create standalone stream"))?;
         Ok(sse_stream_response(
-            stream,
+            stream.take_until(operation.cancelled()),
             self.config.sse_keep_alive,
             self.config.cancellation_token.child_token(),
         ))
@@ -2170,11 +2303,29 @@ where
 
         // json deserialize request body
         let (part, body) = request.into_parts();
-        let mut message = match expect_json(body, self.config.max_request_body_bytes).await {
+        let message = match expect_json(body, self.config.max_request_body_bytes).await {
             Ok(message) => message,
             Err(response) => return Ok(response),
         };
 
+        let permit = if matches!(&message, ClientJsonRpcMessage::Request(_)) {
+            Some(Self::try_admit_request_stream(&self.request_stream_slots)?)
+        } else {
+            None
+        };
+        let response = self.handle_post_message(part, message, permit.as_ref()).await?;
+        Ok(match permit {
+            Some(permit) => hold_sse_permit(response, permit),
+            None => response,
+        })
+    }
+
+    async fn handle_post_message(
+        &self,
+        part: http::request::Parts,
+        mut message: ClientJsonRpcMessage,
+        permit: Option<&Arc<OwnedSemaphorePermit>>,
+    ) -> HttpResult<BoxResponse> {
         let use_session =
             self.config.legacy_session_mode && is_legacy_request(Some(&message), &part.headers)?;
 
@@ -2186,25 +2337,11 @@ where
                 .and_then(|v| v.to_str().ok());
             if let Some(session_id) = session_id {
                 let session_id = session_id.to_owned().into();
-                let has_session = self
-                    .session_manager
-                    .has_session(&session_id)
-                    .await
-                    .map_err(internal_error_response("check session"))?;
-                if !has_session {
-                    // Attempt transparent cross-instance restore from external store.
-                    let restored = self
-                        .try_restore_from_store(&session_id, &part)
-                        .await
-                        .map_err(internal_error_response("restore session"))?;
-                    if !restored {
-                        // MCP spec: server MUST respond with 404 Not Found for terminated/unknown sessions
-                        return Ok(Response::builder()
-                            .status(http::StatusCode::NOT_FOUND)
-                            .body(Full::new(Bytes::from("Not Found: Session not found")).boxed())
-                            .expect("valid response"));
-                    }
-                }
+                let Some(operation) = self.route_session(&session_id, &part).await
+                    .map_err(internal_error_response("route session"))?
+                else {
+                    return Ok(session_not_found_response());
+                };
 
                 // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
                 let has_per_request_version = message_has_per_request_protocol_version(&message);
@@ -2231,13 +2368,15 @@ where
                         // Priming for request-wise streams is handled by the
                         // session layer (SessionManager::create_stream) which
                         // has access to the http_request_id for correct event IDs.
-                        let stream = self
-                            .session_manager
-                            .create_stream(&session_id, message)
+                        let Some(result) = operation
+                            .while_live(self.session_manager.create_stream(&session_id, message))
                             .await
-                            .map_err(internal_error_response("get session"))?;
+                        else {
+                            return Ok(session_not_found_response());
+                        };
+                        let stream = result.map_err(internal_error_response("get session"))?;
                         Ok(sse_stream_response(
-                            stream,
+                            stream.take_until(operation.cancelled()),
                             self.config.sse_keep_alive,
                             self.config.cancellation_token.child_token(),
                         ))
@@ -2246,10 +2385,13 @@ where
                     | ClientJsonRpcMessage::Response(_)
                     | ClientJsonRpcMessage::Error(_) => {
                         // handle notification
-                        self.session_manager
-                            .accept_message(&session_id, message)
+                        let Some(result) = operation
+                            .while_live(self.session_manager.accept_message(&session_id, message))
                             .await
-                            .map_err(internal_error_response("accept message"))?;
+                        else {
+                            return Ok(session_not_found_response());
+                        };
+                        result.map_err(internal_error_response("accept message"))?;
                         Ok(accepted_response())
                     }
                 }
@@ -2274,7 +2416,7 @@ where
                         .get_service()
                         .map_err(internal_error_response("get service"))?;
                     return self
-                        .serve_negotiated_request_directly(service, request, part)
+                        .serve_negotiated_request_directly(service, request, part, true, permit)
                         .await;
                 }
                 // SEP-2243: run the standard-header validator on the initialize
@@ -2316,15 +2458,32 @@ where
                     .create_session()
                     .await
                     .map_err(internal_error_response("create session"))?;
-                // spawn a task to serve the session
+                let session_ct = self.config.cancellation_token.child_token();
+                let cancel_unpublished = session_ct.clone().drop_guard();
+                let gate = self.config.session_store.as_ref().map(|_| SessionGate::get(&session_id));
+                let (revocation_tx, revocation_rx) =
+                    gate.as_ref().map(|_| tokio::sync::oneshot::channel()).unzip();
                 Self::spawn_session_worker(
                     self.session_manager.clone(),
                     session_id.clone(),
                     service,
                     transport,
                     None,
-                    self.config.cancellation_token.child_token(),
+                    session_ct,
+                    gate.clone(),
+                    async move {
+                        if let Some(rx) = revocation_rx {
+                            if let Ok(revoked) = rx.await {
+                                return CancellationToken::cancelled_owned(revoked).await;
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    },
                 );
+                let _operation = match &gate {
+                    Some(gate) => Some(gate.state.lock.lock().await),
+                    None => None,
+                };
                 // get initialize response
                 let response = self
                     .session_manager
@@ -2332,27 +2491,28 @@ where
                     .await
                     .map_err(internal_error_response("create stream"))?;
                 // Persist session state to external store after a successful handshake.
-                if let (Some(store), Some(params)) =
-                    (&self.config.session_store, stored_init_params)
-                {
-                    let state = SessionState {
-                        initialize_params: params,
-                    };
-                    let _ = store
-                        .store(session_id.as_ref(), &state)
-                        .await
-                        .inspect_err(|e| {
-                            tracing::warn!(
-                                "Failed to persist session {} to store: {e}",
-                                session_id
-                            );
-                        });
+                if matches!(response, ServerJsonRpcMessage::Response(_)) {
+                    if let (Some(store), Some(params)) =
+                        (&self.config.session_store, stored_init_params)
+                    {
+                        let state = SessionState::new(params);
+                        let revoked = store.store(session_id.as_ref(), &state).await
+                            .map_err(internal_error_response("persist session"))?;
+                        if revoked.is_cancelled() {
+                            return Err(session_not_found_response().into());
+                        }
+                        // If the local worker already exited, leave the durable
+                        // record valid for restoration on another instance.
+                        let _ = revocation_tx.expect("durable worker has a watcher").send(revoked);
+                    }
+                    cancel_unpublished.disarm();
                 }
                 let stream =
                     futures::stream::once(async move { ServerSseMessage::from_message(response) });
                 // Prepend priming event if sse_retry configured
                 let stream = if let Some(retry) = self.config.sse_retry {
-                    let priming = ServerSseMessage::priming("0", retry);
+                    // Initialize's synthetic hint is not in a replay buffer.
+                    let priming = ServerSseMessage::retry(retry);
                     futures::stream::once(async move { priming })
                         .chain(stream)
                         .left_stream()
@@ -2407,13 +2567,14 @@ where
             })?;
             validate_request_protocol_version_meta(&part.headers, &message)?;
             validate_required_protocol_meta(&self.config, &message)?;
+            let allow_legacy_resume = is_legacy_request(Some(&message), &part.headers)?;
             match message {
                 ClientJsonRpcMessage::Request(mut request) => {
                     let negotiates_per_request = has_per_request_version
                         || matches!(&request.request, ClientRequest::DiscoverRequest(_));
                     if negotiates_per_request {
                         return self
-                            .serve_negotiated_request_directly(service, request, part)
+                            .serve_negotiated_request_directly(service, request, part, allow_legacy_resume, permit)
                             .await;
                     }
                     // Build a peer_info so context.protocol_version() works inside handlers.
@@ -2429,7 +2590,7 @@ where
                     // Give this stateless request its own cancellation token so an
                     // unpersisted response can cancel the in-flight handler on
                     // disconnect (#857).
-                    let request_ct = CancellationToken::new();
+                    let request_ct = self.config.cancellation_token.child_token();
                     let service = serve_directly_with_ct(
                         NegotiatingStatelessHttpService(service),
                         transport,
@@ -2473,23 +2634,46 @@ where
                             message,
                             ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
                         ) {
-                            let body = serde_json::to_vec(&message).map_err(|e| {
-                                internal_error_response("serialize json response")(e)
-                            })?;
-                            Ok(Response::builder()
-                                .status(http::StatusCode::OK)
-                                .header(http::header::CONTENT_TYPE, JSON_MIME_TYPE)
-                                .body(Full::new(Bytes::from(body)).boxed())
-                                .expect("valid response"))
+                            // Same terminal cleanup as the negotiated JSON path.
+                            request_ct.cancel();
+                            jsonrpc_message_response(message, http::StatusCode::OK)
                         } else {
-                            Ok(self.stateless_sse_response(Some(message), receiver, request_ct))
+                            Ok(self.stateless_sse_response(Some(message), receiver, request_ct, allow_legacy_resume, permit))
                         }
                     } else {
-                        Ok(self.stateless_sse_response(None, receiver, request_ct))
+                        Ok(self.stateless_sse_response(None, receiver, request_ct, allow_legacy_resume, permit))
                     }
                 }
-                ClientJsonRpcMessage::Notification(_notification) => {
-                    // ignore
+                ClientJsonRpcMessage::Notification(notification) => {
+                    // Modern Streamable HTTP has no client-to-server notification
+                    // lifecycle. Continue accepting these without dispatch for
+                    // compatibility, but dispatch valid legacy notifications.
+                    if allow_legacy_resume {
+                        let peer_info = Self::peer_info_from_headers(&part.headers);
+                        let (peer, outbound) = Peer::<RoleServer>::new(
+                            Arc::new(AtomicU32RequestIdProvider::default()),
+                            Some(peer_info),
+                        );
+                        // An HTTP 202 has no response stream or outbound peer.
+                        drop(outbound);
+                        let mut notification = notification.notification;
+                        let mut extensions = std::mem::take(notification.extensions_mut());
+                        extensions.insert(part);
+                        let meta = std::mem::take(notification.get_meta_mut());
+                        let context = NotificationContext { peer, meta, extensions };
+                        let server_ct = self.config.cancellation_token.child_token();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = server_ct.cancelled() => {}
+                                result = service.handle_notification(notification, context) => {
+                                    if let Err(error) = result {
+                                        tracing::warn!(%error, "stateless notification failed");
+                                    }
+                                }
+                            }
+                        });
+                    }
                     Ok(accepted_response())
                 }
                 // A stateless request has no pending server-to-client request to answer.
@@ -2522,17 +2706,22 @@ where
         };
         // Validate MCP-Protocol-Version header (per 2025-06-18 spec)
         validate_protocol_version_header(request.headers(), false)?;
-        // close session
+        let operation = SessionGate::acquire(&session_id).await;
+        // Remove the durable record first: a failed deletion is not a
+        // completed termination and must not abandon a still-valid session.
+        let found = if let Some(store) = &self.config.session_store {
+            store.revoke(&session_id).await.map_err(internal_error_response("delete session"))?
+        } else {
+            self.session_manager.has_session(&session_id).await
+                .map_err(internal_error_response("check session"))?
+        };
+        operation.gate.state.revoked.cancel();
         self.session_manager
             .close_session(&session_id)
             .await
             .map_err(internal_error_response("close session"))?;
-        // Remove from external store: a DELETE means the client intentionally
-        // ends the session, so the store entry is no longer needed.
-        if let Some(store) = &self.config.session_store {
-            let _ = store.delete(session_id.as_ref()).await.inspect_err(|e| {
-                tracing::warn!("Failed to delete session {} from store: {e}", session_id);
-            });
+        if !found {
+            return Ok(session_not_found_response());
         }
         Ok(accepted_response())
     }
@@ -2550,21 +2739,67 @@ where
         request: &crate::model::JsonRpcRequest<ClientRequest>,
         headers: &HeaderMap,
     ) -> Option<InitializeRequestParams> {
-        let version = if let ClientRequest::InitializeRequest(ref init) = request.request {
-            init.params.protocol_version.clone()
-        } else {
-            headers
-                .get(HEADER_MCP_PROTOCOL_VERSION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
-                .unwrap_or(ProtocolVersion::V_2025_03_26)
-        };
-        Some(InitializeRequestParams {
+        if let ClientRequest::InitializeRequest(init) = &request.request {
+            return Some(init.params.clone());
+        }
+        Some(Self::peer_info_from_headers(headers))
+    }
+
+    fn peer_info_from_headers(headers: &HeaderMap) -> InitializeRequestParams {
+        let version = headers
+            .get(HEADER_MCP_PROTOCOL_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_owned())).ok())
+            .unwrap_or(ProtocolVersion::V_2025_03_26);
+        InitializeRequestParams {
             meta: None,
             protocol_version: version,
             capabilities: ClientCapabilities::default(),
             client_info: Implementation::default(),
+        }
+    }
+}
+
+/// A response body owns admission until HTTP finishes reading it or disconnects.
+fn hold_sse_permit(response: BoxResponse, permit: Arc<OwnedSemaphorePermit>) -> BoxResponse {
+    if !response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|value| {
+            value
+                .to_str()
+                .is_ok_and(|value| value.starts_with(EVENT_STREAM_MIME_TYPE))
         })
+    {
+        return response;
+    }
+    response.map(|body| {
+        AdmittedSseBody {
+            inner: body,
+            permit: Some(permit),
+        }
+        .boxed()
+    })
+}
+
+struct AdmittedSseBody {
+    inner: BoxBody<Bytes, Infallible>,
+    permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl Body for AdmittedSseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+        let result = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(result, Poll::Ready(None)) {
+            self.permit.take();
+        }
+        result
     }
 }
 
@@ -2611,3 +2846,28 @@ impl<S: Stream> Stream for CancelOnDisconnect<S> {
         polled
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn admission_slot_is_retained_until_sse_body_ends_or_drops() {
+    let slots = Arc::new(Semaphore::new(1));
+    let mut response = hold_sse_permit(
+        sse_stream_response(futures::stream::empty(), None, CancellationToken::new()),
+        Arc::new(slots.clone().try_acquire_owned().unwrap()),
+    );
+    assert!(slots.try_acquire().is_err());
+    assert!(response.body_mut().frame().await.is_none());
+    assert!(slots.try_acquire().is_ok());
+
+    let response = hold_sse_permit(
+        sse_stream_response(futures::stream::pending(), None, CancellationToken::new()),
+        Arc::new(slots.clone().try_acquire_owned().unwrap()),
+    );
+    assert!(slots.try_acquire().is_err());
+    drop(response);
+    assert!(slots.try_acquire().is_ok());
+}
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod audit_server_tests;

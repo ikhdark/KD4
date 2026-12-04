@@ -16,10 +16,12 @@ Maintained deltas:
 - codex-api: bind the connector callback to the physical HTTP send attempt.
   Sockets keep only a weak reference; returned response bodies do not retain it.
 
-Keep these source-matched patches when upgrading all three releases. Never label
-connection-scoped raw socket activity as a particular HTTP/2 stream, body upload,
-download, provider computation or TCP RTT. Socket polls include readiness waits;
-wire bytes can include TLS handshakes and HTTP framing. Actual upstream-native
+Keep these source-matched diagnostic patches when upgrading those releases. Never label
+connection-scoped setup or raw socket activity as a particular HTTP/2 stream,
+body upload, download, provider computation or TCP RTT. A socket event measures
+an I/O direction's polling episode, including readiness waits and any gaps if an
+outer future was cancelled. It is not the latency of one application operation.
+Wire bytes can include TLS handshakes and HTTP framing. Actual upstream-native
 TLS, QUIC/HTTP3, WASM, local pipes and opaque SOCKS raw I/O are not covered by the
 Rustls/raw-TCP instrumentation. Missing rows are unknown, not zero duration.
 
@@ -28,3 +30,19 @@ overflow marker per observed connection, plus existing turn/journal caps. Contex
 observers; no global callback singleton or request-retaining socket is added.
 TLS verification, proxy routing, retry policy, scheduling and cancellation stay
 with their existing owners. Abandoned phase futures record censored outcomes.
+
+HTTP/3 lifecycle adapter:
+- h3-quinn 0.0.10 is vendored from the Cargo registry. Reqwest automatically
+  uses this adapter for HTTP/3. It exposes a connection-local Quinn stop
+  notification for each locally opened request stream, so the uploader can
+  release its body even when the producer is pending. Registrations are
+  removed on take or stream drop; the adapter spawns no tasks.
+- The HTTP/3 lifecycle adapter does not expand diagnostic instrumentation
+  coverage. Reqwest remains responsible for request and response lifetimes.
+
+DNS address delivery:
+- Reqwest's Hickory resolver yields A and AAAA answers independently for the
+  same DNS search candidate. Hyper-util TCP, local SOCKS, and the HTTP/3
+  connector can start on the first usable family and retain the late family
+  for fallback. The existing complete-result path remains available to
+  system and custom resolvers and DNS overrides; remote SOCKS DNS is unchanged.

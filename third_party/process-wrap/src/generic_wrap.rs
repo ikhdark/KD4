@@ -3,6 +3,73 @@
 	allow(unused_macros, unused_imports)
 )]
 
+#[cfg(all(windows, any(feature = "std", feature = "tokio1")))]
+pub(crate) struct SpawnRollback(Option<::std::os::windows::io::OwnedHandle>);
+
+#[cfg(all(windows, any(feature = "std", feature = "tokio1")))]
+impl SpawnRollback {
+	pub(crate) fn new(
+		handle: ::std::os::windows::io::BorrowedHandle<'_>,
+	) -> ::std::io::Result<Self> {
+		match handle.try_clone_to_owned() {
+			Ok(owned) => Ok(Self(Some(owned))),
+			Err(error) => {
+				Self::stop(handle);
+				Err(error)
+			}
+		}
+	}
+
+	pub(crate) fn disarm(&mut self) {
+		self.0 = None;
+	}
+
+	fn stop(handle: ::std::os::windows::io::BorrowedHandle<'_>) {
+		use ::std::os::windows::io::AsRawHandle;
+		use ::windows::Win32::{
+			Foundation::HANDLE,
+			System::Threading::{TerminateProcess, WaitForSingleObject},
+		};
+		let handle = HANDLE(handle.as_raw_handle());
+		// SAFETY: the borrowed handle remains live and represents the spawned process.
+		unsafe {
+			if TerminateProcess(handle, 1).is_ok() {
+				WaitForSingleObject(handle, u32::MAX);
+			}
+		}
+	}
+}
+
+#[cfg(all(windows, any(feature = "std", feature = "tokio1")))]
+impl Drop for SpawnRollback {
+	fn drop(&mut self) {
+		use ::std::os::windows::io::AsHandle;
+		if let Some(handle) = &self.0 {
+			Self::stop(handle.as_handle());
+		}
+	}
+}
+
+#[cfg(all(
+	windows,
+	feature = "job-object",
+	any(feature = "std", feature = "tokio1")
+))]
+pub(crate) struct JobRollback(pub(crate) Option<crate::windows::JobObjectHandle>);
+
+#[cfg(all(
+	windows,
+	feature = "job-object",
+	any(feature = "std", feature = "tokio1")
+))]
+impl Drop for JobRollback {
+	fn drop(&mut self) {
+		if let Some(job) = &self.0 {
+			let _ = job.terminate(1);
+		}
+	}
+}
+
 macro_rules! Wrap {
 	($command:ty, $child:ty, $childer:ident, $first_child_wrapper:expr) => {
 		trait ErasedCommandWrapper: ::std::fmt::Debug + Send + Sync {
@@ -31,7 +98,7 @@ macro_rules! Wrap {
 		#[doc = concat!("[`", stringify!($command), "`].")]
 		#[derive(Debug)]
 		pub struct CommandWrap {
-			command: $command,
+			command: Option<$command>,
 			wrappers: ::indexmap::IndexMap<
 				::std::any::TypeId,
 				Option<Box<dyn ErasedCommandWrapper>>,
@@ -52,24 +119,28 @@ macro_rules! Wrap {
 				let mut command = <$command>::new(program);
 				init(&mut command);
 				Self {
-					command,
+					command: Some(command),
 					wrappers: ::indexmap::IndexMap::new(),
 				}
 			}
 
 			/// Get a reference to the wrapped command.
+			///
+			/// # Panics
+			/// Panics from `pre_spawn` or `post_spawn`, which receive the command as a
+			/// separate mutable reference. The command is available again in `wrap_child`.
 			pub fn command(&self) -> &$command {
-				&self.command
+				self.command.as_ref().expect("use the command argument in pre_spawn or post_spawn")
 			}
 
 			/// Get a mutable reference to the wrapped command.
 			pub fn command_mut(&mut self) -> &mut $command {
-				&mut self.command
+				self.command.as_mut().expect("command is not borrowed by a hook")
 			}
 
 			/// Get the wrapped command.
 			pub fn into_command(self) -> $command {
-				self.command
+				self.command.expect("command is not borrowed by a hook")
 			}
 
 			/// Add a wrapper to the command.
@@ -161,6 +232,8 @@ macro_rules! Wrap {
 				&mut self,
 				mut child: Box<dyn $childer>,
 			) -> ::std::io::Result<Box<dyn $childer>> {
+				#[cfg(all(windows, feature = "job-object"))]
+				let mut job_rollback = $crate::generic_wrap::JobRollback(None);
 				for index in 0..self.wrappers.len() {
 					#[cfg(feature = "tracing")]
 					{
@@ -173,8 +246,19 @@ macro_rules! Wrap {
 					child = self.with_wrapper_at(index, |wrapper, core| {
 						wrapper.wrap_child(child, core)
 					})?;
+					#[cfg(all(windows, feature = "job-object"))]
+					if let Some(job_child) =
+						(child.as_ref() as &dyn ::std::any::Any).downcast_ref::<super::JobObjectChild>()
+					{
+						// A later consuming hook can drop this wrapper even on error.
+						job_rollback.0 = Some(job_child.job_handle().clone());
+					}
 				}
 
+				#[cfg(all(windows, feature = "job-object"))]
+				{
+					job_rollback.0 = None;
+				}
 				Ok(child)
 			}
 
@@ -186,12 +270,12 @@ macro_rules! Wrap {
 					&mut $command,
 				) -> ::std::io::Result<T>,
 			) -> ::std::io::Result<T> {
-				let mut command = ::std::mem::replace(&mut self.command, <$command>::new(""));
+				let mut command = self.command.take().expect("command is not borrowed by a hook");
 				let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
 					invoke(self, &mut command)
 				}));
 
-				self.command = command;
+				self.command = Some(command);
 
 				match result {
 					Ok(result) => result,
@@ -204,7 +288,7 @@ macro_rules! Wrap {
 				&mut self,
 				command: &mut $command,
 				spawner: impl FnOnce(&mut $command) -> ::std::io::Result<$child>,
-			) -> ::std::io::Result<Box<dyn $childer>> {
+			) -> ::std::io::Result<$child> {
 				self.run_pre_spawn(command)?;
 
 				let mut child = spawner(command)?;
@@ -222,25 +306,7 @@ macro_rules! Wrap {
 					})?;
 				}
 
-				let child = Box::new(
-					#[allow(clippy::redundant_closure_call)]
-					$first_child_wrapper(child),
-				) as Box<dyn $childer>;
-
-				self.run_wrap_child(child)
-			}
-
-			#[inline]
-			fn spawn_with_child_inner(
-				&mut self,
-				command: &mut $command,
-				spawner: impl FnOnce(
-					&mut $command,
-				) -> ::std::io::Result<Box<dyn $childer>>,
-			) -> ::std::io::Result<Box<dyn $childer>> {
-				self.run_pre_spawn(command)?;
-				let child = spawner(command)?;
-				self.run_wrap_child(child)
+				Ok(child)
 			}
 
 			/// Spawn the command, returning a `Child` that can be interacted with.
@@ -266,7 +332,32 @@ macro_rules! Wrap {
 				&mut self,
 				spawner: impl FnOnce(&mut $command) -> ::std::io::Result<$child>,
 			) -> ::std::io::Result<Box<dyn $childer>> {
-				self.with_command(|core, command| core.spawn_inner(command, spawner))
+				#[cfg(windows)]
+				let mut rollback = None;
+				#[cfg(windows)]
+				let has_hooks = !self.wrappers.is_empty();
+				let child = self.with_command(|core, command| {
+					core.spawn_inner(command, |command| {
+						let child = spawner(command)?;
+						#[cfg(windows)]
+						if has_hooks {
+							rollback = $childer::process_handle(&child)
+								.map($crate::generic_wrap::SpawnRollback::new)
+								.transpose()?;
+						}
+						Ok(child)
+					})
+				})?;
+				let child = Box::new(
+					#[allow(clippy::redundant_closure_call)]
+					$first_child_wrapper(child),
+				) as Box<dyn $childer>;
+				let child = self.run_wrap_child(child)?;
+				#[cfg(windows)]
+				if let Some(rollback) = &mut rollback {
+					rollback.disarm();
+				}
+				Ok(child)
 			}
 
 			/// Spawn the command using a custom boxed-child spawner function.
@@ -283,9 +374,25 @@ macro_rules! Wrap {
 					&mut $command,
 				) -> ::std::io::Result<Box<dyn $childer>>,
 			) -> ::std::io::Result<Box<dyn $childer>> {
-				self.with_command(|core, command| {
-					core.spawn_with_child_inner(command, spawner)
-				})
+				let child = self.with_command(|core, command| {
+					core.run_pre_spawn(command)?;
+					spawner(command)
+				})?;
+				#[cfg(windows)]
+				let mut rollback = if self.wrappers.is_empty() {
+					None
+				} else {
+					child.process_handle()
+						.or_else(|| child.try_inner_child().and_then($childer::process_handle))
+						.map($crate::generic_wrap::SpawnRollback::new)
+						.transpose()?
+				};
+				let child = self.run_wrap_child(child)?;
+				#[cfg(windows)]
+				if let Some(rollback) = &mut rollback {
+					rollback.disarm();
+				}
+				Ok(child)
 			}
 
 			/// Check if a wrapper of a given type is present.
@@ -320,7 +427,7 @@ macro_rules! Wrap {
 		impl From<Command> for CommandWrap {
 			fn from(command: $command) -> Self {
 				Self {
-					command,
+					command: Some(command),
 					wrappers: ::indexmap::IndexMap::new(),
 				}
 			}
@@ -362,7 +469,8 @@ macro_rules! Wrap {
 			/// reference gives access to data from other wrappers; for example, that's how
 			/// `CreationFlags` on Windows works along with `JobObject`.
 			///
-			/// Defaut impl: no-op.
+			/// Use the supplied `command` argument instead of `core.command()` in this hook.
+			/// Default impl: no-op.
 			fn pre_spawn(&mut self, _command: &mut $command, _core: &CommandWrap) -> Result<()> {
 				Ok(())
 			}
@@ -373,6 +481,8 @@ macro_rules! Wrap {
 			/// how `CreationFlags` on Windows works along with `JobObject`.
 			///
 			/// Default: no-op.
+			/// Use the supplied `command` argument instead of `core.command()` in this hook.
+			/// On Windows the framework attempts to terminate the process if a hook fails.
 			fn post_spawn(&mut self, _command: &mut $command, _child: &mut $child, _core: &CommandWrap) -> Result<()> {
 				Ok(())
 			}
@@ -388,6 +498,11 @@ macro_rules! Wrap {
 			/// how `CreationFlags` on Windows works along with `JobObject`.
 			///
 			/// Default: no-op (ie, returns the child unchanged).
+			/// The real command is available through `core.command()`. This hook consumes the
+			/// child: if it returns an error or panics, it must arrange for resources it owns
+			/// to be cleaned up. On Windows the framework also attempts to terminate a native
+			/// process, including custom children exposing a process handle with termination
+			/// and synchronization rights.
 			fn wrap_child(
 				&mut self,
 				child: Box<dyn $childer>,

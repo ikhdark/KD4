@@ -17,7 +17,7 @@ use crate::keywords::Keyword;
 pub enum LocationSegment<'a> {
     /// Property name within a JSON object.
     Property(Cow<'a, str>),
-    /// JSON Schema keyword.
+    /// Array index, or a canonical decimal token from context-free path iteration.
     Index(usize),
 }
 
@@ -737,18 +737,46 @@ impl Location {
         self.0.as_bytes()
     }
 
+    /// Collect the segments using the context-free classification of [`Self::segments`].
     #[must_use]
     pub fn iter(&self) -> std::vec::IntoIter<LocationSegment<'_>> {
         <&Self as IntoIterator>::into_iter(self)
     }
-    /// Iterate the segments without materializing them.
+    /// Iterate the segments without collecting them.
+    ///
+    /// For compatibility, a canonical decimal token that fits in a `usize` is
+    /// returned as an index, even if it names an object property. A JSON Pointer
+    /// does not encode the type of its parent container. To inspect exact tokens,
+    /// use [`Self::tokens`]; to traverse an instance, use [`Self::resolve`].
     pub fn segments(&self) -> impl Iterator<Item = LocationSegment<'_>> + Clone {
-        self.as_str().split('/').filter(|p| !p.is_empty()).map(|p| {
-            p.parse::<usize>().map_or_else(
-                |_| LocationSegment::Property(unescape_segment(p)),
-                LocationSegment::Index,
-            )
+        self.tokens().map(|token| {
+            let bytes = token.as_bytes();
+            if matches!(bytes, [b'0'] | [b'1'..=b'9', ..]) && bytes.iter().all(u8::is_ascii_digit) {
+                if let Ok(index) = token.parse::<usize>() {
+                    return LocationSegment::Index(index);
+                }
+            }
+            LocationSegment::Property(token)
         })
+    }
+
+    /// Iterate the exact, unescaped RFC 6901 reference tokens in this pointer.
+    ///
+    /// The root has no tokens. Empty property names are preserved, as are the
+    /// original spellings of numeric tokens.
+    pub fn tokens(&self) -> impl Iterator<Item = Cow<'_, str>> + Clone {
+        self.as_str()
+            .strip_prefix('/')
+            .into_iter()
+            .flat_map(|path| path.split('/'))
+            .map(unescape_segment)
+    }
+
+    /// Resolve the pointer against an instance, interpreting each token according to
+    /// its parent container (a string key in an object or an index in an array).
+    #[must_use]
+    pub fn resolve<'a>(&self, instance: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+        instance.pointer(self.as_str())
     }
 }
 
@@ -778,19 +806,22 @@ impl<'a> FromIterator<LocationSegment<'a>> for Location {
     where
         T: IntoIterator<Item = LocationSegment<'a>>,
     {
-        fn inner<'a, 'b, 'c, I>(path_iter: &mut I, location: &'b LazyLocation<'b, 'a>) -> Location
-        where
-            I: Iterator<Item = LocationSegment<'c>>,
-        {
-            let Some(path) = path_iter.next() else {
-                return location.into();
-            };
-            let location = location.push(path);
-            inner(path_iter, &location)
-        }
+        let mut segments = iter.into_iter();
+        let Some(first) = segments.next() else {
+            return Self::new();
+        };
 
-        let loc = LazyLocation::default();
-        inner(&mut iter.into_iter(), &loc)
+        // Public iterators may themselves build locations, so do not hold a
+        // borrow of the thread-local builder while advancing the iterator.
+        let mut pointer = String::new();
+        for segment in std::iter::once(first).chain(segments) {
+            pointer.push('/');
+            match segment {
+                LocationSegment::Property(property) => write_escaped_str(&mut pointer, &property),
+                LocationSegment::Index(index) => write_index(&mut pointer, index),
+            }
+        }
+        Self(Arc::from(pointer))
     }
 }
 
@@ -895,6 +926,57 @@ mod tests {
     }
 
     #[test]
+    fn test_location_tokens_and_resolution() {
+        assert_eq!(Location::new().tokens().count(), 0);
+        assert_eq!(Location::new().segments().count(), 0);
+
+        let location = Location::new()
+            .join("")
+            .join("0")
+            .join("01")
+            .join("+1")
+            .join("")
+            .join("~／/")
+            .join(0)
+            .join("");
+        assert_eq!(
+            location.tokens().collect::<Vec<_>>(),
+            ["", "0", "01", "+1", "", "~／/", "0", ""]
+        );
+        assert_eq!(location.iter().collect::<Location>(), location);
+        assert_eq!(
+            Location::new().join("").iter().collect::<Vec<_>>(),
+            [LocationSegment::from("")]
+        );
+
+        let instance = json!({"": {"0": {"01": {"+1": {"": {"~／/": [{"": 42}]}}}}}});
+        assert_eq!(location.resolve(&instance), Some(&json!(42)));
+        assert_eq!(Location::new().resolve(&instance), Some(&instance));
+        assert_eq!(Location::new().join("01").resolve(&json!([0, 1])), None);
+    }
+
+    #[test]
+    fn test_location_from_many_segments() {
+        const COUNT: usize = 32_768;
+        let location = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                (0..COUNT)
+                    .map(|_| {
+                        // A user-controlled iterator may construct another pointer.
+                        let location = Location::new().join("x/y");
+                        assert_eq!(location.as_str(), "/x~1y");
+                        LocationSegment::from("~")
+                    })
+                    .collect::<Location>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(location.as_str(), "/~0".repeat(COUNT));
+    }
+
+    #[test]
     fn test_roundtrip_join_iter_rebuild_equals() {
         let loc = Location::new().join("a/b").join(2).join("x~y");
 
@@ -935,23 +1017,9 @@ mod tests {
 
         let error = crate::validate(&schema, &instance).expect_err("Should fail");
 
-        // Traverse instance using the `instance_path`` segments
-        let mut current = &instance;
-        for segment in error.instance_path() {
-            match segment {
-                LocationSegment::Property(property) => {
-                    current = &current[property.as_ref()];
-                }
-                LocationSegment::Index(idx) => {
-                    current = &current[idx];
-                }
-            }
-        }
         assert_eq!(
-            current,
-            instance
-                .pointer("/table-node/0/~0")
-                .expect("Pointer is valid")
+            error.instance_path().resolve(&instance),
+            instance.pointer("/table-node/0/~0"),
         );
     }
 

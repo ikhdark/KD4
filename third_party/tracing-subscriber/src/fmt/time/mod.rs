@@ -48,8 +48,9 @@ pub trait FormatTime {
     /// Measure and write out the current time.
     ///
     /// When `format_time` is called, implementors should get the current time using their desired
-    /// mechanism, and write it out to the given `fmt::Write`. Implementors must insert a trailing
-    /// space themselves if they wish to separate the time from subsequent log message text.
+    /// mechanism, and write only the timestamp to the given `Writer`, without a trailing
+    /// separator. The built-in text formatters add their own separator, and the JSON formatter
+    /// uses the timer output as the timestamp value.
     fn format_time(&self, w: &mut Writer<'_>) -> fmt::Result;
 }
 

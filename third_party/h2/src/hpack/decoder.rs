@@ -6,7 +6,6 @@ use http::header;
 use http::method::{self, Method};
 use http::status::{self, StatusCode};
 
-use std::cmp;
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::ops::ControlFlow;
@@ -16,8 +15,11 @@ use std::str::Utf8Error;
 #[derive(Debug)]
 pub struct Decoder {
     // Protocol indicated that the max table size will update
-    max_size_update: Option<usize>,
+    max_size_update: Option<(usize, usize)>,
     last_max_update: usize,
+    required_size_update: Option<usize>,
+    in_block: bool,
+    can_resize: bool,
     table: Table,
     buffer: BytesMut,
 }
@@ -157,37 +159,67 @@ impl Decoder {
         Decoder {
             max_size_update: None,
             last_max_update: size,
+            required_size_update: None,
+            in_block: false,
+            can_resize: true,
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
         }
     }
 
-    /// Queues a potential size update
-    #[allow(dead_code)]
+    /// Queues an acknowledged decoder table size limit for the next block.
     pub fn queue_size_update(&mut self, size: usize) {
-        let size = match self.max_size_update {
-            Some(v) => cmp::max(v, size),
+        let minimum = match self.max_size_update {
+            Some((minimum, _)) => minimum.min(size),
             None => size,
         };
-
-        self.max_size_update = Some(size);
+        self.max_size_update = Some((minimum, size));
     }
 
-    /// Decodes the headers found in the given buffer.
-    pub fn decode<F>(
+    /// Decodes an entire block (or returns NeedMore for an incomplete representation).
+    #[allow(dead_code)]
+    pub fn decode<F>(&mut self, src: &mut Cursor<&mut BytesMut>, f: F) -> Result<(), DecoderError>
+    where
+        F: FnMut(Header) -> ControlFlow<()>,
+    {
+        let mut f = f;
+        self.decode_fragment_with_sensitivity(src, true, |header, _| f(header))
+    }
+
+    #[cfg(test)]
+    fn decode_fragment<F>(
         &mut self,
         src: &mut Cursor<&mut BytesMut>,
+        end_headers: bool,
         mut f: F,
     ) -> Result<(), DecoderError>
     where
         F: FnMut(Header) -> ControlFlow<()>,
     {
+        self.decode_fragment_with_sensitivity(src, end_headers, |header, _| f(header))
+    }
+
+    /// Decodes a fragment and reports whether a field was never-indexed.
+    pub(crate) fn decode_fragment_with_sensitivity<F>(
+        &mut self,
+        src: &mut Cursor<&mut BytesMut>,
+        end_headers: bool,
+        mut f: F,
+    ) -> Result<(), DecoderError>
+    where
+        F: FnMut(Header, bool) -> ControlFlow<()>,
+    {
         use self::Representation::*;
 
-        let mut can_resize = true;
-
-        if let Some(size) = self.max_size_update.take() {
-            self.last_max_update = size;
+        if !self.in_block {
+            self.in_block = true;
+            self.can_resize = true;
+            if let Some((minimum, latest)) = self.max_size_update.take() {
+                self.last_max_update = latest;
+                if minimum < self.table.max_size {
+                    self.required_size_update = Some(minimum);
+                }
+            }
         }
 
         let span = tracing::trace_span!("hpack::decode");
@@ -199,53 +231,58 @@ impl Decoder {
             // At this point we are always at the beginning of the next block
             // within the HPACK data. The type of the block can always be
             // determined from the first byte.
-            match Representation::load(ty)? {
+            let representation = Representation::load(ty)?;
+            if !matches!(representation, SizeUpdate) && self.required_size_update.is_some() {
+                return Err(DecoderError::InvalidMaxDynamicSize);
+            }
+            match representation {
                 Indexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"Indexed");
-                    can_resize = false;
+                    self.can_resize = false;
                     let entry = self.decode_indexed(src)?;
                     consume(src);
-                    if f(entry).is_break() {
+                    if f(entry, false).is_break() {
                         break;
                     }
                 }
                 LiteralWithIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithIndexing");
-                    can_resize = false;
+                    self.can_resize = false;
                     let entry = self.decode_literal(src, true)?;
 
                     // Insert the header into the table
                     self.table.insert(entry.clone());
                     consume(src);
 
-                    if f(entry).is_break() {
+                    if f(entry, false).is_break() {
                         break;
                     }
                 }
                 LiteralWithoutIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithoutIndexing");
-                    can_resize = false;
+                    self.can_resize = false;
                     let entry = self.decode_literal(src, false)?;
                     consume(src);
-                    if f(entry).is_break() {
+                    if f(entry, false).is_break() {
                         break;
                     }
                 }
                 LiteralNeverIndexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralNeverIndexed");
-                    can_resize = false;
-                    let entry = self.decode_literal(src, false)?;
+                    self.can_resize = false;
+                    let mut entry = self.decode_literal(src, false)?;
+                    if let Header::Field { value, .. } = &mut entry {
+                        value.set_sensitive(true);
+                    }
                     consume(src);
 
-                    // TODO: Track that this should never be indexed
-
-                    if f(entry).is_break() {
+                    if f(entry, true).is_break() {
                         break;
                     }
                 }
                 SizeUpdate => {
                     tracing::trace!(rem = src.remaining(), kind = %"SizeUpdate");
-                    if !can_resize {
+                    if !self.can_resize {
                         return Err(DecoderError::InvalidMaxDynamicSize);
                     }
 
@@ -256,13 +293,23 @@ impl Decoder {
             }
         }
 
+        if end_headers {
+            if self.required_size_update.is_some() {
+                return Err(DecoderError::InvalidMaxDynamicSize);
+            }
+            self.in_block = false;
+        }
         Ok(())
     }
 
     fn process_size_update(&mut self, buf: &mut Cursor<&mut BytesMut>) -> Result<(), DecoderError> {
         let new_size = decode_int(buf, 5)?;
 
-        if new_size > self.last_max_update {
+        if new_size > self.last_max_update
+            || self
+                .required_size_update
+                .is_some_and(|maximum| new_size > maximum)
+        {
             return Err(DecoderError::InvalidMaxDynamicSize);
         }
 
@@ -273,6 +320,7 @@ impl Decoder {
         );
 
         self.table.set_max_size(new_size);
+        self.required_size_update = None;
 
         Ok(())
     }
@@ -838,6 +886,90 @@ pub fn get_static(idx: usize) -> Header {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn empty_literal_name_is_invalid_not_incomplete() {
+        let mut decoder = Decoder::default();
+        let mut field = BytesMut::from(&[0, 0, 1, b'x'][..]);
+        assert_eq!(
+            decoder.decode(&mut Cursor::new(&mut field), |_| unreachable!()),
+            Err(DecoderError::InvalidRepresentation)
+        );
+    }
+
+    #[test]
+    fn never_indexed_decodes_to_a_sensitive_value() {
+        let mut decoder = Decoder::default();
+        let mut wire = BytesMut::from(&[0x10, 3, b'x', b'-', b'a', 1, b'b'][..]);
+        let mut seen = false;
+        decoder.decode(&mut Cursor::new(&mut wire), |field| {
+            assert!(matches!(field, Header::Field { name, value } if name == "x-a" && value == "b" && value.is_sensitive()));
+            seen = true;
+            ControlFlow::Continue(())
+        }).unwrap();
+        assert!(seen);
+    }
+
+    #[test]
+    fn table_size_changes_respect_block_boundaries() {
+        let consume = |_| ControlFlow::Continue(());
+        let mut decoder = Decoder::default();
+        let mut first = BytesMut::from(&[0x88][..]);
+        decoder
+            .decode_fragment(&mut Cursor::new(&mut first), false, consume)
+            .unwrap();
+        let mut middle = BytesMut::from(&[0x20][..]);
+        assert_eq!(
+            decoder.decode_fragment(&mut Cursor::new(&mut middle), true, consume),
+            Err(DecoderError::InvalidMaxDynamicSize)
+        );
+
+        let mut decoder = Decoder::default();
+        let mut first = BytesMut::from(&[0x88][..]);
+        decoder
+            .decode(&mut Cursor::new(&mut first), consume)
+            .unwrap();
+        let mut next = BytesMut::from(&[0x20, 0x88][..]);
+        decoder
+            .decode(&mut Cursor::new(&mut next), consume)
+            .unwrap();
+    }
+
+    #[test]
+    fn acknowledged_table_reduction_requires_leading_update() {
+        let consume = |_| ControlFlow::Continue(());
+        let mut decoder = Decoder::new(96);
+        decoder.queue_size_update(32);
+        decoder.queue_size_update(64);
+        let mut wrong = BytesMut::from(&[0x3f, 33][..]); // 64 is above the required minimum.
+        assert_eq!(
+            decoder.decode(&mut Cursor::new(&mut wrong), consume),
+            Err(DecoderError::InvalidMaxDynamicSize)
+        );
+
+        let mut decoder = Decoder::new(96);
+        decoder.queue_size_update(32);
+        let mut field = BytesMut::from(&[0x88][..]);
+        assert_eq!(
+            decoder.decode(&mut Cursor::new(&mut field), consume),
+            Err(DecoderError::InvalidMaxDynamicSize)
+        );
+
+        let mut decoder = Decoder::new(96);
+        decoder.queue_size_update(32);
+        decoder.queue_size_update(64);
+        // The minimum update is split across input buffers.
+        let mut first = BytesMut::from(&[0x3f][..]);
+        assert_eq!(
+            decoder.decode_fragment(&mut Cursor::new(&mut first), false, consume),
+            Err(DecoderError::NeedMore(NeedMore::IntegerUnderflow))
+        );
+        first.extend_from_slice(&[1, 0x3f, 33, 0x88]);
+        decoder
+            .decode_fragment(&mut Cursor::new(&mut first), true, consume)
+            .unwrap();
+        assert_eq!(decoder.table.max_size, 64);
+    }
 
     #[test]
     fn test_peek_u8() {

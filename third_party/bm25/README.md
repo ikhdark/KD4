@@ -42,7 +42,9 @@ document length normalization; `0` means no normalisation (length will not affec
 means full normalisation. If you know `avgdl`, `0.75` is typically a good choice for `b`. If
 you're guessing `avgdl`, you can use a slightly lower `b` to reduce the effect of document length
 on score. If you have no idea what `avgdl` is, set `b` to `0`. `k1` controls how much weight is
-given to recurring tokens. For almost all use-cases, a value of `1.2` is suitable.
+given to recurring tokens. For almost all use-cases, a value of `1.2` is suitable. Negative or
+nonfinite `k1` uses `1.2`; `b` outside `[0, 1]` uses `0.75`. Nonpositive or nonfinite `avgdl`
+uses `256`, which is also the value returned by `Embedder::avgdl()` in that case.
 
 ## Getting started
 
@@ -59,7 +61,10 @@ or [SearchEngine](#search).
 
 You can generate sparse embeddings from text using this crate. You can store and query these in
 most vector databases, or use them directly. The best way to embed some text is to fit an embedder
-to your corpus.
+to your corpus. A fitted builder uses its final tokenizer and retains the sample until build or
+until you override it with a fixed `avgdl`. Standalone embeddings preserve their hash coordinates
+and one output per token occurrence, including duplicates. Distinct tokens can share a hash
+coordinate, so do not use these coordinate IDs as exact token identifiers.
 
 ```rust
 use bm25::{Embedder, EmbedderBuilder, Embedding, TokenEmbedding, Language};
@@ -156,9 +161,10 @@ let embedder: Embedder = EmbedderBuilder::with_avgdl(64.0)
 
 #### Tokenizer
 
-The embedder uses a tokenizer to convert text into a sequence of tokens to embed. The default
-tokenizer detects language, normalizes unicode, splits on unicode word boundaries, removes stop
-words and stems the remaining words. You can customise its behaviour by using the builder.
+The default tokenizer uses fixed English unless configured otherwise. It splits text into Unicode
+words and can normalize text, remove stopwords, and stem tokens. Native-script stemmers process
+their script before ASCII transliteration removes its suffixes. If enabled, detection chooses a
+language separately for each input. You can configure these options with the builder.
 
 ```rust
 use bm25::{DefaultTokenizer, Language, Tokenizer};
@@ -265,7 +271,10 @@ assert_eq!(
 This crate provides a BM25 scorer that can efficiently score the relevance of a query embedding to
 document embeddings. The scorer manages the complexity of maintaining token frequencies and indexes,
 as well as the actual scoring. Use this if you need BM25 scoring, but want to manage the lifecycle
-of raw documents yourself.
+of raw documents yourself. The scorer takes the first document weight for each coordinate. It
+ignores query weights and counts each query coordinate occurrence. `matches` returns only finite,
+positive scores; `score` exposes the computed score for a specific document, including negative
+or nonfinite scores from custom weights. Tie order is unspecified.
 
 ```rust
 use bm25::{Embedder, EmbedderBuilder, Language, Scorer, ScoredDocument};
@@ -312,7 +321,9 @@ assert_eq!(
 ### Search
 
 This crate includes a light-weight, in-memory keyword search engine built on top of the embedder
-and scorer. See [bm25-demo](https://michael-jb.github.io/bm25-demo) for a WebAssembly demo.
+and scorer. In-memory search with a built-in hash embedder uses exact normalized tokens so hash
+collisions do not create matches. A custom embedder still defines term equivalence through its
+coordinates by default. See [bm25-demo](https://michael-jb.github.io/bm25-demo) for a WebAssembly demo.
 
 ```rust
 use bm25::{Document, Language, SearchEngineBuilder, SearchResult};
@@ -377,9 +388,13 @@ let search_engine = SearchEngineBuilder::<u32>::with_avgdl(128.0)
     .build();
 ```
 
-You can upsert or remove documents from the search engine. Note that mutating the search corpus
-by upserting or removing documents will change the true value of `avgdl`. The more `avgdl` drifts
-from its true value, the less accurate the BM25 scores will be.
+When building from documents, the last document for each id wins, and the average length is
+fitted to the surviving documents with the final tokenizer unless `avgdl` is overridden. Later
+upserts and removals update term document frequencies but leave that average fixed. If the corpus
+changes substantially, rebuild to refit, or set `b` to zero to disable length normalization.
+
+`get_ref` and `iter_ref` borrow document contents. Use `search_ids` to borrow just matching ids
+and scores without copying document text. Search order among equal scores is unspecified.
 
 ```rust
 use bm25::{Document, SearchEngineBuilder};
@@ -404,9 +419,11 @@ assert_eq!(search_engine.get(&document_id), None);
 
 ### Working with a large corpus
 
-If your corpus is large, fitting an embedder can be slow. Fortunately, you can trivially
-parallelise this via the `parallelism` feature, which implements data parallelism using
-[Rayon](https://crates.io/crates/rayon).
+For large corpora, the `parallelism` feature uses [Rayon](https://crates.io/crates/rayon) to
+parallelize standalone embedder fitting and the search engine's tokenization and term counting
+when fitting its initial corpus. Search index insertion, later updates, and queries are sequential.
+Fitted search construction reuses a single analysis pass by retaining prepared term counts.
+This uses temporary memory proportional to the corpus's distinct terms per document.
 
 ```sh
 cargo add bm25 --features parallelism

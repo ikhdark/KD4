@@ -18,13 +18,14 @@
 //! before `tasks/get` for that id would resolve.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use futures::Future;
+use futures::{Future, FutureExt};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -83,6 +84,15 @@ impl TaskContext {
                     None,
                 ))
             })?;
+            if entry.cancel_requested {
+                return Err(TaskExit::Cancelled);
+            }
+            if entry.terminal.is_some() {
+                return Err(TaskExit::Error(McpError::internal_error(
+                    "task already finished",
+                    None,
+                )));
+            }
             if !entry.used_input_keys.insert(key.clone()) {
                 return Err(TaskExit::Error(McpError::internal_error(
                     format!("inputRequests key {key:?} was already used for this task"),
@@ -92,15 +102,17 @@ impl TaskContext {
             entry.pending_inputs.insert(key.clone(), (request, tx));
             entry.touch();
         }
+        let _registration = InputRegistration { context: self, key };
         // The sender is dropped when `tasks/cancel` clears pending inputs.
         rx.await.map_err(|_| TaskExit::Cancelled)
     }
 
     /// Update the task's human-readable status message.
     pub fn set_status_message(&self, message: impl Into<String>) {
+        let message = message.into();
         let mut inner = self.inner.lock().expect("task manager lock poisoned");
         if let Some(entry) = inner.tasks.get_mut(&self.task_id) {
-            entry.task.status_message = Some(message.into());
+            entry.task.status_message = Some(message);
             entry.touch();
         }
     }
@@ -146,6 +158,24 @@ impl TaskContext {
     }
 }
 
+// The key cannot be registered again, even after an answer or a dropped wait.
+struct InputRegistration<'a> {
+    context: &'a TaskContext,
+    key: String,
+}
+
+impl Drop for InputRegistration<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.context.inner.lock().expect("task manager lock poisoned");
+        if let Some(entry) = inner.tasks.get_mut(&self.context.task_id)
+            && entry.pending_inputs.remove(&self.key).is_some()
+        {
+            entry.touch();
+            entry.task.status = entry.current_status();
+        }
+    }
+}
+
 /// How a task operation finished without producing a result.
 #[expect(
     clippy::exhaustive_enums,
@@ -174,8 +204,8 @@ struct TaskEntry {
     task: Task,
     /// Terminal payload, if the task has finished.
     terminal: Option<TaskPayload>,
-    /// When the task reached its terminal state; drives retention eviction.
-    terminal_at: Option<Instant>,
+    /// Running expiry or terminal eviction, depending on the payload.
+    deadline: Option<Instant>,
     /// Outstanding input requests keyed by their unique identifier.
     pending_inputs: HashMap<String, (InputRequest, oneshot::Sender<serde_json::Value>)>,
     /// Every key ever used, to enforce uniqueness across the task lifetime.
@@ -185,7 +215,6 @@ struct TaskEntry {
     /// (`true` once `tasks/cancel` arrives). Cooperative: the operation
     /// decides whether and how to stop.
     cancel_signal: tokio::sync::watch::Sender<bool>,
-    created: Instant,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -221,6 +250,86 @@ impl TaskEntry {
 #[derive(Default)]
 struct TaskManagerInner {
     tasks: HashMap<String, TaskEntry>,
+    deadlines: BTreeSet<(Instant, String)>,
+    running: usize,
+}
+
+impl TaskManagerInner {
+    fn settle(&mut self, id: &str, payload: TaskPayload, now: Instant) {
+        let Some(entry) = self.tasks.get_mut(id) else {
+            return;
+        };
+        if entry.terminal.is_some() {
+            return;
+        }
+        if let Some(deadline) = entry.deadline {
+            self.deadlines.remove(&(deadline, id.to_owned()));
+        }
+        entry.deadline = task_deadline(now, entry.task.ttl_ms);
+        if let Some(deadline) = entry.deadline {
+            self.deadlines.insert((deadline, id.to_owned()));
+        }
+        self.running -= 1;
+        entry.terminal = Some(payload);
+        entry.pending_inputs.clear();
+        entry.touch();
+        entry.task.status = entry.current_status();
+        entry.join_handle = None;
+    }
+
+    // Expiry is opportunistic. Fail an overdue operation and start its
+    // observation grace window; then evict when that second deadline is due.
+    fn sweep_expired(&mut self, now: Instant) {
+        while self.deadlines.first().is_some_and(|(deadline, _)| *deadline <= now) {
+            let (_, id) = self.deadlines.pop_first().expect("deadline checked above");
+            let entry = self.tasks.get_mut(&id).expect("indexed task must exist");
+            entry.deadline = None;
+            if entry.terminal.is_some() {
+                self.tasks.remove(&id);
+            } else {
+                if let Some(handle) = entry.join_handle.take() {
+                    handle.abort();
+                }
+                self.settle(
+                    &id,
+                    failed_task("task expired: TTL elapsed before completion"),
+                    now,
+                );
+            }
+        }
+    }
+}
+
+fn task_deadline(from: Instant, ttl_ms: Option<u64>) -> Option<Instant> {
+    // An unrepresentable deadline is beyond any time we can observe.
+    from.checked_add(Duration::from_millis(ttl_ms?))
+}
+
+#[derive(Default)]
+struct TaskManagerOwner {
+    inner: Arc<Mutex<TaskManagerInner>>,
+}
+
+impl TaskManagerOwner {
+    fn shutdown(&self) {
+        let tasks = {
+            let mut inner = self.inner.lock().expect("task manager lock poisoned");
+            inner.deadlines.clear();
+            inner.running = 0;
+            std::mem::take(&mut inner.tasks)
+        };
+        for entry in tasks.into_values() {
+            if let Some(handle) = entry.join_handle {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl Drop for TaskManagerOwner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Options controlling a spawned task.
@@ -271,7 +380,9 @@ impl TaskOptions {
 
 /// Server-side task store and executor for the SEP-2663 Tasks extension.
 ///
-/// Cheaply cloneable; all clones share the same state.
+/// Cheaply cloneable; all clones share the same state. Dropping the final
+/// manager aborts running operations and clears state; task contexts alone
+/// do not keep the manager alive.
 ///
 /// # Retention
 ///
@@ -298,7 +409,7 @@ impl TaskOptions {
 /// until the next call.
 #[derive(Clone, Default)]
 pub struct TaskManager {
-    inner: Arc<Mutex<TaskManagerInner>>,
+    owner: Arc<TaskManagerOwner>,
 }
 
 impl TaskManager {
@@ -316,6 +427,7 @@ impl TaskManager {
     where
         F: FnOnce(TaskContext) -> TaskFuture,
     {
+        let runtime = tokio::runtime::Handle::current();
         let task_id = uuid::Uuid::new_v4().to_string();
         let now = current_timestamp();
         let mut task = Task::new(task_id.clone(), TaskStatus::Working, now.clone(), now);
@@ -323,85 +435,96 @@ impl TaskManager {
         task.poll_interval_ms = options.poll_interval_ms;
         task.status_message = options.status_message;
 
+        let created = Instant::now();
         let entry = TaskEntry {
             task: task.clone(),
             terminal: None,
-            terminal_at: None,
+            deadline: task_deadline(created, task.ttl_ms),
             pending_inputs: HashMap::new(),
             used_input_keys: std::collections::HashSet::new(),
             cancel_requested: false,
             cancel_signal: tokio::sync::watch::channel(false).0,
-            created: Instant::now(),
             join_handle: None,
         };
         {
-            let mut inner = self.inner.lock().expect("task manager lock poisoned");
-            // Opportunistic TTL sweep on every task creation, so terminal
-            // entries are evicted even if clients never poll again.
-            Self::sweep_expired(&mut inner);
+            let mut inner = self.owner.inner.lock().expect("task manager lock poisoned");
+            inner.sweep_expired(Instant::now());
+            if let Some(deadline) = entry.deadline {
+                inner.deadlines.insert((deadline, task_id.clone()));
+            }
+            inner.running += 1;
             inner.tasks.insert(task_id.clone(), entry);
         }
 
         let context = TaskContext {
             task_id: task_id.clone(),
-            inner: self.inner.clone(),
+            inner: self.owner.inner.clone(),
         };
-        let future = make_future(context);
-        let inner = self.inner.clone();
+        let future = match catch_unwind(AssertUnwindSafe(|| make_future(context))) {
+            Ok(future) => future,
+            Err(_) => {
+                self.owner.inner.lock().expect("task manager lock poisoned").settle(
+                    &task_id,
+                    failed_task("task operation panicked during construction"),
+                    Instant::now(),
+                );
+                return task;
+            }
+        };
+        let inner = self.owner.inner.clone();
         let id_for_task = task_id.clone();
         let originating_request = crate::service::ORIGINATING_REQUEST
             .try_with(|id| id.clone())
             .ok();
-        let handle = tokio::spawn(async move {
-            let result = run_task_operation(originating_request, future).await;
-            let mut inner = inner.lock().expect("task manager lock poisoned");
-            if let Some(entry) = inner.tasks.get_mut(&id_for_task) {
-                if entry.terminal.is_none() {
-                    entry.terminal = Some(match result {
-                        Ok(result) => TaskPayload::Completed {
-                            result: result_to_object(&result),
-                        },
-                        Err(TaskExit::Cancelled) => TaskPayload::Cancelled,
-                        Err(TaskExit::Error(error)) => TaskPayload::Failed {
-                            error: error_to_object(&error),
-                        },
-                    });
-                    entry.terminal_at = Some(Instant::now());
-                    entry.pending_inputs.clear();
-                    entry.touch();
-                    entry.task.status = entry.current_status();
-                }
-                // The operation has finished; drop the JoinHandle so it is
-                // not retained for the rest of the retention window.
-                entry.join_handle = None;
+
+        // Serialize expiry/shutdown with operation installation. Tokio does
+        // not synchronously poll the spawned future; a concurrent finish
+        // cannot acquire the mutex until its handle is recorded.
+        // Register the handle before letting the operation start. Spawning
+        // itself happens outside the lock: a stopped runtime may drop the
+        // captured user future immediately.
+        let (start, ready) = oneshot::channel();
+        let handle = runtime.spawn(async move {
+            if ready.await.is_err() {
+                return;
             }
+            let result = AssertUnwindSafe(run_task_operation(originating_request, future))
+                .catch_unwind()
+                .await;
+            let payload = match result {
+                Ok(Ok(result)) => TaskPayload::Completed {
+                    result: result_to_object(&result),
+                },
+                Ok(Err(TaskExit::Cancelled)) => TaskPayload::Cancelled,
+                Ok(Err(TaskExit::Error(error))) => TaskPayload::Failed {
+                    error: error_to_object(&error),
+                },
+                Err(_) => failed_task("task operation panicked"),
+            };
+            inner.lock().expect("task manager lock poisoned").settle(
+                &id_for_task,
+                payload,
+                Instant::now(),
+            );
         });
-        match self
-            .inner
-            .lock()
-            .expect("task manager lock poisoned")
-            .tasks
-            .get_mut(&task_id)
+        let mut state = self.owner.inner.lock().expect("task manager lock poisoned");
+        if let Some(entry) = state.tasks.get_mut(&task_id)
+            && entry.terminal.is_none()
         {
-            // Only store the handle while the operation is still running: if
-            // it already settled, the completion path above ran first and a
-            // stored handle would never be cleared.
-            Some(entry) => {
-                if entry.terminal.is_none() {
-                    entry.join_handle = Some(handle);
-                }
-            }
-            // The entry is gone: shutdown() drained the map between the
-            // insert and here. Abort rather than leak a detached operation.
-            None => handle.abort(),
+            entry.join_handle = Some(handle);
+            let _ = start.send(());
+        } else {
+            // Closing the gate is sufficient to prevent polling user work;
+            // abort also releases the captured future promptly.
+            handle.abort();
         }
         task
     }
 
     /// Handle `tasks/get`: return the current [`DetailedTask`] state.
     pub fn get_task(&self, task_id: &str) -> Result<DetailedTask, McpError> {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
+        let mut inner = self.owner.inner.lock().expect("task manager lock poisoned");
+        inner.sweep_expired(Instant::now());
         let entry = inner
             .tasks
             .get_mut(task_id)
@@ -418,8 +541,8 @@ impl TaskManager {
         task_id: &str,
         input_responses: impl IntoIterator<Item = (String, serde_json::Value)>,
     ) -> Result<(), McpError> {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
+        let mut inner = self.owner.inner.lock().expect("task manager lock poisoned");
+        inner.sweep_expired(Instant::now());
         let entry = inner
             .tasks
             .get_mut(task_id)
@@ -451,8 +574,8 @@ impl TaskManager {
     /// - finishes its work anyway → recorded as `completed` — per the spec,
     ///   "the task may still reach a non-`cancelled` terminal status".
     pub fn cancel_task(&self, task_id: &str) -> Result<(), McpError> {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
+        let mut inner = self.owner.inner.lock().expect("task manager lock poisoned");
+        inner.sweep_expired(Instant::now());
         let entry = inner
             .tasks
             .get_mut(task_id)
@@ -473,67 +596,20 @@ impl TaskManager {
 
     /// Number of tasks currently in a non-terminal state.
     pub fn running_task_count(&self) -> usize {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        Self::sweep_expired(&mut inner);
-        inner
-            .tasks
-            .values()
-            .filter(|e| e.terminal.is_none())
-            .count()
+        let mut inner = self.owner.inner.lock().expect("task manager lock poisoned");
+        inner.sweep_expired(Instant::now());
+        inner.running
     }
 
     /// Abort all running tasks and clear all task state.
     pub fn shutdown(&self) {
-        let mut inner = self.inner.lock().expect("task manager lock poisoned");
-        for (_, mut entry) in inner.tasks.drain() {
-            if let Some(handle) = entry.join_handle.take() {
-                handle.abort();
-            }
-        }
+        self.owner.shutdown();
     }
+}
 
-    /// TTL sweep, run from every `TaskManager` entry point (SEP-2663: servers
-    /// MAY mark a task `failed` any time after its TTL elapses, and
-    /// subsequently delete it at any time; `ttl_ms: None` means unlimited
-    /// retention).
-    ///
-    /// Two phases per entry:
-    /// 1. A non-terminal task whose TTL has elapsed is marked `failed` (its
-    ///    operation is aborted — the TTL is the SDK's hard-stop safety valve,
-    ///    unlike cooperative `tasks/cancel`).
-    /// 2. A *terminal* task is evicted once it has been retained for a full
-    ///    TTL window after reaching its terminal state, so well-behaved
-    ///    pollers get a chance to observe the final status before late
-    ///    `tasks/get` calls start returning `-32602`.
-    fn sweep_expired(inner: &mut TaskManagerInner) {
-        // Phase 1: fail overdue non-terminal tasks.
-        for entry in inner.tasks.values_mut() {
-            if entry.terminal.is_none()
-                && let Some(ttl_ms) = entry.task.ttl_ms
-                && entry.created.elapsed().as_millis() >= u128::from(ttl_ms)
-            {
-                if let Some(handle) = entry.join_handle.take() {
-                    handle.abort();
-                }
-                entry.terminal = Some(TaskPayload::Failed {
-                    error: error_to_object(&McpError::internal_error(
-                        "task expired: TTL elapsed before completion".to_string(),
-                        None,
-                    )),
-                });
-                entry.terminal_at = Some(Instant::now());
-                entry.pending_inputs.clear();
-                entry.touch();
-                entry.task.status = TaskStatus::Failed;
-            }
-        }
-        // Phase 2: evict terminal tasks whose retention window has passed.
-        inner.tasks.retain(|_, entry| {
-            let (Some(ttl_ms), Some(terminal_at)) = (entry.task.ttl_ms, entry.terminal_at) else {
-                return true;
-            };
-            terminal_at.elapsed().as_millis() < u128::from(ttl_ms)
-        });
+fn failed_task(message: &'static str) -> TaskPayload {
+    TaskPayload::Failed {
+        error: error_to_object(&McpError::internal_error(message.to_owned(), None)),
     }
 }
 
@@ -750,6 +826,183 @@ mod tests {
             manager.get_task(&task.task_id).unwrap().status(),
             TaskStatus::Cancelled
         );
+    }
+
+    fn input_request() -> InputRequest {
+        serde_json::from_value(serde_json::json!({
+            "method": "elicitation/create",
+            "params": {
+                "message": "Waiting",
+                "requestedSchema": {"type": "object", "properties": {}}
+            }
+        }))
+        .unwrap()
+    }
+
+    async fn wait_for_terminal(manager: &TaskManager, task: &Task) -> DetailedTask {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let detail = manager.get_task(&task.task_id).unwrap();
+                if detail.status().is_terminal() {
+                    return detail;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("task did not settle")
+    }
+
+    #[tokio::test]
+    async fn cancel_before_input_registration() {
+        let manager = TaskManager::new();
+        let task = manager.spawn(TaskOptions::new().with_ttl_ms(None), |ctx| {
+            Box::pin(async move {
+                ctx.request_input("late", input_request()).await?;
+                Ok(ok_result("unexpected response"))
+            })
+        });
+        // The current-thread test runtime has not yet polled the operation.
+        manager.cancel_task(&task.task_id).unwrap();
+        assert_eq!(wait_for_terminal(&manager, &task).await.status(), TaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn dropping_input_removes_only_that_registration_and_keeps_key_used() {
+        let manager = TaskManager::new();
+        let mut context = None;
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            context = Some(ctx);
+            Box::pin(std::future::pending())
+        });
+        let context = context.unwrap();
+        let mut abandoned = Box::pin(context.request_input("abandoned", input_request()));
+        let mut retained = Box::pin(context.request_input("retained", input_request()));
+        assert!(futures::poll!(&mut abandoned).is_pending());
+        assert!(futures::poll!(&mut retained).is_pending());
+        drop(abandoned);
+
+        let detail = manager.get_task(&task.task_id).unwrap();
+        let TaskPayload::InputRequired { input_requests } = detail.payload else {
+            panic!("remaining input was not visible");
+        };
+        assert_eq!(input_requests.len(), 1);
+        assert!(input_requests.contains_key("retained"));
+        assert!(matches!(
+            context.request_input("abandoned", input_request()).await,
+            Err(TaskExit::Error(_))
+        ));
+        manager.update_task(&task.task_id, [
+            ("abandoned".to_owned(), serde_json::json!("ignored")),
+            ("retained".to_owned(), serde_json::json!("answer")),
+        ]).unwrap();
+        assert_eq!(retained.await.unwrap(), serde_json::json!("answer"));
+        assert_eq!(manager.get_task(&task.task_id).unwrap().status(), TaskStatus::Working);
+    }
+
+    #[tokio::test]
+    async fn finished_task_cannot_register_input() {
+        let manager = TaskManager::new();
+        let mut context = None;
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            context = Some(ctx);
+            Box::pin(async { Ok(ok_result("done")) })
+        });
+        assert_eq!(wait_for_terminal(&manager, &task).await.status(), TaskStatus::Completed);
+        assert!(matches!(
+            context.unwrap().request_input("late", input_request()).await,
+            Err(TaskExit::Error(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn task_construction_and_poll_panics_are_failures() {
+        let manager = TaskManager::new();
+        let options = TaskOptions::new().with_ttl_ms(None);
+        let construction = manager.spawn(options.clone(), |_| panic!("construction test panic"));
+        let polling = manager.spawn(options, |_| Box::pin(async { panic!("operation test panic") }));
+        for (task, message) in [
+            (construction, "task operation panicked during construction"),
+            (polling, "task operation panicked"),
+        ] {
+            match wait_for_terminal(&manager, &task).await.payload {
+                TaskPayload::Failed { error } => assert_eq!(error["message"], message),
+                payload => panic!("expected failure, got {payload:?}"),
+            }
+        }
+        assert_eq!(manager.running_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn expiry_during_construction_prevents_any_operation_poll() {
+        let manager = TaskManager::new();
+        let (poll_tx, poll_rx) = oneshot::channel();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            {
+                // Move the registered expiry to now without a wall-clock
+                // wait. The normal get path must sweep it during construction.
+                let mut inner = ctx.inner.lock().unwrap();
+                let expired = Instant::now();
+                let entry = inner.tasks.get_mut(ctx.task_id()).unwrap();
+                let previous = entry.deadline.replace(expired).unwrap();
+                let id = ctx.task_id().to_owned();
+                assert!(inner.deadlines.remove(&(previous, id.clone())));
+                assert!(inner.deadlines.insert((expired, id)));
+            }
+            assert_eq!(manager.get_task(ctx.task_id()).unwrap().status(), TaskStatus::Failed);
+            Box::pin(async move {
+                let _ = poll_tx.send(());
+                Ok(ok_result("not reached"))
+            })
+        });
+        let operation_polled = tokio::time::timeout(Duration::from_secs(2), poll_rx)
+            .await
+            .expect("expired future was not released");
+        assert!(operation_polled.is_err(), "expired operation was polled");
+        assert_eq!(manager.running_task_count(), 0);
+        assert_eq!(manager.get_task(&task.task_id).unwrap().status(), TaskStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn final_manager_drop_and_explicit_shutdown_abort_without_counting_contexts() {
+        for explicit_shutdown in [false, true] {
+            let manager = TaskManager::new();
+            let other_owner = manager.clone();
+            let mut retained_context = None;
+            let (started, running) = oneshot::channel();
+            let (still_alive, released) = oneshot::channel::<()>();
+            let task = manager.spawn(TaskOptions::new().with_ttl_ms(None), |ctx| {
+                retained_context = Some(ctx);
+                Box::pin(async move {
+                    started.send(()).unwrap();
+                    let _abort_signal = still_alive;
+                    std::future::pending().await
+                })
+            });
+            tokio::time::timeout(Duration::from_secs(2), running).await.unwrap().unwrap();
+            drop(manager);
+            assert_eq!(other_owner.running_task_count(), 1);
+            if explicit_shutdown {
+                other_owner.shutdown();
+                assert!(other_owner.get_task(&task.task_id).is_err());
+                assert_eq!(other_owner.running_task_count(), 0);
+                // Shutdown clears, not permanently disables, the store.
+                let new_task = other_owner.spawn(TaskOptions::default(), |_| {
+                    Box::pin(async { Ok(ok_result("after shutdown")) })
+                });
+                assert_eq!(
+                    wait_for_terminal(&other_owner, &new_task).await.status(),
+                    TaskStatus::Completed
+                );
+            } else {
+                drop(other_owner);
+            }
+            assert!(tokio::time::timeout(Duration::from_secs(2), released).await.unwrap().is_err());
+            assert!(matches!(
+                retained_context.unwrap().request_input("after", input_request()).await,
+                Err(TaskExit::Error(_))
+            ));
+        }
     }
 
     #[tokio::test]

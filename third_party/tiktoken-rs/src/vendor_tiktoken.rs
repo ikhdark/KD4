@@ -1,12 +1,8 @@
 #[rustfmt::skip]
 /// This file is a vendored copy of the `tiktoken` crate.
-/// Modifications are limited to commenting out python related code and adjusting visibility of some functions, and suppressing lint warnings.
-/// Limit modifications to this file to make it easy to keep it in sync with upsteam
-// use std::borrow::Borrow;
-// use std::borrow::Cow;
+/// Rust integration changes are kept here alongside the encoding engine.
 use std::collections::HashSet;
-use std::num::NonZeroU64;
-use std::thread;
+use std::hash::{Hash, Hasher};
 
 use fancy_regex::Regex;
 // #[cfg(feature = "python")]
@@ -50,31 +46,40 @@ struct State {
     cur_rank: Rank,
 }
 
-fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<Rank> {
-    let mut state = Vec::with_capacity(piece.len());
-    state.push(State {
-        prev: usize::MAX,
-        end: 1,
-        next_end: 2,
-        next_rank: Rank::MAX,
-        cur_rank: Rank::MAX,
-    });
-
-    let mut heap = BinaryHeap::with_capacity(piece.len());
-    for i in 0..piece.len() - 1 {
-        if let Some(&rank) = ranks.get(&piece[i..i + 2]) {
-            heap.push(Merge { start: i, rank });
-            state[i].next_rank = rank;
+fn _byte_pair_merge_large(
+    ranks: &HashMap<Vec<u8>, Rank>,
+    piece: &[u8],
+    mut visit: impl FnMut(std::ops::Range<usize>, Option<Rank>),
+) {
+    let candidates: Vec<_> = piece
+        .windows(2)
+        .enumerate()
+        .filter_map(|(start, pair)| {
+            let rank = *ranks.get(pair)?;
+            (rank != Rank::MAX).then_some(Merge { start, rank })
+        })
+        .collect();
+    if candidates.is_empty() {
+        // No first merge is possible; don't allocate per-byte merge state.
+        for i in 0..piece.len() {
+            visit(i..i + 1, None);
         }
-        // note this is happening offset by 1
-        state.push(State {
-            prev: i,
-            end: i + 2,
-            next_end: i + 3,
+        return;
+    }
+
+    let mut state: Vec<_> = (0..piece.len())
+        .map(|i| State {
+            prev: i.wrapping_sub(1),
+            end: i + 1,
+            next_end: i + 2,
             next_rank: Rank::MAX,
             cur_rank: Rank::MAX,
-        });
+        })
+        .collect();
+    for candidate in &candidates {
+        state[candidate.start].next_rank = candidate.rank;
     }
+    let mut heap = BinaryHeap::from(candidates);
 
     // Repeatedly find the valid merge with smallest rank. We merge the (left) token that
     // starts at `start` and ends at `state[start].end` with the (right) token that starts at
@@ -92,18 +97,16 @@ fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<R
             state[start].next_rank = Rank::MAX; // Always invalidate the old merge
             if next_end_item <= piece.len() {
                 if let Some(&rank) = ranks.get(&piece[start..next_end_item]) {
-                    // We have a valid potential merge!
-                    heap.push(Merge { start, rank });
-                    state[start].next_rank = rank;
+                    if rank != Rank::MAX {
+                        heap.push(Merge { start, rank });
+                        state[start].next_rank = rank;
+                    }
                 }
             }
         }
     };
 
     while let Some(left) = heap.pop() {
-        if left.rank == Rank::MAX {
-            break;
-        }
         if left.rank != state[left.start].next_rank {
             continue; // This merge was invalidated, ignore it
         }
@@ -130,17 +133,12 @@ fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<R
         state[right_start].next_rank = Rank::MAX;
     }
 
-    let mut result = Vec::new();
     let mut i = 0;
     while i < state.len() {
-        if state[i].cur_rank != Rank::MAX {
-            result.push(state[i].cur_rank);
-        } else {
-            result.push(ranks[&piece[i..state[i].end]]);
-        }
-        i = state[i].end;
+        let State { end, cur_rank, .. } = state[i];
+        visit(i..end, (cur_rank != Rank::MAX).then_some(cur_rank));
+        i = end;
     }
-    result
 }
 
 fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize, Rank)> {
@@ -201,27 +199,57 @@ fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize,
     parts
 }
 
-pub fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>) -> Vec<Rank> {
-    let piece_len = piece.len();
-
-    if piece_len == 1 {
-        return vec![ranks[piece]];
+fn visit_byte_pair_parts(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, Rank>,
+    mut visit: impl FnMut(std::ops::Range<usize>, Option<Rank>),
+) {
+    match piece.len() {
+        0 => {}
+        1 => visit(0..1, None),
+        2..100 => {
+            for part in _byte_pair_merge(ranks, piece).windows(2) {
+                visit(part[0].0..part[1].0, None);
+            }
+        }
+        _ => _byte_pair_merge_large(ranks, piece, visit),
     }
-    if piece_len < 100 {
-        return _byte_pair_merge(ranks, piece)
-            .windows(2)
-            .map(|part| ranks[&piece[part[0].0..part[1].0]])
-            .collect();
-    }
-    _byte_pair_merge_large(ranks, piece)
 }
 
+fn visit_byte_pair_ranks(
+    piece: &[u8],
+    ranks: &HashMap<Vec<u8>, Rank>,
+    mut visit: impl FnMut(Rank, usize),
+) -> Result<(), EncodeError> {
+    let mut missing = None;
+    visit_byte_pair_parts(piece, ranks, |part, rank| {
+        if missing.is_none() {
+            match rank.or_else(|| ranks.get(&piece[part.clone()]).copied()) {
+                Some(rank) => visit(rank, part.len()),
+                None => missing = Some(piece[part.start]),
+            }
+        }
+    });
+    if let Some(byte) = missing {
+        return Err(EncodeError {
+            message: format!("No vocabulary token for byte 0x{byte:02x}"),
+        });
+    }
+    Ok(())
+}
+
+fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>) -> Result<Vec<Rank>, EncodeError> {
+    let mut output = Vec::new();
+    visit_byte_pair_ranks(piece, ranks, |rank, _| output.push(rank))?;
+    Ok(output)
+}
+
+/// Split a byte string at the byte-pair merge boundaries, leaving unmerged
+/// bytes as one-byte slices.
 pub fn byte_pair_split<'a>(piece: &'a [u8], ranks: &HashMap<Vec<u8>, Rank>) -> Vec<&'a [u8]> {
-    assert!(piece.len() > 1);
-    _byte_pair_merge(ranks, piece)
-        .windows(2)
-        .map(|part| &piece[part[0].0..part[1].0])
-        .collect()
+    let mut output = Vec::new();
+    visit_byte_pair_parts(piece, ranks, |part, _| output.push(&piece[part]));
+    output
 }
 
 // Various performance notes:
@@ -265,19 +293,12 @@ pub fn byte_pair_split<'a>(piece: &'a [u8], ranks: &HashMap<Vec<u8>, Rank>) -> V
 // The current implementation ends up doing a lot of hashing of bytes. In theory, this could be made
 // to be hashing of two-tuples of ints, which looks like it may also be a couple percent faster.
 
-pub struct FakeThreadId(NonZeroU64);
-
-fn hash_current_thread() -> usize {
-    // It's easier to use unsafe than to use nightly. Rust has this nice u64 thread id counter
-    // that works great for our use case of avoiding collisions in our array. Unfortunately,
-    // it's private. However, there are only so many ways you can layout a u64, so just transmute
-    // https://github.com/rust-lang/rust/issues/67939
-    const _: [u8; 8] = [0; std::mem::size_of::<std::thread::ThreadId>()];
-    const _: [u8; 8] = [0; std::mem::size_of::<FakeThreadId>()];
-    let x = unsafe {
-        std::mem::transmute::<std::thread::ThreadId, FakeThreadId>(thread::current().id()).0
+thread_local! {
+    static REGEX_SHARD: usize = {
+        let mut hasher = rustc_hash::FxHasher::default();
+        std::thread::current().id().hash(&mut hasher);
+        (hasher.finish() as usize) % MAX_NUM_THREADS
     };
-    u64::from(x) as usize
 }
 
 #[derive(Debug, Clone)]
@@ -320,6 +341,10 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+fn regex_encode_error(error: fancy_regex::Error) -> EncodeError {
+    EncodeError { message: format!("Regex error while tokenizing: {error}") }
+}
+
 pub const MAX_NUM_THREADS: usize = 128;
 
 // #[cfg_attr(feature = "python", pyclass)]
@@ -329,22 +354,86 @@ pub struct CoreBPE {
     pub(crate) special_tokens_encoder: HashMap<String, Rank>,
     pub(crate) decoder: HashMap<Rank, Vec<u8>>,
     pub(crate) special_tokens_decoder: HashMap<Rank, Vec<u8>>,
-    pub(crate) regex_tls: Vec<Regex>,
-    pub(crate) special_regex_tls: Vec<Regex>,
-    #[allow(dead_code)]
-    pub(crate) sorted_token_bytes: Vec<Vec<u8>>,
+    regex_tls: Vec<Regex>,
+    special_regex_tls: Vec<Regex>,
+    special_token_lengths: Vec<usize>,
+    sorted_token_bytes: Vec<Vec<u8>>,
 }
 
 impl CoreBPE {
-    fn _get_tl_regex(&self) -> &Regex {
-        // See performance notes above for what this is about
-        // It's also a little janky, please make a better version of it!
-        // However, it's nice that this doesn't leak memory to short-lived threads
-        &self.regex_tls[hash_current_thread() % MAX_NUM_THREADS]
+    pub(crate) fn build(
+        encoder: HashMap<Vec<u8>, Rank>,
+        special_tokens_encoder: HashMap<String, Rank>,
+        pattern: &str,
+    ) -> anyhow::Result<Self> {
+        let regex = Regex::new(pattern)?;
+        anyhow::ensure!(
+            regex.find("")?.is_none(),
+            "Ordinary tokenization patterns must not match empty pieces"
+        );
+        let (mut decoder, mut special_tokens_decoder) = (HashMap::default(), HashMap::default());
+        decoder.reserve(encoder.len());
+        for (bytes, &rank) in &encoder {
+            anyhow::ensure!(rank != Rank::MAX, "Ordinary token rank {rank} is reserved");
+            anyhow::ensure!(
+                decoder.insert(rank, bytes.clone()).is_none(),
+                "Duplicate ordinary token rank {rank}"
+            );
+        }
+
+        let mut spellings: Vec<_> = special_tokens_encoder.keys().map(String::as_str).collect();
+        // The first matching spelling is the longest. A disallowed match is
+        // allowed to fall back to a shorter allowed spelling at the same start.
+        spellings.sort_unstable_by(|left, right| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        let mut special_token_lengths = Vec::new();
+        special_tokens_decoder.reserve(spellings.len());
+        for &spelling in &spellings {
+            let rank = special_tokens_encoder[spelling];
+            anyhow::ensure!(!spelling.is_empty(), "Special token spellings must not be empty");
+            anyhow::ensure!(!decoder.contains_key(&rank), "Special token rank {rank} overlaps an ordinary token");
+            // The lexicographically greatest alias is the canonical spelling.
+            // This preserves Harmony's existing reserved spelling for ID 200018.
+            let canonical = special_tokens_decoder
+                .entry(rank)
+                .or_insert_with(|| spelling.as_bytes().to_vec());
+            if spelling.as_bytes() > canonical.as_slice() {
+                *canonical = spelling.as_bytes().to_vec();
+            }
+            if special_token_lengths.last() != Some(&spelling.len()) {
+                special_token_lengths.push(spelling.len());
+            }
+        }
+        let special_regex_tls = if spellings.is_empty() {
+            Vec::new()
+        } else {
+            let alternatives = spellings.into_iter().map(fancy_regex::escape).collect::<Vec<_>>();
+            let special_regex = Regex::new(&alternatives.join("|"))?;
+            (0..MAX_NUM_THREADS).map(|_| special_regex.clone()).collect()
+        };
+        let mut sorted_token_bytes: Vec<_> = encoder.keys().cloned().collect();
+        sorted_token_bytes.sort_unstable();
+
+        Ok(Self {
+            encoder,
+            special_tokens_encoder,
+            decoder,
+            special_tokens_decoder,
+            regex_tls: (0..MAX_NUM_THREADS).map(|_| regex.clone()).collect(),
+            special_regex_tls,
+            special_token_lengths,
+            sorted_token_bytes,
+        })
     }
 
-    fn _get_tl_special_regex(&self) -> &Regex {
-        &self.special_regex_tls[hash_current_thread() % MAX_NUM_THREADS]
+    fn _get_tl_regex(&self) -> &Regex {
+        // Keep a bounded pool of regex scratch shards; see the threading notes above.
+        REGEX_SHARD.with(|&shard| &self.regex_tls[shard])
+    }
+
+    fn _get_tl_special_regex(&self) -> Option<&Regex> {
+        REGEX_SHARD.with(|&shard| self.special_regex_tls.get(shard))
     }
 
     /// Decodes tokens into a list of bytes.
@@ -365,34 +454,86 @@ impl CoreBPE {
         Ok(ret)
     }
 
+    /// Encode text without interpreting special tokens.
+    ///
+    /// # Panics
+    /// Panics if the configured pattern or vocabulary cannot encode the input.
+    /// Use [Self::try_encode_ordinary] to handle this as an error.
     pub fn encode_ordinary(&self, text: &str) -> Vec<Rank> {
-        let mut output = Vec::new();
-        self.visit_ordinary(text, |rank| output.push(rank));
-        output
+        self.try_encode_ordinary(text).expect("ordinary tokenization failed")
     }
 
-    fn visit_ordinary(&self, text: &str, mut visit: impl FnMut(Rank)) {
-        let regex = self._get_tl_regex();
-        for mat in regex.find_iter(text) {
-            let piece = mat.unwrap().as_str().as_bytes();
-            match self.encoder.get(piece) {
-                Some(&rank) => visit(rank),
-                None => byte_pair_encode(piece, &self.encoder).into_iter().for_each(&mut visit),
+    /// Checked ordinary encoding, including for custom patterns and vocabularies.
+    pub fn try_encode_ordinary(&self, text: &str) -> Result<Vec<Rank>, EncodeError> {
+        let mut output = Vec::new();
+        self.visit_ordinary(text, |rank| output.push(rank))?;
+        Ok(output)
+    }
+
+    pub(crate) fn visit_ordinary(
+        &self, text: &str, mut visit: impl FnMut(Rank),
+    ) -> Result<usize, EncodeError> {
+        self.visit_ordinary_spans(text, 0, |rank, _, _, _| visit(rank))
+    }
+
+    // The span sink receives rank, piece start, token start, and token width.
+    fn visit_ordinary_spans(
+        &self, text: &str, offset: usize, mut visit: impl FnMut(Rank, usize, usize, usize),
+    ) -> Result<usize, EncodeError> {
+        let mut end = 0;
+        let mut last_piece_token_len = 0;
+        for mat in self._get_tl_regex().find_iter(text) {
+            let mat = mat.map_err(regex_encode_error)?;
+            if mat.start() != end || mat.start() == mat.end() {
+                return Err(EncodeError {
+                    message: format!("Ordinary regex did not produce a nonempty piece at byte {}", offset + end),
+                });
             }
+            let start = offset + mat.start();
+            let piece = mat.as_str().as_bytes();
+            last_piece_token_len = 0;
+            if let Some(&rank) = self.encoder.get(piece) {
+                visit(rank, start, start, piece.len());
+                last_piece_token_len = 1;
+            } else {
+                let mut token_start = start;
+                visit_byte_pair_ranks(piece, &self.encoder, |rank, size| {
+                    visit(rank, start, token_start, size);
+                    token_start += size;
+                    last_piece_token_len += 1;
+                })?;
+            }
+            end = mat.end();
         }
+        if end != text.len() {
+            return Err(EncodeError {
+                message: format!("Ordinary regex left unmatched text at byte {}", offset + end),
+            });
+        }
+        Ok(last_piece_token_len)
     }
 
     /// Count ordinary tokens, retaining decoded byte lengths only at the
     /// requested edges. Scratch encoding remains local to each regex piece.
+    ///
+    /// # Panics
+    /// Panics if the configured pattern or vocabulary cannot encode the input.
     pub fn ordinary_token_byte_edges(
         &self, text: &str, head_limit: usize, tail_limit: usize,
     ) -> (usize, Vec<usize>, std::collections::VecDeque<usize>) {
+        self.try_ordinary_token_byte_edges(text, head_limit, tail_limit)
+            .expect("ordinary tokenization failed")
+    }
+
+    /// Checked form of [Self::ordinary_token_byte_edges].
+    pub fn try_ordinary_token_byte_edges(
+        &self, text: &str, head_limit: usize, tail_limit: usize,
+    ) -> Result<(usize, Vec<usize>, std::collections::VecDeque<usize>), EncodeError> {
         let mut count = 0;
         let mut head = Vec::new();
         let mut tail = std::collections::VecDeque::new();
-        self.visit_ordinary(text, |rank| {
+        self.visit_ordinary_spans(text, 0, |_, _, _, size| {
             count += 1;
-            let size = self.decoder[&rank].len();
             if head.len() < head_limit {
                 head.push(size);
             }
@@ -402,8 +543,8 @@ impl CoreBPE {
                 }
                 tail.push_back(size);
             }
-        });
-        (count, head, tail)
+        })?;
+        Ok((count, head, tail))
     }
 
     pub fn encode(
@@ -411,283 +552,235 @@ impl CoreBPE {
         text: &str,
         allowed_special: &HashSet<&str>,
     ) -> Result<(Vec<Rank>, usize), EncodeError> {
-        let special_regex = self._get_tl_special_regex();
-        let regex = self._get_tl_regex();
-        let mut ret = vec![];
+        let mut tokens = Vec::new();
+        let last_piece_token_len =
+            self.visit_encoded(text, Some(allowed_special), |rank| tokens.push(rank))?;
+        Ok((tokens, last_piece_token_len))
+    }
 
+    // None means allow all specials; Some(empty) means ordinary text.
+    pub(crate) fn visit_encoded(
+        &self, text: &str, allowed_special: Option<&HashSet<&str>>, mut visit: impl FnMut(Rank),
+    ) -> Result<usize, EncodeError> {
+        if allowed_special.is_some_and(HashSet::is_empty) {
+            return self.visit_ordinary(text, visit);
+        }
+        self.visit_encoded_spans(text, allowed_special, |rank, _, _, _| visit(rank))
+    }
+
+    // Yields exact source spans, not canonical decoded lengths of special aliases.
+    pub(crate) fn visit_encoded_pieces(
+        &self, text: &str, allowed_special: Option<&HashSet<&str>>,
+        mut visit: impl FnMut(Rank, usize, usize),
+    ) -> Result<usize, EncodeError> {
+        self.visit_encoded_spans(text, allowed_special, |rank, _, start, len| visit(rank, start, len))
+    }
+
+    fn visit_encoded_spans(
+        &self, text: &str, allowed_special: Option<&HashSet<&str>>,
+        mut visit: impl FnMut(Rank, usize, usize, usize),
+    ) -> Result<usize, EncodeError> {
+        if allowed_special.is_some_and(HashSet::is_empty) {
+            return self.visit_ordinary_spans(text, 0, visit);
+        }
+        let Some(special_regex) = self._get_tl_special_regex() else {
+            return self.visit_ordinary_spans(text, 0, visit);
+        };
         let mut start = 0;
-        let mut last_piece_token_len = 0;
         loop {
-            let mut next_special;
-            let mut start_find = start;
-            loop {
-                // Find the next allowed special token, if any
-                next_special = special_regex.find_from_pos(text, start_find).unwrap();
-                match next_special {
-                    Some(m) => {
-                        if allowed_special.contains(&text[m.start()..m.end()]) {
-                            break;
-                        }
-                        start_find = m.start() + 1;
-                    }
-                    None => break,
-                }
-            }
-            let end = next_special.map_or(text.len(), |m| m.start());
-
-            // Okay, here we go, compare this logic to encode_ordinary
-            for mat_res in regex.find_iter(&text[start..end]) {
-                let mat = match mat_res {
-                    Ok(m) => m,
-                    Err(e) => {
-                        return Err(EncodeError {
-                            message: format!("Regex error while tokenizing: {e}"),
-                        });
-                    }
-                };
-
-                let piece = mat.as_str().as_bytes();
-                if let Some(token) = self.encoder.get(piece) {
-                    last_piece_token_len = 1;
-                    ret.push(*token);
-                    continue;
-                }
-                let tokens = byte_pair_encode(piece, &self.encoder);
-                last_piece_token_len = tokens.len();
-                ret.extend(&tokens);
-            }
-
-            match next_special {
-                // And here we push the special token
-                Some(m) => {
-                    let piece = m.as_str();
-                    let token = self.special_tokens_encoder[piece];
-                    ret.push(token);
-                    start = m.end();
-                    last_piece_token_len = 0;
-                }
-                None => break,
-            }
-        }
-
-        // last_piece_token_len is how many tokens came from the last regex split. This is used
-        // for determining unstable tokens, since you can't merge across (stable) regex splits
-        Ok((ret, last_piece_token_len))
-    }
-
-    fn _increase_last_piece_token_len(
-        &self,
-        tokens: Vec<Rank>,
-        mut last_piece_token_len: usize,
-    ) -> (Vec<Rank>, usize) {
-        // Unfortunately, the locations where our regex splits can be unstable.
-        // For the purposes of determining unstable tokens, unstable regex splitting
-        // is only a problem if a split that was present disappears, since this can
-        // lead to merging of tokens otherwise thought to be stable.
-        // cl100k_base makes our life hard by including the \s*[\r\n]+
-        // pattern. This can e.g. cause "\n" + " " to become "\n \n".
-        // Here is a quick and dirty fix:
-        {
-            let token_is_all_space = |token| {
-                self.decoder
-                    .get(token)
-                    .map(|token_bytes| token_bytes.iter().rev().all(|&b| b" \n\t".contains(&b)))
-                    .unwrap_or(false)
+            let Some((at, spelling, rank)) =
+                self.find_next_special(special_regex, text, start, allowed_special)?
+            else {
+                return self.visit_ordinary_spans(&text[start..], start, visit);
             };
-            if last_piece_token_len > 0
-                && token_is_all_space(&tokens[tokens.len() - last_piece_token_len])
-            {
-                while (last_piece_token_len < tokens.len())
-                    && token_is_all_space(&tokens[tokens.len() - last_piece_token_len - 1])
-                {
-                    last_piece_token_len += 1;
+            self.visit_ordinary_spans(&text[start..at], start, &mut visit)?;
+            visit(rank, at, at, spelling.len());
+            start = at + spelling.len();
+        }
+    }
+
+    fn find_next_special<'a>(
+        &self, regex: &Regex, text: &'a str, mut start: usize,
+        allowed_special: Option<&HashSet<&str>>,
+    ) -> Result<Option<(usize, &'a str, Rank)>, EncodeError> {
+        while let Some(m) = regex.find_from_pos(text, start).map_err(regex_encode_error)? {
+            let spelling = m.as_str();
+            let Some(first) = spelling.chars().next() else {
+                return Err(EncodeError { message: "Special token did not advance input".into() });
+            };
+            let Some(allowed) = allowed_special else {
+                return Ok(Some((m.start(), spelling, self.special_tokens_encoder[spelling])));
+            };
+            if allowed.contains(spelling) {
+                return Ok(Some((m.start(), spelling, self.special_tokens_encoder[spelling])));
+            }
+            for &len in &self.special_token_lengths {
+                if len < spelling.len() {
+                    if let Some(candidate) = text.get(m.start()..m.start() + len) {
+                        if allowed.contains(candidate) {
+                            if let Some(&rank) = self.special_tokens_encoder.get(candidate) {
+                                return Ok(Some((m.start(), candidate, rank)));
+                            }
+                        }
+                    }
+                }
+            }
+            start = m.start() + first.len_utf8();
+        }
+        Ok(None)
+    }
+
+    fn partial_special_suffixes<'a>(
+        &self, text: &str, allowed_special: &'a HashSet<&str>,
+    ) -> Vec<(usize, &'a str)> {
+        let mut matches = Vec::new();
+        for &spelling in allowed_special {
+            if !self.special_tokens_encoder.contains_key(spelling) {
+                continue;
+            }
+            for (split, _) in spelling.char_indices().skip(1) {
+                if text.ends_with(&spelling[..split]) {
+                    matches.push((text.len() - split, &spelling[split..]));
                 }
             }
         }
-        debug_assert!(last_piece_token_len <= tokens.len());
-
-        (tokens, last_piece_token_len)
+        matches
     }
 
-    pub fn _encode_unstable_native(
-        &self,
-        text: &str,
-        allowed_special: &HashSet<&str>,
-    ) -> (Vec<Rank>, HashSet<Vec<Rank>>) {
-        let (tokens, last_piece_token_len) = self.encode(text, allowed_special).unwrap();
-        if last_piece_token_len == 0 {
-            // If last_piece_token_len is zero, the last token was a special token and we have
-            // no unstable bytes
-            return (tokens, HashSet::new());
+    fn unstable_prefix(
+        &self, text: &str, allowed_special: &HashSet<&str>, partial_special_start: Option<usize>,
+    ) -> Result<(Vec<Rank>, usize, usize), EncodeError> {
+        fn trailing_whitespace_start(text: &str) -> usize {
+            text.trim_end_matches(char::is_whitespace).len()
         }
-        let (mut tokens, last_piece_token_len) =
-            self._increase_last_piece_token_len(tokens, last_piece_token_len);
 
-        let unstable_bytes = self
-            .decode_bytes(&tokens[tokens.len() - last_piece_token_len..])
-            .unwrap();
-        tokens.truncate(tokens.len() - last_piece_token_len);
+        let whitespace_cut = trailing_whitespace_start(text);
+        // A completed special can truncate the ordinary regex segment at its
+        // start. Include the preceding piece (and any trailing whitespace run)
+        // in case that lookahead changes how the preceding text is split.
+        let special_cut = partial_special_start.map_or(text.len(), |start| {
+            trailing_whitespace_start(&text[..start]).min(start.saturating_sub(1))
+        });
+        let cut = whitespace_cut.min(special_cut);
 
-        // TODO: we should try harder to find additional stable tokens
-        // This would reduce the amount of retokenising when determining completions
-        // Refer to the logic in an older version of this file
+        let mut tokens = Vec::new();
+        let mut piece_start = 0;
+        let mut piece_token_start = 0;
+        let mut unstable_piece = None;
+        let last_piece_len = self.visit_encoded_spans(
+            text, Some(allowed_special), |rank, piece_at, token_at, width| {
+                if piece_at != piece_start {
+                    piece_start = piece_at;
+                    piece_token_start = tokens.len();
+                }
+                if unstable_piece.is_none() && token_at + width > cut {
+                    unstable_piece = Some((piece_token_start, piece_start));
+                }
+                tokens.push(rank);
+            },
+        )?;
+        let (stable_len, unstable_start) = if last_piece_len == 0 && partial_special_start.is_none() {
+            (tokens.len(), text.len())
+        } else if let Some((num_stable, bytes_stable)) = unstable_piece {
+            if num_stable <= tokens.len() - last_piece_len {
+                (num_stable, bytes_stable)
+            } else {
+                (tokens.len() - last_piece_len, piece_start)
+            }
+        } else {
+            (tokens.len() - last_piece_len, piece_start)
+        };
+        Ok((tokens, stable_len, unstable_start))
+    }
 
+    /// Encode a stable prefix and suggest possible completions of its unstable suffix.
+    ///
+    /// # Panics
+    /// Panics if the configured pattern or vocabulary cannot encode the input.
+    /// Use [Self::try_encode_unstable] to handle this as an error.
+    pub fn _encode_unstable_native(
+        &self, text: &str, allowed_special: &HashSet<&str>,
+    ) -> (Vec<Rank>, HashSet<Vec<Rank>>) {
+        self.try_encode_unstable(text, allowed_special).expect("unstable tokenization failed")
+    }
+
+    /// Checked form of [Self::_encode_unstable_native].
+    pub fn try_encode_unstable(
+        &self, text: &str, allowed_special: &HashSet<&str>,
+    ) -> Result<(Vec<Rank>, HashSet<Vec<Rank>>), EncodeError> {
+        let partial_specials = self.partial_special_suffixes(text, allowed_special);
+        let (mut tokens, stable_len, unstable_start) = self.unstable_prefix(
+            text, allowed_special, partial_specials.iter().map(|&(start, _)| start).min(),
+        )?;
+        let unstable_text = &text[unstable_start..];
+        let unstable_bytes = unstable_text.as_bytes();
         let mut completions = HashSet::new();
         if unstable_bytes.is_empty() {
-            return (tokens, completions);
+            return Ok((tokens, completions));
+        }
+        completions.insert(tokens.split_off(stable_len));
+
+        for (_, remainder) in partial_specials {
+            let completed = [unstable_text, remainder].concat();
+            if let Ok((encoded, _)) = self.encode(&completed, allowed_special) {
+                completions.insert(encoded);
+            }
         }
 
-        // This is the easy bit. Just find all single tokens that start with unstable_bytes
-        // (including tokens that exactly match unstable_bytes)
-        // Separating this from the loop below helps with performance in a common case.
-        let mut point = self
-            .sorted_token_bytes
-            .partition_point(|x| x.as_slice() < unstable_bytes.as_slice());
-        while point < self.sorted_token_bytes.len()
-            && self.sorted_token_bytes[point].starts_with(&unstable_bytes)
-        {
-            completions.insert(vec![
-                self.encoder[self.sorted_token_bytes[point].as_slice()],
-            ]);
-            point += 1;
-        }
-
-        // Now apply even more brute force. At every (other) possible position for the straddling
-        // token, concatenate additional bytes from that token (if any) to unstable_bytes,
-        // and retokenise the whole thing and see what we get.
-        for i in 1..unstable_bytes.len() {
+        // Find vocabulary entries that straddle each possible split. As before,
+        // the invalid-UTF-8 fallback is byte BPE and cannot apply regex splits.
+        for i in 0..unstable_bytes.len() {
             let prefix = &unstable_bytes[..i];
             let suffix = &unstable_bytes[i..];
-            let mut point = self
-                .sorted_token_bytes
-                .partition_point(|x| x.as_slice() < suffix);
-            // TODO: Perf optimisation if suffix starts with " "?
-            while point < self.sorted_token_bytes.len()
-                && self.sorted_token_bytes[point].starts_with(suffix)
-            {
-                let possibility = [prefix, self.sorted_token_bytes[point].as_slice()].concat();
-                let encoded = match std::str::from_utf8(&possibility) {
-                    // Morally, this is byte_pair_encode(&possibility, &self.encoder)
-                    // But we might have introduced a regex split which would prevent merges.
-                    // (particularly possible in the presence of unstable regex splits)
-                    // So convert to UTF-8 and do regex splitting.
-                    // E.g. with cl100k_base "  !" gets split to " " + " !",
-                    // but byte_pair_encode("  !") != byte_pair_encode(" ")
-                    Ok(s) => self.encode_ordinary(s),
-
-                    // Technically, whether or not this arm is correct depends on whether there
-                    // would be a regex split before the UTF-8 truncation point.
-                    // Probably niche enough that no one will ever notice (after all, people didn't
-                    // notice all the big holes in the previous unstable token implementation)
-                    Err(_) => byte_pair_encode(&possibility, &self.encoder),
-                    // Something like the following is intriguing but incorrect:
-                    // Err(e) => self.encode_ordinary(unsafe {
-                    //     std::str::from_utf8_unchecked(&possibility[..e.valid_up_to()])
-                    // }),
-                };
+            let point = self.sorted_token_bytes.partition_point(|x| x.as_slice() < suffix);
+            for token in &self.sorted_token_bytes[point..] {
+                if !token.starts_with(suffix) {
+                    break;
+                }
+                if i == 0 && allowed_special.is_empty() {
+                    completions.insert(vec![self.encoder[token.as_slice()]]);
+                    continue;
+                }
+                let possibility = [prefix, token.as_slice()].concat();
                 let mut seq = Vec::new();
                 let mut seq_len = 0;
-                for token in encoded {
-                    seq.push(token);
-                    seq_len += self.decoder[&token].len();
-                    if seq_len >= unstable_bytes.len() {
-                        break;
+                let mut retain = |rank, width| {
+                    if seq_len < unstable_bytes.len() {
+                        seq.push(rank);
+                        seq_len += width;
                     }
+                };
+                let result = match std::str::from_utf8(&possibility) {
+                    Ok(s) => self.visit_encoded_pieces(s, Some(allowed_special), |rank, _, width| {
+                        retain(rank, width);
+                    }).map(|_| ()),
+                    Err(_) => visit_byte_pair_ranks(&possibility, &self.encoder, &mut retain),
+                };
+                // A custom byte vocabulary/pattern can encode the actual input
+                // but not a hypothetical continuation. Don't emit that candidate.
+                if result.is_ok() {
+                    completions.insert(seq);
                 }
-                completions.insert(seq);
-                point += 1;
             }
         }
 
-        // This is also not straightforward. While we generally assume that regex splits are stable,
-        // unfortunately, they are not. That is, if adding bytes were to make a split appear in
-        // unstable_bytes, this could make tokens possible which our logic would otherwise think
-        // would be merged.
-        // For example, with gpt2, the use of \s+(?!\S) means that "\n\n" could
-        // develop a split, e.g. "\n\n0" splits into "\n"+"\n"+"0", making "\n" a possible token.
-        // Here is a quick and dirty fix:
-        // This isn't right if we ever remove \s+(?!\S)
-        if unstable_bytes.len() > 1 {
-            let last_decoded = bstr::decode_last_utf8(unstable_bytes.as_slice());
-            if unstable_bytes.len() - last_decoded.1 > 0
-                && last_decoded.0.is_some_and(|c| c.is_whitespace())
-            {
-                let mut reencoded = byte_pair_encode(
-                    &unstable_bytes[..unstable_bytes.len() - last_decoded.1],
-                    &self.encoder,
-                );
-                reencoded.extend(byte_pair_encode(
-                    &unstable_bytes[unstable_bytes.len() - last_decoded.1..],
-                    &self.encoder,
-                ));
-                completions.insert(reencoded);
+        // An added non-whitespace byte can introduce a split before trailing
+        // whitespace (e.g. the GPT-2 alternative \s+(?!\S)).
+        if let Some(last) = unstable_text.chars().next_back().filter(|c| c.is_whitespace()) {
+            let split = unstable_bytes.len() - last.len_utf8();
+            if split > 0 {
+                if let (Ok(mut prefix), Ok(suffix)) = (
+                    byte_pair_encode(&unstable_bytes[..split], &self.encoder),
+                    byte_pair_encode(&unstable_bytes[split..], &self.encoder),
+                ) {
+                    prefix.extend(suffix);
+                    completions.insert(prefix);
+                }
             }
         }
 
-        (tokens, completions)
+        Ok((tokens, completions))
     }
-
-    // pub fn new<E, SE, NSE>(
-    //     encoder: E,
-    //     special_tokens_encoder: SE,
-    //     pattern: &str,
-    // ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
-    // where
-    //     E: IntoIterator<Item = (Vec<u8>, Rank)>,
-    //     SE: IntoIterator<Item = (String, Rank)>,
-    //     NSE: IntoIterator<Item = (String, (Rank, Rank))>,
-    // {
-    //     Self::new_internal(
-    //         HashMap::from_iter(encoder),
-    //         HashMap::from_iter(special_tokens_encoder),
-    //         pattern,
-    //     )
-    // }
-
-    // fn new_internal(
-    //     encoder: HashMap<Vec<u8>, Rank>,
-    //     special_tokens_encoder: HashMap<String, Rank>,
-    //     pattern: &str,
-    // ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-    //     let regex = Regex::new(pattern)?;
-
-    //     let special_regex = {
-    //         let parts = special_tokens_encoder
-    //             .keys()
-    //             .map(|s| fancy_regex::escape(s))
-    //             .collect::<Vec<_>>();
-    //         Regex::new(&parts.join("|"))?
-    //     };
-
-    //     let decoder: HashMap<Rank, Vec<u8>> =
-    //         encoder.iter().map(|(k, v)| (*v, k.clone())).collect();
-
-    //     assert!(
-    //         encoder.len() == decoder.len(),
-    //         "Encoder and decoder must be of equal length; maybe you had duplicate token indices in your encoder?"
-    //     );
-
-    //     let special_tokens_decoder: HashMap<Rank, Vec<u8>> = special_tokens_encoder
-    //         .iter()
-    //         .map(|(k, v)| (*v, k.as_bytes().to_vec()))
-    //         .collect();
-
-    //     // Clone because I don't know how to tell Rust I'm not going to change the map
-    //     let mut sorted_token_bytes: Vec<Vec<u8>> = encoder.keys().cloned().collect();
-    //     sorted_token_bytes.sort();
-
-    //     Ok(Self {
-    //         encoder,
-    //         special_tokens_encoder,
-    //         decoder,
-    //         special_tokens_decoder,
-    //         regex_tls: (0..MAX_NUM_THREADS).map(|_| regex.clone()).collect(),
-    //         special_regex_tls: (0..MAX_NUM_THREADS)
-    //             .map(|_| special_regex.clone())
-    //             .collect(),
-    //         sorted_token_bytes,
-    //     })
-    // }
 
     pub fn special_tokens(&self) -> HashSet<&str> {
         self.special_tokens_encoder
@@ -696,18 +789,239 @@ impl CoreBPE {
             .collect()
     }
 
+    /// Encode text with all registered special tokens enabled.
+    ///
+    /// # Panics
+    /// Panics if the configured pattern or vocabulary cannot encode the input.
+    /// Use [Self::try_encode_with_special_tokens] to handle this as an error.
     pub fn encode_with_special_tokens(&self, text: &str) -> Vec<Rank> {
-        let allowed_special = self.special_tokens();
-        self.encode(text, &allowed_special).unwrap().0
+        self.try_encode_with_special_tokens(text).expect("tokenization with specials failed")
+    }
+
+    /// Checked encoding with all registered special tokens enabled.
+    pub fn try_encode_with_special_tokens(&self, text: &str) -> Result<Vec<Rank>, EncodeError> {
+        let mut tokens = Vec::new();
+        self.visit_encoded(text, None, |rank| tokens.push(rank))?;
+        Ok(tokens)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // use fancy_regex::Regex;
-    use rustc_hash::FxHashMap as HashMap;
+    use super::{CoreBPE, HashMap, HashSet, Rank, _byte_pair_merge, byte_pair_split};
+    use crate::{
+        cl100k_base_singleton, o200k_base_singleton, o200k_harmony_singleton,
+        p50k_base_singleton, p50k_edit_singleton, r50k_base_singleton,
+    };
 
-    use crate::{Rank, byte_pair_split};
+    fn bytes_vocabulary() -> HashMap<Vec<u8>, Rank> {
+        (0..=u8::MAX).map(|b| (vec![b], Rank::from(b))).collect()
+    }
+
+    #[test]
+    fn custom_tokenizer_rejects_invalid_ranks_and_empty_specials() {
+        let mut duplicate = bytes_vocabulary();
+        duplicate.insert(b"ab".to_vec(), Rank::from(b'a'));
+        let err = CoreBPE::new(duplicate, HashMap::default(), "(?s).+")
+            .err().unwrap();
+        assert!(err.to_string().contains("Duplicate ordinary token rank"));
+
+        let mut sentinel = bytes_vocabulary();
+        sentinel.insert(b"ab".to_vec(), Rank::MAX);
+        let err = CoreBPE::new(sentinel, HashMap::default(), "(?s).+")
+            .err().unwrap();
+        assert!(err.to_string().contains("is reserved"));
+
+        for (spelling, rank, expected) in [
+            ("", 256, "must not be empty"),
+            ("<s>", Rank::from(b'a'), "overlaps an ordinary token"),
+        ] {
+            let err = CoreBPE::new(
+                bytes_vocabulary(), HashMap::from_iter([(spelling.to_owned(), rank)]), "(?s).+",
+            ).err().unwrap();
+            assert!(err.to_string().contains(expected));
+        }
+    }
+
+    #[test]
+    fn sparse_vocabulary_and_custom_pattern_errors_are_checked() {
+        let sparse = CoreBPE::new(
+            HashMap::from_iter([(b"a".to_vec(), 0)]), HashMap::default(), "(?s).+",
+        ).unwrap();
+        assert_eq!(sparse.encode("a", &HashSet::from([""])).unwrap(), (vec![0], 1));
+        assert!(sparse.try_encode_ordinary("ab").unwrap_err().message.contains("0x62"));
+        assert!(sparse.try_ordinary_token_byte_edges("ab", 1, 1).is_err());
+
+        let gap = CoreBPE::new(bytes_vocabulary(), HashMap::default(), "[a-z]+").unwrap();
+        assert_eq!(gap.encode("abc", &HashSet::new()).unwrap().1, 3);
+        for text in ["abc123", "a1b", "1ab"] {
+            assert!(gap.encode(text, &HashSet::new()).unwrap_err().message.contains("byte"));
+            assert!(gap.try_encode_with_special_tokens(text).is_err());
+            assert!(gap.try_encode_unstable(text, &HashSet::new()).is_err());
+        }
+
+        assert!(CoreBPE::new(bytes_vocabulary(), HashMap::default(), "a*").is_err());
+        let zero_width = CoreBPE::new(bytes_vocabulary(), HashMap::default(), "(?=b)|a").unwrap();
+        assert!(zero_width.try_encode_ordinary("b").unwrap_err().message.contains("nonempty"));
+        assert_eq!(zero_width.try_encode_ordinary("a").unwrap(), [Rank::from(b'a')]);
+    }
+
+    #[test]
+    fn regex_runtime_failure_is_propagated_by_checked_entrypoints() {
+        let pattern = r"^(a|aa)+\1$";
+        let mut bpe = CoreBPE::new(bytes_vocabulary(), HashMap::default(), pattern).unwrap();
+        let regex = fancy_regex::RegexBuilder::new(pattern).backtrack_limit(20).build().unwrap();
+        bpe.regex_tls.fill(regex);
+        let text = "aaaaaaaaaaaaaaaaaaaaa!";
+        assert!(bpe._get_tl_regex().find(text).is_err(), "test must hit the runtime regex error");
+        assert!(bpe.try_encode_ordinary(text).unwrap_err().message.starts_with("Regex error"));
+        assert!(bpe.try_encode_with_special_tokens(text).is_err());
+        assert!(bpe.try_encode_unstable(text, &HashSet::new()).is_err());
+        assert!(bpe.try_ordinary_token_byte_edges(text, 0, 0).is_err());
+    }
+
+    #[test]
+    fn special_overlap_uses_leftmost_longest_allowed_spelling_and_utf8_offsets() {
+        let bpe = CoreBPE::new(
+            bytes_vocabulary(),
+            HashMap::from_iter([
+                ("é".to_owned(), 256), ("éx".to_owned(), 257), ("xa".to_owned(), 258),
+                ("<long alias>".to_owned(), 259), ("<z>".to_owned(), 259),
+            ]),
+            "(?s).+",
+        ).unwrap();
+        assert_eq!(bpe.encode_with_special_tokens("éx"), [257]);
+        assert_eq!(bpe.encode("éx", &HashSet::from(["é"])).unwrap(), (vec![256, 120], 1));
+        assert_eq!(bpe.encode("éx", &HashSet::from(["éx"])).unwrap(), (vec![257], 0));
+        assert_eq!(bpe.encode("éxa", &HashSet::from(["xa"])).unwrap(), (vec![195, 169, 258], 0));
+        assert_eq!(bpe.encode("éx", &HashSet::from(["unknown"])).unwrap(), (vec![195, 169, 120], 3));
+        assert_eq!(bpe.encode_with_special_tokens("<long alias><z>"), [259, 259]);
+        assert_eq!(bpe.decode_bytes(&[259]).unwrap(), b"<z>");
+    }
+
+    #[test]
+    fn harmony_encodes_endofprompt_alias_without_changing_reserved_decoding() {
+        let bpe = o200k_harmony_singleton();
+        for spelling in ["<|endofprompt|>", "<|reserved_200018|>"] {
+            assert_eq!(bpe.encode_with_special_tokens(spelling), [200018]);
+            assert_eq!(bpe.encode(spelling, &HashSet::from([spelling])).unwrap(), (vec![200018], 0));
+        }
+        assert_eq!(bpe.decode_bytes(&[200018]).unwrap(), b"<|reserved_200018|>");
+        assert_eq!(
+            bpe.encode_ordinary("<|endofprompt|>"),
+            [27, 91, 419, 1440, 82467, 91, 29]
+        );
+    }
+
+    #[test]
+    fn unstable_keeps_whitespace_that_can_resegment_and_offer_crlf_completion() {
+        let neither = HashSet::new();
+        for bpe in [o200k_base_singleton(), o200k_harmony_singleton()] {
+            assert_eq!(bpe.encode_ordinary("\r\n\t"), [370, 197]);
+            assert_eq!(bpe.encode_ordinary("\r\n\t\r\n"), [117033]);
+            let (stable, completions) = bpe._encode_unstable_native("\r\n\t", &neither);
+            assert!(stable.is_empty());
+            assert!(completions.contains(&vec![117033]));
+        }
+
+        for bpe in all_builtin_tokenizers() {
+            for whitespace in ["\r\n\t", "\r\n\t\t", "\u{00A0}\n\u{2003}", "\u{2028}\u{2029}\t"] {
+                let prefix = ["Some text.", whitespace].concat();
+                let (tokens, stable_len, _) = bpe.unstable_prefix(&prefix, &neither, None).unwrap();
+                let stable = &tokens[..stable_len];
+                assert!(!stable.is_empty());
+                for suffix in ["\r\n", " text", "\t\n", "x", "\u{2002}\r\n"] {
+                    let encoded = bpe.encode_ordinary(&[prefix.as_str(), suffix].concat());
+                    assert!(encoded.starts_with(stable), "bad stable prefix for {prefix:?}+{suffix:?}");
+                }
+            }
+        }
+    }
+
+    fn all_builtin_tokenizers() -> [&'static CoreBPE; 6] {
+        [
+            r50k_base_singleton(), p50k_base_singleton(), p50k_edit_singleton(),
+            cl100k_base_singleton(), o200k_base_singleton(), o200k_harmony_singleton(),
+        ]
+    }
+
+    #[test]
+    fn unstable_covers_every_builtin_special_split_and_offers_special_continuations() {
+        let bpe = cl100k_base_singleton();
+        let allowed = HashSet::from(["<|endoftext|>"]);
+        let prefix = "<|endoftext|";
+        assert_eq!(bpe.encode_ordinary(prefix), [27, 91, 8862, 728, 428, 91]);
+        let (stable, completions) = bpe._encode_unstable_native(prefix, &allowed);
+        assert!(stable.is_empty());
+        assert!(completions.contains(&vec![100257]));
+
+        for bpe in all_builtin_tokenizers() {
+            for spelling in bpe.special_tokens() {
+                let allowed = HashSet::from([spelling]);
+                let completed = format!("keep this prefix {spelling}");
+                let encoded = bpe.encode(&completed, &allowed).unwrap().0;
+                for (i, _) in spelling.char_indices().skip(1) {
+                    let text = &completed[..completed.len() - spelling.len() + i];
+                    let partials = bpe.partial_special_suffixes(text, &allowed);
+                    let cut = partials.iter().map(|(start, _)| *start).min();
+                    assert!(cut.is_some(), "did not detect {text:?}");
+                    let (tokens, stable_len, _) = bpe.unstable_prefix(text, &allowed, cut).unwrap();
+                    assert_ne!(stable_len, 0);
+                    assert!(encoded.starts_with(&tokens[..stable_len]), "bad stable prefix for {text:?}+{spelling:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heap_and_vector_split_have_identical_boundaries_including_ties() {
+        let ranks = HashMap::from_iter([
+            (b"aa".to_vec(), 7), (b"ab".to_vec(), 7), (b"ba".to_vec(), 7),
+            (b"aaaa".to_vec(), 8), (b"abaa".to_vec(), 8), (b"aaba".to_vec(), 8),
+            (b"aaaaabaa".to_vec(), 13),
+        ]);
+        assert!(byte_pair_split(b"", &ranks).is_empty());
+        assert_eq!(byte_pair_split(b"a", &ranks), [b"a".as_slice()]);
+        let mut seed = 42_u64;
+        for len in [2, 99, 100, 101, 999, 1000, 4000] {
+            for bytes in [
+                vec![b'a'; len],
+                vec![b'c'; len],
+                (0..len).map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b"abc"[(seed >> 32) as usize % 3]
+                }).collect(),
+            ] {
+                let expected: Vec<_> = _byte_pair_merge(&ranks, &bytes)
+                    .windows(2)
+                    .map(|p| &bytes[p[0].0..p[1].0])
+                    .collect();
+                assert_eq!(byte_pair_split(&bytes, &ranks), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_regex_shards_preserve_canonical_encoding_and_byte_edges() {
+        let bpe = cl100k_base_singleton();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert_eq!(bpe.encode_ordinary("hello world"), [15339, 1917]);
+                    assert_eq!(bpe.encode_with_special_tokens("hello <|endoftext|>"), [15339, 220, 100257]);
+                    let text = "こんにちは👩‍🚀 Réseau\r\n";
+                    let tokens = bpe.encode_ordinary(text);
+                    assert_eq!(bpe.decode_bytes(&tokens).unwrap(), text.as_bytes());
+                    let sizes: Vec<_> = tokens.iter().map(|rank| bpe.decoder[rank].len()).collect();
+                    assert_eq!(bpe.ordinary_token_byte_edges(text, 0, 0), (tokens.len(), vec![], Default::default()));
+                    let (count, head, tail) = bpe.ordinary_token_byte_edges(text, 2, 3);
+                    assert_eq!(count, tokens.len());
+                    assert_eq!(head, &sizes[..2]);
+                    assert_eq!(tail.into_iter().collect::<Vec<_>>(), &sizes[sizes.len() - 3..]);
+                });
+            }
+        });
+    }
 
     fn setup_ranks() -> HashMap<Vec<u8>, Rank> {
         HashMap::from_iter([(b"ab".to_vec(), 0), (b"cd".to_vec(), 1)])

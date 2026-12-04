@@ -187,6 +187,9 @@ impl<R: BufRead> BufRead for CrcReader<R> {
         self.inner.fill_buf()
     }
     fn consume(&mut self, amt: usize) {
+        if amt == 0 {
+            return;
+        }
         if let Ok(data) = self.inner.fill_buf() {
             self.crc.update(&data[..amt]);
         }

@@ -34,6 +34,15 @@ pub trait AnyConnectionBackend: std::any::Any + Debug + Send + 'static {
     /// `Error::InvalidSavePoint` is returned without running any statements.
     fn begin(&mut self, statement: Option<SqlStr>) -> BoxFuture<'_, crate::Result<()>>;
 
+    /// Capture the logical depth for scope-aware cleanup, or return `None` if
+    /// `begin` already owns failure and cancellation cleanup.
+    ///
+    /// The default does not assume the backend implements `get_transaction_depth`.
+    #[doc(hidden)]
+    fn begin_rollback_marker(&self) -> Option<usize> {
+        None
+    }
+
     fn commit(&mut self) -> BoxFuture<'_, crate::Result<()>>;
 
     fn rollback(&mut self) -> BoxFuture<'_, crate::Result<()>>;
@@ -46,6 +55,11 @@ pub trait AnyConnectionBackend: std::any::Any + Debug + Send + 'static {
     /// - Level 0: No active transaction.
     /// - Level 1: A transaction is active.
     /// - Level 2 or higher: A transaction is active and one or more SAVEPOINTs have been created within it.
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics. Drivers must override this method to support
+    /// transaction-depth inspection (including `Connection::is_in_transaction` on an `AnyConnection`).
     fn get_transaction_depth(&self) -> usize {
         unimplemented!("get_transaction_depth() is not implemented for this backend. This is a provided method to avoid a breaking change, but it will become a required method in version 0.9 and later.");
     }
@@ -55,6 +69,11 @@ pub trait AnyConnectionBackend: std::any::Any + Debug + Send + 'static {
     /// This method returns `true` if the current transaction depth is greater than 0,
     /// indicating that a transaction is active. It returns `false` if the transaction depth is 0,
     /// meaning no transaction is active.
+    ///
+    /// # Panics
+    ///
+    /// The default implementation also panics if the backend does not override
+    /// [`Self::get_transaction_depth`].
     #[inline]
     fn is_in_transaction(&self) -> bool {
         self.get_transaction_depth() != 0

@@ -34,6 +34,10 @@ crate::generic_wrap::Wrap!(Command, Child, ChildWrapper, |child| child);
 /// Each non-terminal wrapper must use them to expose its direct lower layer. A terminal non-native
 /// child returns itself from all three methods. Wrapper chains must otherwise be acyclic and
 /// terminate in either a native [`Child`] or a self-returning non-native child.
+/// A terminal non-native child must override the forwarding methods (`id`, the three I/O
+/// accessors, `start_kill`, `try_wait`, `wait`, and on Unix `signal`). Return an appropriate
+/// empty value or error for unsupported operations. On a self-returning child, the forwarding
+/// defaults would call themselves.
 ///
 /// The `try_inner_child`, `try_inner_child_mut`, and `try_into_inner_child` convenience methods on
 /// the trait object traverse these layers when access to a native [`Child`] is required.
@@ -143,8 +147,8 @@ pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 	/// By default this calls `start_kill()` and then `wait()`, which is the same way it is done on
 	/// the underlying `Child`, but that way implementing either or both of those methods will use
 	/// them when calling `kill()`, instead of requiring a stub implementation.
-	fn kill(&mut self) -> Box<dyn Future<Output = Result<()>> + Send + '_> {
-		Box::new(async {
+	fn kill(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+		Box::pin(async {
 			self.start_kill()?;
 			self.wait().await?;
 			Ok(())
@@ -153,9 +157,7 @@ pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 
 	/// Kill the `Child` without waiting for it to exit.
 	///
-	/// By default this is a passthrough to the underlying `Child`, which:
-	/// - on Unix, sends a `SIGKILL` signal to the process;
-	/// - otherwise, passes through to the `kill()` method.
+	/// By default this forwards to the wrapped child's `start_kill` method.
 	fn start_kill(&mut self) -> Result<()> {
 		self.inner_mut().start_kill()
 	}
@@ -177,7 +179,7 @@ pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 	///
 	/// By default this is a passthrough to the underlying `Child`.
 	fn wait(&mut self) -> Pin<Box<dyn Future<Output = Result<ExitStatus>> + Send + '_>> {
-		Box::pin(self.inner_mut().wait())
+		self.inner_mut().wait()
 	}
 
 	/// Wait for the `Child` to exit and return its exit status and outputs.
@@ -186,11 +188,12 @@ pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 	///
 	/// By default this is a reimplementation of the Tokio method, so that it can use the wrapper's
 	/// `wait()` method instead of the underlying `Child`'s `wait()`.
-	fn wait_with_output(mut self: Box<Self>) -> Box<dyn Future<Output = Result<Output>> + Send>
+	fn wait_with_output(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = Result<Output>> + Send>>
 	where
 		Self: 'static,
 	{
-		Box::new(async move {
+		Box::pin(async move {
+			drop(self.stdin().take());
 			async fn read_to_end<A: AsyncRead + Unpin>(io: &mut Option<A>) -> Result<Vec<u8>> {
 				let mut vec = Vec::new();
 				if let Some(io) = io.as_mut() {

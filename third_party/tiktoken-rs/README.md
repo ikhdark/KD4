@@ -70,10 +70,24 @@ let allowed = bpe.special_tokens();
 let (tokens, last_piece_token_len) = bpe.encode("hello <|endoftext|>", &allowed).unwrap();
 ```
 
-The generic `encode_as` and `count` helpers also return `Result`.
+The generic `encode_as` and `count` helpers also return `Result`. For ordinary
+literal text, `try_count_ordinary` counts without interpreting special spellings.
+
+Use `split_by_token_bytes` for exact token boundaries, including boundaries
+inside UTF-8 characters. `split_by_token` groups such tokens into valid strings
+that concatenate to the original text.
+
 The crate requires Rust 1.85 or newer.
 
-## Counting max_tokens parameter for a chat completion request
+## Estimating a chat output budget
+
+`get_chat_completion_max_tokens` caps a generic chat-template estimate by
+published model limits when available. It is not a full API request budget:
+message framing and tool calls are heuristic, and request-level tools and
+schemas are not included. `get_chat_context_headroom` returns uncapped estimated
+context headroom, and `get_text_context_headroom` counts a raw prompt with
+registered special tokens enabled.
+
 
 ```rust
 use tiktoken_rs::{get_chat_completion_max_tokens, ChatCompletionRequestMessage};
@@ -99,7 +113,10 @@ let max_tokens = get_chat_completion_max_tokens("o1-mini", &messages).unwrap();
 println!("max_tokens: {}", max_tokens);
 ```
 
-## Counting max_tokens parameter for a chat completion request with [async-openai](https://crates.io/crates/async-openai)
+## Estimating a text-only chat output budget with [async-openai](https://crates.io/crates/async-openai)
+
+The budget helper rejects images, audio and files. The adjacent
+`num_tokens_from_messages` estimates the text only.
 
 Enable the `async-openai` feature in your `Cargo.toml` file.
 
@@ -145,6 +162,10 @@ println!("max_tokens: {}", max_tokens);
 
 ### Context sizes
 
+`get_context_size` includes compatibility estimates for some families.
+Use `model::get_model_limits` for published context and output limits of specific
+model IDs. Neither function establishes tokenizer or endpoint support.
+
 `get_context_size` uses the GPT-6 family default for any name beginning with
 `gpt-6`, including variants and snapshots. GPT-6 tokenizer lookup and token-budget
 helpers are unsupported because no encoding mapping is available.
@@ -152,16 +173,19 @@ helpers are unsupported because no encoding mapping is available.
 | Model                                                               | Context window |
 | ------------------------------------------------------------------- | -------------- |
 | `gpt-6*`                                                            | 1,050,000      |
-| `gpt-5.4`, `gpt-5.4-pro`                                            | 1,050,000      |
+| `gpt-5.4`, `gpt-5.4-pro`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.6-sol`    | 1,050,000      |
 | `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`                           | 1,047,576      |
 | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.4-mini`, `gpt-5.4-nano` | 400,000        |
 | `o1`, `o3`, `o3-mini`, `o3-pro`, `o4-mini`                          | 200,000        |
 | `codex-mini`                                                        | 200,000        |
 | `gpt-oss`                                                           | 131,072        |
 | `gpt-4o`, `gpt-4o-mini`                                             | 128,000        |
-| `o1-mini`, `gpt-5.3-codex-spark`                                    | 128,000        |
+| `o1-mini`, `gpt-5.3-codex-spark`, `gpt-4-turbo`                     | 128,000        |
+| `gpt-5-chat-latest`, `gpt-5.1-chat-latest`, `gpt-5.2-chat-latest`, `gpt-5.3-chat-latest` | 128,000 |
+| `babbage-002`, `davinci-002`                                        | 16,384         |
 | `gpt-3.5-turbo`                                                     | 16,385         |
 | `gpt-4`                                                             | 8,192          |
+| `gpt-3.5-turbo-instruct`                                             | 4,096          |
 
 See the [examples](https://github.com/zurawiki/tiktoken-rs/tree/main/tiktoken-rs/examples) in the repo for use cases. For more context on the different tokenizers, see the [OpenAI Cookbook](https://github.com/openai/openai-cookbook/blob/66b988407d8d13cad5060a881dc8c892141f2d5c/examples/How_to_count_tokens_with_tiktoken.ipynb)
 

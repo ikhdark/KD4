@@ -25,7 +25,14 @@ impl BoundCardinality {
 
     /// This count as a length, or `None` past what a machine can hold.
     pub(crate) fn to_usize(&self) -> Option<usize> {
-        usize::try_from(self.to_number().as_u64()?).ok()
+        #[cfg(not(feature = "arbitrary-precision"))]
+        {
+            usize::try_from(self.0).ok()
+        }
+        #[cfg(feature = "arbitrary-precision")]
+        {
+            num_traits::ToPrimitive::to_usize(&self.0)
+        }
     }
 
     /// A non-negative integer count from a JSON number; `None` past `u64` in the default build.

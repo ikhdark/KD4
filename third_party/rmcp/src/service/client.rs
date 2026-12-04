@@ -359,6 +359,13 @@ impl ServiceRole for RoleClient {
         });
     }
 
+    fn cancelled_params(notification: &Self::Not) -> Option<&CancelledNotificationParam> {
+        match notification {
+            ClientNotification::CancelledNotification(notification) => Some(&notification.params),
+            _ => None,
+        }
+    }
+
     fn peer_cancelled_params(notification: &Self::PeerNot) -> Option<&CancelledNotificationParam> {
         match notification {
             ServerNotification::CancelledNotification(notification) => Some(&notification.params),
@@ -678,11 +685,15 @@ impl Subscription {
                 .resource_subscriptions
                 .as_ref()
                 .is_some_and(|uris| uris.contains(&update.params.uri)),
+            ServerNotification::TaskStatusNotification(update) => self
+                .acknowledged
+                .task_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&update.params.task.task.task_id)),
             ServerNotification::SubscriptionsAcknowledgedNotification(_)
             | ServerNotification::CancelledNotification(_)
             | ServerNotification::ProgressNotification(_)
             | ServerNotification::LoggingMessageNotification(_)
-            | ServerNotification::TaskStatusNotification(_)
             | ServerNotification::CustomNotification(_) => false,
         }
     }
@@ -1052,6 +1063,7 @@ where
             client_capabilities: client_info_for_meta.capabilities,
         });
     }
+    transport.set_peer_protocol_version(&initialize_result.protocol_version);
     peer.set_peer_info(initialize_result.into());
 
     // send notification

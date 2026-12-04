@@ -54,7 +54,7 @@ impl AsyncSemaphore {
             inner: futures_intrusive::sync::Semaphore::new(fair, permits),
             #[cfg(feature = "_rt-tokio")]
             inner: {
-                debug_assert!(fair, "Tokio only has fair permits");
+                assert!(fair, "Tokio only has fair permits");
                 tokio::sync::Semaphore::new(permits)
             },
         }

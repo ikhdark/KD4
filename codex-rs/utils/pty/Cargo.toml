@@ -16,7 +16,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 
 [target.'cfg(windows)'.dependencies]
 filedescriptor = { workspace = true }
-shared_library = { workspace = true }
 winapi = { workspace = true, features = [
     "handleapi",
     "jobapi2",
@@ -31,6 +30,9 @@ winapi = { workspace = true, features = [
     "winerror",
     "winnt",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = { workspace = true }
 
 [lib]
 doctest = false

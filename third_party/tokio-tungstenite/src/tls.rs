@@ -97,7 +97,9 @@ mod encryption {
                             {
                                 let rustls_native_certs::CertificateResult {
                                     certs, errors, ..
-                                } = rustls_native_certs::load_native_certs();
+                                } = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs)
+                                    .await
+                                    .map_err(std::io::Error::other)?;
 
                                 if !errors.is_empty() {
                                     log::warn!(
@@ -122,11 +124,7 @@ mod encryption {
                                 root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                             }
 
-                            Arc::new(
-                                ClientConfig::builder()
-                                    .with_root_certificates(root_store)
-                                    .with_no_client_auth(),
-                            )
+                            Arc::new(tungstenite::client::rustls_client_config(root_store)?)
                         }
                     };
                     let domain = ServerName::try_from(domain.as_str())

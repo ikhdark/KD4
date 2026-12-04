@@ -4,6 +4,9 @@
 //! Calling the cache returns either an existing service, or makes a new one.
 //! The returned `impl Service` can be used to send requests, and when dropped,
 //! it will try to be returned back to the cache.
+//!
+//! Idle services are not limited by count or age. Use `Cache::retain` as part
+//! of the caller's cleanup policy; checked-out services may return afterward.
 
 pub use self::internal::builder;
 
@@ -18,7 +21,7 @@ pub use self::internal::Cached;
 // more public, but we can't change type shapes (generics) once things are
 // public.
 mod internal {
-    use std::collections::VecDeque;
+    use std::collections::BTreeMap;
     use std::fmt;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex, Weak};
@@ -88,7 +91,8 @@ mod internal {
     #[derive(Debug)]
     enum Ready<S> {
         None,
-        Cached(S),
+        Cached(S, bool),
+        Connector,
     }
 
     pub enum CacheFuture<M, Dst, Ev>
@@ -110,19 +114,13 @@ mod internal {
     #[derive(Debug)]
     pub struct Shared<S> {
         services: Vec<S>,
-        waiters: VecDeque<Waiter>,
-        reservations: Vec<(WaiterId, S)>,
-        next_waiter: usize,
+        waiters: BTreeMap<WaiterId, Option<Waker>>,
+        reservations: BTreeMap<WaiterId, S>,
+        next_waiter: u64,
     }
 
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct WaiterId(usize);
-
-    #[derive(Debug)]
-    struct Waiter {
-        id: WaiterId,
-        waker: Option<Waker>,
-    }
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    pub struct WaiterId(u64);
 
     // impl Builder
 
@@ -164,8 +162,8 @@ mod internal {
                 ready_waiter: None,
                 shared: Arc::new(Mutex::new(Shared {
                     services: Vec::new(),
-                    waiters: VecDeque::new(),
-                    reservations: Vec::new(),
+                    waiters: BTreeMap::new(),
+                    reservations: BTreeMap::new(),
                     next_waiter: 0,
                 })),
             }
@@ -179,15 +177,15 @@ mod internal {
         M: Service<Dst>,
     {
         /// Retain all cached services indicated by the predicate.
+        /// A service already reserved by readiness may finish one last call
+        /// but will not return to the cache if the predicate rejects it.
         pub fn retain<F>(&mut self, predicate: F)
         where
             F: FnMut(&mut M::Response) -> bool,
         {
             let mut predicate = predicate;
-            if let Ready::Cached(svc) = &mut self.ready {
-                if !predicate(svc) {
-                    self.ready = Ready::None;
-                }
+            if let Ready::Cached(svc, retire) = &mut self.ready {
+                *retire |= !predicate(svc);
             }
 
             self.shared.lock().unwrap().services.retain_mut(predicate);
@@ -195,7 +193,7 @@ mod internal {
 
         /// Check whether this cache has no cached services.
         pub fn is_empty(&self) -> bool {
-            matches!(self.ready, Ready::None) && self.shared.lock().unwrap().services.is_empty()
+            !matches!(self.ready, Ready::Cached(..)) && self.shared.lock().unwrap().services.is_empty()
         }
     }
 
@@ -212,7 +210,7 @@ mod internal {
 
         fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), Self::Error>> {
             match self.ready {
-                Ready::Cached(_) => return Poll::Ready(Ok(())),
+                Ready::Cached(..) | Ready::Connector => return Poll::Ready(Ok(())),
                 Ready::None => {}
             }
 
@@ -221,11 +219,11 @@ mod internal {
                 if let Some(id) = self.ready_waiter {
                     if let Some(svc) = shared.take_reserved(id) {
                         self.ready_waiter = None;
-                        self.ready = Ready::Cached(svc);
+                        self.ready = Ready::Cached(svc, false);
                         return Poll::Ready(Ok(()));
                     }
                 } else if let Some(svc) = shared.take_available() {
-                    self.ready = Ready::Cached(svc);
+                    self.ready = Ready::Cached(svc, false);
                     return Poll::Ready(Ok(()));
                 }
 
@@ -240,6 +238,9 @@ mod internal {
                     if let Some(id) = self.ready_waiter.take() {
                         self.shared.lock().unwrap().cancel_waiter(id);
                     }
+                    if result.is_ok() {
+                        self.ready = Ready::Connector;
+                    }
                     Poll::Ready(result)
                 }
                 Poll::Pending => Poll::Pending,
@@ -249,11 +250,14 @@ mod internal {
         fn call(&mut self, target: Dst) -> Self::Future {
             // 1. If already cached, easy!
             match std::mem::replace(&mut self.ready, Ready::None) {
-                Ready::Cached(svc) => {
-                    return CacheFuture::Cached {
-                        svc: Some(Cached::new(svc, Arc::downgrade(&self.shared))),
-                    };
+                Ready::Cached(svc, retire) => {
+                    let mut svc = Cached::new(svc, Arc::downgrade(&self.shared));
+                    svc.is_closed = retire;
+                    return CacheFuture::Cached { svc: Some(svc) };
                 }
+                // Readiness already reserved the connector. Start it and let the
+                // usual race account for any service that arrived in the meantime.
+                Ready::Connector => {}
                 Ready::None => {
                     if let Some(id) = self.ready_waiter.take() {
                         let mut shared = self.shared.lock().unwrap();
@@ -274,7 +278,11 @@ mod internal {
 
             let waiter = {
                 let mut locked = self.shared.lock().unwrap();
-                locked.push_waiter()
+                let waiter = locked.push_waiter();
+                if let Some(svc) = locked.services.pop() {
+                    locked.put(svc);
+                }
+                waiter
             };
 
             // 2. Otherwise, we start a new connect, and also listen for
@@ -309,7 +317,7 @@ mod internal {
         M: Service<Dst>,
     {
         fn drop(&mut self) {
-            if let Ready::Cached(svc) = std::mem::replace(&mut self.ready, Ready::None) {
+            if let Ready::Cached(svc, false) = std::mem::replace(&mut self.ready, Ready::None) {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.put(svc);
                 }
@@ -352,16 +360,20 @@ mod internal {
                     future,
                     events,
                 } => {
-                    {
+                    let reserved = {
                         let mut locked = shared.lock().unwrap();
-                        if let Some(pool_got) = locked.take_reserved(*waiter) {
-                            events.on_race_lost(BackgroundConnect {
-                                future: future.take().expect("racing future polled after done"),
-                                shared: Arc::downgrade(&shared),
-                            });
-                            return Poll::Ready(Ok(Cached::new(pool_got, Arc::downgrade(&shared))));
+                        let reserved = locked.take_reserved(*waiter);
+                        if reserved.is_none() {
+                            locked.store_waker(*waiter, cx.waker());
                         }
-                        locked.store_waker(*waiter, cx.waker());
+                        reserved
+                    };
+                    if let Some(pool_got) = reserved {
+                        events.on_race_lost(BackgroundConnect {
+                            future: future.take().expect("racing future polled after done"),
+                            shared: Arc::downgrade(shared),
+                        });
+                        return Poll::Ready(Ok(Cached::new(pool_got, Arc::downgrade(shared))));
                     }
 
                     let connected = match ready!(
@@ -454,9 +466,9 @@ mod internal {
 
     impl<V> Shared<V> {
         fn put(&mut self, val: V) {
-            if let Some(mut waiter) = self.waiters.pop_front() {
-                self.reservations.push((waiter.id, val));
-                if let Some(waker) = waiter.waker.take() {
+            if let Some((id, waker)) = self.waiters.pop_first() {
+                self.reservations.insert(id, val);
+                if let Some(waker) = waker {
                     waker.wake();
                 }
                 return;
@@ -475,34 +487,28 @@ mod internal {
 
         fn push_waiter(&mut self) -> WaiterId {
             let id = WaiterId(self.next_waiter);
-            self.next_waiter = self.next_waiter.wrapping_add(1);
-            self.waiters.push_back(Waiter { id, waker: None });
+            self.next_waiter = self
+                .next_waiter
+                .checked_add(1)
+                .expect("cache waiter IDs exhausted");
+            self.waiters.insert(id, None);
             id
         }
 
         fn store_waker(&mut self, id: WaiterId, waker: &Waker) {
-            if let Some(waiter) = self.waiters.iter_mut().find(|waiter| waiter.id == id) {
-                if waiter
-                    .waker
-                    .as_ref()
-                    .is_none_or(|current| !current.will_wake(waker))
-                {
-                    waiter.waker = Some(waker.clone());
+            if let Some(slot) = self.waiters.get_mut(&id) {
+                if slot.as_ref().is_none_or(|current| !current.will_wake(waker)) {
+                    *slot = Some(waker.clone());
                 }
             }
         }
 
         fn take_reserved(&mut self, id: WaiterId) -> Option<V> {
-            let index = self
-                .reservations
-                .iter()
-                .position(|(reserved_id, _)| *reserved_id == id)?;
-            Some(self.reservations.remove(index).1)
+            self.reservations.remove(&id)
         }
 
         fn cancel_waiter(&mut self, id: WaiterId) {
-            if let Some(index) = self.waiters.iter().position(|waiter| waiter.id == id) {
-                self.waiters.remove(index);
+            if self.waiters.remove(&id).is_some() {
                 return;
             }
 
@@ -535,6 +541,142 @@ mod internal {
                 }
                 Err(_e) => Poll::Ready(()),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::convert::Infallible;
+        use std::future::{self, Ready};
+
+        type MockFuture = Ready<Result<usize, Infallible>>;
+
+        #[derive(Clone)]
+        struct Inline;
+
+        impl hyper::rt::Executor<BackgroundConnect<MockFuture, usize>> for Inline {
+            fn execute(&self, mut future: BackgroundConnect<MockFuture, usize>) {
+                let shared = future.shared.upgrade().unwrap();
+                assert!(shared.try_lock().is_ok(), "executor was called under the cache lock");
+                let cx = &mut task::Context::from_waker(Waker::noop());
+                assert!(Pin::new(&mut future).poll(cx).is_ready());
+            }
+        }
+
+        struct Make {
+            calls: usize,
+            ready: bool,
+        }
+
+        impl Service<()> for Make {
+            type Response = usize;
+            type Error = Infallible;
+            type Future = MockFuture;
+
+            fn poll_ready(&mut self, _: &mut task::Context<'_>) -> Poll<Result<(), Infallible>> {
+                self.ready = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _: ()) -> Self::Future {
+                assert!(std::mem::take(&mut self.ready));
+                self.calls += 1;
+                future::ready(Ok(self.calls))
+            }
+        }
+
+        #[test]
+        fn inline_executor_and_ready_connector_handoff() {
+            let mut cache = builder().executor(Inline).build(Make { calls: 0, ready: false });
+            let cx = &mut task::Context::from_waker(Waker::noop());
+            assert!(matches!(cache.poll_ready(cx), Poll::Ready(Ok(()))));
+            let first = match Pin::new(&mut cache.call(())).poll(cx) {
+                Poll::Ready(Ok(svc)) => svc,
+                _ => panic!("first connection expected"),
+            };
+            assert!(matches!(cache.poll_ready(cx), Poll::Ready(Ok(()))));
+            drop(first);
+
+            let reused = match Pin::new(&mut cache.call(())).poll(cx) {
+                Poll::Ready(Ok(svc)) => svc,
+                _ => panic!("cached connection expected"),
+            };
+            assert_eq!(*reused.inner(), 1);
+            assert!(!cache.connector.ready);
+            assert_eq!(cache.shared.lock().unwrap().services, [2]);
+        }
+
+        #[test]
+        fn middle_cancel_and_reserved_cancel_preserve_fifo_and_reuse() {
+            let cache = builder().build(Make { calls: 0, ready: false });
+            let mut shared = cache.shared.lock().unwrap();
+            let first = shared.push_waiter();
+            let canceled = shared.push_waiter();
+            let third = shared.push_waiter();
+            shared.cancel_waiter(canceled);
+            shared.put(7);
+            shared.put(8);
+            assert_eq!(shared.take_reserved(canceled), None);
+            assert_eq!(shared.take_reserved(third), Some(8));
+            let later = shared.push_waiter();
+            shared.cancel_waiter(first);
+            assert_eq!(shared.take_reserved(later), Some(7));
+            assert!(shared.take_reserved(first).is_none());
+            shared.put(9);
+            assert_eq!(shared.take_available(), Some(9));
+        }
+
+        #[test]
+        fn caller_pruning_releases_the_idle_burst() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            struct Entry(usize, Arc<AtomicUsize>);
+            impl Drop for Entry {
+                fn drop(&mut self) {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            struct MakeEntry(Arc<AtomicUsize>);
+            impl Service<()> for MakeEntry {
+                type Response = Entry;
+                type Error = Infallible;
+                type Future = Ready<Result<Entry, Infallible>>;
+
+                fn poll_ready(&mut self, _: &mut task::Context<'_>) -> Poll<Result<(), Infallible>> {
+                    Poll::Ready(Ok(()))
+                }
+
+                fn call(&mut self, _: ()) -> Self::Future {
+                    future::ready(Ok(Entry(0, Arc::clone(&self.0))))
+                }
+            }
+
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let mut cache = builder().build(MakeEntry(Arc::clone(&dropped)));
+            for id in 0..1024 {
+                cache.shared.lock().unwrap().put(Entry(id, Arc::clone(&dropped)));
+            }
+            assert_eq!(dropped.load(Ordering::Relaxed), 0);
+            cache.retain(|entry| entry.0 < 16);
+            assert_eq!(dropped.load(Ordering::Relaxed), 1008);
+            cache.retain(|_| false);
+            assert!(cache.is_empty());
+            assert_eq!(dropped.load(Ordering::Relaxed), 1024);
+        }
+
+        #[test]
+        fn retain_does_not_turn_a_reserved_cache_hit_into_an_unready_connect() {
+            let mut cache = builder().build(Make { calls: 0, ready: false });
+            cache.shared.lock().unwrap().put(42);
+            let cx = &mut task::Context::from_waker(Waker::noop());
+            assert!(matches!(cache.poll_ready(cx), Poll::Ready(Ok(()))));
+            cache.retain(|_| false);
+            let result = Pin::new(&mut cache.call(())).poll(cx);
+            assert!(matches!(result, Poll::Ready(Ok(svc)) if *svc.inner() == 42));
+            assert!(cache.is_empty());
+            assert_eq!(cache.connector.calls, 0);
         }
     }
 }

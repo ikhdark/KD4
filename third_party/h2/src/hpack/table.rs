@@ -133,7 +133,10 @@ impl Table {
     /// Index the header in the HPACK table.
     pub fn index(&mut self, header: Header) -> Index {
         // Check the static table
-        let statik = index_static(&header);
+        // For a sensitive field the static table may supply the name but
+        // never the complete field.
+        let statik =
+            index_static(&header).map(|(index, exact)| (index, exact && !header.is_sensitive()));
 
         // Don't index certain headers. This logic is borrowed from nghttp2.
         if header.skip_value_index() {
@@ -160,16 +163,11 @@ impl Table {
     fn index_dynamic(&mut self, header: Header, statik: Option<(usize, bool)>) -> Index {
         debug_assert!(self.assert_valid_state("one"));
 
-        if header.len() + self.size < self.max_size || !header.is_sensitive() {
-            // Only grow internal storage if needed
-            self.reserve_one();
-        }
-
         if self.indices.is_empty() {
-            // If `indices` is not empty, then it is impossible for all
-            // `indices` entries to be `Some`. So, we only need to check for the
-            // empty case.
-            return Index::new(statik, header);
+            if header.is_sensitive() {
+                return Index::new(statik, header);
+            }
+            self.reserve_one();
         }
 
         let hash = hash_header(&header);
@@ -218,8 +216,11 @@ impl Table {
             // Compute the real index into the VecDeque
             let real_idx = index.wrapping_add(self.inserted);
 
+            if header.is_sensitive() {
+                return Index::Name(statik.unwrap_or(real_idx + DYN_OFFSET), header);
+            }
+
             if self.slots[real_idx].header.value_eq(&header) {
-                // We have a full match!
                 return Index::Indexed(real_idx + DYN_OFFSET, header);
             }
 
@@ -228,13 +229,8 @@ impl Table {
                 continue;
             }
 
-            if header.is_sensitive() {
-                // Should we assert this?
-                // debug_assert!(statik.is_none());
-                return Index::Name(real_idx + DYN_OFFSET, header);
-            }
-
             self.update_size(header.len(), Some(index));
+            self.reserve_one();
 
             // Insert the new header
             self.insert(header, hash);
@@ -278,8 +274,13 @@ impl Table {
         debug_assert!(self.assert_valid_state("top"));
         debug_assert!(dist == 0 || self.indices[probe.wrapping_sub(1) & self.mask].is_some());
 
-        // Passing in `usize::MAX` for prev_idx since there is no previous
-        // header in this case.
+        if self.slots.len() == self.capacity() && header.len() <= self.max_size - self.size {
+            // No eviction will make room. Recompute the probe after growing,
+            // since the mask and position of existing names have changed.
+            self.reserve_one();
+            return self.index_dynamic(header, statik);
+        }
+
         if self.update_size(header.len(), None) {
             while dist != 0 {
                 let back = probe.wrapping_sub(1) & self.mask;
@@ -408,7 +409,7 @@ impl Table {
                     pos.index = idx;
                     self.indices[probe] = Some(pos);
                 } else if Some(pos.index) == prev_idx {
-                    pos.index = 0usize.wrapping_sub(self.inserted + 1);
+                    pos.index = 0usize.wrapping_sub(self.inserted.wrapping_add(1));
                     self.indices[probe] = Some(pos);
                 } else {
                     self.indices[probe] = None;
@@ -617,6 +618,56 @@ impl Table {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderName, HeaderValue};
+
+    fn field(name: &'static str, value: &'static str) -> Header {
+        Header::Field {
+            name: HeaderName::from_static(name),
+            value: HeaderValue::from_static(value),
+        }
+    }
+
+    #[test]
+    fn insertion_counter_wraps_when_replacing_last_value_for_name() {
+        let mut table = Table::new(81, 0);
+        table.inserted = usize::MAX - 2;
+        assert!(matches!(table.index(field("x-key", "one")), Index::Inserted(0)));
+        assert!(matches!(
+            table.index(field("x-key", "two")),
+            Index::InsertedValue(_, 0)
+        ));
+        assert!(matches!(
+            table.index(field("x-key", "replacement")),
+            Index::InsertedValue(_, 0)
+        ));
+        assert_eq!(table.inserted, 0);
+        assert_eq!(table.len(), 1);
+        assert!(matches!(
+            table.index(field("x-key", "replacement")),
+            Index::Indexed(DYN_OFFSET, _)
+        ));
+    }
+
+    #[test]
+    fn indexing_does_not_grow_for_hits_or_when_eviction_makes_room() {
+        let mut table = Table::new(228, 0);
+        for value in ["a", "b", "c", "d", "e", "f"] {
+            table.index(field("x-key", value));
+        }
+        assert_eq!(table.capacity(), 6);
+        assert!(matches!(table.index(field("x-key", "a")), Index::Indexed(_, _)));
+        assert_eq!(table.capacity(), 6);
+        table.index(field("x-key", "g")); // occupied name, inserts with eviction
+        assert_eq!(table.capacity(), 6);
+        table.index(field("y-key", "h")); // vacant name, inserts with eviction
+        assert_eq!(table.capacity(), 6);
+        assert_eq!(table.len(), 6);
+    }
+}
+
+#[cfg(test)]
 impl Table {
     /// Returns the number of headers in the table
     pub fn len(&self) -> usize {
@@ -675,7 +726,7 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
             ref name,
             ref value,
         } => match *name {
-            header::ACCEPT_CHARSET => Some((15, false)),
+            header::ACCEPT_CHARSET => Some((15, value.is_empty())),
             header::ACCEPT_ENCODING => {
                 if value == "gzip, deflate" {
                     Some((16, true))
@@ -683,54 +734,54 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
                     Some((16, false))
                 }
             }
-            header::ACCEPT_LANGUAGE => Some((17, false)),
-            header::ACCEPT_RANGES => Some((18, false)),
-            header::ACCEPT => Some((19, false)),
-            header::ACCESS_CONTROL_ALLOW_ORIGIN => Some((20, false)),
-            header::AGE => Some((21, false)),
-            header::ALLOW => Some((22, false)),
-            header::AUTHORIZATION => Some((23, false)),
-            header::CACHE_CONTROL => Some((24, false)),
-            header::CONTENT_DISPOSITION => Some((25, false)),
-            header::CONTENT_ENCODING => Some((26, false)),
-            header::CONTENT_LANGUAGE => Some((27, false)),
-            header::CONTENT_LENGTH => Some((28, false)),
-            header::CONTENT_LOCATION => Some((29, false)),
-            header::CONTENT_RANGE => Some((30, false)),
-            header::CONTENT_TYPE => Some((31, false)),
-            header::COOKIE => Some((32, false)),
-            header::DATE => Some((33, false)),
-            header::ETAG => Some((34, false)),
-            header::EXPECT => Some((35, false)),
-            header::EXPIRES => Some((36, false)),
-            header::FROM => Some((37, false)),
-            header::HOST => Some((38, false)),
-            header::IF_MATCH => Some((39, false)),
-            header::IF_MODIFIED_SINCE => Some((40, false)),
-            header::IF_NONE_MATCH => Some((41, false)),
-            header::IF_RANGE => Some((42, false)),
-            header::IF_UNMODIFIED_SINCE => Some((43, false)),
-            header::LAST_MODIFIED => Some((44, false)),
-            header::LINK => Some((45, false)),
-            header::LOCATION => Some((46, false)),
-            header::MAX_FORWARDS => Some((47, false)),
-            header::PROXY_AUTHENTICATE => Some((48, false)),
-            header::PROXY_AUTHORIZATION => Some((49, false)),
-            header::RANGE => Some((50, false)),
-            header::REFERER => Some((51, false)),
-            header::REFRESH => Some((52, false)),
-            header::RETRY_AFTER => Some((53, false)),
-            header::SERVER => Some((54, false)),
-            header::SET_COOKIE => Some((55, false)),
-            header::STRICT_TRANSPORT_SECURITY => Some((56, false)),
-            header::TRANSFER_ENCODING => Some((57, false)),
-            header::USER_AGENT => Some((58, false)),
-            header::VARY => Some((59, false)),
-            header::VIA => Some((60, false)),
-            header::WWW_AUTHENTICATE => Some((61, false)),
+            header::ACCEPT_LANGUAGE => Some((17, value.is_empty())),
+            header::ACCEPT_RANGES => Some((18, value.is_empty())),
+            header::ACCEPT => Some((19, value.is_empty())),
+            header::ACCESS_CONTROL_ALLOW_ORIGIN => Some((20, value.is_empty())),
+            header::AGE => Some((21, value.is_empty())),
+            header::ALLOW => Some((22, value.is_empty())),
+            header::AUTHORIZATION => Some((23, value.is_empty())),
+            header::CACHE_CONTROL => Some((24, value.is_empty())),
+            header::CONTENT_DISPOSITION => Some((25, value.is_empty())),
+            header::CONTENT_ENCODING => Some((26, value.is_empty())),
+            header::CONTENT_LANGUAGE => Some((27, value.is_empty())),
+            header::CONTENT_LENGTH => Some((28, value.is_empty())),
+            header::CONTENT_LOCATION => Some((29, value.is_empty())),
+            header::CONTENT_RANGE => Some((30, value.is_empty())),
+            header::CONTENT_TYPE => Some((31, value.is_empty())),
+            header::COOKIE => Some((32, value.is_empty())),
+            header::DATE => Some((33, value.is_empty())),
+            header::ETAG => Some((34, value.is_empty())),
+            header::EXPECT => Some((35, value.is_empty())),
+            header::EXPIRES => Some((36, value.is_empty())),
+            header::FROM => Some((37, value.is_empty())),
+            header::HOST => Some((38, value.is_empty())),
+            header::IF_MATCH => Some((39, value.is_empty())),
+            header::IF_MODIFIED_SINCE => Some((40, value.is_empty())),
+            header::IF_NONE_MATCH => Some((41, value.is_empty())),
+            header::IF_RANGE => Some((42, value.is_empty())),
+            header::IF_UNMODIFIED_SINCE => Some((43, value.is_empty())),
+            header::LAST_MODIFIED => Some((44, value.is_empty())),
+            header::LINK => Some((45, value.is_empty())),
+            header::LOCATION => Some((46, value.is_empty())),
+            header::MAX_FORWARDS => Some((47, value.is_empty())),
+            header::PROXY_AUTHENTICATE => Some((48, value.is_empty())),
+            header::PROXY_AUTHORIZATION => Some((49, value.is_empty())),
+            header::RANGE => Some((50, value.is_empty())),
+            header::REFERER => Some((51, value.is_empty())),
+            header::REFRESH => Some((52, value.is_empty())),
+            header::RETRY_AFTER => Some((53, value.is_empty())),
+            header::SERVER => Some((54, value.is_empty())),
+            header::SET_COOKIE => Some((55, value.is_empty())),
+            header::STRICT_TRANSPORT_SECURITY => Some((56, value.is_empty())),
+            header::TRANSFER_ENCODING => Some((57, value.is_empty())),
+            header::USER_AGENT => Some((58, value.is_empty())),
+            header::VARY => Some((59, value.is_empty())),
+            header::VIA => Some((60, value.is_empty())),
+            header::WWW_AUTHENTICATE => Some((61, value.is_empty())),
             _ => None,
         },
-        Header::Authority(_) => Some((1, false)),
+        Header::Authority(ref value) => Some((1, value.is_empty())),
         Header::Method(ref v) => match *v {
             Method::GET => Some((2, true)),
             Method::POST => Some((3, true)),

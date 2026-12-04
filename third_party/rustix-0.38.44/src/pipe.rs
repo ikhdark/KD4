@@ -151,14 +151,26 @@ pub fn splice<FdIn: AsFd, FdOut: AsFd>(
 ///
 /// # Safety
 ///
-/// If the memory must not be mutated (such as when `bufs` were originally
-/// immutable slices), it is up to the caller to ensure that the write end of
-/// the pipe is placed in `fd`.
+/// When `fd` is the read end, the memory that the kernel writes to must be
+/// writable, for example by using buffers created with
+/// [`IoSliceRaw::from_slice_mut`]. Do not access those buffers concurrently
+/// while the kernel writes to them.
 ///
-/// Additionally if `SpliceFlags::GIFT` is set, the caller must also ensure
-/// that the contents of `bufs` in never modified following the call, and that
-/// all of the pointers in `bufs` are page aligned, and the lengths are
-/// multiples of a page size in bytes.
+/// When `fd` is the write end, even without [`SpliceFlags::GIFT`], the kernel
+/// may retain references to the pages backing the transferred bytes after
+/// this call returns. Keep that backing storage alive and its contents
+/// unchanged until the kernel no longer references it. For example, if the
+/// pipe is used only by the caller and the data is read directly into a
+/// separate buffer, keep the source unchanged until all transferred bytes
+/// have been read. If the data is forwarded with [`tee`] or [`splice`],
+/// draining the original pipe alone does not establish that those references
+/// are gone. After a partial transfer, this applies to the prefix covered by
+/// the returned byte count. The iovec array itself is only needed during
+/// the call.
+///
+/// With [`SpliceFlags::GIFT`], the caller must also never modify the gifted
+/// memory following the call. All pointers in `bufs` must be page aligned,
+/// and all lengths must be multiples of the page size.
 ///
 /// # References
 ///  - [Linux]
@@ -195,7 +207,7 @@ pub fn tee<FdIn: AsFd, FdOut: AsFd>(
     backend::pipe::syscalls::tee(fd_in.as_fd(), fd_out.as_fd(), len, flags)
 }
 
-/// `fnctl(fd, F_GETPIPE_SZ)`—Return the buffer capacity of a pipe.
+/// `fcntl(fd, F_GETPIPE_SZ)`—Return the buffer capacity of a pipe.
 ///
 /// # References
 ///  - [Linux]
@@ -207,7 +219,7 @@ pub fn fcntl_getpipe_size<Fd: AsFd>(fd: Fd) -> io::Result<usize> {
     backend::pipe::syscalls::fcntl_getpipe_size(fd.as_fd())
 }
 
-/// `fnctl(fd, F_SETPIPE_SZ)`—Set the buffer capacity of a pipe.
+/// `fcntl(fd, F_SETPIPE_SZ)`—Set the buffer capacity of a pipe.
 ///
 /// The OS may decide to use a larger size than `size`. To know the precise
 /// size, call [`fcntl_getpipe_size`] after setting the size. In future

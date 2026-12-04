@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 
 use crate::color::{self, FromColor, IntoColor};
@@ -11,8 +10,8 @@ use crate::images::buffer::{
     Rgb16Image, Rgb32FImage, RgbImage, Rgba16Image, Rgba32FImage, RgbaImage,
 };
 use crate::io::encoder::ImageEncoderBoxed;
-use crate::io::free_functions::{self, encoder_for_format};
-use crate::math::resize_dimensions;
+use crate::io::free_functions::{self, encode_color_target, encoder_for_format, save_with_encoder};
+use crate::math::{resize_dimensions, Rect};
 use crate::metadata::Orientation;
 use crate::traits::Pixel;
 use crate::{
@@ -58,8 +57,11 @@ use crate::{
 /// linearize colors internally as you might be used to from GPU shader programming. Their return
 /// values however copy the color space annotation of the source.
 ///
-/// The IO functions do _not yet_ write ICC or CICP indications into the result formats. We're
-/// aware of this problem, it is tracked in [#2493] and [#1460].
+/// Generic RGB loading retains embedded ICC profiles without modifying samples. Explicit
+/// color-space conversions use the ICC profile if present. Format-based saves forward supported
+/// profiles, or convert to the format's expected sRGB interpretation (linear RGB for HDR and
+/// OpenEXR). Caller-supplied encoders retain control of color metadata. Other metadata-preserving
+/// I/O is tracked in [#2493] and [#1460].
 ///
 /// [CICP]: https://www.w3.org/TR/png-3/#cICP-chunk
 /// [w3c-png]: https://github.com/w3c/png/issues/312
@@ -798,7 +800,13 @@ impl DynamicImage {
         dynamic_map!(self, ref mut p, p.set_transfer_function(tf));
     }
 
-    /// Get the Cicp encoding of this buffer's color data.
+    /// The original RGB ICC profile retained when reading pixels, if present.
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        dynamic_map!(self, ref p, p.icc_profile())
+    }
+
+    /// Get the CICP encoding of this buffer's color data. When a profile is attached,
+    /// this is the fallback; explicit color conversion uses the ICC profile.
     pub fn color_space(&self) -> Cicp {
         dynamic_map!(self, ref p, p.color_space())
     }
@@ -935,7 +943,8 @@ impl DynamicImage {
     /// The image is scaled to the maximum possible size that fits
     /// within the larger (relative to aspect ratio) of the bounds
     /// specified by `nwidth` and `nheight`, then cropped to
-    /// fit within the other bound.
+    /// fit within the other bound. An empty source produces an image with the requested dimensions
+    /// and default pixel values.
     ///
     /// This method operates on pixel channel values directly without taking into account color
     /// space data.
@@ -949,16 +958,20 @@ impl DynamicImage {
         let (width2, height2) =
             resize_dimensions(self.width(), self.height(), nwidth, nheight, true);
 
-        let mut intermediate = self.resize_exact(width2, height2, filter);
-        let (iwidth, iheight) = intermediate.dimensions();
-        let ratio = u64::from(iwidth) * u64::from(nheight);
-        let nratio = u64::from(nwidth) * u64::from(iheight);
-
-        if nratio > ratio {
-            intermediate.crop(0, (iheight - nheight) / 2, nwidth, nheight)
+        let ratio = u64::from(width2) * u64::from(nheight);
+        let nratio = u64::from(nwidth) * u64::from(height2);
+        let (x, y) = if nratio > ratio {
+            (0, height2.saturating_sub(nheight) / 2)
         } else {
-            intermediate.crop((iwidth - nwidth) / 2, 0, nwidth, nheight)
-        }
+            (width2.saturating_sub(nwidth) / 2, 0)
+        };
+        let region = Rect {
+            x,
+            y,
+            width: nwidth.min(width2 - x),
+            height: nheight.min(height2 - y),
+        };
+        dynamic_map!(*self, ref p => imageops::resize_region(p, (width2, height2), region, filter))
     }
 
     /// Performs a Gaussian blur on this image.
@@ -1205,15 +1218,16 @@ impl DynamicImage {
         other: &DynamicImage,
         mut options: ConvertColorOptions,
     ) -> ImageResult<()> {
-        // Try to no-op this transformation, we may be lucky..
-        if self.color_space() == other.color_space() {
-            // Nothing to transform, just rescale samples and type cast.
-            dynamic_map!(
-                self,
-                ref mut p,
-                *p = dynamic_map!(other, ref o, o.cast_in_color_space())
-            );
+        if self.dimensions() != other.dimensions() {
+            return Err(ImageError::Parameter(ParameterError::from_kind(
+                ParameterErrorKind::DimensionMismatch,
+            )));
+        }
 
+        if self.color_space() == other.color_space() && self.icc_profile() == other.icc_profile() {
+            dynamic_map!(self, ref mut target, {
+                dynamic_map!(other, ref source, target.cast_same_space_from(source));
+            });
             return Ok(());
         }
 
@@ -1268,7 +1282,9 @@ impl DynamicImage {
         // in `f32` samples. Thus we first convert the source to `f32` samples taking care it does
         // not involve (lossy) color conversion (into with luma -> rgb for instance). Note: we do
         // not have Luma<f32> as a type.
-        let cicp = options.as_transform(other.color_space(), self.color_space())?;
+        let cicp = options.as_profile_transform(
+            other.color_space(), other.icc_profile(), self.color_space(), self.icc_profile()
+        )?;
         cicp.transform_dynamic(self, other);
 
         Ok(())
@@ -1291,22 +1307,35 @@ impl DynamicImage {
     pub fn apply_color_space(
         &mut self,
         cicp: Cicp,
-        options: ConvertColorOptions,
+        mut options: ConvertColorOptions,
     ) -> ImageResult<()> {
         // If the color space is already set, we can just return.
-        if self.color_space() == cicp {
+        if self.color_space() == cicp && self.icc_profile().is_none() {
             return Ok(());
         }
 
-        // We could conceivably do this in-place faster but to handle the Luma conversion as we
-        // want this requires the full machinery as `CicpTransform::transform_dynamic` which is
-        // quite the replication. Let's just see if it is fast enough. Feel free to PR something if
-        // it is easy enough to review.
-        let mut target = self.clone();
-        target.set_color_space(cicp)?;
-        target.copy_from_color_space(self, options)?;
+        let rgb = cicp.try_into_rgb()?;
+        match self {
+            Self::ImageRgb8(p) => return p.apply_color_space(cicp, options),
+            Self::ImageRgba8(p) => return p.apply_color_space(cicp, options),
+            Self::ImageRgb16(p) => return p.apply_color_space(cicp, options),
+            Self::ImageRgba16(p) => return p.apply_color_space(cicp, options),
+            Self::ImageRgb32F(p) => return p.apply_color_space(cicp, options),
+            Self::ImageRgba32F(p) => return p.apply_color_space(cicp, options),
+            _ => {}
+        }
 
-        *self = target;
+        // Keep the established f32 luma rounding and validate before writing any samples.
+        let transform = options.as_transform(self.color_space(), cicp)?;
+        match self {
+            Self::ImageLuma8(p) => transform.transform_luma_in_place(p.inner_pixels_mut(), false),
+            Self::ImageLumaA8(p) => transform.transform_luma_in_place(p.inner_pixels_mut(), true),
+            Self::ImageLuma16(p) => transform.transform_luma_in_place(p.inner_pixels_mut(), false),
+            Self::ImageLumaA16(p) => transform.transform_luma_in_place(p.inner_pixels_mut(), true),
+            _ => unreachable!("RGB variants use the typed conversion above"),
+        }
+        dynamic_map!(self, ref mut p, p.set_rgb_color_space(rgb));
+
         Ok(())
     }
 
@@ -1335,6 +1364,22 @@ impl DynamicImage {
 
         // Forward compatibility: make sure we do not drop any details here.
         let rgb = cicp.try_into_rgb()?;
+        if self.color_space() == cicp && self.icc_profile().is_none() {
+            *self = match color {
+                color::ColorType::L8 => Self::ImageLuma8(self.to_luma8()),
+                color::ColorType::La8 => Self::ImageLumaA8(self.to_luma_alpha8()),
+                color::ColorType::Rgb8 => Self::ImageRgb8(self.to_rgb8()),
+                color::ColorType::Rgba8 => Self::ImageRgba8(self.to_rgba8()),
+                color::ColorType::L16 => Self::ImageLuma16(self.to_luma16()),
+                color::ColorType::La16 => Self::ImageLumaA16(self.to_luma_alpha16()),
+                color::ColorType::Rgb16 => Self::ImageRgb16(self.to_rgb16()),
+                color::ColorType::Rgba16 => Self::ImageRgba16(self.to_rgba16()),
+                color::ColorType::Rgb32F => Self::ImageRgb32F(self.to_rgb32f()),
+                color::ColorType::Rgba32F => Self::ImageRgba32F(self.to_rgba32f()),
+            };
+            return Ok(());
+        }
+
         let mut target = DynamicImage::new(self.width(), self.height(), color);
         dynamic_map!(target, ref mut p, p.set_rgb_color_space(rgb));
         target.copy_from_color_space(self, options)?;
@@ -1350,12 +1395,37 @@ impl DynamicImage {
         let converted = encoder.make_compatible_img(crate::io::encoder::MethodSealedToImage, self);
         let img = converted.as_ref().unwrap_or(self);
 
-        encoder.write_image(
-            img.as_bytes(),
-            img.width(),
-            img.height(),
-            img.color().into(),
-        )
+        img.write_encoded_pixels(encoder)
+    }
+
+    fn write_with_managed_color(
+        &self,
+        mut encoder: Box<dyn ImageEncoderBoxed + '_>,
+        format: ImageFormat,
+    ) -> ImageResult<()> {
+        let compatible = encoder.make_compatible_img(crate::io::encoder::MethodSealedToImage, self);
+        let image = compatible.as_ref().unwrap_or(self);
+        let target = encode_color_target(
+            encoder.as_mut(), format, image.color_space(), image.color().into(), image.icc_profile(),
+        );
+        if let Some(target) = target {
+            // Apply a retained profile at source precision before any encoder downcast.
+            if self.icc_profile().is_some() {
+                let mut source = self.clone();
+                source.apply_color_space(target, Default::default())?;
+                return source.write_with_encoder_impl(encoder);
+            }
+            let mut image = compatible.unwrap_or_else(|| self.clone());
+            image.apply_color_space(target, Default::default())?;
+            image.write_encoded_pixels(encoder)
+        } else {
+            image.write_encoded_pixels(encoder)
+        }
+    }
+
+    fn write_encoded_pixels(&self, encoder: Box<dyn ImageEncoderBoxed + '_>) -> ImageResult<()> {
+        let pixels = dynamic_map!(*self, ref p, bytemuck::cast_slice(p.inner_pixels()));
+        encoder.write_image(pixels, self.width(), self.height(), self.color().into())
     }
 
     /// Encode this image and write it to `w`.
@@ -1370,7 +1440,7 @@ impl DynamicImage {
     /// precision or the removal of the alpha channel.
     pub fn write_to<W: Write + Seek>(&self, mut w: W, format: ImageFormat) -> ImageResult<()> {
         let encoder = encoder_for_format(format, &mut w)?;
-        self.write_with_encoder_impl(encoder)
+        self.write_with_managed_color(encoder, format)
     }
 
     /// Encode this image with the provided encoder.
@@ -1410,9 +1480,9 @@ impl DynamicImage {
     where
         Q: AsRef<Path>,
     {
-        let file = &mut BufWriter::new(File::create(path)?);
-        let encoder = encoder_for_format(format, file)?;
-        self.write_with_encoder_impl(encoder)
+        save_with_encoder(path, format, |encoder| {
+            self.write_with_managed_color(encoder, format)
+        })
     }
 }
 
@@ -1488,6 +1558,8 @@ impl From<ImageBuffer<LumaA<f32>, Vec<f32>>> for DynamicImage {
     }
 }
 
+/// The generic view uses `Rgba<u8>`, including for 16-bit and floating-point variants. Use the
+/// typed variant accessors (such as [`DynamicImage::as_rgba16`]) to retain full precision.
 #[allow(deprecated)]
 impl GenericImageView for DynamicImage {
     type Pixel = color::Rgba<u8>; // TODO use f32 as default for best precision and unbounded color?
@@ -1541,7 +1613,11 @@ impl GenericImage for DynamicImage {
         }
     }
 
-    /// Do not use is function: It is unimplemented!
+    fn copy_within(&mut self, source: Rect, x: u32, y: u32) -> bool {
+        dynamic_map!(self, ref mut p, p.copy_within(source, x, y))
+    }
+
+    /// Always panics. Use a typed mutable accessor or `put_pixel` instead.
     fn get_pixel_mut(&mut self, _: u32, _: u32) -> &mut color::Rgba<u8> {
         unimplemented!()
     }
@@ -1554,9 +1630,26 @@ impl Default for DynamicImage {
 }
 
 /// Decodes an image and stores it into a dynamic image
-fn decoder_to_image<I: ImageDecoder>(decoder: I) -> ImageResult<DynamicImage> {
+fn decoder_to_image<I: ImageDecoder>(mut decoder: I) -> ImageResult<DynamicImage> {
     let (w, h) = decoder.dimensions();
     let color_type = decoder.color_type();
+    let icc = match color_type {
+        color::ColorType::Rgb8
+        | color::ColorType::Rgba8
+        | color::ColorType::Rgb16
+        | color::ColorType::Rgba16
+        | color::ColorType::Rgb32F
+        | color::ColorType::Rgba32F => decoder
+            .icc_profile()
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    // The decoder returns RGB samples here. A profile for other sample types
+    // (for instance, the original device's CMYK data) cannot describe them.
+    let icc = icc.filter(|bytes| bytes.get(16..20) == Some(b"RGB ")
+        && bytes.get(36..40) == Some(b"acsp"));
+    let color = icc.as_deref().and_then(Cicp::from_rgb_icc_profile);
 
     let mut image = match color_type {
         color::ColorType::Rgb8 => {
@@ -1615,11 +1708,12 @@ fn decoder_to_image<I: ImageDecoder>(decoder: I) -> ImageResult<DynamicImage> {
         ))
     })?;
 
-    // Presume SRGB for now. This is the one we convert into in some decoders and the one that is
-    // most widely used in the wild. FIXME: add an API to decoder to indicate the color space as a
-    // CICP directly or through interpreting the ICC information.
-    image.set_rgb_primaries(Cicp::SRGB.primaries);
-    image.set_transfer_function(Cicp::SRGB.transfer);
+    if let Some(color) = color {
+        image.set_color_space(color)?;
+    } else if let Some(icc) = icc {
+        let profile = std::sync::Arc::<[u8]>::from(icc);
+        dynamic_map!(&mut image, ref mut p, p.retain_icc_profile(profile));
+    }
 
     Ok(image)
 }
@@ -1921,6 +2015,23 @@ mod test {
         assert!(result.is_ok(), "{result:?}");
         let target = target.as_rgba8().expect("Sample type unchanged");
         assert_eq!(target[(0, 0)], Rgba([255u8, 0, 0, 255]));
+    }
+
+    #[test]
+    fn resize_to_fill_empty_source() {
+        for (width, height) in [(0, 100), (100, 0), (0, 0)] {
+            for (target_width, target_height) in [(9, 7), (9, 0), (0, 7), (0, 0)] {
+                let output = super::DynamicImage::new_rgba8(width, height)
+                    .resize_to_fill(
+                        target_width,
+                        target_height,
+                        crate::imageops::FilterType::Nearest,
+                    )
+                    .into_rgba8();
+                assert_eq!(output.dimensions(), (target_width, target_height));
+                assert!(output.as_raw().iter().all(|&component| component == 0));
+            }
+        }
     }
 
     #[test]

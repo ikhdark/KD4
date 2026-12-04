@@ -1,33 +1,25 @@
 //!  Utilities
 
 use std::collections::TryReserveError;
-use std::iter::repeat;
 
 #[inline(always)]
 pub(crate) fn expand_packed<F>(buf: &mut [u8], channels: usize, bit_depth: u8, mut func: F)
 where
     F: FnMut(u8, &mut [u8]),
 {
-    let pixels = buf.len() / channels * bit_depth as usize;
-    let extra = pixels % 8;
-    let entries = pixels / 8
-        + match extra {
-            0 => 0,
-            _ => 1,
-        };
-    let mask = ((1u16 << bit_depth) - 1) as u8;
-    let i = (0..entries)
-        .rev() // Reverse iterator
-        .flat_map(|idx|
-            // This has to be reversed to
-            (0..8/bit_depth).map(|i| i*bit_depth).zip(repeat(idx)))
-        .skip(extra);
-    let buf_len = buf.len();
-    let j_inv = (channels..buf_len).step_by(channels);
-    for ((shift, i), j_inv) in i.zip(j_inv) {
-        let j = buf_len - j_inv;
-        let pixel = (buf[i] & (mask << shift)) >> shift;
-        func(pixel, &mut buf[j..(j + channels)]);
+    assert!(channels != 0 && buf.len().is_multiple_of(channels));
+    assert!(matches!(bit_depth, 1 | 2 | 4 | 8));
+    let depth = usize::from(bit_depth);
+    let pixels_per_byte = 8 / depth;
+    let mask = u8::MAX >> (8 - depth);
+
+    // A write for pixel i cannot overwrite a packed byte needed by any
+    // earlier pixel. Read the packed sample before borrowing the output slot.
+    for index in (0..buf.len() / channels).rev() {
+        let shift = (pixels_per_byte - 1 - index % pixels_per_byte) * depth;
+        let sample = (buf[index / pixels_per_byte] >> shift) & mask;
+        let start = index * channels;
+        func(sample, &mut buf[start..start + channels]);
     }
 }
 
@@ -36,49 +28,68 @@ where
 #[allow(dead_code)]
 // When no image formats that use it are enabled
 pub(crate) fn expand_bits(bit_depth: u8, row_size: u32, buf: &[u8]) -> Vec<u8> {
-    // Note: this conversion assumes that the scanlines begin on byte boundaries
-    let mask = (1u8 << bit_depth as usize) - 1;
-    let scaling_factor = 255 / ((1 << bit_depth as usize) - 1);
-    let bit_width = row_size * u32::from(bit_depth);
-    let skip = if bit_width.is_multiple_of(8) {
-        0
-    } else {
-        (8 - bit_width % 8) / u32::from(bit_depth)
-    };
-    let row_len = row_size + skip;
-    let mut p = Vec::new();
-    let mut i = 0;
-    for v in buf {
-        for shift_inv in 1..=8 / bit_depth {
-            let shift = 8 - bit_depth * shift_inv;
-            // skip the pixels that can be neglected because scanlines should
-            // start at byte boundaries
-            if i % (row_len as usize) < (row_size as usize) {
-                let pixel = (v & (mask << shift as usize)) >> shift as usize;
-                p.push(pixel * scaling_factor);
+    assert!(matches!(bit_depth, 1 | 2 | 4));
+    if row_size == 0 || buf.is_empty() {
+        return Vec::new();
+    }
+
+    let depth = usize::from(bit_depth);
+    let pixels_per_byte = 8 / depth;
+    let row_size = usize::try_from(row_size).expect("unrepresentable packed row width");
+    let row_bytes = row_size.div_ceil(pixels_per_byte);
+    let partial_row_len = (buf.len() % row_bytes) * pixels_per_byte;
+    let len = (buf.len() / row_bytes)
+        .checked_mul(row_size)
+        .and_then(|len| len.checked_add(partial_row_len))
+        .expect("expanded pixels exceed the addressable size");
+    let mut output = Vec::with_capacity(len);
+    let mask = u8::MAX >> (8 - depth);
+    let scaling_factor = 255 / mask;
+
+    for row in buf.chunks(row_bytes) {
+        let mut remaining = row_size;
+        for &byte in row {
+            let n = remaining.min(pixels_per_byte);
+            for index in 0..n {
+                let shift = (pixels_per_byte - 1 - index) * depth;
+                output.push(((byte >> shift) & mask) * scaling_factor);
             }
-            i += 1;
+            remaining -= n;
         }
     }
-    p
+    output
 }
 
+/// Interleave complete, equally sized planes. On a layout mismatch, return
+/// `None` without updating the output.
 #[inline(always)]
-pub(crate) fn interleave_planes(out: &mut [u8], color: crate::ColorType, planes: &[&[u8]]) {
-    #[track_caller]
-    pub(crate) fn trampoline<const PLANES: usize, const N: usize>(
+pub(crate) fn interleave_planes(
+    out: &mut [u8],
+    color: crate::ColorType,
+    planes: &[&[u8]],
+) -> Option<()> {
+    fn trampoline<const PLANES: usize, const N: usize>(
         out: &mut [u8],
         planes: &[&[u8]],
-    ) {
-        interleave_planes_inner::<PLANES, N>(
-            out.as_chunks_mut::<N>().0,
-            <[_; PLANES]>::try_from(planes)
-                .unwrap()
-                .map(|arr| arr.as_chunks::<N>().0),
-        )
-    }
+    ) -> Option<()> {
+        let (samples, tail) = out.as_chunks_mut::<N>();
+        let (pixels, partial_pixel) = samples.as_chunks_mut::<PLANES>();
+        let planes = <[_; PLANES]>::try_from(planes).ok()?;
+        if !tail.is_empty()
+            || !partial_pixel.is_empty()
+            || planes
+                .iter()
+                .any(|plane| !plane.len().is_multiple_of(N) || plane.len() / N != pixels.len())
+        {
+            return None;
+        }
 
-    assert_eq!(planes.len(), usize::from(color.channel_count()));
+        let mut iters = planes.map(|plane| plane.as_chunks::<N>().0.iter().copied());
+        for pixel in pixels {
+            *pixel = iters.each_mut().map(|iter| iter.next().unwrap());
+        }
+        Some(())
+    }
 
     match color {
         crate::ColorType::L8 => trampoline::<1, 1>(out, planes),
@@ -91,22 +102,6 @@ pub(crate) fn interleave_planes(out: &mut [u8], color: crate::ColorType, planes:
         crate::ColorType::Rgba16 => trampoline::<4, 2>(out, planes),
         crate::ColorType::Rgb32F => trampoline::<3, 4>(out, planes),
         crate::ColorType::Rgba32F => trampoline::<4, 4>(out, planes),
-    }
-}
-
-#[inline(always)]
-fn interleave_planes_inner<const PLANES: usize, const N: usize>(
-    out: &mut [[u8; N]],
-    planes: [&[[u8; N]]; PLANES],
-) {
-    let mut iters = planes.map(|plane| plane.iter().copied());
-    for out in out.as_chunks_mut::<PLANES>().0 {
-        let vals = iters.each_mut().map(Iterator::next);
-
-        // I'd like to use array::zip once stable.
-        for i in 0..PLANES {
-            out[i] = vals[i].unwrap_or(out[i]);
-        }
     }
 }
 
@@ -149,6 +144,84 @@ pub(crate) fn vec_try_with_capacity<T>(capacity: usize) -> Result<Vec<T>, TryRes
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn in_place_unpack_includes_first_pixel_and_skips_padding() {
+        for depth in [1, 2, 4, 8] {
+            let per_byte = 8 / usize::from(depth);
+            let mask = u8::MAX >> (8 - depth);
+            for count in 0usize..=2 * per_byte + 1 {
+                let samples: Vec<_> = (0..count).map(|i| (i as u8 * 11 + 7) & mask).collect();
+                for channels in [1, 2, 3, 4] {
+                    let mut bytes = vec![0; count * channels];
+                    for (byte, packed) in bytes.iter_mut().zip(samples.chunks(per_byte)) {
+                        for (i, &sample) in packed.iter().enumerate() {
+                            *byte |= sample << ((per_byte - i - 1) * usize::from(depth));
+                        }
+                    }
+
+                    super::expand_packed(&mut bytes, channels, depth, |sample, pixel| {
+                        for (c, value) in pixel.iter_mut().enumerate() {
+                            *value = sample.wrapping_add(17 + c as u8);
+                        }
+                    });
+                    let expected: Vec<_> = samples
+                        .iter()
+                        .flat_map(|&sample| {
+                            (0..channels).map(move |c| sample.wrapping_add(17 + c as u8))
+                        })
+                        .collect();
+                    assert_eq!(
+                        bytes, expected,
+                        "{count} pixels at depth {depth}, {channels} channels"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expand_bits_handles_wide_partial_and_empty_rows() {
+        assert_eq!(
+            super::expand_bits(1, u32::MAX, &[0b1000_0001]),
+            [255, 0, 0, 0, 0, 0, 0, 255]
+        );
+        assert_eq!(
+            super::expand_bits(2, 1 << 31, &[0b1101_0000]),
+            [255, 85, 0, 0]
+        );
+        assert_eq!(super::expand_bits(4, 1 << 30, &[0b1000_1111]), [136, 255]);
+        assert_eq!(super::expand_bits(2, 0, &[0xff]), []);
+        assert_eq!(
+            super::expand_bits(4, 3, &[0x1f, 0xfe, 0xa2]),
+            [17, 255, 255, 170, 34]
+        );
+    }
+
+    #[test]
+    fn interleave_requires_complete_equal_planes_and_output() {
+        use crate::ColorType;
+        let (red, green, blue) = ([1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]);
+        let mut out = [0; 12];
+        assert_eq!(
+            super::interleave_planes(&mut out, ColorType::Rgb16, &[&red, &green, &blue]),
+            Some(())
+        );
+        assert_eq!(out, [1, 2, 5, 6, 9, 10, 3, 4, 7, 8, 11, 12]);
+        for (extent, planes) in [
+            (12, [&red[..], &green[..2], &blue[..]]),
+            (12, [&red[..], &green[..3], &blue[..]]),
+            (11, [&red[..], &green[..], &blue[..]]),
+            (10, [&red[..], &green[..], &blue[..]]),
+        ] {
+            out.fill(0);
+            assert_eq!(
+                super::interleave_planes(&mut out[..extent], ColorType::Rgb16, &planes),
+                None
+            );
+            assert_eq!(out, [0; 12]);
+        }
+    }
+
     #[test]
     fn gray_to_luma8_skip() {
         let check = |bit_depth, w, from, to| {

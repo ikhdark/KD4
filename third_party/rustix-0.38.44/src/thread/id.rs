@@ -6,7 +6,7 @@ pub use crate::ugid::{Gid, RawGid, RawUid, Uid};
 /// `gettid()`—Returns the thread ID.
 ///
 /// This returns the OS thread ID, which is not necessarily the same as the
-/// `rust::thread::Thread::id` or the pthread ID.
+/// `std::thread::Thread::id` or the pthread ID.
 ///
 /// # References
 ///  - [Linux]
@@ -18,7 +18,11 @@ pub fn gettid() -> Pid {
     backend::thread::syscalls::gettid()
 }
 
-/// `setuid(uid)`
+/// `setuid(uid)`—Sets the effective user ID of the calling thread.
+///
+/// If the thread has `CAP_SETUID` in its user namespace, this also sets its
+/// real and saved user IDs. Use [`set_thread_res_uid`] to select which
+/// IDs to change.
 ///
 /// # Warning
 ///
@@ -66,7 +70,11 @@ pub fn set_thread_res_uid(ruid: Uid, euid: Uid, suid: Uid) -> io::Result<()> {
     backend::thread::syscalls::setresuid_thread(ruid, euid, suid)
 }
 
-/// `setgid(gid)`
+/// `setgid(gid)`—Sets the effective group ID of the calling thread.
+///
+/// If the thread has `CAP_SETGID` in its user namespace, this also sets its
+/// real and saved group IDs. Use [`set_thread_res_gid`] to select which
+/// IDs to change.
 ///
 /// # Warning
 ///

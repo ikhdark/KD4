@@ -1,10 +1,7 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
 
 use futures::stream::BoxStream;
-use http::{
-    HeaderMap, HeaderName, HeaderValue, StatusCode,
-    header::{RETRY_AFTER, WWW_AUTHENTICATE},
-};
+use http::{HeaderName, HeaderValue, StatusCode};
 use reqwest::header::ACCEPT;
 use sse_stream::Sse;
 
@@ -16,7 +13,7 @@ use crate::{
             client_side_sse::{DEFAULT_MAX_SSE_EVENT_SIZE, bounded_sse_stream},
             http_header::{
                 EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
-                extract_scope_from_header, validate_custom_header,
+                validate_custom_header,
             },
         },
         streamable_http_client::*,
@@ -30,9 +27,13 @@ impl From<reqwest::Error> for StreamableHttpError<reqwest::Error> {
 }
 
 const BODY_READ_FAILURE: &str = "<failed to read response body>";
+const BODY_READ_TIMEOUT: &str = "<timed out reading response body>";
+// Diagnostics are optional: do not wait for a remote body to report a failure
+// that is already known from the status. This is not a deadline for RPC or SSE.
+const ERROR_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn truncated_read_failure(max_error_response_size: usize) -> String {
-    BODY_READ_FAILURE[..BODY_READ_FAILURE.len().min(max_error_response_size)].to_owned()
+fn truncated_diagnostic(diagnostic: &str, max_error_response_size: usize) -> String {
+    diagnostic[..diagnostic.len().min(max_error_response_size)].to_owned()
 }
 
 async fn decode_error_body(
@@ -55,7 +56,7 @@ async fn decode_error_body(
     reqwest::Response::from(buffered)
         .text()
         .await
-        .unwrap_or_else(|_| truncated_read_failure(max_error_response_size))
+        .unwrap_or_else(|_| truncated_diagnostic(BODY_READ_FAILURE, max_error_response_size))
 }
 
 /// Applies custom headers to a request builder, rejecting reserved headers.
@@ -72,24 +73,25 @@ fn apply_custom_headers(
 
 /// Attempts to parse `body` as a JSON-RPC error message.
 /// Returns `None` if the body is not parseable or is not a `JsonRpcMessage::Error`.
-fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
-    match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+fn parse_json_rpc_error(body: &[u8]) -> Option<ServerJsonRpcMessage> {
+    match serde_json::from_str::<ServerJsonRpcMessage>(std::str::from_utf8(body).ok()?) {
         Ok(message @ JsonRpcMessage::Error(_)) => Some(message),
         _ => None,
     }
 }
 
-// Retain only status and bounded Retry-After metadata for HTTP failures.
-fn http_status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
-    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
-        return None;
+fn require_success(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, StreamableHttpError<reqwest::Error>> {
+    // reqwest's status check alone treats unfollowed redirects as successes.
+    let status = response.status();
+    let response = response.error_for_status()?;
+    if !status.is_success() {
+        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+            format!("HTTP {status}"),
+        )));
     }
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .filter(|value| value.as_bytes().len() <= MAX_RETRY_AFTER_BYTES)
-        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
-        .map(str::to_owned);
-    Some(HttpStatusError::new(status.as_u16(), retry_after))
+    Ok(response)
 }
 
 impl StreamableHttpClient for reqwest::Client {
@@ -125,12 +127,12 @@ impl StreamableHttpClient for reqwest::Client {
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
         let mut request_builder = self
             .get(uri.as_ref())
-            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+            .header(ACCEPT, EVENT_STREAM_MIME_TYPE);
         let session_was_attached = session_id.is_some();
         if let Some(session_id) = session_id {
             request_builder = request_builder.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        if let Some(last_event_id) = last_event_id {
+        if let Some(last_event_id) = last_event_id.filter(|id| !id.is_empty()) {
             request_builder = request_builder.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
         if let Some(auth_header) = auth_token {
@@ -144,46 +146,16 @@ impl StreamableHttpClient for reqwest::Client {
         if response.status() == reqwest::StatusCode::NOT_FOUND && session_was_attached {
             return Err(StreamableHttpError::SessionExpired);
         }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let header = header
-                .to_str()
-                .map_err(|_| {
-                    StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                        "invalid www-authenticate header value",
-                    ))
-                })?
-                .to_string();
-            return Err(StreamableHttpError::AuthRequired(AuthRequiredError {
-                www_authenticate_header: header,
-            }));
+        if let Some(error) = classify_http_challenge(response.status(), response.headers()) {
+            return Err(error);
         }
-        if response.status() == reqwest::StatusCode::FORBIDDEN
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let header_str = header.to_str().map_err(|_| {
-                StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                    "invalid www-authenticate header value",
-                ))
-            })?;
-            let scope = extract_scope_from_header(header_str);
-            return Err(StreamableHttpError::InsufficientScope(
-                InsufficientScopeError {
-                    www_authenticate_header: header_str.to_string(),
-                    required_scope: scope,
-                },
-            ));
-        }
-        if let Some(error) = http_status_error(response.status(), response.headers()) {
+        if let Some(error) = HttpStatusError::from_headers(response.status(), response.headers()) {
             return Err(error.into());
         }
-        let response = response.error_for_status()?;
+        let response = require_success(response)?;
         match response.headers().get(reqwest::header::CONTENT_TYPE) {
             Some(ct) => {
-                if !media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE)
-                    && !media_type_is(ct.as_bytes(), JSON_MIME_TYPE)
-                {
+                if !media_type_is(ct.as_bytes(), EVENT_STREAM_MIME_TYPE) {
                     return Err(StreamableHttpError::UnexpectedContentType(Some(
                         String::from_utf8_lossy(ct.as_bytes()).to_string(),
                     )));
@@ -217,7 +189,13 @@ impl StreamableHttpClient for reqwest::Client {
             tracing::debug!("this server doesn't support deleting session");
             return Ok(());
         }
-        let _response = response.error_for_status()?;
+        if let Some(error) = classify_http_challenge(response.status(), response.headers()) {
+            return Err(error);
+        }
+        if let Some(error) = HttpStatusError::from_headers(response.status(), response.headers()) {
+            return Err(error.into());
+        }
+        require_success(response)?;
         Ok(())
     }
 
@@ -285,36 +263,8 @@ impl StreamableHttpClient for reqwest::Client {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
         let response = request.json(&message).send().await?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let header = header
-                .to_str()
-                .map_err(|_| {
-                    StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                        "invalid www-authenticate header value",
-                    ))
-                })?
-                .to_string();
-            return Err(StreamableHttpError::AuthRequired(AuthRequiredError {
-                www_authenticate_header: header,
-            }));
-        }
-        if response.status() == reqwest::StatusCode::FORBIDDEN
-            && let Some(header) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let header_str = header.to_str().map_err(|_| {
-                StreamableHttpError::UnexpectedServerResponse(Cow::from(
-                    "invalid www-authenticate header value",
-                ))
-            })?;
-            let scope = extract_scope_from_header(header_str);
-            return Err(StreamableHttpError::InsufficientScope(
-                InsufficientScopeError {
-                    www_authenticate_header: header_str.to_string(),
-                    required_scope: scope,
-                },
-            ));
+        if let Some(error) = classify_http_challenge(response.status(), response.headers()) {
+            return Err(error);
         }
         let status = response.status();
         if matches!(
@@ -337,7 +287,7 @@ impl StreamableHttpClient for reqwest::Client {
         // server failures are read within max_json_response_size to preserve
         // their JSON-RPC error; an oversized body falls back to status metadata.
         let status_error = match (
-            http_status_error(status, response.headers()),
+            HttpStatusError::from_headers(status, response.headers()),
             is_json_response,
         ) {
             (Some(error), is_json)
@@ -384,31 +334,29 @@ impl StreamableHttpClient for reqwest::Client {
             // messages. Non-JSON error bodies and unchallenged 401/403 responses
             // are diagnostics: retain only a prefix without buffering a full body.
             let body = if is_json_response && !is_auth_failure {
-                match read_bounded_body(
-                    response.bytes_stream(),
-                    content_length,
-                    limits.max_json_response_size,
+                match tokio::time::timeout(
+                    ERROR_DIAGNOSTIC_TIMEOUT,
+                    read_bounded_body(
+                        response.bytes_stream(),
+                        content_length,
+                        limits.max_json_response_size,
+                    ),
                 )
                 .await
                 {
-                    Ok(raw_body) => {
-                        let prefix_bytes = (raw_body.len() > limits.max_error_response_size)
-                            .then(|| raw_body[..limits.max_error_response_size].to_vec());
-                        let full_body = decode_error_body(
-                            raw_body,
-                            content_type_header.clone(),
-                            limits.max_error_response_size,
-                        )
-                        .await;
-                        if let Some(error_message) = parse_json_rpc_error(&full_body) {
-                            // Must precede returning the raw JSON-RPC error, which
-                            // would forward a discover rejection with an id the
-                            // lifecycle cannot correlate.
-                            if let Some(response) = legacy_discover_response(
+                    Ok(Ok(raw_body)) => {
+                        if let Some(error_message) = parse_json_rpc_error(&raw_body) {
+                            let JsonRpcMessage::Error(error) = &error_message else {
+                                unreachable!("parse_json_rpc_error only returns error messages");
+                            };
+                            // Re-correlate a discovery rejection before forwarding an id
+                            // the lifecycle cannot correlate.
+                            if let Some(response) = legacy_discover_response_from_parts(
                                 &message,
                                 session_was_attached,
                                 status,
-                                &full_body,
+                                Some(&error.error),
+                                "",
                             ) {
                                 return Ok(response);
                             }
@@ -417,31 +365,8 @@ impl StreamableHttpClient for reqwest::Client {
                         tracing::warn!(
                             "HTTP {status}: could not parse JSON body as a JSON-RPC error"
                         );
-                        match prefix_bytes {
-                            Some(prefix) => {
-                                decode_error_body(
-                                    prefix,
-                                    content_type_header,
-                                    limits.max_error_response_size,
-                                )
-                                .await
-                            }
-                            None => full_body,
-                        }
-                    }
-                    Err(error @ StreamableHttpError::ResponseBodyTooLarge { .. }) => {
-                        return Err(status_error.map(StreamableHttpError::from).unwrap_or(error));
-                    }
-                    Err(StreamableHttpError::Client(_)) => {
-                        truncated_read_failure(limits.max_error_response_size)
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                match read_truncated_body(response.bytes_stream(), limits.max_error_response_size)
-                    .await
-                {
-                    Ok(prefix) => {
+                        let mut prefix = raw_body;
+                        prefix.truncate(limits.max_error_response_size);
                         decode_error_body(
                             prefix,
                             content_type_header,
@@ -449,15 +374,48 @@ impl StreamableHttpClient for reqwest::Client {
                         )
                         .await
                     }
-                    Err(StreamableHttpError::Client(_)) => {
-                        truncated_read_failure(limits.max_error_response_size)
+                    Ok(Err(error @ StreamableHttpError::ResponseBodyTooLarge { .. })) => {
+                        return Err(status_error.map(StreamableHttpError::from).unwrap_or(error));
                     }
-                    Err(error) => return Err(error),
+                    Ok(Err(StreamableHttpError::Client(_))) => {
+                        truncated_diagnostic(BODY_READ_FAILURE, limits.max_error_response_size)
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {
+                        truncated_diagnostic(BODY_READ_TIMEOUT, limits.max_error_response_size)
+                    }
+                }
+            } else {
+                match tokio::time::timeout(
+                    ERROR_DIAGNOSTIC_TIMEOUT,
+                    read_truncated_body(response.bytes_stream(), limits.max_error_response_size),
+                )
+                .await
+                {
+                    Ok(Ok(prefix)) => {
+                        decode_error_body(
+                            prefix,
+                            content_type_header,
+                            limits.max_error_response_size,
+                        )
+                        .await
+                    }
+                    Ok(Err(StreamableHttpError::Client(_))) => {
+                        truncated_diagnostic(BODY_READ_FAILURE, limits.max_error_response_size)
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => {
+                        truncated_diagnostic(BODY_READ_TIMEOUT, limits.max_error_response_size)
+                    }
                 }
             };
-            if let Some(response) =
-                legacy_discover_response(&message, session_was_attached, status, &body)
-            {
+            if let Some(response) = legacy_discover_response_from_parts(
+                &message,
+                session_was_attached,
+                status,
+                None,
+                &body,
+            ) {
                 return Ok(response);
             }
             if let Some(error) = status_error {
@@ -636,7 +594,7 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
 mod tests {
     use rstest::rstest;
 
-    use super::{http_status_error, parse_json_rpc_error};
+    use super::{HttpStatusError, parse_json_rpc_error};
     use crate::{
         model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, PingRequest, RequestId},
         transport::streamable_http_client::{AuthRequiredError, InsufficientScopeError},
@@ -757,6 +715,7 @@ mod tests {
     #[case::sse_case(Some("Text/Event-Stream"), true)]
     #[case::sse_ows(Some("text/event-stream \t; charset=utf-8"), true)]
     #[case::sse_suffix(Some("text/event-streaming"), false)]
+    #[case::json(Some("application/json"), false)]
     #[case::json_suffix(Some("application/jsonx"), false)]
     #[case::sse_list(Some("text/event-stream, application/json"), false)]
     #[case::missing(None, false)]
@@ -795,7 +754,8 @@ mod tests {
     fn http_status_error_classifies_only_429_and_5xx() {
         let headers = http::HeaderMap::new();
         for code in 100..=599 {
-            let error = http_status_error(http::StatusCode::from_u16(code).unwrap(), &headers);
+            let error =
+                HttpStatusError::from_headers(http::StatusCode::from_u16(code).unwrap(), &headers);
             assert_eq!(error.is_some(), code == 429 || code >= 500, "HTTP {code}");
             if let Some(error) = error {
                 assert_eq!(error.status, code);
@@ -822,7 +782,8 @@ mod tests {
             http::header::RETRY_AFTER,
             http::HeaderValue::from_bytes(&value).unwrap(),
         );
-        let error = http_status_error(http::StatusCode::SERVICE_UNAVAILABLE, &headers).unwrap();
+        let error =
+            HttpStatusError::from_headers(http::StatusCode::SERVICE_UNAVAILABLE, &headers).unwrap();
         assert_eq!(
             error.retry_after,
             retained.then(|| String::from_utf8(value).unwrap())
@@ -855,7 +816,7 @@ mod tests {
         let body =
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}"#;
         assert!(matches!(
-            parse_json_rpc_error(body),
+            parse_json_rpc_error(body.as_bytes()),
             Some(JsonRpcMessage::Error(_))
         ));
     }
@@ -869,7 +830,291 @@ mod tests {
     #[case::empty("")]
     #[case::truncated_json(r#"{"broken":"#)]
     fn parse_json_rpc_error_rejects_non_error_bodies(#[case] body: &str) {
-        assert!(parse_json_rpc_error(body).is_none());
+        assert!(parse_json_rpc_error(body.as_bytes()).is_none());
+    }
+
+    #[rstest]
+    #[case::success(http::StatusCode::OK)]
+    #[case::error(http::StatusCode::BAD_REQUEST)]
+    #[tokio::test]
+    async fn protocol_json_preserves_utf8_with_misleading_charset(
+        #[case] status: http::StatusCode,
+    ) -> anyhow::Result<()> {
+        use crate::transport::streamable_http_client::{
+            StreamableHttpClient, StreamableHttpPostResponse,
+        };
+
+        let body = r#"{"jsonrpc":"2.0","id":"é","error":{"code":-32603,"message":"café"}}"#;
+        let (uri, server) =
+            media_type_server(Some("application/json; charset=windows-1252"), status, body).await?;
+        let message = ClientJsonRpcMessage::request(
+            ClientRequest::PingRequest(PingRequest::default()),
+            RequestId::String("é".into()),
+        );
+        let response = reqwest::Client::new()
+            .post_message(uri, message, None, None, Default::default())
+            .await;
+        server.abort();
+        let StreamableHttpPostResponse::Json(JsonRpcMessage::Error(error), _) = response? else {
+            anyhow::bail!("expected protocol error");
+        };
+        assert_eq!(error.id, Some(RequestId::String("é".into())));
+        assert_eq!(error.error.message, "café");
+        assert!(parse_json_rpc_error(
+            b"{\"jsonrpc\":\"2.0\",\"id\":\"\xff\",\"error\":{\"code\":-32603,\"message\":\"error\"}}"
+        )
+        .is_none());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::moved_permanently(301)]
+    #[case::see_other(303)]
+    #[case::temporary_without_target(307)]
+    #[tokio::test]
+    async fn get_and_delete_reject_unfollowed_redirects(#[case] status: u16) -> anyhow::Result<()> {
+        use crate::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
+
+        let (uri, server) = media_type_server(
+            Some("text/event-stream"),
+            http::StatusCode::from_u16(status)?,
+            "data: ignored\n\n",
+        )
+        .await?;
+        let client = reqwest::Client::new();
+        let result = client
+            .get_stream(uri.clone(), None, None, None, Default::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(StreamableHttpError::UnexpectedServerResponse(_))
+        ));
+        let result = client
+            .delete_session(uri, "session".into(), None, Default::default())
+            .await;
+        server.abort();
+        assert!(matches!(
+            result,
+            Err(StreamableHttpError::UnexpectedServerResponse(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_preserves_challenge_retry_metadata_and_405() -> anyhow::Result<()> {
+        use crate::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
+        use axum::{Router, routing::delete};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let app = Router::new()
+            .route(
+                "/challenge",
+                delete(|| async {
+                    (
+                        http::StatusCode::UNAUTHORIZED,
+                        [(http::header::WWW_AUTHENTICATE, "Bearer")],
+                    )
+                }),
+            )
+            .route(
+                "/retry",
+                delete(|| async {
+                    (
+                        http::StatusCode::SERVICE_UNAVAILABLE,
+                        [(http::header::RETRY_AFTER, "17")],
+                    )
+                }),
+            )
+            .route(
+                "/unsupported",
+                delete(|| async { http::StatusCode::METHOD_NOT_ALLOWED }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        for (path, expected) in [("challenge", 401), ("retry", 503), ("unsupported", 405)] {
+            let response = client
+                .delete_session(
+                    format!("http://{address}/{path}").into(),
+                    "session".into(),
+                    None,
+                    Default::default(),
+                )
+                .await;
+            match (expected, response) {
+                (401, Err(StreamableHttpError::AuthRequired(error))) => {
+                    assert_eq!(error.www_authenticate_header, "Bearer");
+                }
+                (503, Err(StreamableHttpError::HttpStatus(error))) => {
+                    assert_eq!(error.status, 503);
+                    assert_eq!(error.retry_after.as_deref(), Some("17"));
+                }
+                (405, Ok(())) => {}
+                (_, other) => anyhow::bail!("unexpected DELETE result for {path}: {other:?}"),
+            }
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn only_bearer_insufficient_scope_is_a_scope_challenge() {
+        use super::{StreamableHttpError, classify_http_challenge};
+        use http::{HeaderMap, HeaderValue, StatusCode, header::WWW_AUTHENTICATE};
+
+        for value in [
+            "Basic realm=\"admin\", scope=\"extra\"",
+            "Bearer error=\"invalid_token\", scope=\"extra\"",
+            "Bearer error_description=\"error=insufficient_scope\", scope=\"extra\"",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(WWW_AUTHENTICATE, HeaderValue::from_static(value));
+            assert!(matches!(
+                classify_http_challenge::<reqwest::Error>(StatusCode::FORBIDDEN, &headers),
+                Some(StreamableHttpError::AccessDenied { www_authenticate_header })
+                    if www_authenticate_header == value
+            ));
+            headers.append(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static(
+                    "Bearer error = \"insufficient_scope\", scope=\"read write\"",
+                ),
+            );
+            assert!(matches!(
+                classify_http_challenge::<reqwest::Error>(StatusCode::FORBIDDEN, &headers),
+                Some(StreamableHttpError::InsufficientScope(challenge))
+                    if challenge.get_required_scope() == Some("read write")
+            ));
+        }
+    }
+
+    #[rstest]
+    #[case::accepted(http::StatusCode::ACCEPTED)]
+    #[case::no_content(http::StatusCode::NO_CONTENT)]
+    #[tokio::test]
+    async fn request_post_rejects_empty_acknowledgment_in_running_service(
+        #[case] status: http::StatusCode,
+    ) -> anyhow::Result<()> {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            routing::post,
+        };
+        use serde_json::{Value, json};
+
+        use super::StreamableHttpClientTransport;
+        use crate::{ServiceExt, service::ServiceError};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let app = Router::new().route(
+            "/mcp",
+            post(move |body: Bytes| async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let id = &request["id"];
+                let result = match request["method"].as_str() {
+                    Some("server/discover") => json!({
+                        "jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"unsupported"}
+                    }),
+                    Some("initialize") => json!({
+                        "jsonrpc":"2.0", "id":id, "result":{
+                            "protocolVersion":"2025-11-25", "capabilities":{},
+                            "serverInfo":{"name":"audit-fixture","version":"1"}
+                        }
+                    }),
+                    Some("notifications/initialized") => {
+                        return http::Response::builder()
+                            .status(202)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    Some("ping") => {
+                        return http::Response::builder()
+                            .status(status)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    method => panic!("unexpected fixture method: {method:?}"),
+                };
+                http::Response::builder()
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(result.to_string()))
+                    .unwrap()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = StreamableHttpClientTransport::from_uri(format!("http://{address}/mcp"));
+        let client =
+            tokio::time::timeout(std::time::Duration::from_secs(3), ().serve(transport)).await??;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client
+                .peer()
+                .send_request(ClientRequest::PingRequest(PingRequest::default())),
+        )
+        .await;
+        server.abort();
+        assert!(matches!(result?, Err(ServiceError::TransportSend(_))));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::prefix_only(http::StatusCode::BAD_REQUEST, "text/plain")]
+    #[case::json_failure(http::StatusCode::SERVICE_UNAVAILABLE, "application/json")]
+    #[tokio::test]
+    async fn error_diagnostic_under_limit_does_not_wait_for_eof(
+        #[case] status: http::StatusCode,
+        #[case] content_type: &'static str,
+    ) -> anyhow::Result<()> {
+        use crate::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
+        use axum::body::Bytes;
+        use axum::{Router, body::Body, routing::post};
+        use futures::{StreamExt, stream};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let app = Router::new().route(
+            "/mcp",
+            post(move || async move {
+                let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"partial"))])
+                    .chain(stream::pending());
+                http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, content_type)
+                    .header(http::header::RETRY_AFTER, "17")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.post_message(
+                format!("http://{address}/mcp").into(),
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(1),
+                ),
+                None,
+                None,
+                Default::default(),
+            ),
+        )
+        .await;
+        server.abort();
+        match result? {
+            Err(StreamableHttpError::UnexpectedServerResponse(message)) => {
+                assert_eq!(status, http::StatusCode::BAD_REQUEST);
+                assert!(message.contains("timed out reading response body"));
+            }
+            Err(StreamableHttpError::HttpStatus(error)) => {
+                assert_eq!(error.status, http::StatusCode::SERVICE_UNAVAILABLE.as_u16());
+                assert_eq!(error.retry_after.as_deref(), Some("17"));
+            }
+            other => anyhow::bail!("unexpected result: {other:?}"),
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -49,6 +49,27 @@ impl RegexError for FancyRegexError {
     }
 }
 
+// Keep matcher panics on the ordinary validation-error path.
+fn catch_match<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+}
+
+fn match_fancy(
+    pattern: &str,
+    run: impl FnOnce() -> Result<bool, fancy_regex::Error>,
+) -> Result<bool, FancyRegexError> {
+    match catch_match(run) {
+        Ok(Ok(matched)) => Ok(matched),
+        Ok(Err(error)) => Err(FancyRegexError::Engine {
+            error,
+            pattern: pattern.into(),
+        }),
+        Err(_) => Err(FancyRegexError::Panicked {
+            pattern: pattern.into(),
+        }),
+    }
+}
+
 impl RegexEngine for fancy_regex::Regex {
     type Error = FancyRegexError;
 
@@ -57,19 +78,7 @@ impl RegexEngine for fancy_regex::Regex {
     }
 
     fn is_match(&self, text: &str) -> Result<bool, Self::Error> {
-        // `regex-automata` 0.4 panics on some patterns (https://github.com/rust-lang/regex/issues/1344); catch to surface a regular error instead of aborting the host process.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fancy_regex::Regex::is_match(self, text)
-        })) {
-            Ok(Ok(matched)) => Ok(matched),
-            Ok(Err(error)) => Err(FancyRegexError::Engine {
-                error,
-                pattern: self.as_str().into(),
-            }),
-            Err(_) => Err(FancyRegexError::Panicked {
-                pattern: self.as_str().into(),
-            }),
-        }
+        match_fancy(self.as_str(), || fancy_regex::Regex::is_match(self, text))
     }
 }
 
@@ -89,6 +98,12 @@ impl RegexError for RegexBackendPanic {
     }
 }
 
+fn match_plain(pattern: &str, run: impl FnOnce() -> bool) -> Result<bool, RegexBackendPanic> {
+    catch_match(run).map_err(|_| RegexBackendPanic {
+        pattern: pattern.into(),
+    })
+}
+
 impl RegexEngine for regex::Regex {
     type Error = RegexBackendPanic;
 
@@ -97,13 +112,7 @@ impl RegexEngine for regex::Regex {
     }
 
     fn is_match(&self, text: &str) -> Result<bool, Self::Error> {
-        // Same panic as fancy-regex (https://github.com/rust-lang/regex/issues/1344); see that impl for context.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            regex::Regex::is_match(self, text)
-        }))
-        .map_err(|_| RegexBackendPanic {
-            pattern: self.as_str().into(),
-        })
+        match_plain(self.as_str(), || regex::Regex::is_match(self, text))
     }
 }
 
@@ -225,6 +234,26 @@ pub(crate) fn analyze_pattern(pattern: &str) -> Option<PatternOptimization> {
 mod tests {
     use super::{analyze_pattern, PatternOptimization};
     use test_case::test_case;
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn matcher_panics_are_recovered_with_the_pattern() {
+        use super::{match_fancy, match_plain, RegexError, RegexFailureReason};
+
+        let plain = match_plain("plain", || panic!("injected matcher failure")).unwrap_err();
+        assert_eq!(plain.pattern(), "plain");
+        assert!(matches!(
+            plain.into_failure_reason(),
+            RegexFailureReason::Panicked
+        ));
+
+        let fancy = match_fancy("fancy", || panic!("injected matcher failure")).unwrap_err();
+        assert_eq!(fancy.pattern(), "fancy");
+        assert!(matches!(
+            fancy.into_failure_reason(),
+            RegexFailureReason::Panicked
+        ));
+    }
 
     #[test_case(r"^\S*$", Some(PatternOptimization::NoWhitespace) ; "no whitespace sentinel")]
     #[test_case(

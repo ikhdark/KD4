@@ -10,6 +10,10 @@ use std::io;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
+// The header-list limit bounds a field section, not the unread queue.
+const MAX_PENDING_INFORMATIONAL_PER_STREAM: usize = 32;
+const MAX_PENDING_INFORMATIONAL_PER_CONNECTION: usize = 256;
+
 #[derive(Debug)]
 pub(super) struct Recv {
     /// Initial window size of remote initiated streams
@@ -50,6 +54,7 @@ pub(super) struct Recv {
 
     /// Holds frames that are waiting to be read
     buffer: Buffer<Event>,
+    pending_informational: usize,
 
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
@@ -108,6 +113,7 @@ impl Recv {
             pending_reset_expired: store::Queue::new(),
             reset_duration: config.local_reset_duration,
             buffer: Buffer::new(),
+            pending_informational: 0,
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
         }
@@ -161,9 +167,8 @@ impl Recv {
         tracing::trace!("opening stream; init_window={}", self.init_window_sz);
         let is_initial = stream.state.recv_open(&frame)?;
 
-        // Informational responses do not transition a remotely reserved stream
-        // out of `ReservedRemote`. As a result, `recv_open` reports each of them
-        // as initial. Only account for the stream once.
+        // A promised stream may already count against the local receive
+        // limit. Receiving its first response headers must not double count.
         if is_initial {
             if frame.stream_id() > self.last_processed_id {
                 self.last_processed_id = frame.stream_id();
@@ -175,45 +180,50 @@ impl Recv {
             }
         }
 
-        {
+        if !frame.is_informational() {
             use super::stream::ContentLength;
             use http::header;
 
-            let mut first_content_length = None;
-            for content_length in frame.fields().get_all(header::CONTENT_LENGTH) {
-                let content_length = match frame::parse_u64(content_length.as_bytes()) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        proto_err!(stream: "could not parse content-length; stream={:?}", stream.id);
-                        return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
-                    }
-                };
-
-                if let Some(first) = first_content_length {
-                    if content_length != first {
-                        proto_err!(stream: "conflicting content-length headers; stream={:?}", stream.id);
-                        return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
-                    }
-                } else {
-                    first_content_length = Some(content_length);
-                }
-            }
-
-            if let Some(content_length) =
-                first_content_length.filter(|_| !stream.content_length.is_head())
-            {
-                stream.content_length = ContentLength::Remaining(content_length);
-                // END_STREAM on headers frame with non-zero content-length is malformed.
-                // https://datatracker.ietf.org/doc/html/rfc9113#section-8.1.1
-                if frame.is_end_stream()
-                    && content_length > 0
-                    && frame
-                        .pseudo()
-                        .status
-                        .map_or(true, |status| status != 204 && status != 304)
+            let status = frame.pseudo().status;
+            if status.map_or(false, |status| status.is_success()) && stream.is_connect {
+                // Content-Length does not describe the octets in an established tunnel.
+                stream.content_length = ContentLength::Omitted;
+            } else {
+                if matches!(status, Some(http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED))
+                    && !stream.content_length.is_head()
                 {
-                    proto_err!(stream: "recv_headers with END_STREAM: content-length is not zero; stream={:?};", stream.id);
-                    return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                    stream.content_length = ContentLength::NoContent;
+                }
+                let mut first_content_length = None;
+                for content_length in frame.fields().get_all(header::CONTENT_LENGTH) {
+                    let content_length = match frame::parse_u64(content_length.as_bytes()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            proto_err!(stream: "could not parse content-length; stream={:?}", stream.id);
+                            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                        }
+                    };
+
+                    if let Some(first) = first_content_length {
+                        if content_length != first {
+                            proto_err!(stream: "conflicting content-length headers; stream={:?}", stream.id);
+                            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                        }
+                    } else {
+                        first_content_length = Some(content_length);
+                    }
+                }
+
+                if let Some(content_length) =
+                    first_content_length.filter(|_| !stream.content_length.disallows_content())
+                {
+                    stream.content_length = ContentLength::Remaining(content_length);
+                    // END_STREAM on headers frame with non-zero content-length is malformed.
+                    // https://datatracker.ietf.org/doc/html/rfc9113#section-8.1.1
+                    if frame.is_end_stream() && content_length > 0 {
+                        proto_err!(stream: "recv_headers with END_STREAM: content-length is not zero; stream={:?};", stream.id);
+                        return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                    }
                 }
             }
         }
@@ -273,7 +283,11 @@ impl Recv {
                 self.pending_accept.push(stream);
             }
         } else {
-            // This is an informational response (1xx status code)
+            if stream.pending_informational >= MAX_PENDING_INFORMATIONAL_PER_STREAM
+                || self.pending_informational >= MAX_PENDING_INFORMATIONAL_PER_CONNECTION
+            {
+                return Err(Error::library_reset(stream.id, Reason::ENHANCE_YOUR_CALM).into());
+            }
             // Convert to response and store it for polling
             let message = counts
                 .peer()
@@ -286,6 +300,8 @@ impl Recv {
             stream
                 .pending_recv
                 .push_back(&mut self.buffer, Event::InformationalHeaders(message));
+            stream.pending_informational += 1;
+            self.pending_informational += 1;
             stream.notify_recv();
         }
 
@@ -339,6 +355,15 @@ impl Recv {
         }
     }
 
+    fn pop_event(&mut self, stream: &mut Stream) -> Option<Event> {
+        let event = stream.pending_recv.pop_front(&mut self.buffer);
+        if matches!(event, Some(Event::InformationalHeaders(_))) {
+            stream.pending_informational -= 1;
+            self.pending_informational -= 1;
+        }
+        event
+    }
+
     /// Called by the client to get the response
     pub fn poll_response(
         &mut self,
@@ -349,7 +374,7 @@ impl Recv {
 
         // Skip over any interim informational headers to find the main response
         loop {
-            match stream.pending_recv.pop_front(&mut self.buffer) {
+            match self.pop_event(stream) {
                 Some(Event::Headers(Client(response))) => return Poll::Ready(Ok(response)),
                 Some(Event::InformationalHeaders(_)) => {
                     tracing::trace!("Skipping informational response in poll_response - should be consumed via poll_informational; stream_id={:?}", stream.id);
@@ -382,7 +407,7 @@ impl Recv {
 
         // Try to pop the front event and check if it's an informational response
         // If it's not, we put it back
-        if let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
+        if let Some(event) = self.pop_event(stream) {
             match event {
                 Event::Headers(Client(response)) => {
                     // Final response
@@ -419,6 +444,10 @@ impl Recv {
         frame: frame::Headers,
         stream: &mut store::Ptr,
     ) -> Result<(), Error> {
+        if frame.is_over_size() || *frame.pseudo() != frame::Pseudo::default() {
+            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+        }
+
         // Transition the state
         stream.state.recv_close()?;
 
@@ -648,7 +677,8 @@ impl Recv {
         stream.pending_recv.is_empty()
     }
 
-    pub fn recv_data(&mut self, frame: frame::Data, stream: &mut store::Ptr) -> Result<(), Error> {
+    /// Returns whether a DATA event was added to the receive queue.
+    pub fn recv_data(&mut self, frame: frame::Data, stream: &mut store::Ptr) -> Result<bool, Error> {
         // could include padding
         let sz = frame.flow_controlled_len();
 
@@ -682,7 +712,7 @@ impl Recv {
                 "recv_data; frame ignored on locally reset {:?} for some time",
                 stream.id,
             );
-            return self.ignore_data(sz);
+            return self.ignore_data(sz).map(|()| false);
         }
 
         // Ensure that there is enough capacity on the connection before acting
@@ -727,6 +757,12 @@ impl Recv {
             }
         }
 
+        // Update stream level flow control
+        stream
+            .recv_flow
+            .send_data(sz)
+            .map_err(proto::Error::library_go_away)?;
+
         // Received a frame, but no one cared about it. fix issue#648
         if !stream.is_recv {
             tracing::trace!(
@@ -734,14 +770,8 @@ impl Recv {
                 stream.id,
             );
             self.release_connection_capacity(sz, &mut None);
-            return Ok(());
+            return Ok(false);
         }
-
-        // Update stream level flow control
-        stream
-            .recv_flow
-            .send_data(sz)
-            .map_err(proto::Error::library_go_away)?;
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
@@ -764,7 +794,7 @@ impl Recv {
         // message. Padding has already been accounted for and released above,
         // so there is no event to pass to the user.
         if frame.payload().is_empty() && !frame.is_end_stream() {
-            return Ok(());
+            return Ok(false);
         }
 
         let is_budgeted = !frame.is_end_stream();
@@ -777,7 +807,7 @@ impl Recv {
         stream.pending_recv.push_back(&mut self.buffer, event);
         stream.notify_recv();
 
-        Ok(())
+        Ok(true)
     }
 
     pub fn ignore_data(&mut self, sz: WindowSize) -> Result<(), Error> {
@@ -819,7 +849,6 @@ impl Recv {
         frame: frame::PushPromise,
         stream: &mut store::Ptr,
     ) -> Result<(), Error> {
-        stream.state.reserve_remote()?;
         if frame.is_over_size() {
             // A frame is over size if the decoded header block was bigger than
             // SETTINGS_MAX_HEADER_LIST_SIZE.
@@ -866,6 +895,10 @@ impl Recv {
             return Err(Error::library_reset(promised_id, Reason::PROTOCOL_ERROR));
         }
 
+        if req.method() == http::Method::HEAD {
+            stream.content_length = super::stream::ContentLength::Head;
+        }
+
         use super::peer::PollMessage::*;
         stream
             .pending_recv
@@ -906,9 +939,11 @@ impl Recv {
         // So, we have a separate limit for these.
         //
         // See https://github.com/hyperium/hyper/issues/2877
-        if stream.is_pending_accept {
+        stream.state.recv_reset(frame, stream.is_pending_send);
+        if stream.is_pending_accept && stream.state.is_remote_reset() && !stream.is_remote_reset_counted {
             if counts.can_inc_num_remote_reset_streams() {
                 counts.inc_num_remote_reset_streams();
+                stream.is_remote_reset_counted = true;
             } else {
                 tracing::warn!(
                     "recv_reset; remotely-reset pending-accept streams reached limit ({:?})",
@@ -920,9 +955,6 @@ impl Recv {
                 ));
             }
         }
-
-        // Notify the stream
-        stream.state.recv_reset(frame, stream.is_pending_send);
 
         stream.notify_send();
         stream.notify_recv();
@@ -961,7 +993,7 @@ impl Recv {
         counts: &mut Counts,
     ) {
         let mut to_release: WindowSize = 0;
-        while let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
+        while let Some(event) = self.pop_event(stream) {
             if let Event::Data(data) = &event {
                 if data.is_budgeted {
                     counts.release_data_frame(data.payload.len());
@@ -1091,7 +1123,10 @@ impl Recv {
 
     fn clear_all_pending_accept(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(stream) = self.pending_accept.pop(store) {
-            counts.transition_after(stream, false);
+            counts.transition(stream, |counts, stream| {
+                counts.release_remote_reset(stream);
+                self.release_closed_capacity(stream, &mut None, counts);
+            });
         }
     }
 
@@ -1318,6 +1353,8 @@ mod tests {
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);
         assert_eq!(recv.in_flight_data, 0);
+        stream.unlink();
+        stream.remove();
     }
 }
 

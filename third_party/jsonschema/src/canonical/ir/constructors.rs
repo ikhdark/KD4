@@ -9,9 +9,12 @@ use super::{AtLeastTwo, CanonicalJson, Schema, SchemaKind};
 use crate::{JsonType, JsonTypeSet};
 
 /// Canonical node for a bare type set: `null`/`boolean` become their finite value sets, the full
-/// set is `True`, anything else stays a `MultiType`.
+/// set is `True`, the empty set is `False`, and anything else stays a `MultiType`.
 pub(crate) fn type_set_schema(set: JsonTypeSet) -> Schema {
     let set = SchemaKind::canonical_type_set(set);
+    if set.is_empty() {
+        return Schema::falsy();
+    }
     if SchemaKind::semantic_cover(set) == JsonTypeSet::all() {
         return Schema::truthy();
     }

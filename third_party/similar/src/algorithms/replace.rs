@@ -122,6 +122,7 @@ impl<D: DiffHook> DiffHook for Replace<D> {
         new_len: usize,
     ) -> Result<(), D::Error> {
         self.flush_eq()?;
+        self.flush_del_ins()?;
         self.d.replace(old_index, old_len, new_index, new_len)
     }
 
@@ -130,6 +131,28 @@ impl<D: DiffHook> DiffHook for Replace<D> {
         self.flush_del_ins()?;
         self.d.finish()
     }
+}
+
+#[test]
+fn test_replace_preserves_callback_order() {
+    use crate::algorithms::Capture;
+
+    let mut hook = Replace::new(Capture::new());
+    hook.insert(0, 0, 1).unwrap();
+    hook.replace(0, 1, 1, 1).unwrap();
+    hook.delete(1, 1, 2).unwrap();
+    hook.replace(2, 1, 2, 1).unwrap();
+    hook.delete(3, 1, 3).unwrap();
+    hook.insert(4, 3, 1).unwrap();
+    hook.finish().unwrap();
+
+    let new = ["x", "y", "z", "w"];
+    let ops = hook.into_inner().into_ops();
+    assert_eq!(
+        ops.iter().flat_map(|op| new[op.new_range()].iter().copied()).collect::<alloc::vec::Vec<_>>(),
+        new
+    );
+    assert_eq!(ops.iter().map(|op| op.old_range().len()).sum::<usize>(), 4);
 }
 
 #[test]

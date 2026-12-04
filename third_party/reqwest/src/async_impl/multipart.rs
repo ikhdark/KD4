@@ -1,7 +1,6 @@
 //! multipart/form-data
 use std::borrow::Cow;
 use std::fmt;
-use std::pin::Pin;
 
 #[cfg(feature = "stream")]
 use std::io;
@@ -135,75 +134,43 @@ impl Form {
         self.with_inner(|inner| inner.percent_encode_attr_chars())
     }
 
-    /// Configure this `Form` to skip percent-encoding
+    /// Skip optional percent-encoding of field names. Quoted parameter syntax
+    /// and control bytes are still escaped.
     pub fn percent_encode_noop(self) -> Form {
         self.with_inner(|inner| inner.percent_encode_noop())
     }
 
     /// Consume this instance and transform into an instance of Body for use in a request.
     pub(crate) fn stream(self) -> Body {
-        if self.inner.fields.is_empty() {
-            return Body::empty();
-        }
-
         Body::stream(self.into_stream())
     }
 
     /// Produce a stream of the bytes in this `Form`, consuming it.
-    pub fn into_stream(mut self) -> impl Stream<Item = Result<Bytes, crate::Error>> + Send + Sync {
-        if self.inner.fields.is_empty() {
-            let empty_stream: Pin<
-                Box<dyn Stream<Item = Result<Bytes, crate::Error>> + Send + Sync>,
-            > = Box::pin(futures_util::stream::empty());
-            return empty_stream;
-        }
+    pub fn into_stream(self) -> impl Stream<Item = Result<Bytes, crate::Error>> + Send + Sync {
+        let FormParts {
+            boundary,
+            computed_headers,
+            fields,
+            percent_encoding,
+        } = self.inner;
+        let opening: Bytes = format!("--{boundary}\r\n").into();
+        let closing: Bytes = format!("--{boundary}--\r\n").into();
+        let mut computed_headers = computed_headers.into_iter();
 
-        // create initial part to init reduce chain
-        let (name, part) = self.inner.fields.remove(0);
-        let start = Box::pin(self.part_stream(name, part))
-            as Pin<Box<dyn Stream<Item = crate::Result<Bytes>> + Send + Sync>>;
-
-        let fields = self.inner.take_fields();
-        // for each field, chain an additional stream
-        let stream = fields.into_iter().fold(start, |memo, (name, part)| {
-            let part_stream = self.part_stream(name, part);
-            Box::pin(memo.chain(part_stream))
-                as Pin<Box<dyn Stream<Item = crate::Result<Bytes>> + Send + Sync>>
-        });
-        // append special ending boundary
-        let last = stream::once(future::ready(Ok(
-            format!("--{}--\r\n", self.boundary()).into()
-        )));
-        Box::pin(stream.chain(last))
-    }
-
-    /// Generate a hyper::Body stream for a single Part instance of a Form request.
-    pub(crate) fn part_stream<T>(
-        &mut self,
-        name: T,
-        part: Part,
-    ) -> impl Stream<Item = Result<Bytes, crate::Error>>
-    where
-        T: Into<Cow<'static, str>>,
-    {
-        // start with boundary
-        let boundary = stream::once(future::ready(Ok(
-            format!("--{}\r\n", self.boundary()).into()
-        )));
-        // append headers
-        let header = stream::once(future::ready(Ok({
-            let mut h = self
-                .inner
-                .percent_encoding
-                .encode_headers(&name.into(), &part.meta);
-            h.extend_from_slice(b"\r\n\r\n");
-            h.into()
-        })));
-        // then append form data followed by terminating CRLF
-        boundary
-            .chain(header)
-            .chain(part.value.into_data_stream())
-            .chain(stream::once(future::ready(Ok("\r\n".into()))))
+        stream::iter(fields)
+            .map(move |(name, part)| {
+                let boundary = stream::once(future::ready(Ok(opening.clone())));
+                let mut header = computed_headers
+                    .next()
+                    .unwrap_or_else(|| percent_encoding.encode_headers(&name, &part.meta));
+                header.extend_from_slice(b"\r\n\r\n");
+                boundary
+                    .chain(stream::once(future::ready(Ok(header.into()))))
+                    .chain(part.value.into_data_stream())
+                    .chain(stream::once(future::ready(Ok(Bytes::from_static(b"\r\n")))))
+            })
+            .flatten()
+            .chain(stream::once(future::ready(Ok(closing))))
     }
 
     pub(crate) fn compute_length(&mut self) -> Option<u64> {
@@ -265,7 +232,8 @@ impl Part {
         Part::new(value.into(), Some(length))
     }
 
-    /// Makes a file parameter.
+    /// Makes a file parameter. Sources without a reliable metadata length are
+    /// streamed without declaring a part length.
     ///
     /// # Errors
     ///
@@ -280,7 +248,13 @@ impl Part {
         let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
         let mime = mime_guess::from_ext(ext).first_or_octet_stream();
         let file = File::open(path).await?;
-        let len = file.metadata().await.map(|m| m.len()).ok();
+        // Some readable filesystem sources report a zero or non-file size.
+        let len = file
+            .metadata()
+            .await
+            .ok()
+            .filter(|m| m.is_file() && m.len() != 0)
+            .map(|m| m.len());
         let field = match len {
             Some(len) => Part::stream_with_length(file, len),
             None => Part::stream(file),
@@ -367,7 +341,7 @@ impl<P: PartProps> FormParts<P> {
             boundary: gen_boundary(),
             computed_headers: Vec::new(),
             fields: Vec::new(),
-            percent_encoding: PercentEncoding::PathSegment,
+            percent_encoding: PercentEncoding::FormData,
         }
     }
 
@@ -386,60 +360,43 @@ impl<P: PartProps> FormParts<P> {
 
     /// Configure this `Form` to percent-encode using the `path-segment` rules.
     pub(crate) fn percent_encode_path_segment(mut self) -> Self {
+        self.computed_headers.clear();
         self.percent_encoding = PercentEncoding::PathSegment;
         self
     }
 
     /// Configure this `Form` to percent-encode using the `attr-char` rules.
     pub(crate) fn percent_encode_attr_chars(mut self) -> Self {
+        self.computed_headers.clear();
         self.percent_encoding = PercentEncoding::AttrChar;
         self
     }
 
     /// Configure this `Form` to skip percent-encoding
     pub(crate) fn percent_encode_noop(mut self) -> Self {
+        self.computed_headers.clear();
         self.percent_encoding = PercentEncoding::NoOp;
         self
     }
 
-    // If predictable, computes the length the request will have
-    // The length should be predictable if only String and file fields have been added,
-    // but not if a generic reader has been added;
+    // Compute wire length when all parts have a known length. Cache each
+    // visited header, including when a later part prevents an exact size.
     pub(crate) fn compute_length(&mut self) -> Option<u64> {
-        let mut length = 0u64;
-        for &(ref name, ref field) in self.fields.iter() {
-            match field.value_len() {
-                Some(value_length) => {
-                    // We are constructing the header just to get its length. To not have to
-                    // construct it again when the request is sent we cache these headers.
-                    let header = self.percent_encoding.encode_headers(name, field.metadata());
-                    let header_length = header.len();
-                    self.computed_headers.push(header);
-                    // The additions mimic the format string out of which the field is constructed
-                    // in Reader. Not the cleanest solution because if that format string is
-                    // ever changed then this formula needs to be changed too which is not an
-                    // obvious dependency in the code.
-                    length += 2
-                        + self.boundary().len() as u64
-                        + 2
-                        + header_length as u64
-                        + 4
-                        + value_length
-                        + 2
-                }
-                _ => return None,
+        let boundary_len = self.boundary.len() as u64;
+        let mut length = boundary_len.checked_add(6)?; // --{boundary}--\r\n
+        let framing = boundary_len.checked_add(10)?; // --{boundary}\r\n + \r\n\r\n + \r\n
+        for (index, (name, field)) in self.fields.iter().enumerate() {
+            let value_len = field.value_len()?;
+            if index == self.computed_headers.len() {
+                self.computed_headers
+                    .push(self.percent_encoding.encode_headers(name, field.metadata()));
             }
-        }
-        // If there is at least one field there is a special boundary for the very last field.
-        if !self.fields.is_empty() {
-            length += 2 + self.boundary().len() as u64 + 4
+            length = length
+                .checked_add(framing)?
+                .checked_add(self.computed_headers[index].len() as u64)?
+                .checked_add(value_len)?;
         }
         Some(length)
-    }
-
-    /// Take the fields vector of this instance, replacing with an empty vector.
-    fn take_fields(&mut self) -> Vec<(Cow<'static, str>, P)> {
-        std::mem::replace(&mut self.fields, Vec::new())
     }
 }
 
@@ -526,6 +483,7 @@ const ATTR_CHAR_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 pub(crate) enum PercentEncoding {
+    FormData,
     PathSegment,
     AttrChar,
     NoOp,
@@ -534,33 +492,15 @@ pub(crate) enum PercentEncoding {
 impl PercentEncoding {
     pub(crate) fn encode_headers(&self, name: &str, field: &PartMetadata) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"Content-Disposition: form-data; ");
+        buf.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+        append_quoted_parameter(&mut buf, &self.percent_encode(name));
+        buf.push(b'"');
 
-        match self.percent_encode(name) {
-            Cow::Borrowed(value) => {
-                // nothing has been percent encoded
-                buf.extend_from_slice(b"name=\"");
-                buf.extend_from_slice(value.as_bytes());
-                buf.extend_from_slice(b"\"");
-            }
-            Cow::Owned(value) => {
-                // something has been percent encoded
-                buf.extend_from_slice(b"name*=utf-8''");
-                buf.extend_from_slice(value.as_bytes());
-            }
-        }
-
-        // According to RFC7578 Section 4.2, `filename*=` syntax is invalid.
-        // See https://github.com/seanmonstar/reqwest/issues/419.
+        // RFC 7578 uses the ordinary filename parameter, not filename*.
         if let Some(filename) = &field.file_name {
             buf.extend_from_slice(b"; filename=\"");
-            let legal_filename = filename
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\r', "\\\r")
-                .replace('\n', "\\\n");
-            buf.extend_from_slice(legal_filename.as_bytes());
-            buf.extend_from_slice(b"\"");
+            append_quoted_parameter(&mut buf, filename);
+            buf.push(b'"');
         }
 
         if let Some(mime) = &field.mime {
@@ -583,7 +523,22 @@ impl PercentEncoding {
         match self {
             Self::PathSegment => percent_encode(value, PATH_SEGMENT_ENCODE_SET).into(),
             Self::AttrChar => percent_encode(value, ATTR_CHAR_ENCODE_SET).into(),
-            Self::NoOp => value.into(),
+            Self::FormData | Self::NoOp => value.into(),
+        }
+    }
+}
+
+// Quoted-pair escapes preserve literal quotes and backslashes. Control bytes
+// must not appear in the header, even when optional percent-encoding is off.
+fn append_quoted_parameter(buf: &mut Vec<u8>, value: &str) {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    for byte in value.bytes() {
+        match byte {
+            b'"' | b'\\' => buf.extend_from_slice(&[b'\\', byte]),
+            0..=31 | 127 => {
+                buf.extend_from_slice(&[b'%', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
+            }
+            _ => buf.push(byte),
         }
     }
 }
@@ -599,4 +554,149 @@ fn gen_boundary() -> String {
     format!("{a:016x}-{b:016x}-{c:016x}-{d:016x}")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    async fn wire(form: Form) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let stream = form.into_stream();
+        futures_util::pin_mut!(stream);
+        while let Some(frame) = stream.next().await {
+            bytes.extend_from_slice(&frame.unwrap());
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn audited_multipart_encodes_quoted_names_and_filenames() {
+        let name = "a b; 'café'\\item\"";
+        let filename = "a\\b\"c\r\nd";
+        let part = || Part::text("payload").file_name(filename);
+        let mut form = Form::new().part(name, part());
+        let boundary = form.boundary().to_owned();
+        let length = form.compute_length().unwrap();
+        let bytes = wire(form).await;
+        assert_eq!(bytes.len() as u64, length);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"a b; 'café'\\\\item\\\"\"; filename=\"a\\\\b\\\"c%0D%0Ad\"\r\n\r\npayload\r\n--{boundary}--\r\n",
+            ),
+        );
+
+        let form = Form::new().percent_encode_noop().part("one\r\ntwo", part());
+        let body = String::from_utf8(wire(form).await).unwrap();
+        assert!(body.contains("name=\"one%0D%0Atwo\""));
+        for (form, name) in [
+            (Form::new().percent_encode_path_segment(), "café part;1"),
+            (Form::new().percent_encode_attr_chars(), "café part;1"),
+        ] {
+            let body = String::from_utf8(wire(form.part(name, part())).await).unwrap();
+            assert!(body.contains("name=\"caf%C3%A9%20part"));
+            assert!(!body.contains("name*="));
+        }
+    }
+
+    #[tokio::test]
+    async fn audited_multipart_empty_and_large_streams() {
+        let mut empty = Form::new();
+        let end = format!("--{}--\r\n", empty.boundary());
+        assert_eq!(empty.compute_length(), Some(end.len() as u64));
+        assert_eq!(wire(empty).await, end.as_bytes());
+
+        let build =
+            |count| (0..count).fold(Form::new(), |form, i| form.text(format!("field{i}"), "x"));
+        for count in [100, 1_000, 10_000] {
+            let mut form = build(count);
+            let length = form.compute_length().unwrap();
+            let end = format!("--{}--\r\n", form.boundary());
+            let bytes = wire(form).await;
+            assert_eq!(bytes.len() as u64, length);
+            assert!(bytes.ends_with(end.as_bytes()));
+            assert_eq!(
+                bytes
+                    .windows(b"name=".len())
+                    .filter(|w| *w == b"name=")
+                    .count(),
+                count
+            );
+        }
+        drop(build(10_000).into_stream());
+    }
+
+    #[tokio::test]
+    async fn audited_multipart_reuses_cached_headers_and_rejects_length_overflow() {
+        let unknown = Body::stream(stream::empty::<crate::Result<Bytes>>());
+        let mut cached = Form::new().text("x", "a").part("y", Part::stream(unknown));
+        assert_eq!(cached.compute_length(), None);
+        assert_eq!(cached.compute_length(), None);
+        assert_eq!(cached.inner.computed_headers.len(), 1);
+        let cached_header = &mut cached.inner.computed_headers[0];
+        let name = cached_header.iter().position(|b| *b == b'x').unwrap();
+        cached_header[name] = b'z';
+        let bytes = wire(cached).await;
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("name=\"z\""));
+        assert!(text.contains("name=\"y\""));
+
+        let sized = |length| Part::stream_with_length(Body::empty(), length);
+        let mut form = Form::new().part("x", sized(0));
+        let overhead = form.compute_length().unwrap();
+        assert_eq!(
+            Form::new()
+                .part("x", sized(u64::MAX - overhead))
+                .compute_length(),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            Form::new()
+                .part("x", sized(u64::MAX - overhead + 1))
+                .compute_length(),
+            None
+        );
+        assert_eq!(
+            Form::new()
+                .part("x", sized(u64::MAX / 2))
+                .part("y", sized(u64::MAX / 2))
+                .compute_length(),
+            None
+        );
+    }
+
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn audited_multipart_file_distinguishes_unknown_and_known_sizes() {
+        struct RemoveFile(std::path::PathBuf);
+
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("reqwest-multipart-{}.txt", gen_boundary()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let path = RemoveFile(path);
+        drop(file);
+
+        let part = Part::file(&path.0).await.unwrap();
+        assert_eq!(part.value_len(), None);
+        let mut form = Form::new().part("file", part);
+        assert_eq!(form.compute_length(), None);
+        assert!(wire(form).await.windows(4).any(|b| b == b"\r\n\r\n"));
+
+        tokio::fs::write(&path.0, b"payload").await.unwrap();
+        let part = Part::file(&path.0).await.unwrap();
+        assert_eq!(part.value_len(), Some(7));
+        let mut form = Form::new().part("file", part);
+        let length = form.compute_length().unwrap();
+        let bytes = wire(form).await;
+        assert_eq!(bytes.len() as u64, length);
+        assert!(bytes.windows(7).any(|b| b == b"payload"));
+    }
+}

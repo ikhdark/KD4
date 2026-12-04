@@ -223,10 +223,11 @@ pub fn futimens<Fd: AsFd>(fd: Fd, times: &Timestamps) -> io::Result<()> {
 /// `posix_fallocate` and not the more general form, no `FallocateFlags` values
 /// are defined so it will always be empty.
 ///
-/// # Warning
+/// # Apple platforms
 ///
-/// On Apple platforms, if `offset + len` is less than the original file size,
-/// the file is truncated to that length.
+/// If the operation needs to grow the file, serialize it with other changes
+/// to the file's length. The size check and growth are not atomic, so this can
+/// truncate a file grown concurrently.
 ///
 /// # References
 ///  - [POSIX]

@@ -69,10 +69,11 @@ impl<T> Data<T> {
         self.flags.is_padded()
     }
 
-    /// Sets the value for the `PADDED` flag on this frame.
+    /// Sets the `PADDED` flag, adding a zero-length padding field if needed.
     #[cfg(feature = "unstable")]
     pub fn set_padded(&mut self) {
         self.flags.set_padded();
+        self.pad_len.get_or_insert(0);
     }
 
     /// Returns a reference to this frame's payload.
@@ -165,6 +166,30 @@ mod tests {
     }
 
     #[test]
+    fn padded_data_can_be_reencoded() {
+        let head = Head::new(Kind::Data, PADDED | END_STREAM, StreamId::from(1));
+        let mut frame = Data::load(head, Bytes::from_static(b"\x02Hi\0\0")).unwrap();
+        let mut out = bytes::BytesMut::new();
+        frame.encode_chunk(&mut out);
+        assert_eq!(&out[..3], &[0, 0, 5]);
+        let head = Head::parse(&out);
+        let loaded = Data::load(head, out.split_off(crate::frame::HEADER_LEN).freeze()).unwrap();
+        assert_eq!(loaded.payload().as_ref(), b"Hi");
+        assert_eq!(loaded.flow_controlled_len(), 5);
+        assert!(loaded.is_end_stream());
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn newly_padded_data_gets_a_padding_length_field() {
+        let mut frame = Data::new(StreamId::from(1), Bytes::from_static(b"x"));
+        frame.set_padded();
+        let mut out = bytes::BytesMut::new();
+        frame.encode_chunk(&mut out);
+        assert_eq!(&out[crate::frame::HEADER_LEN..], b"\0x");
+        assert_eq!(Head::parse(&out).flag(), PADDED);
+    }
+    #[test]
     fn padding_overhead_no_padding() {
         let frame = data_frame(b"hello", None);
         assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 0);
@@ -193,18 +218,31 @@ mod tests {
 }
 
 impl<T: Buf> Data<T> {
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.data.remaining() + self.pad_len.map_or(0, |pad| usize::from(pad) + 1)
+    }
+
+    pub(crate) fn has_padding(&self) -> bool {
+        self.pad_len.is_some()
+    }
+
     /// Encode the data frame into the `dst` buffer.
     ///
     /// # Panics
     ///
     /// Panics if `dst` cannot contain the data frame.
     pub(crate) fn encode_chunk<U: BufMut>(&mut self, dst: &mut U) {
-        let len = self.data.remaining();
-
-        assert!(dst.remaining_mut() >= len);
+        let len = self.encoded_len();
+        assert!(dst.remaining_mut().saturating_sub(crate::frame::HEADER_LEN) >= len);
 
         self.head().encode(len, dst);
-        dst.put(&mut self.data);
+        if let Some(padding) = self.pad_len {
+            dst.put_u8(padding);
+            dst.put(&mut self.data);
+            dst.put_bytes(0, usize::from(padding));
+        } else {
+            dst.put(&mut self.data);
+        }
     }
 }
 

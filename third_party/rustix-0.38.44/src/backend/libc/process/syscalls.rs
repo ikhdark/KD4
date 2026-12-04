@@ -76,7 +76,11 @@ use {
 #[inline]
 pub(crate) fn sched_getcpu() -> usize {
     let r = unsafe { libc::sched_getcpu() };
-    debug_assert!(r >= 0);
+    assert!(
+        r >= 0,
+        "sched_getcpu failed: {:?}",
+        io::Errno::last_os_error()
+    );
     r as usize
 }
 
@@ -169,7 +173,7 @@ pub(crate) fn getppid() -> Option<Pid> {
 pub(crate) fn getpgid(pid: Option<Pid>) -> io::Result<Pid> {
     unsafe {
         let pgid = ret_pid_t(c::getpgid(Pid::as_raw(pid) as _))?;
-        Ok(Pid::from_raw_unchecked(pgid))
+        Pid::from_raw(pgid).ok_or(io::Errno::OPNOTSUPP)
     }
 }
 
@@ -183,10 +187,8 @@ pub(crate) fn setpgid(pid: Option<Pid>, pgid: Option<Pid>) -> io::Result<()> {
 #[inline]
 #[must_use]
 pub(crate) fn getpgrp() -> Pid {
-    unsafe {
-        let pgid = c::getpgrp();
-        Pid::from_raw_unchecked(pgid)
-    }
+    let pgid = unsafe { c::getpgrp() };
+    Pid::from_raw(pgid).expect("current process group is not visible")
 }
 
 #[cfg(any(freebsdlike, linux_kernel, target_os = "fuchsia"))]
@@ -441,7 +443,12 @@ pub(crate) fn waitpid(
 #[cfg(not(any(target_os = "espidf", target_os = "vita", target_os = "wasi")))]
 #[inline]
 pub(crate) fn waitpgid(pgid: Pid, waitopts: WaitOptions) -> io::Result<Option<(Pid, WaitStatus)>> {
-    _waitpid(-pgid.as_raw_nonzero().get(), waitopts)
+    let pgid = pgid.as_raw_nonzero().get();
+    // In waitpid, -1 selects any child, not process group 1.
+    if pgid == 1 {
+        return Err(io::Errno::INVAL);
+    }
+    _waitpid(-pgid, waitopts)
 }
 
 #[cfg(not(any(target_os = "espidf", target_os = "vita", target_os = "wasi")))]
@@ -603,7 +610,7 @@ unsafe fn cvt_waitid_status(status: MaybeUninit<c::siginfo_t>) -> Option<WaitidS
 pub(crate) fn getsid(pid: Option<Pid>) -> io::Result<Pid> {
     unsafe {
         let pid = ret_pid_t(c::getsid(Pid::as_raw(pid) as _))?;
-        Ok(Pid::from_raw_unchecked(pid))
+        Pid::from_raw(pid).ok_or(io::Errno::OPNOTSUPP)
     }
 }
 

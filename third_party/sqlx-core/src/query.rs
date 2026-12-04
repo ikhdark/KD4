@@ -320,7 +320,7 @@ where
 
     #[inline]
     fn persistent(&self) -> bool {
-        self.inner.arguments.is_some()
+        self.inner.persistent()
     }
 }
 
@@ -378,10 +378,8 @@ where
         F: 'e,
         O: 'e,
     {
-        // FIXME: this should have used `executor.fetch()` but that's a breaking change
-        // because this technically allows multiple statements in one query string.
-        #[allow(deprecated)]
-        self.fetch_many(executor)
+        // Preserve SQLite's multi-statement behavior.
+        self.fetch_many_inner(executor)
             .try_filter_map(|step| async move {
                 Ok(match step {
                     Either::Left(_) => None,
@@ -395,7 +393,7 @@ where
     /// from each query, in a stream.
     #[deprecated = "Only the SQLite driver supports multiple statements in one prepared statement and that behavior is deprecated. Use `sqlx::raw_sql()` instead."]
     pub fn fetch_many<'e, 'c: 'e, E>(
-        mut self,
+        self,
         executor: E,
     ) -> BoxStream<'e, Result<Either<DB::QueryResult, O>, Error>>
     where
@@ -405,7 +403,21 @@ where
         F: 'e,
         O: 'e,
     {
-        Box::pin(try_stream! {
+        self.fetch_many_inner(executor).boxed()
+    }
+
+    fn fetch_many_inner<'e, 'c: 'e, E>(
+        mut self,
+        executor: E,
+    ) -> impl futures_core::Stream<Item = Result<Either<DB::QueryResult, O>, Error>> + Send + 'e
+    where
+        'q: 'e,
+        E: 'e + Executor<'c, Database = DB>,
+        DB: 'e,
+        F: 'e,
+        O: 'e,
+    {
+        try_stream! {
             let mut s = executor.fetch_many(self.inner);
 
             while let Some(v) = s.try_next().await? {
@@ -418,7 +430,7 @@ where
             }
 
             Ok(())
-        })
+        }
     }
 
     /// Execute the query and return all the resulting rows collected into a [`Vec`].

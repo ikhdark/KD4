@@ -1,14 +1,13 @@
 use std::fmt;
 use std::fs::File;
-use std::future::Future;
-#[cfg(feature = "multipart")]
-use std::io::Cursor;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read, Seek};
 use std::mem::{self, MaybeUninit};
 use std::ptr;
 
 use bytes::Bytes;
 use futures_channel::mpsc;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 use crate::async_impl;
 
@@ -45,6 +44,9 @@ impl Body {
     /// # }
     /// ```
     ///
+    /// Reader calls run on a blocking worker. A timed-out request stops waiting,
+    /// but cannot interrupt a reader call already in progress.
+    ///
     /// If you have a set of bytes, like `String` or `Vec<u8>`, using the
     /// `From` implementations for `Body` will store the data in a manner
     /// it can be reused.
@@ -59,13 +61,18 @@ impl Body {
     /// ```
     pub fn new<R: Read + Send + 'static>(reader: R) -> Body {
         Body {
-            kind: Kind::Reader(Box::from(reader), None),
+            kind: Kind::Reader(ReaderBody {
+                reader: Box::new(reader),
+                len: None,
+                prefix: Vec::new(),
+            }),
         }
     }
 
     /// Create a `Body` from a `Read` where the size is known in advance
     /// but the data should not be fully loaded into memory. This will
     /// set the `Content-Length` header and stream from the `Read`.
+    /// Only the declared number of bytes are read. Ending earlier is an error.
     ///
     /// ```rust
     /// # use std::fs::File;
@@ -79,7 +86,14 @@ impl Body {
     /// ```
     pub fn sized<R: Read + Send + 'static>(reader: R, len: u64) -> Body {
         Body {
-            kind: Kind::Reader(Box::from(reader), Some(len)),
+            kind: Kind::Reader(ReaderBody {
+                reader: Box::new(ExactSizeReader {
+                    reader,
+                    remaining: len,
+                }),
+                len: Some(len),
+                prefix: Vec::new(),
+            }),
         }
     }
 
@@ -87,27 +101,23 @@ impl Body {
     /// memory. For streamed requests this method returns `None`.
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self.kind {
-            Kind::Reader(_, _) => None,
+            Kind::Reader(_) => None,
             Kind::Bytes(ref bytes) => Some(bytes.as_ref()),
         }
     }
 
     /// Converts streamed requests to their buffered equivalent and
     /// returns a reference to the buffer. If the request is already
-    /// buffered, this has no effect.
+    /// buffered, this has no effect. If reading fails, bytes already read are
+    /// retained for retrying or sending this body.
     ///
     /// Be aware that for large requests this method is expensive
     /// and may cause your program to run out of memory.
     pub fn buffer(&mut self) -> Result<&[u8], crate::Error> {
         match self.kind {
-            Kind::Reader(ref mut reader, maybe_len) => {
-                let mut bytes = if let Some(len) = maybe_len {
-                    Vec::with_capacity(len as usize)
-                } else {
-                    Vec::new()
-                };
-                io::copy(reader, &mut bytes).map_err(crate::error::builder)?;
-                self.kind = Kind::Bytes(bytes.into());
+            Kind::Reader(ref mut body) => {
+                io::copy(&mut body.reader, &mut body.prefix).map_err(crate::error::builder)?;
+                self.kind = Kind::Bytes(mem::take(&mut body.prefix).into());
                 self.buffer()
             }
             Kind::Bytes(ref bytes) => Ok(bytes.as_ref()),
@@ -117,7 +127,7 @@ impl Body {
     #[cfg(feature = "multipart")]
     pub(crate) fn len(&self) -> Option<u64> {
         match self.kind {
-            Kind::Reader(_, len) => len,
+            Kind::Reader(ref body) => body.len,
             Kind::Bytes(ref bytes) => Some(bytes.len() as u64),
         }
     }
@@ -125,17 +135,18 @@ impl Body {
     #[cfg(feature = "multipart")]
     pub(crate) fn into_reader(self) -> Reader {
         match self.kind {
-            Kind::Reader(r, _) => Reader::Reader(r),
+            Kind::Reader(body) => Reader::Reader(body.into_reader()),
             Kind::Bytes(b) => Reader::Bytes(Cursor::new(b)),
         }
     }
 
     pub(crate) fn into_async(self) -> (Option<Sender>, async_impl::Body, Option<u64>) {
         match self.kind {
-            Kind::Reader(read, len) => {
+            Kind::Reader(body) => {
+                let len = body.len;
                 let (tx, rx) = mpsc::channel(0);
                 let tx = Sender {
-                    body: (read, len),
+                    body: (body.into_reader(), len),
                     tx,
                 };
                 (Some(tx), async_impl::Body::stream(rx), len)
@@ -153,8 +164,48 @@ impl Body {
 }
 
 enum Kind {
-    Reader(Box<dyn Read + Send>, Option<u64>),
+    Reader(ReaderBody),
     Bytes(Bytes),
+}
+
+struct ReaderBody {
+    reader: Box<dyn Read + Send>,
+    len: Option<u64>,
+    prefix: Vec<u8>,
+}
+
+impl ReaderBody {
+    fn into_reader(self) -> Box<dyn Read + Send> {
+        if self.prefix.is_empty() {
+            self.reader
+        } else {
+            Box::new(Cursor::new(self.prefix).chain(self.reader))
+        }
+    }
+}
+
+struct ExactSizeReader<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactSizeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.remaining.min(buf.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        match self.reader.read(&mut buf[..len])? {
+            0 => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "request body ended before its declared length",
+            )),
+            n => {
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+        }
+    }
 }
 
 impl Kind {
@@ -199,12 +250,18 @@ impl From<&'static str> for Body {
 }
 
 impl From<File> for Body {
+    /// Streams from the file's current position. Length is inferred only from
+    /// a seekable regular file with nonzero metadata length.
     #[inline]
-    fn from(f: File) -> Body {
-        let len = f.metadata().map(|m| m.len()).ok();
-        Body {
-            kind: Kind::Reader(Box::new(f), len),
+    fn from(mut f: File) -> Body {
+        if let Ok(metadata) = f.metadata() {
+            if metadata.is_file() && metadata.len() != 0 {
+                if let Ok(position) = f.stream_position() {
+                    return Body::sized(f, metadata.len().saturating_sub(position));
+                }
+            }
         }
+        Body::new(f)
     }
 }
 impl From<Bytes> for Body {
@@ -219,9 +276,9 @@ impl From<Bytes> for Body {
 impl fmt::Debug for Kind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Kind::Reader(_, ref v) => f
+            Kind::Reader(ref body) => f
                 .debug_struct("Reader")
-                .field("length", &DebugLength(v))
+                .field("length", &DebugLength(&body.len))
                 .finish(),
             Kind::Bytes(ref v) => fmt::Debug::fmt(v, f),
         }
@@ -260,6 +317,11 @@ pub(crate) struct Sender {
     tx: mpsc::Sender<Result<Bytes, Abort>>,
 }
 
+pub(crate) enum UploadError {
+    Closed,
+    Read(crate::Error),
+}
+
 #[derive(Debug)]
 struct Abort;
 
@@ -271,94 +333,160 @@ impl fmt::Display for Abort {
 
 impl std::error::Error for Abort {}
 
-async fn send_future(sender: Sender) -> Result<(), crate::Error> {
+async fn send_future(
+    sender: Sender,
+    mut canceled: oneshot::Receiver<()>,
+) -> Result<(), UploadError> {
     use bytes::{BufMut, BytesMut};
+    use futures_util::future::{select, Either};
     use futures_util::SinkExt;
     use std::cmp;
 
-    let con_len = sender.body.1;
-    let cap = cmp::min(sender.body.1.unwrap_or(8192), 8192);
-    let mut written = 0;
+    let (mut body, len) = sender.body;
+    if len == Some(0) {
+        return Ok(());
+    }
+    let cap = cmp::min(len.unwrap_or(8192), 8192);
     let mut buf = BytesMut::zeroed(cap as usize);
     buf.clear();
-    let mut body = sender.body.0;
-    // Put in an option so that it can be consumed on error to call abort()
-    let mut tx = Some(sender.tx);
+    let mut tx = sender.tx;
 
     loop {
-        if Some(written) == con_len {
-            // Written up to content-length, so stop.
-            return Ok(());
+        if !matches!(
+            canceled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ) || tx.is_closed()
+        {
+            return Err(UploadError::Closed);
         }
 
-        // The input stream is read only if the buffer is empty so
-        // that there is only one read in the buffer at any time.
-        //
-        // We need to know whether there is any data to send before
-        // we check the transmission channel (with poll_ready below)
-        // because sometimes the receiver disappears as soon as it
-        // considers the data is completely transmitted, which may
-        // be true.
-        //
-        // The use case is a web server that closes its
-        // input stream as soon as the data received is valid JSON.
-        // This behaviour is questionable, but it exists and the
-        // fact is that there is actually no remaining data to read.
-        if buf.is_empty() {
-            if buf.capacity() == buf.len() {
-                buf.reserve(8192);
-                // zero out the reserved memory
-                let uninit = buf.spare_capacity_mut();
-                let uninit_len = uninit.len();
-                unsafe {
-                    ptr::write_bytes(uninit.as_mut_ptr().cast::<u8>(), 0, uninit_len);
-                }
-            }
-
-            let bytes = unsafe {
-                mem::transmute::<&mut [MaybeUninit<u8>], &mut [u8]>(buf.spare_capacity_mut())
-            };
-            match body.read(bytes) {
-                Ok(0) => {
-                    // The buffer was empty and nothing's left to
-                    // read. Return.
-                    return Ok(());
-                }
-                Ok(n) => unsafe {
-                    buf.advance_mut(n);
-                },
-                Err(e) => {
-                    let _ = tx
-                        .take()
-                        .expect("tx only taken on error")
-                        .clone()
-                        .try_send(Err(Abort));
-                    return Err(crate::error::body(e));
-                }
+        if buf.capacity() == 0 {
+            buf.reserve(8192);
+            // Read can inspect the entire slice, so initialize new capacity.
+            let uninit = buf.spare_capacity_mut();
+            unsafe {
+                ptr::write_bytes(uninit.as_mut_ptr().cast::<u8>(), 0, uninit.len());
             }
         }
 
-        // The only way to get here is when the buffer is not empty.
-        // We can check the transmission channel
+        let bytes = unsafe {
+            mem::transmute::<&mut [MaybeUninit<u8>], &mut [u8]>(buf.spare_capacity_mut())
+        };
+        match body.read(bytes) {
+            Ok(0) => return Ok(()),
+            Ok(n) => unsafe {
+                buf.advance_mut(n);
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = tx.clone().try_send(Err(Abort));
+                return Err(UploadError::Read(crate::error::body(e)));
+            }
+        }
 
-        let buf_len = buf.len() as u64;
-        tx.as_mut()
-            .expect("tx only taken on error")
-            .send(Ok(buf.split().freeze()))
-            .await
-            .map_err(crate::error::body)?;
-
-        written += buf_len;
+        // Wait for backpressure or cancellation without letting the worker
+        // read ahead. Cancellation cannot preempt a Read already in progress.
+        let send = tx.send(Ok(buf.split().freeze()));
+        match select(&mut canceled, send).await {
+            Either::Right((Ok(()), _)) => (),
+            _ => return Err(UploadError::Closed),
+        }
     }
 }
 
 impl Sender {
-    // A `Future` that may do blocking read calls.
-    // As a `Future`, this integrates easily with `wait::timeout`.
-    pub(crate) fn send(self) -> impl Future<Output = Result<(), crate::Error>> {
-        send_future(self)
+    pub(crate) async fn send(self, runtime: &Handle) -> Result<(), UploadError> {
+        let (cancel, canceled) = oneshot::channel();
+        let handle = runtime.clone();
+        let result = runtime
+            .spawn_blocking(move || handle.block_on(send_future(self, canceled)))
+            .await;
+        // Dropping the wait future drops this sender even while a Read is pending.
+        drop(cancel);
+        match result {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => Err(UploadError::Closed),
+        }
     }
 }
 
-// useful for tests, but not publicly exposed
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{SeekFrom, Write};
 
+    struct FailsAfterPrefix(u8);
+
+    impl Read for FailsAfterPrefix {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let step = self.0;
+            self.0 += 1;
+            match step {
+                0 => (&b"ab"[..]).read(buf),
+                1 => Err(io::ErrorKind::Other.into()),
+                2 => (&b"cd"[..]).read(buf),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn audited_blocking_retains_failed_buffer_prefix() {
+        let mut body = Body::sized(FailsAfterPrefix(0), 4);
+        assert!(body.buffer().is_err());
+        assert_eq!(body.buffer().unwrap(), b"abcd");
+
+        let mut body = Body::sized(FailsAfterPrefix(0), 4);
+        assert!(body.buffer().is_err());
+        let Kind::Reader(body) = body.kind else {
+            unreachable!();
+        };
+        let mut bytes = Vec::new();
+        body.into_reader().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abcd");
+    }
+
+    #[test]
+    fn audited_blocking_enforces_sized_reader_limit() {
+        let mut longer = Cursor::new([0; 16384]);
+        let mut reader = ExactSizeReader {
+            reader: &mut longer,
+            remaining: 9000,
+        };
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!((longer.position(), bytes.len()), (9000, 9000));
+
+        let mut short = Body::sized(&b"abc"[..], 4);
+        let err = short.buffer().unwrap_err();
+        assert!(format!("{err:?}").contains("before its declared length"));
+    }
+
+    #[test]
+    fn audited_blocking_infers_file_length_from_its_cursor() {
+        let path =
+            std::env::temp_dir().join(format!("reqwest-body-audit-{}.tmp", std::process::id()));
+        let mut file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        struct RemoveFile(std::path::PathBuf);
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _remove = RemoveFile(path);
+        assert_eq!(Body::from(file.try_clone().unwrap()).into_async().2, None);
+        file.write_all(b"abcdef").unwrap();
+        file.seek(SeekFrom::Start(2)).unwrap();
+        assert_eq!(
+            Body::from(file.try_clone().unwrap()).into_async().2,
+            Some(4)
+        );
+        assert_eq!(Body::from(file).buffer().unwrap(), b"cdef");
+    }
+}

@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::hash::Hash;
 use core::ops::{Index, Range};
 
-use crate::algorithms::utils::{common_prefix_len, common_suffix_len, is_empty_range};
+use crate::algorithms::utils::{common_edge_len, emit_singleton, emit_unmatched, is_empty_range};
 use crate::algorithms::{DiffHook, IdentifyDistinct, NoFinishHook, myers, preflight};
 use crate::deadline_support::{Instant, deadline_exceeded};
 use crate::types::IntKeyMap;
@@ -29,15 +29,18 @@ const MAX_CHAIN_LENGTH: usize = 64;
 #[derive(Clone, Copy)]
 struct DiffOptions {
     run_preflight: bool,
+    shared_hash: bool,
     use_raw_myers: bool,
 }
 
 const HEURISTIC_OPTIONS: DiffOptions = DiffOptions {
     run_preflight: true,
+    shared_hash: false,
     use_raw_myers: false,
 };
 const RAW_OPTIONS: DiffOptions = DiffOptions {
     run_preflight: false,
+    shared_hash: false,
     use_raw_myers: true,
 };
 
@@ -56,10 +59,8 @@ enum SearchResult {
 
 const NONE: usize = usize::MAX;
 
-/// A flat diagonal table costs eight bytes per item of both sides.  When
-/// one side is much larger than the other, the number of diagonals that
-/// actually see a match is bounded by the smaller side (times the chain
-/// limit), so a sparse map is far cheaper than a table spanning the sum.
+/// A flat diagonal table costs one word per item across both sides. For
+/// skewed ranges use a sparse cache limited by the shorter input.
 const DENSE_COVERED_MAX_RATIO: usize = 8;
 
 /// Furthest new index (plus one) whose equal run was already extended, per
@@ -70,7 +71,7 @@ const DENSE_COVERED_MAX_RATIO: usize = 8;
 /// chosen anchor because its run was fully extended when first seen.
 enum Covered {
     Dense(Vec<usize>),
-    Sparse(IntKeyMap<usize, usize>),
+    Sparse(IntKeyMap<usize, usize>, usize),
 }
 
 /// Flat lookup tables shared by every anchor search of one histogram diff.
@@ -114,7 +115,10 @@ impl Scratch {
         let covered = if dense {
             Covered::Dense(vec![0; old_range.len() + new_range.len() + 1])
         } else {
-            Covered::Sparse(IntKeyMap::default())
+            Covered::Sparse(
+                IntKeyMap::default(),
+                DENSE_COVERED_MAX_RATIO.saturating_mul(old_range.len().min(new_range.len())),
+            )
         };
         Scratch {
             head: vec![NONE; old_distinct],
@@ -136,7 +140,7 @@ impl Scratch {
     fn covered_end(&self, diagonal: usize) -> usize {
         match &self.covered {
             Covered::Dense(table) => table[diagonal],
-            Covered::Sparse(map) => map.get(&diagonal).copied().unwrap_or(0),
+            Covered::Sparse(map, _) => map.get(&diagonal).copied().unwrap_or(0),
         }
     }
 
@@ -144,7 +148,13 @@ impl Scratch {
     fn cover(&mut self, diagonal: usize, new_end: usize) {
         let slot = match &mut self.covered {
             Covered::Dense(table) => &mut table[diagonal],
-            Covered::Sparse(map) => map.entry(diagonal).or_insert(0),
+            Covered::Sparse(map, limit) if map.len() < *limit => map.entry(diagonal).or_insert(0),
+            Covered::Sparse(map, _) => {
+                if let Some(slot) = map.get_mut(&diagonal) {
+                    *slot = (*slot).max(new_end + 1);
+                }
+                return;
+            }
         };
         if *slot == 0 {
             self.touched_diagonals.push(diagonal);
@@ -152,19 +162,19 @@ impl Scratch {
         *slot = (*slot).max(new_end + 1);
     }
 
-    fn clear_covered(&mut self) {
-        match &mut self.covered {
-            Covered::Dense(table) => {
-                for diagonal in self.touched_diagonals.drain(..) {
-                    table[diagonal] = 0;
-                }
+    fn clear_covered(&mut self, deadline: Option<Instant>) -> bool {
+        for (step, diagonal) in self.touched_diagonals.drain(..).enumerate() {
+            if super::utils::check_deadline(deadline, step) {
+                return false;
             }
-            Covered::Sparse(map) => {
-                for diagonal in self.touched_diagonals.drain(..) {
+            match &mut self.covered {
+                Covered::Dense(table) => table[diagonal] = 0,
+                Covered::Sparse(map, _) => {
                     map.remove(&diagonal);
                 }
             }
         }
+        true
     }
 }
 
@@ -220,6 +230,34 @@ where
     )
 }
 
+pub(crate) fn diff_deadline_same<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+{
+    diff_deadline_impl(
+        d,
+        old,
+        old_range,
+        new,
+        new_range,
+        deadline,
+        DiffOptions {
+            shared_hash: true,
+            ..HEURISTIC_OPTIONS
+        },
+    )
+}
+
 /// Raw histogram diff algorithm with deadline and without shared heuristics.
 pub fn diff_deadline_raw<Old, New, D>(
     d: &mut D,
@@ -256,6 +294,7 @@ where
     New::Output: PartialEq<Old::Output> + Hash + Eq,
 {
     if options.run_preflight
+        && options.shared_hash
         && preflight::maybe_emit_replace_fast_path(
             d,
             old,
@@ -270,10 +309,10 @@ where
 
     // Trim before building the shared integer domain. Identical inputs then
     // need no allocation, and sparse edits only remap their changed middle.
-    let prefix = common_prefix_len(old, old_range.clone(), new, new_range.clone());
+    let prefix = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
     let old_after_prefix = old_range.start + prefix..old_range.end;
     let new_after_prefix = new_range.start + prefix..new_range.end;
-    let suffix = common_suffix_len(old, old_after_prefix.clone(), new, new_after_prefix.clone());
+    let suffix = common_edge_len(old, old_after_prefix.clone(), new, new_after_prefix.clone(), deadline, true);
     let old_middle = old_after_prefix.start..old_after_prefix.end - suffix;
     let new_middle = new_after_prefix.start..new_after_prefix.end - suffix;
 
@@ -289,10 +328,29 @@ where
         }
     } else if new_middle.is_empty() {
         d.delete(old_middle.start, old_middle.len(), new_middle.start)?;
+    } else if old_middle.len().min(new_middle.len()) == 1 {
+        if !emit_singleton(d, old, old_middle.clone(), new, new_middle.clone(), deadline)? {
+            d.delete(old_middle.start, old_middle.len(), new_middle.start)?;
+            d.insert(old_middle.end, new_middle.start, new_middle.len())?;
+        }
     } else {
         // Build a shared integer domain so we can use a compact key type while
         // still supporting differing old/new output types.
-        let h = IdentifyDistinct::<usize>::new_matching_old(old, old_middle, new, new_middle);
+        let Some(h) = IdentifyDistinct::<usize>::build(
+            old,
+            old_middle.clone(),
+            new,
+            new_middle.clone(),
+            true,
+            options.shared_hash,
+            deadline,
+        ) else {
+            emit_unmatched(d, old_middle, new_middle)?;
+            if suffix > 0 {
+                d.equal(old_range.end - suffix, new_range.end - suffix, suffix)?;
+            }
+            return d.finish();
+        };
         let mut no_finish_d = NoFinishHook::new(&mut *d);
         diff_deadline_int(
             &mut no_finish_d,
@@ -405,14 +463,19 @@ where
             }
         };
 
-        let prefix = common_prefix_len(old, old_range.clone(), new, new_range.clone());
+        if deadline_exceeded(deadline) {
+            emit_unmatched(d, old_range, new_range)?;
+            continue;
+        }
+
+        let prefix = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
         if prefix > 0 {
             d.equal(old_range.start, new_range.start, prefix)?;
             old_range.start += prefix;
             new_range.start += prefix;
         }
 
-        let suffix = common_suffix_len(old, old_range.clone(), new, new_range.clone());
+        let suffix = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, true);
         if suffix > 0 {
             old_range.end -= suffix;
             new_range.end -= suffix;
@@ -475,7 +538,7 @@ where
                         deadline,
                     )?;
                 } else {
-                    myers::diff_deadline(
+                    myers::diff_deadline_same(
                         &mut myers_hook,
                         old,
                         old_range,
@@ -510,7 +573,10 @@ where
     // Index the old range.  Walking backwards keeps every occurrence chain in
     // increasing index order, matching the insertion order of a map based
     // bucket list.
-    for old_idx in old_range.clone().rev() {
+    for (step, old_idx) in old_range.clone().rev().enumerate() {
+        if super::utils::check_deadline(deadline, step) {
+            return SearchResult::Fallback;
+        }
         let value = old[old_idx];
         scratch.next[old_idx - scratch.old_base] = scratch.head[value];
         scratch.head[value] = old_idx;
@@ -519,13 +585,17 @@ where
 
     let result = find_anchor_indexed(old, &old_range, new, &new_range, deadline, scratch);
 
-    for old_idx in old_range {
+    for (step, old_idx) in old_range.enumerate() {
+        if super::utils::check_deadline(deadline, step) {
+            return SearchResult::Fallback;
+        }
         let value = old[old_idx];
         scratch.head[value] = NONE;
         scratch.count[value] = 0;
     }
-    scratch.clear_covered();
-
+    if !scratch.clear_covered(deadline) {
+        return SearchResult::Fallback;
+    }
     result
 }
 
@@ -544,6 +614,13 @@ where
     let mut has_common = false;
     let mut best: Option<Anchor> = None;
     let mut best_count = usize::MAX;
+    let old_mid = old_range.start + old_range.len() / 2;
+    let new_mid = new_range.start + new_range.len() / 2;
+    let distance_to_middle = |anchor: Anchor| {
+        (anchor.old_start + anchor.len / 2).abs_diff(old_mid)
+            .saturating_add((anchor.new_start + anchor.len / 2).abs_diff(new_mid))
+    };
+    let mut best_distance = usize::MAX;
 
     for new_idx in new_range.clone() {
         if deadline_exceeded(deadline) {
@@ -618,7 +695,9 @@ where
                 }
             }
 
-            scratch.cover(diagonal, new_end);
+            if new_end > new_idx {
+                scratch.cover(diagonal, new_end);
+            }
 
             let len = old_end - old_start + 1;
             let candidate = Anchor {
@@ -634,13 +713,15 @@ where
                         || (candidate.len == current.len
                             && (min_count < best_count
                                 || (min_count == best_count
-                                    && (candidate.old_start < current.old_start
-                                        || (candidate.old_start == current.old_start
-                                            && candidate.new_start < current.new_start)))))
+                                    && (distance_to_middle(candidate), candidate.old_start, candidate.new_start)
+                                        < (best_distance, current.old_start, current.new_start))))
                 }
             };
 
             if is_better {
+                // Equal-quality anchors near the middle leave less of the
+                // range to scan repeatedly when edits are evenly spaced.
+                best_distance = distance_to_middle(candidate);
                 best = Some(candidate);
                 best_count = min_count;
             }
@@ -659,6 +740,79 @@ where
 }
 
 #[test]
+fn test_scattered_unique_edits_lookup_scaling() {
+    use core::cell::Cell;
+    struct Counted<'a>(&'a [usize], &'a Cell<usize>);
+    impl Index<usize> for Counted<'_> {
+        type Output = usize;
+        fn index(&self, i: usize) -> &usize {
+            self.1.set(self.1.get() + 1);
+            &self.0[i]
+        }
+    }
+    let measure = |n| {
+        let old: Vec<_> = (0..n).collect();
+        let new: Vec<_> = old.iter().map(|&i| if i % 5 == 0 { n + i } else { i }).collect();
+        let count = Cell::new(0);
+        let mut d = crate::algorithms::Capture::new();
+        diff_deadline_int(
+            &mut d, &Counted(&old, &count), 0..n, &Counted(&new, &count), 0..n,
+            n, None, true,
+        ).unwrap();
+        let mut equal = 0;
+        let (mut old_pos, mut new_pos) = (0, 0);
+        for op in d.ops() {
+            let (a, b) = (op.old_range(), op.new_range());
+            if !a.is_empty() {
+                assert_eq!(a.start, old_pos);
+                old_pos = a.end;
+            }
+            if !b.is_empty() {
+                assert_eq!(b.start, new_pos);
+                new_pos = b.end;
+            }
+            if op.tag() == crate::DiffTag::Equal {
+                equal += a.len();
+                assert_eq!(&old[a], &new[b]);
+            }
+        }
+        assert_eq!((old_pos, new_pos, equal), (n, n, n * 4 / 5));
+        count.get()
+    };
+    let small = measure(2_000);
+    let large = measure(8_000);
+    assert!(large < small * 7, "{small} -> {large} index calls");
+}
+
+#[test]
+fn test_sparse_coverage_does_not_grow_with_long_side() {
+    let old = [0, 1];
+    let mut new = vec![0; 10_000];
+    new[0] = 2;
+    new[9_999] = 2;
+    let mut scratch = Scratch::new(2, &(0..2), &(0..new.len()));
+    scratch.head[0] = 0;
+    scratch.head[1] = 1;
+    scratch.count.fill(1);
+    assert!(matches!(
+        find_anchor_indexed(&old, &(0..2), &new, &(0..new.len()), None, &mut scratch),
+        SearchResult::Anchor(Anchor { len: 1, .. })
+    ));
+    assert!(scratch.touched_diagonals.is_empty());
+
+    for i in 1..new.len() {
+        new[i] = i % 2;
+    }
+    scratch.head[0] = 0;
+    scratch.head[1] = 1;
+    assert!(matches!(
+        find_anchor_indexed(&old, &(0..2), &new, &(0..new.len()), None, &mut scratch),
+        SearchResult::Anchor(Anchor { len: 2, .. })
+    ));
+    assert_eq!(scratch.touched_diagonals.len(), 2 * DENSE_COVERED_MAX_RATIO);
+}
+
+#[test]
 fn test_scratch_sizing_follows_old_side() {
     // Comparable sides use the flat diagonal table.
     let scratch = Scratch::new(100, &(0..100), &(0..150));
@@ -669,7 +823,7 @@ fn test_scratch_sizing_follows_old_side() {
     // proportional to the new side: per-value tables follow the distinct
     // old values and diagonal coverage becomes sparse.
     let scratch = Scratch::new(3, &(0..3), &(0..100_000));
-    assert!(matches!(scratch.covered, Covered::Sparse(_)));
+    assert!(matches!(scratch.covered, Covered::Sparse(..)));
     assert_eq!(scratch.head.len(), 3);
     assert_eq!(scratch.count.len(), 3);
     assert_eq!(scratch.next.len(), 3);

@@ -14,7 +14,7 @@ pub fn timerfd_create(clockid: TimerfdClockId, flags: TimerfdFlags) -> io::Resul
     backend::time::syscalls::timerfd_create(clockid, flags)
 }
 
-/// `timerfd_settime(clockid, flags, new_value)`—Set the time on a timer.
+/// `timerfd_settime(fd, flags, new_value)`—Set the time on a timer.
 ///
 /// # References
 ///  - [Linux]
@@ -29,7 +29,7 @@ pub fn timerfd_settime<Fd: AsFd>(
     backend::time::syscalls::timerfd_settime(fd.as_fd(), flags, new_value)
 }
 
-/// `timerfd_gettime(clockid, flags)`—Query a timer.
+/// `timerfd_gettime(fd)`—Query a timer.
 ///
 /// # References
 ///  - [Linux]

@@ -102,7 +102,10 @@ pub use self::response::Response;
 /// - there was an error while sending request,
 /// - a redirect loop was detected,
 /// - the redirect limit was exhausted, or
-/// - the total download time exceeds 30 seconds.
+/// - waiting for the response exceeds the default 30-second timeout.
+///
+/// The timeout also applies separately to subsequent blocking body operations;
+/// it is not a total download deadline.
 pub fn get<T: crate::IntoUrl>(url: T) -> crate::Result<Response> {
     Client::builder().build()?.get(url).send()
 }

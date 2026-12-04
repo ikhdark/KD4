@@ -1,7 +1,7 @@
-use std::io::{BufRead, Seek};
-use std::marker::PhantomData;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
-use zune_core::bytestream::ZCursor;
+use zune_core::bytestream::ZByteIoError;
+use zune_core::options::DecoderOptions;
 
 use crate::color::ColorType;
 use crate::error::{
@@ -14,62 +14,68 @@ type ZuneColorSpace = zune_core::colorspace::ColorSpace;
 
 /// JPEG decoder
 pub struct JpegDecoder<R> {
-    input: Vec<u8>,
+    decoder: zune_jpeg::JpegDecoder<BufReader<RetryReader<R>>>,
     orig_color_space: ZuneColorSpace,
     width: u16,
     height: u16,
-    limits: Limits,
     orientation: Option<Orientation>,
-    // For API compatibility with the previous jpeg_decoder wrapper.
-    // Can be removed later, which would be an API break.
-    phantom: PhantomData<R>,
+}
+
+// zune's standard reader adapter does not retry Interrupted. Keep the previous
+// retry behavior for streaming reads, including the buffer's lookahead.
+struct RetryReader<R>(R);
+
+fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+impl<R: Read> Read for RetryReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        retry_interrupted(|| self.0.read(buf))
+    }
+}
+
+impl<R: Seek> Seek for RetryReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        retry_interrupted(|| self.0.seek(pos))
+    }
 }
 
 impl<R: BufRead + Seek> JpegDecoder<R> {
-    /// Create a new decoder that decodes from the stream ```r```
+    /// Create a new decoder that decodes from the stream `r`.
+    ///
+    /// Parses the headers at the reader's current position and retains the reader
+    /// for decoding the image, without loading the whole stream into memory.
     pub fn new(r: R) -> ImageResult<JpegDecoder<R>> {
-        let mut input = Vec::new();
-        let mut r = r;
-        r.read_to_end(&mut input)?;
-        let options = zune_core::options::DecoderOptions::default()
+        let options = DecoderOptions::default()
             .set_strict_mode(false)
             .set_max_width(usize::MAX)
             .set_max_height(usize::MAX);
-        let mut decoder =
-            zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(input.as_slice()), options);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+            BufReader::new(RetryReader(r)),
+            options,
+        );
         decoder.decode_headers().map_err(ImageError::from_jpeg)?;
-        // now that we've decoded the headers we can `.unwrap()`
-        // all these functions that only fail if called before decoding the headers
-        let (width, height) = decoder.dimensions().unwrap();
-        // JPEG can only express dimensions up to 65535x65535, so this conversion cannot fail
-        let width: u16 = width.try_into().unwrap();
-        let height: u16 = height.try_into().unwrap();
+        let (width, height) = decoder.dimensions().expect("headers were decoded");
         let orig_color_space = decoder.input_colorspace().expect("headers were decoded");
 
-        // Now configure the decoder color output.
-        decoder.set_options({
-            let requested_color = match orig_color_space {
-                ZuneColorSpace::RGB
-                | ZuneColorSpace::RGBA
-                | ZuneColorSpace::Luma
-                | ZuneColorSpace::LumaA => orig_color_space,
-                // Late failure
-                _ => ZuneColorSpace::RGB,
-            };
+        // zune initializes the YCbCr-to-RGB converter when parsing the header.
+        // Only unchanged RGB output uses it; native RGBA and luma are passed
+        // through by zune without invoking that converter.
+        decoder.set_options(options.jpeg_set_out_colorspace(to_supported_color_space(orig_color_space)));
 
-            decoder.options().jpeg_set_out_colorspace(requested_color)
-        });
-
-        // Limits are disabled by default in the constructor for all decoders
-        let limits = Limits::no_limits();
+        // JPEG can only express dimensions up to 65535x65535.
         Ok(JpegDecoder {
-            input,
+            decoder,
             orig_color_space,
-            width,
-            height,
-            limits,
+            width: u16::try_from(width).unwrap(),
+            height: u16::try_from(height).unwrap(),
             orientation: None,
-            phantom: PhantomData,
         })
     }
 }
@@ -84,68 +90,31 @@ impl<R: BufRead + Seek> ImageDecoder for JpegDecoder<R> {
     }
 
     fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        let options = zune_core::options::DecoderOptions::default()
-            .set_strict_mode(false)
-            .set_max_width(usize::MAX)
-            .set_max_height(usize::MAX);
-        let mut decoder =
-            zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&self.input), options);
-        decoder.decode_headers().map_err(ImageError::from_jpeg)?;
-        Ok(decoder.icc_profile())
+        Ok(self.decoder.icc_profile())
     }
 
     fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        let options = zune_core::options::DecoderOptions::default()
-            .set_strict_mode(false)
-            .set_max_width(usize::MAX)
-            .set_max_height(usize::MAX);
-        let mut decoder =
-            zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&self.input), options);
-        decoder.decode_headers().map_err(ImageError::from_jpeg)?;
-        let exif = decoder.exif().cloned();
-
-        self.orientation = Some(
-            exif.as_ref()
-                .and_then(|exif| Orientation::from_exif_chunk(exif))
-                .unwrap_or(Orientation::NoTransforms),
-        );
-
-        Ok(exif)
+        Ok(self.decoder.exif().cloned())
     }
 
     fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        let options = zune_core::options::DecoderOptions::default()
-            .set_strict_mode(false)
-            .set_max_width(usize::MAX)
-            .set_max_height(usize::MAX);
-        let mut decoder =
-            zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&self.input), options);
-        decoder.decode_headers().map_err(ImageError::from_jpeg)?;
-
-        Ok(decoder.xmp().cloned())
+        Ok(self.decoder.xmp().cloned())
     }
 
     fn iptc_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        let options = zune_core::options::DecoderOptions::default()
-            .set_strict_mode(false)
-            .set_max_width(usize::MAX)
-            .set_max_height(usize::MAX);
-        let mut decoder =
-            zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&self.input), options);
-        decoder.decode_headers().map_err(ImageError::from_jpeg)?;
-
-        Ok(decoder.iptc().cloned())
+        Ok(self.decoder.iptc().cloned())
     }
 
     fn orientation(&mut self) -> ImageResult<Orientation> {
-        // `exif_metadata` caches the orientation, so call it if `orientation` hasn't been set yet.
-        if self.orientation.is_none() {
-            let _ = self.exif_metadata()?;
-        }
-        Ok(self.orientation.unwrap())
+        Ok(*self.orientation.get_or_insert_with(|| {
+            self.decoder
+                .exif()
+                .and_then(|exif| Orientation::from_exif_chunk(exif))
+                .unwrap_or(Orientation::NoTransforms)
+        }))
     }
 
-    fn read_image(self, buf: &mut [u8]) -> ImageResult<()> {
+    fn read_image(mut self, buf: &mut [u8]) -> ImageResult<()> {
         let advertised_len = self.total_bytes();
         let actual_len = buf.len() as u64;
 
@@ -160,17 +129,13 @@ impl<R: BufRead + Seek> ImageDecoder for JpegDecoder<R> {
             )));
         }
 
-        let mut decoder = new_zune_decoder(&self.input, self.orig_color_space, self.limits);
-        decoder.decode_into(buf).map_err(ImageError::from_jpeg)?;
-        Ok(())
+        self.decoder.decode_into(buf).map_err(ImageError::from_jpeg)
     }
 
     fn set_limits(&mut self, limits: Limits) -> ImageResult<()> {
         limits.check_support(&crate::LimitSupport::default())?;
         let (width, height) = self.dimensions();
-        limits.check_dimensions(width, height)?;
-        self.limits = limits;
-        Ok(())
+        limits.check_dimensions(width, height)
     }
 
     fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
@@ -204,30 +169,11 @@ fn to_supported_color_space(orig: ZuneColorSpace) -> ZuneColorSpace {
     }
 }
 
-fn new_zune_decoder(
-    input: &[u8],
-    orig_color_space: ZuneColorSpace,
-    limits: Limits,
-) -> zune_jpeg::JpegDecoder<ZCursor<&[u8]>> {
-    let target_color_space = to_supported_color_space(orig_color_space);
-    let mut options = zune_core::options::DecoderOptions::default()
-        .jpeg_set_out_colorspace(target_color_space)
-        .set_strict_mode(false);
-    options = options.set_max_width(match limits.max_image_width {
-        Some(max_width) => max_width as usize, // u32 to usize never truncates
-        None => usize::MAX,
-    });
-    options = options.set_max_height(match limits.max_image_height {
-        Some(max_height) => max_height as usize, // u32 to usize never truncates
-        None => usize::MAX,
-    });
-    zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(input), options)
-}
-
 impl ImageError {
     fn from_jpeg(err: zune_jpeg::errors::DecodeErrors) -> ImageError {
         use zune_jpeg::errors::DecodeErrors::*;
         match err {
+            IoErrors(ZByteIoError::StdIoError(err)) => ImageError::IoError(err),
             Unsupported(desc) => ImageError::Unsupported(UnsupportedError::from_format_and_kind(
                 ImageFormat::Jpeg.into(),
                 UnsupportedErrorKind::GenericFeature(format!("{desc:?}")),
@@ -243,11 +189,11 @@ impl ImageError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Cursor};
+    use std::io::Cursor;
 
     #[test]
     fn test_exif_orientation() {
-        let data = fs::read("tests/images/jpg/portrait_2.jpg").unwrap();
+        let data = crate::metadata::jpeg_with_test_orientation();
         let mut decoder = JpegDecoder::new(Cursor::new(data)).unwrap();
         assert_eq!(decoder.orientation().unwrap(), Orientation::FlipHorizontal);
     }

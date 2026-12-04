@@ -161,17 +161,18 @@ pub(crate) unsafe fn select(
         None => null_mut(),
     };
 
-    let timeout_data;
+    // Some implementations write back the remaining timeout.
+    let mut timeout_data;
     let timeout_ptr = match timeout {
         Some(timeout) => {
-            // Convert from `Timespec` to `c::timeval`.
+            let (seconds, micros) = crate::timespec::select_timeout_parts(timeout)?;
             timeout_data = c::timeval {
-                tv_sec: timeout.tv_sec.try_into().map_err(|_| io::Errno::OVERFLOW)?,
-                tv_usec: ((timeout.tv_nsec + 999) / 1000) as _,
+                tv_sec: seconds.try_into().map_err(|_| io::Errno::OVERFLOW)?,
+                tv_usec: micros as _,
             };
-            &timeout_data
+            &mut timeout_data as *mut c::timeval
         }
-        None => null(),
+        None => null_mut(),
     };
 
     // On Apple platforms, use the specially mangled `select` which doesn't
@@ -200,7 +201,7 @@ pub(crate) unsafe fn select(
             readfds.cast(),
             writefds.cast(),
             exceptfds.cast(),
-            timeout_ptr as *mut c::timeval,
+            timeout_ptr,
         ))
     }
 }
@@ -214,41 +215,38 @@ pub(crate) unsafe fn select(
     exceptfds: Option<&mut [FdSetElement]>,
     timeout: Option<&crate::timespec::Timespec>,
 ) -> io::Result<i32> {
-    let len = crate::event::fd_set_num_elements_for_fd_array(nfds as usize);
-
-    let readfds = match readfds {
-        Some(readfds) => {
-            assert!(readfds.len() >= len);
-            readfds.as_mut_ptr()
+    if nfds < 0 {
+        return Err(io::Errno::INVAL);
+    }
+    let checked_set = |fds: Option<&mut [FdSetElement]>| match fds {
+        Some(fds) if !fds.is_empty() => {
+            // wasi-libc walks the active entries, not nfds. Its C type
+            // declares a fixed array, so don't let it index beyond that.
+            let count = crate::event::fd_array_count(fds).ok_or(io::Errno::INVAL)?;
+            if count > c::FD_SETSIZE as usize {
+                return Err(io::Errno::INVAL);
+            }
+            Ok(fds.as_mut_ptr())
         }
-        None => null_mut(),
-    };
-    let writefds = match writefds {
-        Some(writefds) => {
-            assert!(writefds.len() >= len);
-            writefds.as_mut_ptr()
-        }
-        None => null_mut(),
-    };
-    let exceptfds = match exceptfds {
-        Some(exceptfds) => {
-            assert!(exceptfds.len() >= len);
-            exceptfds.as_mut_ptr()
-        }
-        None => null_mut(),
+        _ => Ok(null_mut()),
     };
 
-    let timeout_data;
+    let readfds = checked_set(readfds)?;
+    let writefds = checked_set(writefds)?;
+    let exceptfds = checked_set(exceptfds)?;
+
+    // Some implementations write back the remaining timeout.
+    let mut timeout_data;
     let timeout_ptr = match timeout {
         Some(timeout) => {
-            // Convert from `Timespec` to `c::timeval`.
+            let (seconds, micros) = crate::timespec::select_timeout_parts(timeout)?;
             timeout_data = c::timeval {
-                tv_sec: timeout.tv_sec.try_into().map_err(|_| io::Errno::OVERFLOW)?,
-                tv_usec: ((timeout.tv_nsec + 999) / 1000) as _,
+                tv_sec: seconds.try_into().map_err(|_| io::Errno::OVERFLOW)?,
+                tv_usec: micros as _,
             };
-            &timeout_data
+            &mut timeout_data as *mut c::timeval
         }
-        None => null(),
+        None => null_mut(),
     };
 
     ret_c_int(c::select(
@@ -256,7 +254,7 @@ pub(crate) unsafe fn select(
         readfds.cast(),
         writefds.cast(),
         exceptfds.cast(),
-        timeout_ptr as *mut c::timeval,
+        timeout_ptr,
     ))
 }
 
@@ -312,24 +310,26 @@ pub(crate) fn port_getn(
     port: BorrowedFd<'_>,
     timeout: Option<&mut c::timespec>,
     events: &mut Vec<Event>,
+    max_events: u32,
     mut nget: u32,
 ) -> io::Result<()> {
-    // `port_getn` special-cases a max value of 0 to be a query that returns
-    // the number of events. We don't want to do the `set_len` in that case, so
-    // so bail out early if needed.
-    if events.capacity() == 0 {
-        return Ok(());
-    }
-
     let timeout = timeout.map_or(null_mut(), as_mut_ptr);
-    unsafe {
+    let result = unsafe {
         ret(c::port_getn(
             borrowed_fd(port),
             events.as_mut_ptr().cast(),
-            events.capacity().try_into().unwrap(),
+            max_events,
             &mut nget,
             timeout,
-        ))?;
+        ))
+    };
+    match result {
+        Ok(()) => (),
+        Err(io::Errno::TIME) if nget != 0 => (),
+        Err(err) => return Err(err),
+    }
+    if nget > max_events {
+        return Err(io::Errno::OVERFLOW);
     }
 
     // Update the vector length.

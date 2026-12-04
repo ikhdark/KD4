@@ -4,6 +4,28 @@ use slab::Slab;
 #[derive(Debug)]
 pub struct Buffer<T> {
     slab: Slab<Slot<T>>,
+    retired: Retired<T>,
+}
+
+/// Keep the usual one-frame write completion allocation-free.
+#[derive(Debug)]
+pub(super) struct Retired<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> Retired<T> {
+    pub(super) fn new() -> Self {
+        Self { first: None, rest: Vec::new() }
+    }
+
+    fn push(&mut self, value: T) {
+        if self.first.is_none() {
+            self.first = Some(value);
+        } else {
+            self.rest.push(value);
+        }
+    }
 }
 
 /// A sequence of frames in a `Buffer`
@@ -27,7 +49,20 @@ struct Slot<T> {
 
 impl<T> Buffer<T> {
     pub fn new() -> Self {
-        Buffer { slab: Slab::new() }
+        Buffer { slab: Slab::new(), retired: Retired::new() }
+    }
+
+    pub(super) fn retire(&mut self, value: T) {
+        self.retired.push(value);
+    }
+
+    pub(super) fn take_retired(&mut self, retired: &mut Retired<T>) {
+        if retired.first.is_none() {
+            std::mem::swap(retired, &mut self.retired);
+        } else if let Some(first) = self.retired.first.take() {
+            retired.push(first);
+            retired.rest.append(&mut self.retired.rest);
+        }
     }
 
     pub fn is_empty(&self) -> bool {

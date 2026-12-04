@@ -66,13 +66,25 @@ impl GoAway {
         })
     }
 
+    /// Encodes the complete debug payload. Panics if the frame exceeds the wire length limit.
+    #[cfg(any(test, feature = "unstable"))]
     pub fn encode<B: BufMut>(&self, dst: &mut B) {
+        self.encode_with_debug_len(self.debug_data.len(), dst);
+    }
+
+    pub(crate) fn encode_with_max<B: BufMut>(&self, max_frame_size: usize, dst: &mut B) {
+        debug_assert!(max_frame_size >= 8);
+        // The debug suffix is optional and a GOAWAY cannot be fragmented.
+        self.encode_with_debug_len(self.debug_data.len().min(max_frame_size - 8), dst);
+    }
+
+    fn encode_with_debug_len<B: BufMut>(&self, debug_len: usize, dst: &mut B) {
         tracing::trace!("encoding GO_AWAY; code={:?}", self.error_code);
         let head = Head::new(Kind::GoAway, 0, StreamId::zero());
-        head.encode(8 + self.debug_data.len(), dst);
+        head.encode(8 + debug_len, dst);
         dst.put_u32(self.last_stream_id.into());
         dst.put_u32(self.error_code.into());
-        dst.put(self.debug_data.slice(..));
+        dst.put_slice(&self.debug_data[..debug_len]);
     }
 }
 
@@ -93,5 +105,30 @@ impl fmt::Debug for GoAway {
         }
 
         builder.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_limits_optional_debug_data_but_not_the_goaway_fields() {
+        let frame = GoAway::with_debug_data(
+            StreamId::from(1),
+            Reason::NO_ERROR,
+            Bytes::from_static(b"details"),
+        );
+        let mut out = bytes::BytesMut::new();
+        frame.encode_with_max(10, &mut out);
+        let loaded = GoAway::load(Head::parse(&out), &out[frame::HEADER_LEN..]).unwrap();
+        assert_eq!(loaded.last_stream_id(), frame.last_stream_id());
+        assert_eq!(loaded.reason(), frame.reason());
+        assert_eq!(loaded.debug_data().as_ref(), b"de");
+
+        out.clear();
+        frame.encode(&mut out);
+        let loaded = GoAway::load(Head::parse(&out), &out[frame::HEADER_LEN..]).unwrap();
+        assert_eq!(loaded, frame);
     }
 }

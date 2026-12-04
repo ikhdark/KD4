@@ -71,19 +71,22 @@ Standard Unix-style glob syntax is supported:
   enabled, then `?` can never match a path separator.)
 * `*` matches zero or more characters. (If the `literal_separator` option is
   enabled, then `*` can never match a path separator.)
-* `**` recursively matches directories but are only legal in three situations.
+* `**` recursively matches directories in three positions.
   First, if the glob starts with <code>\*\*&#x2F;</code>, then it matches
   all directories. For example, <code>\*\*&#x2F;foo</code> matches `foo`
   and `bar/foo` but not `foo/bar`. Secondly, if the glob ends with
   <code>&#x2F;\*\*</code>, then it matches all sub-entries. For example,
   <code>foo&#x2F;\*\*</code> matches `foo/a` and `foo/a/b`, but not `foo`.
   Thirdly, if the glob contains <code>&#x2F;\*\*&#x2F;</code> anywhere within
-  the pattern, then it matches zero or more directories. Using `**` anywhere
-  else is illegal (N.B. the glob `**` is allowed and means "match everything").
+  the pattern, then it matches zero or more directories. On its own, `**`
+  means "match everything"; in other positions it acts as two consecutive
+  `*` wildcards.
 * `{a,b}` matches `a` or `b` where `a` and `b` are arbitrary glob patterns.
   (N.B. Nesting `{...}` is allowed.)
 * `[ab]` matches `a` or `b` where `a` and `b` are characters. Use
-  `[!ab]` to match any character except for `a` and `b`.
+  `[!ab]` to match any character except for `a` and `b`. Classes containing
+  non-ASCII characters consume a Unicode scalar; ASCII-only classes still
+  match bytes. Case-insensitive matching folds ASCII letters only.
 * `[[:alpha:]]`, `[[:digit:]]`, `[[:space:]]` etc. match POSIX character
   classes using ASCII-only definitions. Supported classes: `alnum`, `alpha`,
   `blank`, `cntrl`, `digit`, `graph`, `lower`, `print`, `punct`, `space`,
@@ -93,7 +96,9 @@ Standard Unix-style glob syntax is supported:
   notation. e.g., `[*]` matches `*`.
 * When backslash escapes are enabled, a backslash (`\`) will escape all meta
   characters in a glob. If it precedes a non-meta character, then the slash is
-  ignored. A `\\` will match a literal `\\`. Note that this mode is only
+  ignored. This also applies inside brackets. An escaped backslash matches
+  a literal backslash, which cannot occur in a normalized Windows candidate.
+  Note that this mode is only
   enabled on Unix platforms by default, but can be enabled on any platform
   via the `backslash_escape` setting on `Glob`.
 
@@ -125,7 +130,7 @@ use std::{
 
 use {
     aho_corasick::AhoCorasick,
-    bstr::{B, ByteSlice, ByteVec},
+    bstr::{ByteSlice, ByteVec},
     regex_automata::{
         PatternSet,
         meta::Regex,
@@ -135,7 +140,7 @@ use {
 
 use crate::{
     glob::MatchStrategy,
-    pathutil::{file_name, file_name_ext, normalize_path},
+    pathutil::{file_name_start, file_name_ext_start, normalize_path},
 };
 
 pub use crate::glob::{Glob, GlobBuilder, GlobMatcher};
@@ -146,6 +151,8 @@ mod pathutil;
 
 #[cfg(feature = "serde1")]
 mod serde_impl;
+#[cfg(feature = "serde1")]
+pub use self::serde_impl::ConfiguredGlob;
 
 #[cfg(feature = "log")]
 macro_rules! debug {
@@ -280,12 +287,14 @@ impl std::fmt::Display for ErrorKind {
 }
 
 fn new_regex(pat: &str) -> Result<Regex, Error> {
-    let syntax = regex_automata::util::syntax::Config::new()
-        .utf8(false)
-        .dot_matches_new_line(true);
+    new_regex_with_limit(pat, 10 * (1 << 20))
+}
+
+fn new_regex_with_limit(pat: &str, limit: usize) -> Result<Regex, Error> {
+    let syntax = regex_automata::util::syntax::Config::new().utf8(false);
     let config = Regex::config()
         .utf8_empty(false)
-        .nfa_size_limit(Some(10 * (1 << 20)))
+        .nfa_size_limit(Some(limit))
         .hybrid_cache_capacity(10 * (1 << 20));
     Regex::builder().syntax(syntax).configure(config).build(pat).map_err(
         |err| Error {
@@ -295,10 +304,15 @@ fn new_regex(pat: &str) -> Result<Regex, Error> {
     )
 }
 
+fn new_aho_corasick(pats: &[String]) -> Result<AhoCorasick, Error> {
+    AhoCorasick::new(pats).map_err(|err| Error {
+        glob: None,
+        kind: ErrorKind::Regex(err.to_string()),
+    })
+}
+
 fn new_regex_set(pats: Vec<String>) -> Result<Regex, Error> {
-    let syntax = regex_automata::util::syntax::Config::new()
-        .utf8(false)
-        .dot_matches_new_line(true);
+    let syntax = regex_automata::util::syntax::Config::new().utf8(false);
     let config = Regex::config()
         .match_kind(regex_automata::MatchKind::All)
         .utf8_empty(false)
@@ -493,6 +507,7 @@ impl GlobSet {
         let mut exts = ExtensionStrategy::new();
         let mut prefixes = MultiStrategyBuilder::new();
         let mut suffixes = MultiStrategyBuilder::new();
+        let mut component_suffixes = LiteralStrategy::new();
         let mut required_exts = RequiredExtensionStrategyBuilder::new();
         let mut base_regexes = MultiStrategyBuilder::new();
         let mut regexes = MultiStrategyBuilder::new();
@@ -516,7 +531,7 @@ impl GlobSet {
                 }
                 MatchStrategy::Suffix { suffix, component } => {
                     if component {
-                        lits.add(i, suffix[1..].to_string());
+                        component_suffixes.add(i, suffix[1..].to_string());
                     }
                     suffixes.add(i, suffix);
                 }
@@ -561,10 +576,10 @@ impl GlobSet {
             strats.push(GlobSetMatchStrategy::Literal(lits));
         }
         if !suffixes.is_empty() {
-            strats.push(GlobSetMatchStrategy::Suffix(suffixes.suffix()));
+            strats.push(GlobSetMatchStrategy::Suffix(suffixes.suffix(component_suffixes)?));
         }
         if !prefixes.is_empty() {
-            strats.push(GlobSetMatchStrategy::Prefix(prefixes.prefix()));
+            strats.push(GlobSetMatchStrategy::Prefix(prefixes.prefix()?));
         }
         if !required_exts.0.is_empty() {
             strats.push(GlobSetMatchStrategy::RequiredExtension(
@@ -629,16 +644,17 @@ impl GlobSetBuilder {
 #[derive(Clone)]
 pub struct Candidate<'a> {
     path: Cow<'a, [u8]>,
-    basename: Cow<'a, [u8]>,
-    ext: Cow<'a, [u8]>,
+    // Offsets into the normalized path, avoiding copies of its components.
+    basename_start: usize,
+    ext_start: usize,
 }
 
 impl<'a> std::fmt::Debug for Candidate<'a> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Candidate")
             .field("path", &self.path.as_bstr())
-            .field("basename", &self.basename.as_bstr())
-            .field("ext", &self.ext.as_bstr())
+            .field("basename", &self.basename().as_bstr())
+            .field("ext", &self.ext().as_bstr())
             .finish()
     }
 }
@@ -663,23 +679,21 @@ impl<'a> Candidate<'a> {
 
     fn from_cow(path: Cow<'a, [u8]>) -> Candidate<'a> {
         let path = normalize_path(path);
-        let basename = file_name(&path).unwrap_or(Cow::Borrowed(B("")));
-        let ext = file_name_ext(&basename).unwrap_or(Cow::Borrowed(B("")));
-        Candidate { path, basename, ext }
+        let basename_start = file_name_start(&path);
+        let ext_start = basename_start + file_name_ext_start(&path[basename_start..]);
+        Candidate { path, basename_start, ext_start }
     }
 
     fn path_prefix(&self, max: usize) -> &[u8] {
         if self.path.len() <= max { &*self.path } else { &self.path[..max] }
     }
 
-    /// Returns the final component, including `..` for regex matching.
-    fn basename_for_regex(&self) -> &[u8] {
-        // Literal basename strategies skip `..`, but a regex can match it.
-        if self.basename.is_empty() && self.path.ends_with(b"..") {
-            b".."
-        } else {
-            &self.basename
-        }
+    fn basename(&self) -> &[u8] {
+        &self.path[self.basename_start..]
+    }
+
+    fn ext(&self) -> &[u8] {
+        &self.path[self.ext_start..]
     }
 
     fn path_suffix(&self, max: usize) -> &[u8] {
@@ -708,8 +722,8 @@ impl GlobSetMatchStrategy {
         match *self {
             Literal(ref s) => s.is_match(candidate.path.as_bytes()),
             BasenameLiteral(ref s) => {
-                !candidate.basename.is_empty()
-                    && s.is_match(candidate.basename.as_bytes())
+                !candidate.basename().is_empty()
+                    && s.is_match(candidate.basename())
             }
             Extension(ref s) => s.is_match(candidate),
             Prefix(ref s) => s.is_match(candidate),
@@ -730,8 +744,8 @@ impl GlobSetMatchStrategy {
                 s.matches_into(candidate.path.as_bytes(), matches)
             }
             BasenameLiteral(ref s) => {
-                if !candidate.basename.is_empty() {
-                    s.matches_into(candidate.basename.as_bytes(), matches);
+                if !candidate.basename().is_empty() {
+                    s.matches_into(candidate.basename(), matches);
                 }
             }
             Extension(ref s) => s.matches_into(candidate, matches),
@@ -747,8 +761,8 @@ impl GlobSetMatchStrategy {
         match *self {
             Literal(ref s) => s.matches_all(candidate.path.as_bytes()),
             BasenameLiteral(ref s) => {
-                !candidate.basename.is_empty()
-                    && s.matches_all(candidate.basename.as_bytes())
+                !candidate.basename().is_empty()
+                    && s.matches_all(candidate.basename())
             }
             Extension(ref s) => s.matches_all(candidate),
             Prefix(ref s) => s.matches_all(candidate),
@@ -787,12 +801,16 @@ impl LiteralStrategy {
         self.literals.len() == 1 && self.is_match(path)
     }
 
+    fn hits(&self, path: &[u8]) -> Option<&[usize]> {
+        if !self.may_match_length(path.len()) {
+            return None;
+        }
+        self.literals.get(path).map(Vec::as_slice)
+    }
+
     #[inline(never)]
     fn matches_into(&self, path: &[u8], matches: &mut Vec<usize>) {
-        if !self.may_match_length(path.len()) {
-            return;
-        }
-        if let Some(hits) = self.literals.get(path) {
+        if let Some(hits) = self.hits(path) {
             matches.extend(hits);
         }
     }
@@ -816,10 +834,10 @@ impl ExtensionStrategy {
     }
 
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
-        if candidate.ext.is_empty() {
+        if candidate.ext().is_empty() {
             return false;
         }
-        self.0.contains_key(candidate.ext.as_bytes())
+        self.0.contains_key(candidate.ext())
     }
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
@@ -832,10 +850,10 @@ impl ExtensionStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
-        if candidate.ext.is_empty() {
+        if candidate.ext().is_empty() {
             return;
         }
-        if let Some(hits) = self.0.get(candidate.ext.as_bytes()) {
+        if let Some(hits) = self.0.get(candidate.ext()) {
             matches.extend(hits);
         }
     }
@@ -891,10 +909,15 @@ struct SuffixStrategy {
     matcher: AhoCorasick,
     map: Vec<usize>,
     longest: usize,
+    // Component suffixes also match the exact path without their leading '/'.
+    exact: LiteralStrategy,
 }
 
 impl SuffixStrategy {
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
+        if self.exact.is_match(&candidate.path) {
+            return true;
+        }
         let path = candidate.path_suffix(self.longest);
         for m in self.matcher.find_overlapping_iter(path) {
             if m.end() == path.len() {
@@ -906,9 +929,9 @@ impl SuffixStrategy {
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
         let path = candidate.path_suffix(self.longest);
-        let mut count = 0;
-        // If all the suffixes match, we should get exactly one match
-        // for each suffix at the end.
+        // The exact form of a component suffix is one byte shorter than
+        // its suffix needle, so each index can contribute at most one hit.
+        let mut count = self.exact.hits(&candidate.path).map_or(0, <[_]>::len);
         for m in self.matcher.find_overlapping_iter(path) {
             if m.end() == path.len() {
                 count += 1;
@@ -922,6 +945,7 @@ impl SuffixStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
+        self.exact.matches_into(&candidate.path, matches);
         let path = candidate.path_suffix(self.longest);
         for m in self.matcher.find_overlapping_iter(path) {
             if m.end() == path.len() {
@@ -936,10 +960,10 @@ struct RequiredExtensionStrategy(fnv::HashMap<Vec<u8>, Vec<(usize, Regex)>>);
 
 impl RequiredExtensionStrategy {
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
-        if candidate.ext.is_empty() {
+        if candidate.ext().is_empty() {
             return false;
         }
-        match self.0.get(candidate.ext.as_bytes()) {
+        match self.0.get(candidate.ext()) {
             None => false,
             Some(regexes) => {
                 for &(_, ref re) in regexes {
@@ -953,10 +977,10 @@ impl RequiredExtensionStrategy {
     }
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
-        if self.0.len() != 1 || candidate.ext.is_empty() {
+        if self.0.len() != 1 || candidate.ext().is_empty() {
             return false;
         }
-        if let Some(regexes) = self.0.get(candidate.ext.as_bytes()) {
+        if let Some(regexes) = self.0.get(candidate.ext()) {
             for &(_, ref re) in regexes {
                 if !re.is_match(candidate.path.as_bytes()) {
                     return false;
@@ -974,10 +998,10 @@ impl RequiredExtensionStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
-        if candidate.ext.is_empty() {
+        if candidate.ext().is_empty() {
             return;
         }
-        if let Some(regexes) = self.0.get(candidate.ext.as_bytes()) {
+        if let Some(regexes) = self.0.get(candidate.ext()) {
             for &(global_index, ref re) in regexes {
                 if re.is_match(candidate.path.as_bytes()) {
                     matches.push(global_index);
@@ -1010,7 +1034,7 @@ impl RegexSetStrategy {
     /// Returns the part of the path matched by these regexes.
     fn haystack<'a>(&self, candidate: &'a Candidate<'_>) -> &'a [u8] {
         if self.basename {
-            candidate.basename_for_regex()
+            candidate.basename()
         } else {
             &candidate.path
         }
@@ -1069,20 +1093,21 @@ impl MultiStrategyBuilder {
         self.literals.push(literal);
     }
 
-    fn prefix(self) -> PrefixStrategy {
-        PrefixStrategy {
-            matcher: AhoCorasick::new(&self.literals).unwrap(),
+    fn prefix(self) -> Result<PrefixStrategy, Error> {
+        Ok(PrefixStrategy {
+            matcher: new_aho_corasick(&self.literals)?,
             map: self.map,
             longest: self.longest,
-        }
+        })
     }
 
-    fn suffix(self) -> SuffixStrategy {
-        SuffixStrategy {
-            matcher: AhoCorasick::new(&self.literals).unwrap(),
+    fn suffix(self, exact: LiteralStrategy) -> Result<SuffixStrategy, Error> {
+        Ok(SuffixStrategy {
+            matcher: new_aho_corasick(&self.literals)?,
             map: self.map,
             longest: self.longest,
-        }
+            exact,
+        })
     }
 
     fn regex_set(self) -> Result<RegexSetStrategy, Error> {
@@ -1135,7 +1160,11 @@ impl RequiredExtensionStrategyBuilder {
 
 /// Escape meta-characters within the given glob pattern.
 ///
-/// The escaping works by surrounding meta-characters with brackets. For
+/// This uses the default glob options for the current platform. On Windows,
+/// backslashes remain path separators; when enabling backslash escaping
+/// explicitly, normalize separators to `/` before calling this function.
+///
+/// The escaping works by surrounding metacharacters with brackets. For
 /// example, `*` becomes `[*]`.
 ///
 /// # Example
@@ -1160,6 +1189,9 @@ pub fn escape(s: &str) -> String {
                 escaped.push('[');
                 escaped.push(c);
                 escaped.push(']');
+            }
+            '\\' if !std::path::is_separator('\\') => {
+                escaped.push_str(r"\\");
             }
             c => {
                 escaped.push(c);
@@ -1429,6 +1461,95 @@ mod tests {
     }
 
     #[test]
+    fn alternatives_of_component_suffix_match_one_original_index() {
+        let glob = Glob::new("**/foo/bar").unwrap();
+        let singleton = GlobSet::new([&glob]).unwrap();
+        let set = GlobSet::new([&glob, &glob, &Glob::new("*.").unwrap()]).unwrap();
+        let mixed = GlobSet::new([&glob, &glob, &Glob::new("**/bar").unwrap()]).unwrap();
+        for path in ["foo/bar", r"x\foo\bar", "/foo/bar"] {
+            assert!(singleton.is_match(path));
+            assert!(singleton.matches_all(path));
+            assert_eq!(singleton.matches(path), [0]);
+            assert_eq!(set.matches(path), [0, 1]);
+            assert!(!set.matches_all(path));
+            assert_eq!(mixed.matches(path), [0, 1, 2]);
+            assert!(mixed.matches_all(path));
+        }
+        assert!(!singleton.is_match("not-foo/bar"));
+        assert!(!mixed.matches_all("not-foo/bar"));
+    }
+
+    #[test]
+    fn pattern_and_set_agree_at_parser_and_path_boundaries() {
+        use crate::Candidate;
+        fn check(glob: Glob, positives: &[&[u8]], negatives: &[&[u8]]) {
+            let matcher = glob.try_compile_matcher().unwrap();
+            let set = GlobSet::new([&glob]).unwrap();
+            for (cases, yes) in [(positives, true), (negatives, false)] {
+                for &bytes in cases {
+                    let candidate = Candidate::from_bytes(bytes);
+                    let message = format!("{:?}, {bytes:?}", glob.glob());
+                    assert_eq!(yes, matcher.is_match_candidate(&candidate), "{message}");
+                    assert_eq!(yes, set.is_match_candidate(&candidate), "{message}");
+                    assert_eq!(yes, set.matches_all_candidate(&candidate), "{message}");
+                    let expected: &[usize] = if yes { &[0] } else { &[] };
+                    assert_eq!(expected, set.matches_candidate(&candidate), "{message}");
+                }
+            }
+        }
+
+        for pattern in ["**/..", "*.", "?."] {
+            let positive: &[&[u8]] = if pattern == "?." { &[b".."] } else { &[b"..", b"x/..", b"x\\.."] };
+            check(Glob::new(pattern).unwrap(), positive, &[b".../file", b"x/../"]);
+        }
+        check(GlobBuilder::new("**/?.").literal_separator(true).build().unwrap(),
+            &[b"..", b"x/.."], &[b"x/...", b"x/../"]);
+        check(Glob::new("[é]").unwrap(), &["é".as_bytes()], &[b"e", b"\xc3", b"\xa9"]);
+        check(Glob::new("[à-ê]").unwrap(), &["é".as_bytes()], &[b"e", "ë".as_bytes()]);
+        check(Glob::new("[!é]").unwrap(), &["è".as_bytes(), b"a"], &["é".as_bytes(), b"\xc3"]);
+        check(GlobBuilder::new("[éA]").case_insensitive(true).build().unwrap(), &["é".as_bytes(), b"a", b"A"], &["É".as_bytes()]);
+        check(GlobBuilder::new("**/[!é]").literal_separator(true).build().unwrap(), &["x/a".as_bytes()], &[b"/", "x/é".as_bytes()]);
+        for pattern in ["[z-a", "[z--", "[[a-z", "[abc"] {
+            check(GlobBuilder::new(pattern).allow_unclosed_class(true).build().unwrap(), &[pattern.as_bytes()], &[b"z"]);
+        }
+        assert!(matches!(
+            GlobBuilder::new("[z-a]").allow_unclosed_class(true).build().unwrap_err().kind(),
+            crate::ErrorKind::InvalidRange('z', 'a')
+        ));
+        for pattern in ["{**}", "{**/}", "{{**}}", "{**,.gitignore}"] {
+            check(GlobBuilder::new(pattern).literal_separator(true).build().unwrap(), &[b"a/b", b"abc", b""], &[]);
+        }
+        check(GlobBuilder::new("a{**/b,c}").literal_separator(true).build().unwrap(), &[b"ax/b", b"ac"], &[b"ab", b"ax/y/b"]);
+        check(GlobBuilder::new("a/{**/b,c}").literal_separator(true).build().unwrap(), &[b"a/b", b"a/x/b", b"a/c"], &[b"ab"]);
+        check(GlobBuilder::new(r"**\a").backslash_escape(true).build().unwrap(), &[b"fooa"], &[b"foo/b"]);
+        check(GlobBuilder::new(r"[\]]").backslash_escape(true).build().unwrap(), &[b"]"], &[b"\\]", b"a"]);
+        check(GlobBuilder::new(r"[a\-c]").backslash_escape(true).build().unwrap(), &[b"-", b"a", b"c"], &[b"b"]);
+        check(GlobBuilder::new(r"[a\-c]").backslash_escape(false).build().unwrap(), &[b"b"], &[b"-"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn escape_preserves_windows_separators_and_quotes_metacharacters() {
+        for (path, miss) in [(r"C:\foo\[*]", r"C:\foo\test"), (r"\server\share", r"\server\other")] {
+            let pattern = super::escape(path);
+            assert!(Glob::new(&pattern).unwrap().compile_matcher().is_match(path));
+            assert!(!Glob::new(&pattern).unwrap().compile_matcher().is_match(miss));
+            assert!(GlobBuilder::new(&super::escape(&path.replace('\\', "/")))
+                .backslash_escape(true).build().unwrap().compile_matcher().is_match(path));
+        }
+    }
+
+    #[test]
+    fn exported_regex_keeps_dotall_without_builder_configuration() {
+        let glob = Glob::new("*").unwrap();
+        let re = regex_automata::meta::Regex::builder()
+            .syntax(regex_automata::util::syntax::Config::new().utf8(false))
+            .build(glob.regex())
+            .unwrap();
+        assert!(re.is_match(b"a\nb"));
+    }
+
+    #[test]
     fn basename_literal_length_filter() {
         let lengths = [1, 63, 64, 65, 127, 128, 129];
         let mut patterns: Vec<_> = lengths
@@ -1456,7 +1577,7 @@ mod tests {
         assert!(!duplicates.is_match("parent/a"));
         assert!(!duplicates.is_match(format!("parent/{}", "b".repeat(65))));
         let parent = GlobSet::new([Glob::new("**/..").unwrap()]).unwrap();
-        assert!(!parent.is_match("parent/.."));
-        assert!(!parent.matches_all("parent/.."));
+        assert!(parent.is_match("parent/.."));
+        assert!(parent.matches_all("parent/.."));
     }
 }

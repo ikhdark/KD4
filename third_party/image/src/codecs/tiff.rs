@@ -155,7 +155,13 @@ where
         // we should interleave-then-expand?
         //
         // The hard part of the solution will be managing complexity.
-        let plane_stride = layout.plane_stride.map_or(0, |n| n.get());
+        let invalid_planes = || {
+            ImageError::Decoding(DecodingError::new(
+                ImageFormat::Tiff.into(),
+                "Invalid TIFF plane layout",
+            ))
+        };
+        let plane_stride = layout.plane_stride.ok_or_else(invalid_planes)?.get();
         let bytes = self.buffer.as_buffer(0);
 
         let planes = bytes
@@ -176,9 +182,8 @@ where
             output,
             self.color_type,
             &planes[..usize::from(self.color_type.channel_count())],
-        );
-
-        Ok(())
+        )
+        .ok_or_else(invalid_planes)
     }
 }
 

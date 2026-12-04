@@ -5,7 +5,7 @@ use core::ops::{Index, Range};
 
 #[cfg(test)]
 use crate::algorithms::diff_slices;
-use crate::algorithms::{Capture, Compact, Replace, diff_deadline};
+use crate::algorithms::{Capture, Compact, Replace, diff_deadline, diff_deadline_same};
 use crate::deadline_support::Instant;
 use crate::{Algorithm, DiffOp};
 
@@ -53,6 +53,24 @@ where
     d.into_inner().into_inner().into_ops()
 }
 
+pub(crate) fn capture_diff_deadline_same<Old, New>(
+    alg: Algorithm,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Vec<DiffOp>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    Old::Output: Hash + Eq,
+{
+    let mut d = Compact::new(Replace::new(Capture::new()), old, new);
+    diff_deadline_same(alg, &mut d, old, old_range, new, new_range, deadline).unwrap();
+    d.into_inner().into_inner().into_ops()
+}
+
 /// Creates a diff between old and new with the given algorithm capturing the ops.
 ///
 /// For lazily computed values or diffing by a derived key, see
@@ -76,7 +94,7 @@ pub fn capture_diff_slices_deadline<T>(
 where
     T: Eq + Hash,
 {
-    capture_diff_deadline(alg, old, 0..old.len(), new, 0..new.len(), deadline)
+    capture_diff_deadline_same(alg, old, 0..old.len(), new, 0..new.len(), deadline)
 }
 
 /// Creates a diff between old and new slices using a derived key.
@@ -111,7 +129,7 @@ where
 {
     let old_keys = old.iter().map(&key).collect::<Vec<_>>();
     let new_keys = new.iter().map(key).collect::<Vec<_>>();
-    capture_diff_deadline(
+    capture_diff_deadline_same(
         alg,
         &old_keys,
         0..old_keys.len(),
@@ -138,7 +156,11 @@ pub fn diff_ratio(ops: &[DiffOp], old_len: usize, new_len: usize) -> f32 {
             }
         })
         .sum::<usize>();
-    let len = old_len + new_len;
+    ratio_from_counts(matches, old_len, new_len)
+}
+
+pub(crate) fn ratio_from_counts(matches: usize, old_len: usize, new_len: usize) -> f32 {
+    let len = old_len as u128 + new_len as u128;
     if len == 0 {
         1.0
     } else {
@@ -183,7 +205,7 @@ pub fn group_diff_ops(mut ops: Vec<DiffOp>, n: usize) -> Vec<Vec<DiffOp>> {
         {
             // End the current group and start a new one whenever
             // there is a large range with no changes.
-            if len > n * 2 {
+            if len > n.saturating_mul(2) {
                 pending_group.push(DiffOp::Equal {
                     old_index,
                     new_index,

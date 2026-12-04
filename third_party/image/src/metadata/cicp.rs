@@ -7,7 +7,7 @@ use crate::{
     error::{ParameterError, ParameterErrorKind},
     math::multiply_accumulate,
     traits::{
-        private::{LayoutWithColor, SealedPixelWithColorType},
+        private::{prepare_rgb_from_sealed, LayoutWithColor, PrivateToken, SealedPixelWithColorType},
         PixelWithColorType,
     },
     utils::vec_try_with_capacity,
@@ -321,6 +321,23 @@ pub struct CicpTransform {
 
 pub(crate) type CicpApplicable<'lt, C> = dyn Fn(&[C], &mut [C]) + Send + Sync + 'lt;
 
+pub(crate) type RgbExecutor<C> = Box<CicpApplicable<'static, C>>;
+
+/// A conversion prepared for a single buffer operation.
+pub(crate) enum PreparedCicp<'a, C> {
+    Full(&'a CicpApplicable<'a, C>),
+    Rgb(RgbExecutor<C>),
+}
+
+impl<C> PreparedCicp<'_, C> {
+    pub(crate) fn transform(&self, input: &[C], output: &mut [C]) {
+        match self {
+            Self::Full(transform) => transform(input, output),
+            Self::Rgb(executor) => executor(input, output),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RgbTransforms<C> {
     slices: [Arc<CicpApplicable<'static, C>>; 4],
@@ -359,6 +376,73 @@ impl CicpTransform {
         let mox_from = from.to_moxcms_compute_profile()?;
         let mox_into = into.to_moxcms_compute_profile()?;
 
+        Self::build_profile_transform(from, into, mox_from, mox_into, output_coefs)
+    }
+
+    /// Prepare just the native executor for known RGB matrix/shaper profiles.
+    /// Custom profiles and luma use the full plan and its existing error checks.
+    pub(crate) fn prepare_builtin_rgb<From: PixelWithColorType, Into: PixelWithColorType>(
+        from: Cicp,
+        into: Cicp,
+    ) -> Option<RgbExecutor<From::Subpixel>> {
+        use LayoutWithColor::{Rgb, Rgba};
+        let from_layout = From::layout(PrivateToken);
+        let into_layout = Into::layout(PrivateToken);
+        if !matches!(from_layout, Rgb | Rgba) || !matches!(into_layout, Rgb | Rgba) {
+            return None;
+        }
+        if !matches!(from, Cicp::SRGB | Cicp::SRGB_LINEAR | Cicp::DISPLAY_P3)
+            || !matches!(into, Cicp::SRGB | Cicp::SRGB_LINEAR | Cicp::DISPLAY_P3)
+        {
+            return None;
+        }
+        let from = from.to_moxcms_compute_profile()?;
+        let into = into.to_moxcms_compute_profile()?;
+        let (from, from_layout) = from.map_layout(from_layout);
+        let (into, into_layout) = into.map_layout(into_layout);
+        prepare_rgb_from_sealed::<From>(from, from_layout, into, into_layout)
+    }
+
+    pub(crate) fn with_icc(
+        from: Cicp,
+        from_icc: Option<&[u8]>,
+        into: Cicp,
+        into_icc: Option<&[u8]>,
+    ) -> Result<Self, ImageError> {
+        let profile = |cicp: Cicp, icc: Option<&[u8]>| match icc {
+            Some(bytes) => moxcms::ColorProfile::new_from_slice(bytes)
+                .ok()
+                .filter(|rgb| rgb.color_space == moxcms::DataColorSpace::Rgb)
+                .map(|rgb| ColorProfile { rgb }),
+            None if cicp.qualify_stability() => cicp.to_moxcms_compute_profile(),
+            None => None,
+        };
+        let convert = || {
+            Self::build_profile_transform(
+                from,
+                into,
+                profile(from, from_icc)?,
+                profile(into, into_icc)?,
+                into.into_rgb().derived_luminance().unwrap_or([0.2126, 0.7152, 0.0722]),
+            )
+        };
+        convert().ok_or_else(|| ImageError::Unsupported(
+            crate::error::UnsupportedError::from_format_and_kind(
+                crate::error::ImageFormatHint::Unknown,
+                crate::error::UnsupportedErrorKind::GenericFeature(
+                    "conversion between the requested ICC and color spaces".into(),
+                ),
+            ),
+        ))
+    }
+
+    fn build_profile_transform(
+        from: Cicp,
+        into: Cicp,
+        mox_from: ColorProfile,
+        mox_into: ColorProfile,
+        output_coefs: [f32; 3],
+    ) -> Option<Self> {
         let opt = moxcms::TransformOptions::default();
 
         let f32_fallback = {
@@ -552,7 +636,7 @@ impl CicpTransform {
                     let mut ibuffer = [0.0f32; 3 * N];
                     let mut obuffer = [0.0f32; 4 * N];
 
-                    for (rgb, output) in input.chunks(4 * N).zip(output.chunks_mut(2 * N)) {
+                    for (rgb, output) in input.chunks(3 * N).zip(output.chunks_mut(2 * N)) {
                         let n = output.len() / 2;
                         let ibuffer = &mut ibuffer[..3 * n];
                         let obuffer = &mut obuffer[..4 * n];
@@ -664,6 +748,37 @@ impl CicpTransform {
             rgb_luma,
             luma_luma,
         })
+    }
+
+    /// Use the same f32 transform as dynamic copying, without cloning the luma image.
+    pub(crate) fn transform_luma_in_place<P: ColorComponentForCicp>(
+        &self,
+        samples: &mut [P],
+        alpha: bool,
+    ) {
+        const PIXELS: usize = 256;
+        let mut input = [0.0; PIXELS * 4];
+        let mut output = [0.0; PIXELS * 4];
+        let (channels, transform) = if alpha {
+            (2, &self.f32.slices[3])
+        } else {
+            (1, &self.f32.slices[0])
+        };
+
+        for samples in samples.chunks_mut(PIXELS * channels) {
+            let components = samples.len() / channels * (channels + 2);
+            let input = &mut input[..components];
+            let output = &mut output[..components];
+            if alpha {
+                Self::expand_luma_rgba(samples, input);
+                transform(input, output);
+                Self::clamp_rgba_luma(output, samples, self.output_coefs);
+            } else {
+                Self::expand_luma_rgb(samples, input);
+                transform(input, output);
+                Self::clamp_rgb_luma(output, samples, self.output_coefs);
+            }
+        }
     }
 
     pub(crate) fn transform_dynamic(&self, lhs: &mut DynamicImage, rhs: &DynamicImage) {
@@ -1004,6 +1119,71 @@ impl CicpRgb {
         self.cast_pixels_by_layout(buffer, color_space_fallback, from_layout, into_layout)
     }
 
+    /// Cast into a caller-owned buffer without replacing its backing storage.
+    pub(crate) fn cast_pixels_into<FromColor, IntoColor>(
+        &self,
+        buffer: &[FromColor::Subpixel],
+        output: &mut [IntoColor::Subpixel],
+    ) where
+        FromColor: Pixel + SealedPixelWithColorType<TransformableSubpixel = FromColor::Subpixel>,
+        IntoColor: Pixel + CicpPixelCast<FromColor>,
+        FromColor::Subpixel: ColorComponentForCicp,
+        IntoColor::Subpixel: ColorComponentForCicp + FromPrimitive<FromColor::Subpixel>,
+    {
+        use crate::traits::private::PrivateToken;
+
+        let from = <FromColor as SealedPixelWithColorType>::layout(PrivateToken);
+        let into = <IntoColor as SealedPixelWithColorType>::layout(PrivateToken);
+        self.cast_samples_into(buffer, output, from, into);
+    }
+
+    fn cast_samples_into<From, Into>(
+        &self,
+        buffer: &[From],
+        output: &mut [Into],
+        from: LayoutWithColor,
+        into: LayoutWithColor,
+    ) where
+        From: ColorComponentForCicp + Primitive,
+        Into: ColorComponentForCicp + FromPrimitive<From> + Primitive,
+    {
+        use LayoutWithColor as Layout;
+        debug_assert_eq!(buffer.len() / from.channels(), output.len() / into.channels());
+        let map = <Into as FromPrimitive<From>>::from_primitive;
+        match (from, into) {
+            (Layout::Rgb, Layout::Rgb)
+            | (Layout::Rgba, Layout::Rgba)
+            | (Layout::Luma, Layout::Luma)
+            | (Layout::LumaAlpha, Layout::LumaAlpha) => {
+                for (dst, &src) in output.iter_mut().zip(buffer) {
+                    *dst = map(src);
+                }
+            }
+            (Layout::Rgb, Layout::Rgba) => Self::subpixel_cast_rgb_to_rgba(output, buffer),
+            (Layout::Rgba, Layout::Rgb) => Self::subpixel_cast_rgba_to_rgb(output, buffer),
+            (Layout::Luma, Layout::LumaAlpha) => {
+                for (dst, &luma) in output.as_chunks_mut::<2>().0.iter_mut().zip(buffer) {
+                    *dst = [map(luma), Into::DEFAULT_MAX_VALUE];
+                }
+            }
+            (Layout::LumaAlpha, Layout::Luma) => {
+                for (dst, &[luma, _]) in output.iter_mut().zip(buffer.as_chunks::<2>().0) {
+                    *dst = map(luma);
+                }
+            }
+            (Layout::Luma | Layout::LumaAlpha, Layout::Rgb | Layout::Rgba) => {
+                Self::expand_gray_into(buffer, output, from, into);
+            }
+            _ => Self::cast_pixels_by_fallback(
+                buffer,
+                output,
+                from,
+                into,
+                self.derived_luminance().unwrap_or([0.2126, 0.7152, 0.0722]),
+            ),
+        }
+    }
+
     fn cast_pixels_by_layout<FromSubpixel, IntoSubpixel>(
         &self,
         buffer: &[FromSubpixel],
@@ -1211,9 +1391,11 @@ impl CicpRgb {
                 output.extend(buffer.iter().copied().map(map_channel));
             }
             (Layout::Rgb, Layout::Rgba) => {
+                Self::create_output(&mut output, pixels, Layout::Rgba);
                 Self::subpixel_cast_rgb_to_rgba(&mut output, buffer);
             }
             (Layout::Rgba, Layout::Rgb) => {
+                Self::create_output(&mut output, pixels, Layout::Rgb);
                 Self::subpixel_cast_rgba_to_rgb(&mut output, buffer);
             }
             (Layout::Luma, Layout::LumaAlpha) => {
@@ -1222,22 +1404,72 @@ impl CicpRgb {
             (Layout::LumaAlpha, Layout::Luma) => {
                 Self::subpixel_cast_luma_alpha_to_luma(&mut output, buffer);
             }
+            (Layout::Luma | Layout::LumaAlpha, Layout::Rgb | Layout::Rgba) => {
+                Self::create_output(&mut output, pixels, into_layout);
+                Self::expand_gray_into(buffer, &mut output, from_layout, into_layout);
+            }
             _ => return Err(output),
         }
 
         Ok(output)
     }
 
+    fn expand_gray_into<From: ColorComponentForCicp, Into: ColorComponentForCicp>(
+        buffer: &[From],
+        output: &mut [Into],
+        from: LayoutWithColor,
+        into: LayoutWithColor,
+    ) {
+        use LayoutWithColor as Layout;
+
+        // Preserve the channel conversion's float normalization and rounding.
+        // Convert the shared luminance once and write directly to the output.
+        let map = |sample: From| Into::clamp_from_f32(sample.expand_to_f32());
+        match (from, into) {
+            (Layout::Luma, Layout::Rgb) => {
+                for (out, &luma) in output.as_chunks_mut::<3>().0.iter_mut().zip(buffer) {
+                    *out = [map(luma); 3];
+                }
+            }
+            (Layout::Luma, Layout::Rgba) => {
+                let alpha = Into::clamp_from_f32(1.0);
+                for (out, &luma) in output.as_chunks_mut::<4>().0.iter_mut().zip(buffer) {
+                    let luma = map(luma);
+                    *out = [luma, luma, luma, alpha];
+                }
+            }
+            (Layout::LumaAlpha, Layout::Rgb) => {
+                for (out, &[luma, _]) in output
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(buffer.as_chunks::<2>().0)
+                {
+                    *out = [map(luma); 3];
+                }
+            }
+            (Layout::LumaAlpha, Layout::Rgba) => {
+                for (out, &[luma, alpha]) in output
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(buffer.as_chunks::<2>().0)
+                {
+                    let luma = map(luma);
+                    *out = [luma, luma, luma, map(alpha)];
+                }
+            }
+            _ => unreachable!("only gray-to-color layouts use this expansion"),
+        }
+    }
+
     fn subpixel_cast_rgb_to_rgba<FromSubpixel, IntoSubpixel>(
-        output: &mut Vec<IntoSubpixel>,
+        output: &mut [IntoSubpixel],
         buffer: &[FromSubpixel],
     ) where
         FromSubpixel: ColorComponentForCicp,
         IntoSubpixel: ColorComponentForCicp + FromPrimitive<FromSubpixel> + Primitive,
     {
-        let pixels = buffer.len() / LayoutWithColor::Rgb.channels();
-        Self::create_output::<IntoSubpixel>(output, pixels, LayoutWithColor::Rgba);
-
         let map_channel = <IntoSubpixel as FromPrimitive<FromSubpixel>>::from_primitive;
         let default_alpha = <IntoSubpixel as Primitive>::DEFAULT_MAX_VALUE;
 
@@ -1255,15 +1487,12 @@ impl CicpRgb {
     }
 
     fn subpixel_cast_rgba_to_rgb<FromSubpixel, IntoSubpixel>(
-        output: &mut Vec<IntoSubpixel>,
+        output: &mut [IntoSubpixel],
         buffer: &[FromSubpixel],
     ) where
         FromSubpixel: ColorComponentForCicp,
         IntoSubpixel: ColorComponentForCicp + FromPrimitive<FromSubpixel> + Primitive,
     {
-        let pixels = buffer.len() / LayoutWithColor::Rgba.channels();
-        Self::create_output::<IntoSubpixel>(output, pixels, LayoutWithColor::Rgb);
-
         let map_channel = <IntoSubpixel as FromPrimitive<FromSubpixel>>::from_primitive;
 
         let buffer_chunks = buffer.as_chunks::<4>().0;
@@ -1352,8 +1581,7 @@ impl ColorComponentForCicp for u8 {
 
     #[inline]
     fn clamp_from_f32(val: f32) -> Self {
-        // Note: saturating conversion does the clamp for us
-        (val * Self::MAX as f32).round() as u8
+        <Self as FromPrimitive<f32>>::from_primitive(val)
     }
 }
 
@@ -1365,8 +1593,7 @@ impl ColorComponentForCicp for u16 {
 
     #[inline]
     fn clamp_from_f32(val: f32) -> Self {
-        // Note: saturating conversion does the clamp for us
-        (val * Self::MAX as f32).round() as u16
+        <Self as FromPrimitive<f32>>::from_primitive(val)
     }
 }
 
@@ -1410,7 +1637,7 @@ impl<P> RgbTransforms<P> {
 }
 
 impl Cicp {
-    /// The sRGB color space, BT.709 transfer function and D65 whitepoint.
+    /// The sRGB color space, with the sRGB transfer function and D65 white point.
     pub const SRGB: Self = Cicp {
         primaries: CicpColorPrimaries::SRgb,
         transfer: CicpTransferCharacteristics::SRgb,
@@ -1482,6 +1709,48 @@ impl Cicp {
         });
 
         Some(ColorProfile { rgb })
+    }
+
+    /// Serialize a supported RGB CICP description as an ICC profile.
+    pub(crate) fn rgb_icc_profile(self) -> Option<Vec<u8>> {
+        if !self.qualify_stability() || self.matrix != CicpMatrixCoefficients::Identity {
+            return None;
+        }
+        let profile = self.to_moxcms_compute_profile()?.rgb;
+        // moxcms 0.8.1 can leave the original sRGB values if it cannot apply CICP.
+        // Do not present that original profile as a profile for this image.
+        profile.cicp.as_ref()?;
+        profile.encode().ok()
+    }
+
+    /// Recognize the exact ICC representation of a supported, full-range RGB
+    /// CICP description. A video hint embedded in an unrelated ICC transform
+    /// is not enough to reinterpret the corresponding samples.
+    pub(crate) fn from_rgb_icc_profile(bytes: &[u8]) -> Option<Self> {
+        // Our generated CICP profiles contain small matrix and TRC tags only.
+        if bytes.len() > 64 * 1024 {
+            return None;
+        }
+        let description = moxcms::ColorProfile::new_from_slice(bytes).ok()?.cicp?;
+        let primaries = [
+            CicpColorPrimaries::SRgb,
+            CicpColorPrimaries::Bt601,
+            CicpColorPrimaries::Rgb240m,
+            CicpColorPrimaries::SmpteRp431,
+            CicpColorPrimaries::SmpteRp432,
+        ]
+        .into_iter()
+        .find(|value| value.to_moxcms() as u8 == description.color_primaries as u8)?;
+        let transfer = [
+            CicpTransferCharacteristics::SRgb,
+            CicpTransferCharacteristics::Bt709,
+            CicpTransferCharacteristics::Bt601,
+            CicpTransferCharacteristics::Linear,
+        ]
+        .into_iter()
+        .find(|value| value.to_moxcms() as u8 == description.transfer_characteristics as u8)?;
+        let color = Self { primaries, transfer, ..Self::SRGB };
+        (color.rgb_icc_profile()?.as_slice() == bytes).then_some(color)
     }
 
     /// Whether we have invested enough testing to ensure that color values can be assumed to be
@@ -1663,6 +1932,118 @@ mod tests {
         assert!(CicpTransform::new(Cicp::SRGB, Cicp::DISPLAY_P3).is_some());
         assert!(CicpTransform::new(Cicp::DISPLAY_P3, Cicp::SRGB).is_some());
         assert!(CicpTransform::new(Cicp::DISPLAY_P3, Cicp::DISPLAY_P3).is_some());
+    }
+
+    #[test]
+    fn rgb_to_luma_alpha_across_transform_chunks() {
+        use crate::{ConvertColorOptions, ImageBuffer};
+
+        let source = ImageBuffer::from_fn(1024, 1, |x, _| {
+            Rgb([(x % 251) as u8, (x / 3 % 253) as u8, (x / 7) as u8])
+        });
+        let transform = CicpTransform::new(Cicp::SRGB, Cicp::DISPLAY_P3).unwrap();
+        let one_pixel = transform.supported_transform_fn::<Rgb<u8>, LumaA<u8>>();
+        for count in [255, 256, 257, 341, 342, 512, 1024] {
+            let data = source.as_raw()[..3 * count].to_vec();
+            let input = ImageBuffer::<Rgb<u8>, _>::from_raw(count as u32, 1, data).unwrap();
+            let luma_alpha = input
+                .to_color_space::<LumaA<u8>>(Cicp::DISPLAY_P3, ConvertColorOptions::default())
+                .unwrap();
+
+            for (input, gray_alpha) in input.pixels().zip(luma_alpha.pixels()) {
+                let mut expected = [0; 2];
+                one_pixel(&input.0, &mut expected);
+                assert_eq!(gray_alpha.0, expected);
+                assert_eq!(gray_alpha.0[1], u8::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn same_space_grayscale_expansion_preserves_channel_conversion() {
+        use super::{ColorComponentForCicp, LayoutWithColor as Layout};
+
+        let mut color = Cicp::SRGB.into_rgb();
+        color.primaries = super::CicpColorPrimaries::Unspecified;
+        // Cover all u16 luminance codes and their inverses in the alpha channel,
+        // including the rounding boundaries of the u8 output conversion.
+        let gray: Vec<_> = (0..=u16::MAX).collect();
+        let gray_alpha: Vec<_> = gray.iter().flat_map(|&g| [g, u16::MAX - g]).collect();
+
+        fn check<From, Into>(
+            color: super::CicpRgb,
+            src: &[From],
+            from: Layout,
+            into: Layout,
+        ) where
+            From: super::Primitive + ColorComponentForCicp,
+            Into: super::Primitive
+                + ColorComponentForCicp
+                + super::FromPrimitive<From>
+                + std::fmt::Debug,
+        {
+            let allocated = color.cast_pixels_by_layout::<From, Into>(
+                src,
+                &no_coefficient_fallback,
+                from,
+                into,
+            );
+            let mut reused = vec![Into::DEFAULT_MIN_VALUE; allocated.len()];
+            color.cast_samples_into(src, &mut reused, from, into);
+            assert_eq!(allocated, reused);
+            for (sample, output) in src
+                .chunks_exact(from.channels())
+                .zip(reused.chunks_exact(into.channels()))
+            {
+                let luma = Into::clamp_from_f32(sample[0].expand_to_f32());
+                assert_eq!(&output[..3], &[luma; 3]);
+                if into.channels() == 4 {
+                    let alpha = sample.get(1).map_or(1.0, |&a| a.expand_to_f32());
+                    assert_eq!(output[3], Into::clamp_from_f32(alpha));
+                }
+            }
+        }
+
+        for into in [Layout::Rgb, Layout::Rgba] {
+            check::<_, u8>(color, &gray, Layout::Luma, into);
+            check::<_, u16>(color, &gray, Layout::Luma, into);
+            check::<_, u8>(color, &gray_alpha, Layout::LumaAlpha, into);
+            check::<_, u16>(color, &gray_alpha, Layout::LumaAlpha, into);
+        }
+        let floats = [0.25, f32::NAN, -0.5, f32::NEG_INFINITY, 1.5, f32::INFINITY];
+        check::<_, u8>(color, &floats, Layout::LumaAlpha, Layout::Rgba);
+        check::<_, u16>(color, &floats, Layout::Luma, Layout::Rgb);
+    }
+
+    #[test]
+    fn float_to_integer_special_values_match_layouts() {
+        let color = Cicp::SRGB.into_rgb();
+        let data: Vec<_> = [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -0.5, 0.5, 1.5]
+            .into_iter()
+            .flat_map(|alpha| [0.0, 0.0, 0.0, alpha])
+            .collect();
+
+        macro_rules! check {
+            ($t:ty) => {
+                let rgba =
+                    color.cast_pixels::<Rgba<f32>, Rgba<$t>>(&data, &no_coefficient_fallback);
+                let luma =
+                    color.cast_pixels::<Rgba<f32>, LumaA<$t>>(&data, &no_coefficient_fallback);
+                let expected = [<$t>::MAX, 0, <$t>::MAX, 0, <$t>::MAX / 2 + 1, <$t>::MAX];
+                for ((rgba, luma), alpha) in rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(luma.as_chunks::<2>().0)
+                    .zip(expected)
+                {
+                    assert_eq!(rgba[3], alpha);
+                    assert_eq!(*luma, [0, alpha]);
+                }
+            };
+        }
+        check!(u8);
+        check!(u16);
     }
 
     fn no_coefficient_fallback() -> [f32; 3] {

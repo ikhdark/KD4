@@ -1,5 +1,6 @@
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -232,12 +233,11 @@ impl<T: DiffableStr + ?Sized> Index<usize> for MultiLookup<'_, '_, T> {
 }
 
 fn push_values<'s, T: DiffableStr + ?Sized>(
-    v: &mut Vec<Vec<(bool, &'s T)>>,
+    v: &mut [Vec<(bool, &'s T)>],
     idx: usize,
     emphasized: bool,
     s: &'s T,
 ) {
-    v.resize_with(v.len().max(idx + 1), Vec::new);
     // newlines cause all kinds of wacky stuff if they end up highlighted.
     // because of this we want to unemphasize all newlines we encounter.
     if emphasized {
@@ -368,70 +368,74 @@ fn expand_replace_ops(ops: Vec<DiffOp>) -> Vec<DiffOp> {
     rv
 }
 
+fn can_merge(a: &DiffOp, b: &DiffOp) -> bool {
+    match (*a, *b) {
+        (
+            DiffOp::Equal {
+                old_index: a_old,
+                new_index: a_new,
+                len: a_len,
+            },
+            DiffOp::Equal {
+                old_index: b_old,
+                new_index: b_new,
+                ..
+            },
+        ) => a_old + a_len == b_old && a_new + a_len == b_new,
+        (
+            DiffOp::Delete {
+                old_index: a_old,
+                old_len: a_len,
+                new_index: a_new,
+            },
+            DiffOp::Delete {
+                old_index: b_old,
+                new_index: b_new,
+                ..
+            },
+        ) => a_old + a_len == b_old && a_new == b_new,
+        (
+            DiffOp::Insert {
+                old_index: a_old,
+                new_index: a_new,
+                new_len: a_len,
+            },
+            DiffOp::Insert {
+                old_index: b_old,
+                new_index: b_new,
+                ..
+            },
+        ) => a_old == b_old && a_new + a_len == b_new,
+        _ => false,
+    }
+}
+
+fn merge(a: &mut DiffOp, b: &DiffOp) {
+    match (*a, *b) {
+        (DiffOp::Equal { .. }, DiffOp::Equal { len, .. }) => a.grow_right(len),
+        (DiffOp::Delete { .. }, DiffOp::Delete { old_len, .. }) => a.grow_right(old_len),
+        (DiffOp::Insert { .. }, DiffOp::Insert { new_len, .. }) => a.grow_right(new_len),
+        _ => {}
+    }
+}
+
+fn push_merged_inline_op(ops: &mut Vec<DiffOp>, op: DiffOp) {
+    if op.is_empty() {
+        return;
+    }
+    if let Some(last) = ops.last_mut() {
+        if can_merge(last, &op) {
+            merge(last, &op);
+            return;
+        }
+    }
+    ops.push(op);
+}
+
 fn merge_inline_ops(ops: &mut Vec<DiffOp>) {
-    fn can_merge(a: &DiffOp, b: &DiffOp) -> bool {
-        match (*a, *b) {
-            (
-                DiffOp::Equal {
-                    old_index: a_old,
-                    new_index: a_new,
-                    len: a_len,
-                },
-                DiffOp::Equal {
-                    old_index: b_old,
-                    new_index: b_new,
-                    ..
-                },
-            ) => a_old + a_len == b_old && a_new + a_len == b_new,
-            (
-                DiffOp::Delete {
-                    old_index: a_old,
-                    old_len: a_len,
-                    new_index: a_new,
-                },
-                DiffOp::Delete {
-                    old_index: b_old,
-                    new_index: b_new,
-                    ..
-                },
-            ) => a_old + a_len == b_old && a_new == b_new,
-            (
-                DiffOp::Insert {
-                    old_index: a_old,
-                    new_index: a_new,
-                    new_len: a_len,
-                },
-                DiffOp::Insert {
-                    old_index: b_old,
-                    new_index: b_new,
-                    ..
-                },
-            ) => a_old == b_old && a_new + a_len == b_new,
-            _ => false,
-        }
-    }
-
-    fn merge(a: &mut DiffOp, b: &DiffOp) {
-        match (*a, *b) {
-            (DiffOp::Equal { .. }, DiffOp::Equal { len, .. }) => a.grow_right(len),
-            (DiffOp::Delete { .. }, DiffOp::Delete { old_len, .. }) => a.grow_right(old_len),
-            (DiffOp::Insert { .. }, DiffOp::Insert { new_len, .. }) => a.grow_right(new_len),
-            _ => {}
-        }
-    }
-
     let mut merged = Vec::with_capacity(ops.len());
     for op in ops.drain(..) {
-        if op.is_empty() {
-            continue;
-        }
-        if let Some(last) = merged.last_mut() {
-            if can_merge(last, &op) {
-                merge(last, &op);
-                continue;
-            }
-        }
-        merged.push(op);
+        push_merged_inline_op(&mut merged, op);
     }
     *ops = merged;
 }
@@ -544,13 +548,22 @@ where
     Old: Index<usize, Output = T> + ?Sized,
     New: Index<usize, Output = T> + ?Sized,
 {
-    let mut pointer = 1;
-    while pointer + 1 < ops.len() {
-        let mut prev = ops[pointer - 1];
-        let mut edit = ops[pointer];
-        let mut next = ops[pointer + 1];
+    if ops.len() < 3 {
+        return;
+    }
 
-        let changed = match (prev, edit, next) {
+    // Keep the scan position between two buffers. Compacting a shifted
+    // boundary touches only its neighbors; neither tail is moved or visited.
+    let mut right = VecDeque::from(core::mem::take(ops));
+    let mut left = Vec::with_capacity(right.len());
+    left.push(right.pop_front().unwrap());
+
+    while right.len() >= 2 {
+        let mut prev = *left.last().unwrap();
+        let mut edit = right[0];
+        let mut next = right[1];
+
+        let shifted = match (prev, edit, next) {
             (DiffOp::Equal { .. }, DiffOp::Insert { .. }, DiffOp::Equal { .. }) => {
                 let original = (prev, edit, next);
                 let prev_new = prev.new_range();
@@ -616,10 +629,8 @@ where
                     }
                 }
 
-                ops[pointer - 1] = best_prev;
-                ops[pointer] = best_edit;
-                ops[pointer + 1] = best_next;
-                (best_prev, best_edit, best_next) != original
+                let best = (best_prev, best_edit, best_next);
+                (best != original).then_some(best)
             }
             (DiffOp::Equal { .. }, DiffOp::Delete { .. }, DiffOp::Equal { .. }) => {
                 let original = (prev, edit, next);
@@ -686,22 +697,62 @@ where
                     }
                 }
 
-                ops[pointer - 1] = best_prev;
-                ops[pointer] = best_edit;
-                ops[pointer + 1] = best_next;
-                (best_prev, best_edit, best_next) != original
+                let best = (best_prev, best_edit, best_next);
+                (best != original).then_some(best)
             }
-            _ => false,
+            _ => None,
         };
 
-        if changed {
-            merge_inline_ops(ops);
-            if pointer > 1 {
-                pointer -= 1;
+        if let Some((prev, edit, next)) = shifted {
+            let resume = left.len().saturating_sub(1).max(1);
+            left.pop();
+            right.pop_front();
+            right.pop_front();
+
+            for op in [prev, edit, next].into_iter().chain(right.pop_front()) {
+                #[cfg(test)]
+                LOSSLESS_COMPACTION_PROBES.set(LOSSLESS_COMPACTION_PROBES.get() + 1);
+                push_merged_inline_op(&mut left, op);
+            }
+
+            // Resume one position before the edit, using the compacted
+            // indexes exactly as the previous full-vector pass did.
+            while left.len() > resume {
+                right.push_front(left.pop().unwrap());
+            }
+            while left.len() < resume {
+                let Some(op) = right.pop_front() else { break };
+                left.push(op);
             }
         } else {
-            pointer += 1;
+            left.push(right.pop_front().unwrap());
         }
+    }
+
+    left.extend(right);
+    *ops = left;
+}
+
+
+#[cfg(test)]
+std::thread_local! {
+    static LOSSLESS_COMPACTION_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[test]
+fn audit_semantic_cleanup_compacts_neighbors_only() {
+    let mut options = InlineChangeOptions::new();
+    options.mode(InlineChangeMode::Chars).semantic_cleanup(true);
+    for count in [100, 200, 400] {
+        let old = "The came. ".repeat(count) + "\n";
+        let new = "The cat came. ".repeat(count) + "\n";
+        let diff = TextDiff::from_lines(&old, &new);
+        LOSSLESS_COMPACTION_PROBES.set(0);
+        let changes = diff.iter_inline_changes_with_options_deadline(&diff.ops()[0], options, None);
+        assert_eq!(changes.count(), 2);
+        let probes = LOSSLESS_COMPACTION_PROBES.get();
+        assert!(probes > count && probes <= 5 * count);
+        std::println!("P02 motifs={count} local_compaction_inputs={probes}");
     }
 }
 
@@ -831,6 +882,12 @@ where
             as Box<dyn Iterator<Item = _>>;
     }
 
+    let min_ratio = options.minimum_ratio();
+    if upper_seq_ratio(old_range.len(), new_range.len()) < min_ratio {
+        return Box::new(diff.iter_changes(op).map(InlineChange::from))
+            as Box<dyn Iterator<Item = _>>;
+    }
+
     let mut old_index = old_range.start;
     let mut new_index = new_range.start;
     let old_slices = old_range
@@ -841,13 +898,6 @@ where
         .clone()
         .map(|idx| diff.new_slice(idx).expect("slice out of bounds"))
         .collect::<Vec<_>>();
-    let min_ratio = options.minimum_ratio();
-
-    if upper_seq_ratio(&old_slices, &new_slices) < min_ratio {
-        return Box::new(diff.iter_changes(op).map(InlineChange::from))
-            as Box<dyn Iterator<Item = _>>;
-    }
-
     let old_lookup = MultiLookup::new(&old_slices, options.refinement_mode());
     let new_lookup = MultiLookup::new(&new_slices, options.refinement_mode());
 
@@ -869,8 +919,20 @@ where
         cleanup_inline_semantic::<_, _, T>(&old_lookup, &new_lookup, &mut ops);
     }
 
-    let mut old_values = Vec::<Vec<_>>::new();
-    let mut new_values = Vec::<Vec<_>>::new();
+    let init_values = |slices: &[&'diff T]| {
+        slices
+            .iter()
+            .map(|&slice| {
+                if slice.is_empty() {
+                    alloc::vec![(false, slice)]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut old_values = init_values(&old_slices);
+    let mut new_values = init_values(&new_slices);
 
     for op in ops {
         match op {

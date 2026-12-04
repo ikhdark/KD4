@@ -152,6 +152,12 @@ where
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn set_http1_header_read_timeout_fut(&mut self, timeout: Pin<Box<dyn Sleep>>) {
+        self.state.h1_header_read_timeout_fut = Some(timeout);
+        self.state.h1_header_read_timeout_running = true;
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn set_allow_half_close(&mut self) {
         self.state.allow_half_close = true;
     }
@@ -567,7 +573,16 @@ where
         }
     }
 
-    fn try_keep_alive(&mut self, cx: &mut Context<'_>) {
+    pub(super) fn try_keep_alive(&mut self, cx: &mut Context<'_>) {
+        // Do not reopen the next exchange while a scalar write still has
+        // queued payload. In particular, automatic 100 responses write into
+        // the header prefix directly.
+        if self.io.has_unflushed_oversized_frame()
+            && matches!(self.state.reading, Reading::KeepAlive)
+            && matches!(self.state.writing, Writing::KeepAlive)
+        {
+            return;
+        }
         self.state.try_keep_alive::<T>();
         self.maybe_notify(cx);
     }
@@ -592,6 +607,21 @@ where
 
     pub(crate) fn can_buffer_body(&self) -> bool {
         self.io.can_buffer()
+    }
+
+    // Batch only completed keep-alive exchanges with buffered input. The
+    // dispatcher immediately attempts the next exchange and drains on yield.
+    pub(super) fn try_pipeline(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.io.can_pipeline()
+            && matches!(self.state.reading, Reading::KeepAlive)
+            && matches!(self.state.writing, Writing::KeepAlive)
+            && matches!(self.state.keep_alive.status(), KA::Busy)
+        {
+            self.try_keep_alive(cx);
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether bytes are sitting in the write buffer waiting to be flushed.
@@ -631,7 +661,14 @@ where
             }
         }
 
-        self.enforce_version(&mut head);
+        let switching = T::is_switching_protocols(&head, self.state.method.as_ref());
+        self.enforce_version(&mut head, switching);
+
+        if T::is_server() && !switching {
+            // OnUpgrade was offered to the service as a candidate. A final
+            // rejection must cancel it, not carry it into the next exchange.
+            self.state.upgrade = None;
+        }
 
         let buf = self.io.headers_buf();
         match super::role::encode_headers::<T>(
@@ -662,7 +699,10 @@ where
             }
             Err(err) => {
                 self.state.error = Some(err);
-                self.state.writing = Writing::Closed;
+                self.state.upgrade = None;
+                // No valid exchange to finish. In particular, the client
+                // must not wait for a response to an unsent request.
+                self.state.close();
                 None
             }
         }
@@ -698,7 +738,7 @@ where
 
     // If we know the remote speaks an older version, we try to fix up any messages
     // to work with our older peer.
-    fn enforce_version(&mut self, head: &mut MessageHead<T::Outgoing>) {
+    fn enforce_version(&mut self, head: &mut MessageHead<T::Outgoing>, switching: bool) {
         match self.state.version {
             Version::HTTP_10 => {
                 // Fixes response or connection when keep-alive header is not present
@@ -707,9 +747,9 @@ where
                 // to do only speak HTTP/1.0 as well.
                 head.version = Version::HTTP_10;
             }
-            // A 101 hands off the connection to another protocol, so disabled
-            // HTTP keep-alive must not add a close option to the upgrade response
-            Version::HTTP_11 if !T::is_switching_protocols(head) => {
+            // A switching response hands off the transport, so disabled
+            // HTTP keep-alive must not add a close option.
+            Version::HTTP_11 if !switching => {
                 if let KA::Disabled = self.state.keep_alive.status() {
                     match head.headers.entry(CONNECTION) {
                         Entry::Occupied(mut entry) => {
@@ -1318,7 +1358,7 @@ mod tests {
     #[test]
     fn conn_reads_request_head() {
         let io = tokio_test::io::Builder::new()
-            .read(b"GET / HTTP/1.1\r\n\r\n")
+            .read(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
             .build();
         let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
 
@@ -1406,7 +1446,7 @@ mod tests {
     #[test]
     fn conn_reads_body_and_reports_end() {
         let io = tokio_test::io::Builder::new()
-            .read(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n12345")
+            .read(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\n12345")
             .wait(std::time::Duration::from_secs(1))
             .build();
         let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));

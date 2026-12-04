@@ -100,6 +100,7 @@ pub struct ClientBuilder {
     config: Config,
 }
 
+#[derive(Clone, Copy)]
 enum HttpVersionPref {
     Http1,
     #[cfg(feature = "http2")]
@@ -157,6 +158,58 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
     }
 }
 
+#[derive(Clone)]
+struct ResponseHeadTimeout<S> {
+    inner: S,
+    timeout: Option<Duration>,
+}
+
+impl<S> Service<http::Request<Body>> for ResponseHeadTimeout<S>
+where
+    S: Service<http::Request<Body>, Error = crate::Error>,
+{
+    type Response = S::Response;
+    type Error = crate::Error;
+    type Future = ResponseHeadFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+        let cutoff = self
+            .timeout
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+        ResponseHeadFuture {
+            inner: self.inner.call(req),
+            timeout: cutoff.map(tokio::time::sleep_until).map(Box::pin),
+        }
+    }
+}
+
+pin_project! {
+    struct ResponseHeadFuture<F> {
+        #[pin]
+        inner: F,
+        timeout: Option<Pin<Box<Sleep>>>,
+    }
+}
+
+impl<F, R> Future for ResponseHeadFuture<F>
+where
+    F: Future<Output = crate::Result<R>>,
+{
+    type Output = crate::Result<R>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if this.timeout.as_mut().is_some_and(|timer| timer.as_mut().poll(cx).is_ready()) {
+            return Poll::Ready(Err(crate::error::Error::request_timeout()));
+        }
+        this.inner.poll(cx)
+    }
+}
+
 struct Config {
     // NOTE: When adding a new field, update `fmt::Debug for ClientBuilder`
     accepts: Accepts,
@@ -173,6 +226,8 @@ struct Config {
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
+    pool_max_idle_origins: usize,
+    connect_budget: Option<Arc<tokio::sync::Semaphore>>,
     tcp_keepalive: Option<Duration>,
     tcp_keepalive_interval: Option<Duration>,
     tcp_keepalive_retries: Option<u32>,
@@ -301,6 +356,8 @@ impl ClientBuilder {
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
+                pool_max_idle_origins: usize::MAX,
+                connect_budget: None,
                 tcp_keepalive: Some(Duration::from_secs(15)),
                 tcp_keepalive_interval: Some(Duration::from_secs(15)),
                 tcp_keepalive_retries: Some(3),
@@ -425,8 +482,86 @@ impl ClientBuilder {
             return Err(err);
         }
 
+        #[cfg(feature = "http2")]
+        if config.http2_max_frame_size.is_some_and(|size| !(16_384..=16_777_215).contains(&size)) {
+            return Err(error::builder("HTTP/2 maximum frame size must be in 16384..=16777215"));
+        }
+
+        #[cfg(feature = "http2")]
+        if !config.http2_adaptive_window
+            && [config.http2_initial_stream_window_size, config.http2_initial_connection_window_size]
+                .into_iter()
+                .flatten()
+                .any(|size| size > 0x7fff_ffff)
+        {
+            return Err(error::builder("HTTP/2 initial window size must not exceed 2147483647"));
+        }
+
+        #[cfg(feature = "__rustls")]
+        if config.certs_verification && !config.crls.is_empty() {
+            match &config.tls {
+                TlsBackend::Rustls if config.tls_certs_only && config.hostname_verification => {}
+                _ => return Err(error::builder(
+                    "CRLs require the built-in rustls configuration with custom-only roots and hostname verification",
+                )),
+            }
+        }
+
+        #[cfg(feature = "http3")]
+        let allow_h3 = config.connector_layers.is_empty()
+            && {
+                #[cfg(windows)]
+                { config.windows_named_pipe.is_none() }
+                #[cfg(not(windows))]
+                { true }
+            }
+            && {
+                #[cfg(unix)]
+                { config.unix_socket.is_none() }
+                #[cfg(not(unix))]
+                { true }
+            }
+            && {
+                #[cfg(any(
+                    target_os = "android", target_os = "fuchsia", target_os = "illumos",
+                    target_os = "ios", target_os = "linux", target_os = "macos",
+                    target_os = "solaris", target_os = "tvos", target_os = "visionos",
+                    target_os = "watchos",
+                ))]
+                { config.interface.is_none() }
+                #[cfg(not(any(
+                    target_os = "android", target_os = "fuchsia", target_os = "illumos",
+                    target_os = "ios", target_os = "linux", target_os = "macos",
+                    target_os = "solaris", target_os = "tvos", target_os = "visionos",
+                    target_os = "watchos",
+                )))]
+                { true }
+            };
+        #[cfg(feature = "http3")]
+        if matches!(config.http_version_pref, HttpVersionPref::Http3) {
+            if !allow_h3 {
+                return Err(error::builder(
+                    "HTTP/3 cannot use a custom TCP connector layer, local socket, or interface binding",
+                ));
+            }
+            if !matches!(&config.tls, TlsBackend::Rustls | TlsBackend::BuiltRustls(_)) {
+                return Err(error::builder("HTTP/3 requires a QUIC-capable rustls connector"));
+            }
+        }
+
         let mut proxies = config.proxies;
-        if config.auto_sys_proxy {
+        let local_transport = {
+            #[cfg(target_os = "windows")]
+            { config.windows_named_pipe.is_some() }
+            #[cfg(unix)]
+            { config.unix_socket.is_some() }
+            #[cfg(not(any(unix, target_os = "windows")))]
+            { false }
+        };
+        if local_transport {
+            // Local transports bypass both proxy forwarding headers and dialing.
+            proxies.clear();
+        } else if config.auto_sys_proxy {
             proxies.push(ProxyMatcher::system());
         }
         let proxies = Arc::new(proxies);
@@ -463,6 +598,9 @@ impl ClientBuilder {
 
             let mut http = HttpConnector::new_with_resolver(resolver.clone());
             http.set_connect_timeout(config.connect_timeout);
+            if let Some(budget) = &config.connect_budget {
+                http.set_tcp_fallback_budget(Arc::clone(budget));
+            }
 
             #[cfg(all(feature = "http3", feature = "__rustls"))]
             let build_h3_connector =
@@ -477,6 +615,12 @@ impl ClientBuilder {
                  h3_send_grease,
                  local_address,
                  http_version_pref: &HttpVersionPref| {
+                    if !allow_h3
+                        || !matches!(http_version_pref, HttpVersionPref::All | HttpVersionPref::Http3)
+                    {
+                        return Ok(None);
+                    }
+
                     let mut transport_config = TransportConfig::default();
 
                     if let Some(max_idle_timeout) = quic_max_idle_timeout {
@@ -502,7 +646,11 @@ impl ClientBuilder {
                         transport_config.congestion_controller_factory(factory);
                     }
 
-                    let mut h3_client_config = H3ClientConfig::default();
+                    let mut h3_client_config = H3ClientConfig {
+                        connect_timeout: config.connect_timeout,
+                        tls_info: config.tls_info,
+                        ..H3ClientConfig::default()
+                    };
 
                     if let Some(max_field_section_size) = h3_max_field_section_size {
                         h3_client_config.max_field_section_size = Some(max_field_section_size);
@@ -510,6 +658,15 @@ impl ClientBuilder {
 
                     if let Some(send_grease) = h3_send_grease {
                         h3_client_config.send_grease = Some(send_grease);
+                    }
+
+                    if !assemble_client {
+                        if let Err(err) = H3Connector::validate_tls(tls) {
+                            if matches!(http_version_pref, HttpVersionPref::Http3) {
+                                return Err(error::builder(err));
+                            }
+                        }
+                        return Ok(None);
                     }
 
                     let res = H3Connector::new(
@@ -538,25 +695,19 @@ impl ClientBuilder {
                 TlsBackend::NativeTls => {
                     let mut tls = TlsConnector::builder();
 
-                    #[cfg(all(feature = "__native-tls-alpn", not(feature = "http3")))]
-                    {
-                        match config.http_version_pref {
-                            HttpVersionPref::Http1 => {
-                                tls.request_alpns(&["http/1.1"]);
-                            }
+                    #[cfg(feature = "__native-tls-alpn")]
+                    let origin_alpn: &[&str] = match config.http_version_pref {
+                        HttpVersionPref::Http1 => &["http/1.1"],
+                        #[cfg(feature = "http2")]
+                        HttpVersionPref::Http2 => &["h2"],
+                        #[cfg(feature = "http3")]
+                        HttpVersionPref::Http3 => &[],
+                        HttpVersionPref::All => &[
                             #[cfg(feature = "http2")]
-                            HttpVersionPref::Http2 => {
-                                tls.request_alpns(&["h2"]);
-                            }
-                            HttpVersionPref::All => {
-                                tls.request_alpns(&[
-                                    #[cfg(feature = "http2")]
-                                    "h2",
-                                    "http/1.1",
-                                ]);
-                            }
-                        }
-                    }
+                            "h2",
+                            "http/1.1",
+                        ],
+                    };
 
                     tls.danger_accept_invalid_hostnames(!config.hostname_verification);
 
@@ -609,6 +760,8 @@ impl ClientBuilder {
                     ConnectorBuilder::new_native_tls(
                         http,
                         tls,
+                        #[cfg(feature = "__native-tls-alpn")]
+                        origin_alpn,
                         proxies.clone(),
                         user_agent(&config.headers),
                         config.local_address,
@@ -633,6 +786,7 @@ impl ClientBuilder {
                 TlsBackend::BuiltNativeTls(conn) => ConnectorBuilder::from_built_native_tls(
                     http,
                     conn,
+                    None,
                     proxies.clone(),
                     user_agent(&config.headers),
                     config.local_address,
@@ -931,6 +1085,14 @@ impl ClientBuilder {
             )
         };
 
+        #[cfg(feature = "http3")]
+        if assemble_client
+            && matches!(config.http_version_pref, HttpVersionPref::Http3)
+            && h3_connector.is_none()
+        {
+            return Err(error::builder("HTTP/3 requires a QUIC-capable rustls connector"));
+        }
+
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
         connector_builder.set_keepalive(config.tcp_keepalive);
@@ -997,6 +1159,10 @@ impl ClientBuilder {
         builder.pool_timer(hyper_util::rt::TokioTimer::new());
         builder.pool_idle_timeout(config.pool_idle_timeout);
         builder.pool_max_idle_per_host(config.pool_max_idle_per_host);
+        builder.pool_max_idle_origins(config.pool_max_idle_origins);
+        if let Some(budget) = &config.connect_budget {
+            builder.connect_budget(Arc::clone(budget));
+        }
 
         if config.http09_responses {
             builder.http09_responses(true);
@@ -1046,7 +1212,8 @@ impl ClientBuilder {
 
         let retry_policy = config.retry_policy.into_policy();
 
-        let svc = tower::retry::Retry::new(retry_policy.clone(), hyper_service);
+        let head = ResponseHeadTimeout { inner: hyper_service, timeout: config.read_timeout };
+        let svc = tower::retry::Retry::new(retry_policy.clone(), head);
 
         #[cfg(feature = "cookies")]
         let svc = CookieService::new(svc, config.cookie_store.clone());
@@ -1083,8 +1250,16 @@ impl ClientBuilder {
                 #[cfg(feature = "http3")]
                 h3_client: match h3_connector {
                     Some(h3_connector) => {
-                        let h3_service = H3Client::new(h3_connector, config.pool_idle_timeout);
-                        let svc = tower::retry::Retry::new(retry_policy, h3_service);
+                        let h3_service = H3Client::new(
+                            h3_connector,
+                            config.pool_idle_timeout,
+                            config.pool_max_idle_per_host != 0,
+                            proxies.clone(),
+                            config.pool_max_idle_origins,
+                            config.connect_budget.clone(),
+                        );
+                        let head = ResponseHeadTimeout { inner: h3_service, timeout: config.read_timeout };
+                        let svc = tower::retry::Retry::new(retry_policy, head);
                         #[cfg(feature = "cookies")]
                         let svc = CookieService::new(svc, config.cookie_store);
                         let svc = FollowRedirect::with_policy(svc, redirect_policy);
@@ -1114,6 +1289,7 @@ impl ClientBuilder {
                     None => None,
                 },
                 headers: config.headers,
+                http_version_pref: config.http_version_pref,
                 referer: config.referer,
                 read_timeout: config.read_timeout,
                 total_timeout: RequestConfig::new(config.timeout),
@@ -1188,9 +1364,7 @@ impl ClientBuilder {
     /// # }
     /// ```
     pub fn default_headers(mut self, headers: HeaderMap) -> ClientBuilder {
-        for (key, value) in headers.iter() {
-            self.config.headers.insert(key, value.clone());
-        }
+        self.config.headers.extend(headers);
         self
     }
 
@@ -1472,9 +1646,11 @@ impl ClientBuilder {
 
     /// Enables a read timeout.
     ///
-    /// The timeout applies to each read operation, and resets after a
-    /// successful read. This is more appropriate for detecting stalled
-    /// connections when the size isn't known beforehand.
+    /// Before response headers arrive, the timeout is applied separately to
+    /// each transport attempt, including connecting and uploading. After the
+    /// headers arrive it limits the time spent waiting for the next body frame,
+    /// not time spent consuming it. Use [`ClientBuilder::timeout`] to limit the
+    /// total duration, including redirects and retries.
     ///
     /// Default is no timeout.
     pub fn read_timeout(mut self, timeout: Duration) -> ClientBuilder {
@@ -1510,6 +1686,11 @@ impl ClientBuilder {
 
     /// Set an optional timeout for idle sockets being kept-alive.
     ///
+    /// For HTTP/2 over TCP, age is measured from the last pool checkout, not
+    /// from when all streams finish. Expiration prevents future reuse without
+    /// interrupting existing streams. HTTP/3 tracks active requests and responses
+    /// separately.
+    ///
     /// Pass `None` to disable timeout.
     ///
     /// Default is 90 seconds.
@@ -1526,6 +1707,24 @@ impl ClientBuilder {
     /// Default is `usize::MAX` (no limit).
     pub fn pool_max_idle_per_host(mut self, max: usize) -> ClientBuilder {
         self.config.pool_max_idle_per_host = max;
+        self
+    }
+
+    /// Set the maximum number of origins for which idle connections are retained.
+    ///
+    /// The default is unbounded. Zero disables idle retention.
+    pub fn pool_max_idle_origins(mut self, max: usize) -> ClientBuilder {
+        self.config.pool_max_idle_origins = max;
+        self
+    }
+
+    /// Share a permit budget for establishing new transport connections.
+    ///
+    /// Reusing a pooled connection does not consume a permit. After a complete
+    /// DNS lookup, a still-pending TCP dial can race the next address after
+    /// the fallback delay if another permit is available.
+    pub fn connect_budget(mut self, budget: Arc<tokio::sync::Semaphore>) -> ClientBuilder {
+        self.config.connect_budget = Some(budget);
         self
     }
 
@@ -1600,7 +1799,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Only use HTTP/3.
+    /// Only use HTTP/3, overriding the version of individual requests.
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(all(reqwest_unstable, feature = "http3",))))]
     pub fn http3_prior_knowledge(mut self) -> ClientBuilder {
@@ -1918,7 +2117,7 @@ impl ClientBuilder {
         doc(cfg(any(feature = "default-tls", feature = "native-tls", feature = "rustls")))
     )]
     pub fn tls_certs_only(mut self, certs: impl IntoIterator<Item = Certificate>) -> ClientBuilder {
-        self.config.root_certs.extend(certs);
+        self.config.root_certs = certs.into_iter().collect();
         self.config.tls_certs_only = true;
         self
     }
@@ -2332,9 +2531,16 @@ impl ClientBuilder {
     /// Set the port to `0` to use the conventional port for the given scheme (e.g. 80 for http).
     /// Ports in the URL itself will always be used instead of the port in the overridden addr.
     pub fn resolve_to_addrs(mut self, domain: &str, addrs: &[SocketAddr]) -> ClientBuilder {
-        self.config
-            .dns_overrides
-            .insert(domain.to_ascii_lowercase(), addrs.to_vec());
+        match crate::dns::resolve::canonical_override_domain(domain) {
+            Ok(domain) => {
+                self.config.dns_overrides.insert(domain, addrs.to_vec());
+            }
+            Err(err) => {
+                if self.config.error.is_none() {
+                    self.config.error = Some(error::builder(err));
+                }
+            }
+        }
         self
     }
 
@@ -2350,10 +2556,10 @@ impl ClientBuilder {
         self
     }
 
-    /// Whether to send data on the first flight ("early data") in TLS 1.3 handshakes
-    /// for HTTP/3 connections.
+    /// Sets the TLS 1.3 early-data flag for HTTP/3. The default is false.
     ///
-    /// The default is false.
+    /// The HTTP/3 client waits for the handshake before sending requests,
+    /// regardless of this flag. It does not send 0-RTT application data.
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(all(reqwest_unstable, feature = "http3",))))]
     pub fn tls_early_data(mut self, enabled: bool) -> ClientBuilder {
@@ -2648,9 +2854,15 @@ impl Client {
 
         // insert default headers in the request headers
         // without overwriting already appended headers.
-        for (key, value) in &self.inner.headers {
+        for key in self.inner.headers.keys() {
             if let Entry::Vacant(entry) = headers.entry(key) {
-                entry.insert(value.clone());
+                let mut values = self.inner.headers.get_all(key).iter();
+                if let Some(first) = values.next() {
+                    let mut entry = entry.insert_entry(first.clone());
+                    for value in values {
+                        entry.append(value.clone());
+                    }
+                }
             }
         }
 
@@ -2665,31 +2877,55 @@ impl Client {
         }
         let body = body.unwrap_or_else(Body::empty);
 
-        self.proxy_auth(&uri, &mut headers);
-        self.proxy_custom_headers(&uri, &mut headers);
+        if let Err(err) = self.proxy_headers(&uri, &mut headers) {
+            return Pending::new_err(error::request(err).with_url(url));
+        }
 
-        let builder = hyper::Request::builder()
-            .method(method.clone())
-            .uri(uri)
-            .version(version);
-
-        let in_flight = match version {
+        let version = match self.inner.http_version_pref {
             #[cfg(feature = "http3")]
-            http::Version::HTTP_3 if self.inner.h3_client.is_some() => {
-                let mut req = builder.body(body).expect("valid request parts");
-                *req.headers_mut() = headers.clone();
-                let mut h3 = self.inner.h3_client.as_ref().unwrap().clone();
-                ResponseFuture::H3(h3.call(req))
+            HttpVersionPref::Http3 => http::Version::HTTP_3,
+            HttpVersionPref::Http1 if matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3) => {
+                return Pending::new_err(
+                    error::request("request version is incompatible with an HTTP/1-only client")
+                        .with_url(url),
+                );
             }
-            _ => {
-                let mut req = builder.body(body).expect("valid request parts");
-                *req.headers_mut() = headers.clone();
-                let mut hyper = self.inner.hyper.clone();
-                ResponseFuture::Default(hyper.call(req))
+            #[cfg(feature = "http2")]
+            HttpVersionPref::Http2 if version == http::Version::HTTP_3 => {
+                return Pending::new_err(
+                    error::request("request version is incompatible with an HTTP/2-only client")
+                        .with_url(url),
+                );
             }
+            _ => version,
         };
 
         let timeout = self.inner.total_timeout.fetch(&extensions).copied();
+        let mut req = hyper::Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .version(version)
+            .body(body)
+            .expect("valid request parts");
+        *req.headers_mut() = headers;
+        *req.extensions_mut() = extensions;
+
+        let in_flight = if version == http::Version::HTTP_3 {
+            #[cfg(feature = "http3")]
+            {
+                let Some(mut h3) = self.inner.h3_client.clone() else {
+                    return Pending::new_err(
+                        error::request("HTTP/3 transport is unavailable").with_url(url),
+                    );
+                };
+                ResponseFuture::H3(h3.call(req))
+            }
+            #[cfg(not(feature = "http3"))]
+            return Pending::new_err(error::request("HTTP/3 transport is unavailable").with_url(url));
+        } else {
+            let mut hyper = self.inner.hyper.clone();
+            ResponseFuture::Default(hyper.call(req))
+        };
         let total_timeout = match deadline {
             Some(deadline) => {
                 let cutoff = timeout
@@ -2700,75 +2936,49 @@ impl Client {
             None => timeout.map(tokio::time::sleep).map(Box::pin),
         };
 
-        let read_timeout_fut = self
-            .inner
-            .read_timeout
-            .map(tokio::time::sleep)
-            .map(Box::pin);
-
         Pending {
             inner: PendingInner::Request(Box::pin(PendingRequest {
                 method,
                 url,
-                headers,
 
                 client: self.inner.clone(),
 
                 in_flight,
                 total_timeout,
-                read_timeout_fut,
                 read_timeout: self.inner.read_timeout,
             })),
         }
     }
 
-    fn proxy_auth(&self, dst: &Uri, headers: &mut HeaderMap) {
-        if !self.inner.proxies_maybe_http_auth {
-            return;
+    fn proxy_headers(&self, dst: &Uri, headers: &mut HeaderMap) -> crate::Result<()> {
+        // A tunneled HTTPS request sends proxy headers on CONNECT only.
+        if dst.scheme() != Some(&Scheme::HTTP) || !(
+            self.inner.proxies_maybe_http_custom_headers
+                || (self.inner.proxies_maybe_http_auth && !headers.contains_key(PROXY_AUTHORIZATION))
+        ) {
+            return Ok(());
         }
 
-        // Only set the header here if the destination scheme is 'http',
-        // since otherwise, the header will be included in the CONNECT tunnel
-        // request instead.
-        if dst.scheme() != Some(&Scheme::HTTP) {
-            return;
-        }
-
-        if headers.contains_key(PROXY_AUTHORIZATION) {
-            return;
-        }
-
-        for proxy in self.inner.proxies.iter() {
-            if let Some(proxy) = proxy.intercept(dst) {
-                if let Some(header) = proxy.http_non_tunnel_basic_auth() {
-                    headers.insert(PROXY_AUTHORIZATION, header);
+        for matcher in self.inner.proxies.iter() {
+            if let Some(proxy) = matcher.intercept(dst)? {
+                if !headers.contains_key(PROXY_AUTHORIZATION) {
+                    if let Some(value) = proxy.http_non_tunnel_basic_auth() {
+                        headers.insert(PROXY_AUTHORIZATION, value);
+                    }
+                }
+                if let Some(custom) = proxy.http_non_tunnel_custom_headers() {
+                    for name in custom.keys() {
+                        headers.remove(name);
+                        for value in custom.get_all(name) {
+                            headers.append(name, value.clone());
+                        }
+                    }
                 }
                 // Use only the first matching proxy, as the connector does.
                 break;
             }
         }
-    }
-
-    fn proxy_custom_headers(&self, dst: &Uri, headers: &mut HeaderMap) {
-        if !self.inner.proxies_maybe_http_custom_headers {
-            return;
-        }
-
-        if dst.scheme() != Some(&Scheme::HTTP) {
-            return;
-        }
-
-        for proxy in self.inner.proxies.iter() {
-            if let Some(proxy) = proxy.intercept(dst) {
-                if let Some(iter) = proxy.http_non_tunnel_custom_headers() {
-                    iter.iter().for_each(|(key, value)| {
-                        headers.insert(key, value.clone());
-                    });
-                }
-                // Use only the first matching proxy, as the connector does.
-                break;
-            }
-        }
+        Ok(())
     }
 }
 
@@ -2979,7 +3189,7 @@ type MaybeDecompression<T> = Decompression<T>;
 
 type LayeredService<T> = MaybeDecompression<
     FollowRedirect<
-        MaybeCookieService<tower::retry::Retry<crate::retry::Policy, T>>,
+        MaybeCookieService<tower::retry::Retry<crate::retry::Policy, ResponseHeadTimeout<T>>>,
         TowerRedirectPolicy,
     >,
 >;
@@ -2990,6 +3200,7 @@ struct ClientRef {
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,
+    http_version_pref: HttpVersionPref,
     hyper: LayeredService<HyperService>,
     #[cfg(feature = "http3")]
     h3_client: Option<LayeredService<H3Client>>,
@@ -3055,7 +3266,6 @@ pin_project! {
     struct PendingRequest {
         method: Method,
         url: Url,
-        headers: HeaderMap,
 
         client: Arc<ClientRef>,
 
@@ -3063,8 +3273,6 @@ pin_project! {
         in_flight: ResponseFuture,
         #[pin]
         total_timeout: Option<Pin<Box<Sleep>>>,
-        #[pin]
-        read_timeout_fut: Option<Pin<Box<Sleep>>>,
         read_timeout: Option<Duration>,
     }
 }
@@ -3084,9 +3292,6 @@ impl PendingRequest {
         self.project().total_timeout
     }
 
-    fn read_timeout(self: Pin<&mut Self>) -> Pin<&mut Option<Pin<Box<Sleep>>>> {
-        self.project().read_timeout_fut
-    }
 }
 
 impl Pending {
@@ -3120,14 +3325,6 @@ impl Future for PendingRequest {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(delay) = self.as_mut().total_timeout().as_mut().as_pin_mut() {
-            if let Poll::Ready(()) = delay.poll(cx) {
-                return Poll::Ready(Err(
-                    crate::error::request(crate::error::TimedOut).with_url(self.url.clone())
-                ));
-            }
-        }
-
-        if let Some(delay) = self.as_mut().read_timeout().as_mut().as_pin_mut() {
             if let Poll::Ready(()) = delay.poll(cx) {
                 return Poll::Ready(Err(
                     crate::error::request(crate::error::TimedOut).with_url(self.url.clone())

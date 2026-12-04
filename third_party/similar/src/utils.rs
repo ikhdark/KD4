@@ -38,7 +38,7 @@ use crate::{InlineChange, InlineChangeOptions};
 
 struct SliceRemapper<'x, T: ?Sized> {
     source: &'x T,
-    indexes: Vec<Range<usize>>,
+    indexes: Vec<usize>,
 }
 
 impl<'x, T: DiffableStr + ?Sized> SliceRemapper<'x, T> {
@@ -47,11 +47,10 @@ impl<'x, T: DiffableStr + ?Sized> SliceRemapper<'x, T> {
         lengths: impl IntoIterator<Item = usize>,
     ) -> SliceRemapper<'x, T> {
         let mut offset = 0;
-        let mut indexes = Vec::new();
+        let mut indexes = alloc::vec![0];
         for len in lengths {
-            let end = offset + len;
-            indexes.push(offset..end);
-            offset = end;
+            offset += len;
+            indexes.push(offset);
         }
         SliceRemapper { source, indexes }
     }
@@ -61,8 +60,11 @@ impl<'x, T: DiffableStr + ?Sized> SliceRemapper<'x, T> {
     }
 
     fn slice(&self, range: Range<usize>) -> Option<&'x T> {
-        let start = self.indexes.get(range.start)?.start;
-        let end = self.indexes.get(range.end - 1)?.end;
+        if range.start > range.end {
+            return None;
+        }
+        let start = *self.indexes.get(range.start)?;
+        let end = *self.indexes.get(range.end)?;
         Some(self.source.slice(start..end))
     }
 }
@@ -418,7 +420,9 @@ pub fn diff_lines<'x, T: DiffableStrRef + ?Sized>(
     let new = new.as_diffable_str();
     let old_slices = old.tokenize_lines();
     let new_slices = new.tokenize_lines();
-    capture_diff_slices(alg, &old_slices, &new_slices)
+    TextDiff::configure()
+        .algorithm(alg)
+        .capture_ops(&old_slices, old_slices.len(), &new_slices, new_slices.len())
         .iter()
         .flat_map(|op| op.iter_changes(&old_slices, &new_slices))
         .map(|change| (change.tag(), change.value()))

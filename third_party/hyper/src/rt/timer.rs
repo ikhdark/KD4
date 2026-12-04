@@ -16,6 +16,10 @@
 //! pub struct TokioTimer;
 //!
 //! impl Timer for TokioTimer {
+//!     fn now(&self) -> Instant {
+//!         tokio::time::Instant::now().into_std()
+//!     }
+//!
 //!     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
 //!         Box::pin(TokioSleep {
 //!             inner: tokio::time::sleep(duration),

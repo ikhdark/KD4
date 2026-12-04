@@ -15,12 +15,39 @@ use std::{borrow::Cow, marker::PhantomData, sync::Arc};
 
 const STRING_ENUM_THRESHOLD: usize = 10;
 
+fn options_array(options: &Value) -> &[Value] {
+    options.as_array().expect("enum options are an array")
+}
+
+fn indexed_integer(number: &impl JsonNumber) -> Option<i64> {
+    if let Some(value) = number.as_i64() {
+        return Some(value);
+    }
+    if let Some(value) = number.as_u64() {
+        return i64::try_from(value).ok();
+    }
+    #[cfg(feature = "arbitrary-precision")]
+    {
+        let (negative, magnitude) =
+            super::helpers::decimal_integer_magnitude(&number.as_str())?;
+        if negative && magnitude == (1_u64 << 63) {
+            return Some(i64::MIN);
+        }
+        let value = i64::try_from(magnitude).ok()?;
+        Some(if negative { -value } else { value })
+    }
+    #[cfg(not(feature = "arbitrary-precision"))]
+    {
+        crate::canonical::json::integer_valued_i64(number.as_f64()?)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct EnumValidator {
     options: Arc<Value>,
     // Types that occur in items
     types: JsonTypeSet,
-    items: Vec<Value>,
+    strings: Option<AHashSet<Box<str>>>,
     location: Location,
 }
 
@@ -32,12 +59,16 @@ impl EnumValidator {
         location: Location,
     ) -> CompilationResult<'a, F> {
         let mut types = JsonTypeSet::empty();
+        let mut string_count = 0;
         for item in items {
             types = types.insert(JsonType::from(item));
+            string_count += usize::from(item.is_string());
         }
+        let strings = (string_count > STRING_ENUM_THRESHOLD)
+            .then(|| items.iter().filter_map(Value::as_str).map(Into::into).collect());
         Ok(Box::new(EnumValidator {
             options: Arc::new(schema.clone()),
-            items: items.to_vec(),
+            strings,
             types,
             location,
         }))
@@ -70,7 +101,14 @@ impl<F: Json> Validate<F> for EnumValidator {
         // is no reason to compare it against all items - we know that
         // there are no items with such type at all
         if self.types.contains_value_type::<F>(instance) {
-            self.items.iter().any(|item| instance.equals_value(item))
+            if let Some(strings) = &self.strings {
+                if let Some(string) = instance.as_string() {
+                    return strings.contains(string.as_ref());
+                }
+            }
+            options_array(&self.options)
+                .iter()
+                .any(|item| instance.equals_value(item))
         } else {
             false
         }
@@ -79,7 +117,6 @@ impl<F: Json> Validate<F> for EnumValidator {
 
 #[derive(Debug)]
 pub(crate) struct SingleValueEnumValidator {
-    value: Value,
     options: Arc<Value>,
     location: Location,
 }
@@ -88,12 +125,10 @@ impl SingleValueEnumValidator {
     #[inline]
     pub(crate) fn compile<'a, F: Json>(
         schema: &'a Value,
-        value: &'a Value,
         location: Location,
     ) -> CompilationResult<'a, F> {
         Ok(Box::new(SingleValueEnumValidator {
             options: Arc::new(schema.clone()),
-            value: value.clone(),
             location,
         }))
     }
@@ -121,7 +156,7 @@ impl<F: Json> Validate<F> for SingleValueEnumValidator {
     }
 
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
-        instance.equals_value(&self.value)
+        instance.equals_value(&options_array(&self.options)[0])
     }
 }
 
@@ -246,8 +281,7 @@ impl<F: Json, N: Nullability> Validate<F> for BigStringEnumValidator<N> {
 #[derive(Debug)]
 pub(crate) struct IntegerEnumValidator<N> {
     options: Arc<Value>,
-    items: Vec<Value>,
-    /// Sorted and deduplicated; answers for instances written as an `i64`.
+    /// Sorted and deduplicated; answers for instances that represent an `i64`.
     integers: Vec<i64>,
     location: Location,
     nullability: PhantomData<N>,
@@ -265,7 +299,6 @@ impl<N: Nullability> IntegerEnumValidator<N> {
         integers.dedup();
         Ok(Box::new(IntegerEnumValidator::<N> {
             options: Arc::new(schema.clone()),
-            items: items.iter().filter(|v| !v.is_null()).cloned().collect(),
             integers,
             location,
             nullability: PhantomData,
@@ -296,12 +329,8 @@ impl<F: Json, N: Nullability> Validate<F> for IntegerEnumValidator<N> {
 
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
         if let Some(number) = instance.as_number() {
-            if let Some(value) = number.as_i64() {
-                self.integers.binary_search(&value).is_ok()
-            } else {
-                // `2.0`, `1e2`, past `i64`: numeric equality across written forms and precisions
-                self.items.iter().any(|item| instance.equals_value(item))
-            }
+            indexed_integer(&number)
+                .is_some_and(|value| self.integers.binary_search(&value).is_ok())
         } else {
             N::ACCEPTS_NULL && instance.is_null()
         }
@@ -317,8 +346,7 @@ pub(crate) fn compile<'a, F: Json>(
     if let Value::Array(items) = schema {
         let location = ctx.location().join("enum");
         if items.len() == 1 {
-            let value = items.iter().next().expect("Vec is not empty");
-            Some(SingleValueEnumValidator::compile(schema, value, location))
+            Some(SingleValueEnumValidator::compile(schema, location))
         } else if items
             .iter()
             .all(|v| matches!(v, Value::String(_) | Value::Null))
@@ -470,6 +498,33 @@ mod tests {
             &json!("z"),
             &[r#""z" is not one of "a", "b" or 9 other candidates"#],
         );
+    }
+
+    #[cfg(feature = "arbitrary-precision")]
+    #[test]
+    fn integer_enum_indexes_equivalent_decimal_literals_without_rounding() {
+        let schema = json!({"enum": [9007199254740993_i64, i64::MIN, 12, null]});
+        let validator = crate::validator_for(&schema).unwrap();
+        for input in ["9007199254740993.0", "-9223372036854775808.0", "120e-1", "null"] {
+            assert!(validator.is_valid(&serde_json::from_str(input).unwrap()), "{input}");
+        }
+        for input in ["9007199254740992.0", "9007199254740993.00000000001", "1e1000", "0.12"] {
+            assert!(!validator.is_valid(&serde_json::from_str(input).unwrap()), "{input}");
+        }
+    }
+
+    #[test]
+    fn mixed_enum_indexes_strings_and_preserves_other_options() {
+        let mut options: Vec<_> = (0..20).map(|idx| json!(format!("item{idx}"))).collect();
+        options.extend([json!(23), json!({"nested": [1]})]);
+        let validator = crate::validator_for(&json!({"enum": options})).unwrap();
+        for value in [json!("item19"), json!(23), json!({"nested": [1]})] {
+            assert!(validator.is_valid(&value));
+        }
+        for value in [json!("item20"), json!(24), json!({"nested": [2]})] {
+            assert!(!validator.is_valid(&value));
+            assert!(validator.validate(&value).is_err());
+        }
     }
 
     #[test]

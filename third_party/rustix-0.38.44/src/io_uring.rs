@@ -35,6 +35,7 @@ use linux_raw_sys::net;
 pub use crate::event::epoll::{
     Event as EpollEvent, EventData as EpollEventData, EventFlags as EpollEventFlags,
 };
+pub use crate::ffi::c_char;
 pub use crate::fs::{
     Advice, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags, Statx, StatxFlags, XattrFlags,
 };
@@ -45,37 +46,6 @@ pub use linux_raw_sys::general::sigset_t;
 
 pub use net::{__kernel_sockaddr_storage as sockaddr_storage, msghdr, sockaddr, socklen_t};
 
-// Declare the `c_char` type for use with entries that take pointers
-// to C strings. Define it as unsigned or signed according to the platform
-// so that we match what Rust's `CStr` uses.
-//
-// When we can update to linux-raw-sys 0.5, we can remove this, as its
-// `c_char` type will declare this.
-/// The C `char` type.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "msp430",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-    target_arch = "s390x",
-))]
-#[allow(non_camel_case_types)]
-pub type c_char = u8;
-/// The C `char` type.
-#[cfg(any(
-    target_arch = "mips",
-    target_arch = "mips64",
-    target_arch = "sparc64",
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "xtensa",
-))]
-#[allow(non_camel_case_types)]
-pub type c_char = i8;
-
 mod sys {
     pub(super) use linux_raw_sys::io_uring::*;
     #[cfg(test)]
@@ -85,12 +55,60 @@ mod sys {
 /// `io_uring_setup(entries, params)`—Setup a context for performing
 /// asynchronous I/O.
 ///
+/// Returns `Errno::INVAL` for [`NO_MMAP`], [`ATTACH_WQ`], or
+/// [`REGISTERED_FD_ONLY`]. Use [`io_uring_setup_raw`] for the first two
+/// modes.
+///
+/// [`NO_MMAP`]: IoringSetupFlags::NO_MMAP
+/// [`ATTACH_WQ`]: IoringSetupFlags::ATTACH_WQ
+/// [`REGISTERED_FD_ONLY`]: IoringSetupFlags::REGISTERED_FD_ONLY
+///
 /// # References
 ///  - [Linux]
 ///
 /// [Linux]: https://man.archlinux.org/man/io_uring_setup.2.en
 #[inline]
 pub fn io_uring_setup(entries: u32, params: &mut io_uring_params) -> io::Result<OwnedFd> {
+    if params
+        .flags
+        .intersects(IoringSetupFlags::NO_MMAP | IoringSetupFlags::ATTACH_WQ)
+    {
+        return Err(io::Errno::INVAL);
+    }
+
+    // SAFETY: The modes that require caller-managed memory or a raw
+    // descriptor were rejected above. The backend also rejects ring indices.
+    unsafe { io_uring_setup_raw(entries, params) }
+}
+
+/// Setup an io_uring context using raw setup parameters.
+///
+/// Returns `Errno::INVAL` if [`IoringSetupFlags::REGISTERED_FD_ONLY`] is
+/// set: this function returns an owned file descriptor, not a ring index.
+///
+/// # Safety
+///
+/// If [`IoringSetupFlags::ATTACH_WQ`] is set, `wq_fd` must refer to an
+/// open ring descriptor that remains valid throughout this call.
+///
+/// If [`IoringSetupFlags::NO_MMAP`] is set, the addresses in `sq_off.resv2`
+/// and `cq_off.resv2` must satisfy the kernel's alignment, size and
+/// initialization requirements for the requested ring. Their backing memory
+/// must stay allocated, mapped at those addresses and valid for concurrent
+/// kernel read and write access until the ring is released, including any
+/// references that outlive the returned descriptor. All accesses must
+/// follow the kernel's memory synchronization rules and Rust's aliasing
+/// rules.
+///
+/// # References
+///  - [Linux]
+///
+/// [Linux]: https://man.archlinux.org/man/io_uring_setup.2.en
+#[inline]
+pub unsafe fn io_uring_setup_raw(
+    entries: u32,
+    params: &mut io_uring_params,
+) -> io::Result<OwnedFd> {
     backend::io_uring::syscalls::io_uring_setup(entries, params)
 }
 
@@ -252,9 +270,6 @@ pub enum IoringRegisterOp {
     /// `IORING_REGISTER_FILES2`
     RegisterFiles2 = sys::IORING_REGISTER_FILES2 as _,
 
-    /// `IORING_REGISTER_FILES_SKIP`
-    RegisterFilesSkip = sys::IORING_REGISTER_FILES_SKIP as _,
-
     /// `IORING_REGISTER_FILES_UPDATE2`
     RegisterFilesUpdate2 = sys::IORING_REGISTER_FILES_UPDATE2 as _,
 
@@ -299,157 +314,179 @@ bitflags::bitflags! {
     }
 }
 
-/// `IORING_OP_*` constants for use with [`io_uring_sqe`].
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-#[repr(u8)]
-#[non_exhaustive]
-pub enum IoringOp {
+// Derive the input enum and its checked decoder from the same opcode list.
+macro_rules! ioring_ops {
+    ($($(#[$meta:meta])* $variant:ident = $op:ident,)+) => {
+        /// `IORING_OP_*` constants for use with [`io_uring_sqe`].
+        #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+        #[repr(u8)]
+        #[non_exhaustive]
+        pub enum IoringOp {
+            $($(#[$meta])* $variant = sys::io_uring_op::$op as u8,)+
+        }
+
+        impl IoringOp {
+            /// Decode a numeric opcode. Returns `None` for opcodes not
+            /// defined by this version of rustix.
+            #[inline]
+            pub const fn from_raw(opcode: u8) -> Option<Self> {
+                $(const $op: u8 = Self::$variant as u8;)+
+                match opcode {
+                    $($op => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+ioring_ops! {
     /// `IORING_OP_NOP`
-    Nop = sys::io_uring_op::IORING_OP_NOP as _,
+    Nop = IORING_OP_NOP,
 
     /// `IORING_OP_ACCEPT`
-    Accept = sys::io_uring_op::IORING_OP_ACCEPT as _,
+    Accept = IORING_OP_ACCEPT,
 
     /// `IORING_OP_ASYNC_CANCEL`
-    AsyncCancel = sys::io_uring_op::IORING_OP_ASYNC_CANCEL as _,
+    AsyncCancel = IORING_OP_ASYNC_CANCEL,
 
     /// `IORING_OP_CLOSE`
-    Close = sys::io_uring_op::IORING_OP_CLOSE as _,
+    Close = IORING_OP_CLOSE,
 
     /// `IORING_OP_CONNECT`
-    Connect = sys::io_uring_op::IORING_OP_CONNECT as _,
+    Connect = IORING_OP_CONNECT,
 
     /// `IORING_OP_EPOLL_CTL`
-    EpollCtl = sys::io_uring_op::IORING_OP_EPOLL_CTL as _,
+    EpollCtl = IORING_OP_EPOLL_CTL,
 
     /// `IORING_OP_FADVISE`
-    Fadvise = sys::io_uring_op::IORING_OP_FADVISE as _,
+    Fadvise = IORING_OP_FADVISE,
 
     /// `IORING_OP_FALLOCATE`
-    Fallocate = sys::io_uring_op::IORING_OP_FALLOCATE as _,
+    Fallocate = IORING_OP_FALLOCATE,
 
     /// `IORING_OP_FILES_UPDATE`
-    FilesUpdate = sys::io_uring_op::IORING_OP_FILES_UPDATE as _,
+    FilesUpdate = IORING_OP_FILES_UPDATE,
 
     /// `IORING_OP_FSYNC`
-    Fsync = sys::io_uring_op::IORING_OP_FSYNC as _,
+    Fsync = IORING_OP_FSYNC,
 
     /// `IORING_OP_LINKAT`
-    Linkat = sys::io_uring_op::IORING_OP_LINKAT as _,
+    Linkat = IORING_OP_LINKAT,
 
     /// `IORING_OP_LINK_TIMEOUT`
-    LinkTimeout = sys::io_uring_op::IORING_OP_LINK_TIMEOUT as _,
+    LinkTimeout = IORING_OP_LINK_TIMEOUT,
 
     /// `IORING_OP_MADVISE`
-    Madvise = sys::io_uring_op::IORING_OP_MADVISE as _,
+    Madvise = IORING_OP_MADVISE,
 
     /// `IORING_OP_MKDIRAT`
-    Mkdirat = sys::io_uring_op::IORING_OP_MKDIRAT as _,
+    Mkdirat = IORING_OP_MKDIRAT,
 
     /// `IORING_OP_OPENAT`
-    Openat = sys::io_uring_op::IORING_OP_OPENAT as _,
+    Openat = IORING_OP_OPENAT,
 
     /// `IORING_OP_OPENAT2`
-    Openat2 = sys::io_uring_op::IORING_OP_OPENAT2 as _,
+    Openat2 = IORING_OP_OPENAT2,
 
     /// `IORING_OP_POLL_ADD`
-    PollAdd = sys::io_uring_op::IORING_OP_POLL_ADD as _,
+    PollAdd = IORING_OP_POLL_ADD,
 
     /// `IORING_OP_POLL_REMOVE`
-    PollRemove = sys::io_uring_op::IORING_OP_POLL_REMOVE as _,
+    PollRemove = IORING_OP_POLL_REMOVE,
 
     /// `IORING_OP_PROVIDE_BUFFERS`
-    ProvideBuffers = sys::io_uring_op::IORING_OP_PROVIDE_BUFFERS as _,
+    ProvideBuffers = IORING_OP_PROVIDE_BUFFERS,
 
     /// `IORING_OP_READ`
-    Read = sys::io_uring_op::IORING_OP_READ as _,
+    Read = IORING_OP_READ,
 
     /// `IORING_OP_READV`
-    Readv = sys::io_uring_op::IORING_OP_READV as _,
+    Readv = IORING_OP_READV,
 
     /// `IORING_OP_READ_FIXED`
-    ReadFixed = sys::io_uring_op::IORING_OP_READ_FIXED as _,
+    ReadFixed = IORING_OP_READ_FIXED,
 
     /// `IORING_OP_RECV`
-    Recv = sys::io_uring_op::IORING_OP_RECV as _,
+    Recv = IORING_OP_RECV,
 
     /// `IORING_OP_RECVMSG`
-    Recvmsg = sys::io_uring_op::IORING_OP_RECVMSG as _,
+    Recvmsg = IORING_OP_RECVMSG,
 
     /// `IORING_OP_REMOVE_BUFFERS`
-    RemoveBuffers = sys::io_uring_op::IORING_OP_REMOVE_BUFFERS as _,
+    RemoveBuffers = IORING_OP_REMOVE_BUFFERS,
 
     /// `IORING_OP_RENAMEAT`
-    Renameat = sys::io_uring_op::IORING_OP_RENAMEAT as _,
+    Renameat = IORING_OP_RENAMEAT,
 
     /// `IORING_OP_SEND`
-    Send = sys::io_uring_op::IORING_OP_SEND as _,
+    Send = IORING_OP_SEND,
 
     /// `IORING_OP_SENDMSG`
-    Sendmsg = sys::io_uring_op::IORING_OP_SENDMSG as _,
+    Sendmsg = IORING_OP_SENDMSG,
 
     /// `IORING_OP_SHUTDOWN`
-    Shutdown = sys::io_uring_op::IORING_OP_SHUTDOWN as _,
+    Shutdown = IORING_OP_SHUTDOWN,
 
     /// `IORING_OP_SPLICE`
-    Splice = sys::io_uring_op::IORING_OP_SPLICE as _,
+    Splice = IORING_OP_SPLICE,
 
     /// `IORING_OP_STATX`
-    Statx = sys::io_uring_op::IORING_OP_STATX as _,
+    Statx = IORING_OP_STATX,
 
     /// `IORING_OP_SYMLINKAT`
-    Symlinkat = sys::io_uring_op::IORING_OP_SYMLINKAT as _,
+    Symlinkat = IORING_OP_SYMLINKAT,
 
     /// `IORING_OP_SYNC_FILE_RANGE`
-    SyncFileRange = sys::io_uring_op::IORING_OP_SYNC_FILE_RANGE as _,
+    SyncFileRange = IORING_OP_SYNC_FILE_RANGE,
 
     /// `IORING_OP_TEE`
-    Tee = sys::io_uring_op::IORING_OP_TEE as _,
+    Tee = IORING_OP_TEE,
 
     /// `IORING_OP_TIMEOUT`
-    Timeout = sys::io_uring_op::IORING_OP_TIMEOUT as _,
+    Timeout = IORING_OP_TIMEOUT,
 
     /// `IORING_OP_TIMEOUT_REMOVE`
-    TimeoutRemove = sys::io_uring_op::IORING_OP_TIMEOUT_REMOVE as _,
+    TimeoutRemove = IORING_OP_TIMEOUT_REMOVE,
 
     /// `IORING_OP_UNLINKAT`
-    Unlinkat = sys::io_uring_op::IORING_OP_UNLINKAT as _,
+    Unlinkat = IORING_OP_UNLINKAT,
 
     /// `IORING_OP_WRITE`
-    Write = sys::io_uring_op::IORING_OP_WRITE as _,
+    Write = IORING_OP_WRITE,
 
     /// `IORING_OP_WRITEV`
-    Writev = sys::io_uring_op::IORING_OP_WRITEV as _,
+    Writev = IORING_OP_WRITEV,
 
     /// `IORING_OP_WRITE_FIXED`
-    WriteFixed = sys::io_uring_op::IORING_OP_WRITE_FIXED as _,
+    WriteFixed = IORING_OP_WRITE_FIXED,
 
     /// `IORING_OP_MSG_RING`
-    MsgRing = sys::io_uring_op::IORING_OP_MSG_RING as _,
+    MsgRing = IORING_OP_MSG_RING,
 
     /// `IORING_OP_FSETXATTR`
-    Fsetxattr = sys::io_uring_op::IORING_OP_FSETXATTR as _,
+    Fsetxattr = IORING_OP_FSETXATTR,
 
     /// `IORING_OP_SETXATTR`
-    Setxattr = sys::io_uring_op::IORING_OP_SETXATTR as _,
+    Setxattr = IORING_OP_SETXATTR,
 
     /// `IORING_OP_FGETXATTR`
-    Fgetxattr = sys::io_uring_op::IORING_OP_FGETXATTR as _,
+    Fgetxattr = IORING_OP_FGETXATTR,
 
     /// `IORING_OP_GETXATTR`
-    Getxattr = sys::io_uring_op::IORING_OP_GETXATTR as _,
+    Getxattr = IORING_OP_GETXATTR,
 
     /// `IORING_OP_SOCKET`
-    Socket = sys::io_uring_op::IORING_OP_SOCKET as _,
+    Socket = IORING_OP_SOCKET,
 
     /// `IORING_OP_URING_CMD`
-    UringCmd = sys::io_uring_op::IORING_OP_URING_CMD as _,
+    UringCmd = IORING_OP_URING_CMD,
 
     /// `IORING_OP_SEND_ZC`
-    SendZc = sys::io_uring_op::IORING_OP_SEND_ZC as _,
+    SendZc = IORING_OP_SEND_ZC,
 
     /// `IORING_OP_SENDMSG_ZC`
-    SendmsgZc = sys::io_uring_op::IORING_OP_SENDMSG_ZC as _,
+    SendmsgZc = IORING_OP_SENDMSG_ZC,
 }
 
 impl Default for IoringOp {
@@ -928,8 +965,14 @@ bitflags::bitflags! {
 
 #[allow(missing_docs)]
 pub const IORING_CQE_BUFFER_SHIFT: u32 = sys::IORING_CQE_BUFFER_SHIFT as _;
-#[allow(missing_docs)]
-pub const IORING_FILE_INDEX_ALLOC: i32 = sys::IORING_FILE_INDEX_ALLOC as _;
+/// Legacy signed representation of [`IORING_FILE_INDEX_ALLOC_U32`].
+#[deprecated(note = "Use IORING_FILE_INDEX_ALLOC_U32 for the SQE file_index field")]
+pub const IORING_FILE_INDEX_ALLOC: i32 = IORING_FILE_INDEX_ALLOC_U32 as i32;
+
+/// Ask the kernel to allocate a direct descriptor slot for an SQE.
+///
+/// Use this value in [`splice_fd_in_or_file_index_union::file_index`].
+pub const IORING_FILE_INDEX_ALLOC_U32: u32 = sys::IORING_FILE_INDEX_ALLOC as u32;
 
 // Re-export these as `u64`, which is the `offset` type in `rustix::io::mmap`.
 #[allow(missing_docs)]
@@ -939,7 +982,9 @@ pub const IORING_OFF_CQ_RING: u64 = sys::IORING_OFF_CQ_RING as _;
 #[allow(missing_docs)]
 pub const IORING_OFF_SQES: u64 = sys::IORING_OFF_SQES as _;
 
-/// `IORING_REGISTER_FILES_SKIP`
+/// `IORING_REGISTER_FILES_SKIP`, a sentinel for an entry in a file-update array.
+///
+/// This is not an [`IoringRegisterOp`].
 #[inline]
 #[doc(alias = "IORING_REGISTER_FILES_SKIP")]
 pub const fn io_uring_register_files_skip() -> BorrowedFd<'static> {
@@ -1203,6 +1248,30 @@ pub struct addr_len_struct {
     pub __pad3: [u16; 1],
 }
 
+/// The Linux `__kernel_timespec` used by io_uring.
+///
+/// Both fields are signed 64-bit integers, regardless of the libc
+/// [`Timespec`] layout on this target.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct IoringTimespec {
+    /// Seconds.
+    pub tv_sec: i64,
+    /// Nanoseconds.
+    pub tv_nsec: i64,
+}
+
+impl From<Timespec> for IoringTimespec {
+    #[inline]
+    #[allow(clippy::useless_conversion)]
+    fn from(time: Timespec) -> Self {
+        Self {
+            tv_sec: i64::from(time.tv_sec),
+            tv_nsec: i64::from(time.tv_nsec),
+        }
+    }
+}
+
 #[allow(missing_docs)]
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1210,7 +1279,7 @@ pub struct io_uring_sync_cancel_reg {
     pub addr: u64,
     pub fd: i32,
     pub flags: IoringAsyncCancelFlags,
-    pub timeout: Timespec,
+    pub timeout: IoringTimespec,
     pub pad: [u64; 4],
 }
 
@@ -1221,10 +1290,7 @@ impl Default for io_uring_sync_cancel_reg {
             addr: Default::default(),
             fd: Default::default(),
             flags: Default::default(),
-            timeout: Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
+            timeout: Default::default(),
             pad: Default::default(),
         }
     }
@@ -1313,7 +1379,9 @@ pub struct io_cqring_offsets {
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct io_uring_probe {
-    pub last_op: IoringOp,
+    /// Highest opcode reported by the kernel; it may not be known to this
+    /// version of rustix. See [`IoringOp::from_raw`].
+    pub last_op: u8,
     pub ops_len: u8,
     pub resv: u16,
     pub resv2: [u32; 3],
@@ -1324,7 +1392,8 @@ pub struct io_uring_probe {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default)]
 pub struct io_uring_probe_op {
-    pub op: IoringOp,
+    /// Numeric opcode reported by the kernel. See [`IoringOp::from_raw`].
+    pub op: u8,
     pub resv: u8,
     pub flags: IoringOpFlags,
     pub resv2: u32,
@@ -1533,6 +1602,21 @@ impl Default for register_or_sqe_op_or_sqe_flags_union {
 mod tests {
     use super::*;
 
+    #[test]
+    fn io_uring_opcode_decode() {
+        assert_eq!(IoringOp::from_raw(IoringOp::Nop as u8), Some(IoringOp::Nop));
+        assert_eq!(IoringOp::from_raw(u8::MAX), None);
+    }
+
+    #[test]
+    fn io_uring_file_index_alloc() {
+        let index = splice_fd_in_or_file_index_union {
+            file_index: IORING_FILE_INDEX_ALLOC_U32,
+        };
+        // SAFETY: This is the initialized field.
+        assert_eq!(unsafe { index.file_index }, u32::MAX);
+    }
+
     /// Check that our custom structs and unions have the same layout as the
     /// kernel's versions.
     #[test]
@@ -1631,6 +1715,9 @@ mod tests {
         check_struct!(open_how, flags, mode, resolve);
         check_struct!(io_uring_buf_reg, ring_addr, ring_entries, bgid, pad, resv);
         check_struct!(io_uring_buf, addr, len, bid, resv);
+        check_renamed_type!(IoringTimespec, __kernel_timespec);
+        check_renamed_struct_renamed_field!(IoringTimespec, __kernel_timespec, tv_sec, tv_sec);
+        check_renamed_struct_renamed_field!(IoringTimespec, __kernel_timespec, tv_nsec, tv_nsec);
         check_struct!(io_uring_sync_cancel_reg, addr, fd, flags, timeout, pad);
 
         check_renamed_type!(tail_or_bufs_struct, io_uring_buf_ring__bindgen_ty_1);

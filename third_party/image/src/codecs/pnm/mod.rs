@@ -1,9 +1,10 @@
-//! Decoding of netpbm image formats (pbm, pgm, ppm and pam).
+//! Encoding and decoding of Netpbm images (PBM, PGM, PPM and PAM).
 //!
-//! The formats pbm, pgm and ppm are fully supported. Only the official subformats
-//! (`BLACKANDWHITE`, `GRAYSCALE`, `RGB`, `BLACKANDWHITE_ALPHA`, `GRAYSCALE_ALPHA`,
-//! and `RGB_ALPHA`) of pam are supported; custom tuple types have no clear
-//! interpretation as an image and will be rejected.
+//! PBM, PGM and PPM support both plain (ASCII) and raw (binary) samples.
+//! PAM decoding supports the standard tuple types (`BLACKANDWHITE`, `GRAYSCALE`,
+//! `RGB`, `BLACKANDWHITE_ALPHA`, `GRAYSCALE_ALPHA`, and `RGB_ALPHA`) and infers
+//! a grayscale or RGB layout, with optional alpha, when `TUPLTYPE` is omitted
+//! and the depth is 1–4. The decoder rejects custom tuple types.
 use self::autobreak::AutoBreak;
 pub use self::decoder::PnmDecoder;
 pub use self::encoder::PnmEncoder;

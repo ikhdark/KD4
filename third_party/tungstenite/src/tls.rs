@@ -31,7 +31,7 @@ mod encryption {
     pub mod native_tls {
         use native_tls_crate::{HandshakeError as TlsHandshakeError, TlsConnector};
 
-        use std::io::{Read, Write};
+        use std::io::{self, Read, Write};
 
         use crate::{
             error::TlsError,
@@ -58,7 +58,7 @@ mod encryption {
                         Err(e) => match e {
                             TlsHandshakeError::Failure(f) => Err(Error::Tls(f.into())),
                             TlsHandshakeError::WouldBlock(_) => {
-                                panic!("Bug: TLS handshake not blocked")
+                                Err(io::Error::from(io::ErrorKind::WouldBlock).into())
                             }
                         },
                         Ok(s) => Ok(MaybeTlsStream::NativeTls(s)),
@@ -131,11 +131,7 @@ mod encryption {
                                 root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                             }
 
-                            Arc::new(
-                                ClientConfig::builder()
-                                    .with_root_certificates(root_store)
-                                    .with_no_client_auth(),
-                            )
+                            Arc::new(crate::client::rustls_client_config(root_store)?)
                         }
                     };
                     let domain = ServerName::try_from(domain)
@@ -175,6 +171,10 @@ type TlsHandshakeError<S> = HandshakeError<ClientHandshake<MaybeTlsStream<S>>>;
 
 /// Creates a WebSocket handshake from a request and a stream,
 /// upgrading the stream to TLS if required.
+///
+/// Use a blocking transport for native TLS negotiation. If it would block, this helper
+/// returns a terminal I/O error, not a resumable WebSocket handshake; use an asynchronous
+/// TLS connector first when the transport is nonblocking.
 pub fn client_tls<R, S>(
     request: R,
     stream: S,
@@ -188,7 +188,8 @@ where
 
 /// The same as [`client_tls()`] but one can specify a websocket configuration,
 /// and an optional connector. If no connector is specified, a default one will
-/// be created.
+/// be created. The default Rustls connector requires a process-wide Rustls crypto provider;
+/// an explicit Rustls connector can instead carry its own provider.
 ///
 /// Please refer to [`client_tls()`] for more details.
 pub fn client_tls_with_config<R, S>(
@@ -204,10 +205,12 @@ where
     let request = request.into_client_request()?;
 
     #[cfg(any(feature = "native-tls", feature = "__rustls-tls"))]
-    let domain = match request.uri().host() {
-        Some(d) => Ok(d.to_string()),
-        None => Err(Error::Url(UrlError::NoHostName)),
-    }?;
+    let domain = crate::client::bare_host(
+        request
+            .uri()
+            .host()
+            .ok_or(Error::Url(UrlError::NoHostName))?,
+    );
 
     let mode = uri_mode(request.uri())?;
 
@@ -215,22 +218,22 @@ where
         Some(conn) => match conn {
             #[cfg(feature = "native-tls")]
             Connector::NativeTls(conn) => {
-                self::encryption::native_tls::wrap_stream(stream, &domain, mode, Some(conn))
+                self::encryption::native_tls::wrap_stream(stream, domain, mode, Some(conn))
             }
             #[cfg(feature = "__rustls-tls")]
             Connector::Rustls(conn) => {
-                self::encryption::rustls::wrap_stream(stream, &domain, mode, Some(conn))
+                self::encryption::rustls::wrap_stream(stream, domain, mode, Some(conn))
             }
             Connector::Plain => self::encryption::plain::wrap_stream(stream, mode),
         },
         None => {
             #[cfg(feature = "native-tls")]
             {
-                self::encryption::native_tls::wrap_stream(stream, &domain, mode, None)
+                self::encryption::native_tls::wrap_stream(stream, domain, mode, None)
             }
             #[cfg(all(feature = "__rustls-tls", not(feature = "native-tls")))]
             {
-                self::encryption::rustls::wrap_stream(stream, &domain, mode, None)
+                self::encryption::rustls::wrap_stream(stream, domain, mode, None)
             }
             #[cfg(not(any(feature = "native-tls", feature = "__rustls-tls")))]
             {

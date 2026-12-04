@@ -6,6 +6,9 @@ pub use backend::process::types::Resource;
 
 /// `struct rlimit`—Current and maximum values used in [`getrlimit`],
 /// [`setrlimit`], and [`prlimit`].
+///
+/// `None` represents an unlimited value. When setting a limit, `Some` with
+/// the platform's reserved `RLIM_INFINITY` value is also treated as unlimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rlimit {
     /// Current effective, “soft”, limit.
@@ -15,6 +18,10 @@ pub struct Rlimit {
 }
 
 /// `getrlimit(resource)`—Get a process resource limit value.
+///
+/// # Panics
+///
+/// Panics if the operating system fails to return the requested limit.
 ///
 /// # References
 ///  - [POSIX]

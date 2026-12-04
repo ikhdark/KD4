@@ -826,7 +826,7 @@ impl<T, F, W> SubscriberBuilder<format::JsonFields, format::Format<format::Json,
     }
 
     /// Sets whether or not the JSON subscriber being built will include a list (from
-    /// root to leaf) of all currently entered spans in formatted events.
+    /// root to leaf) of the event's parent spans in formatted events.
     ///
     /// See [`format::Json`] for details.
     pub fn with_span_list(
@@ -1214,26 +1214,32 @@ pub fn try_init() -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let subscriber = builder.finish();
     #[cfg(not(feature = "env-filter"))]
     let subscriber = {
-        use crate::{filter::Targets, layer::SubscriberExt};
-        use std::{env, eprintln, str::FromStr};
-        let targets = match env::var("RUST_LOG") {
-            Ok(var) => Targets::from_str(&var)
-                .map_err(|e| {
-                    eprintln!("Ignoring `RUST_LOG={:?}`: {}", var, e);
-                })
-                .unwrap_or_default(),
-            Err(env::VarError::NotPresent) => {
-                Targets::new().with_default(Subscriber::DEFAULT_MAX_LEVEL)
-            }
-            Err(e) => {
-                eprintln!("Ignoring `RUST_LOG`: {}", e);
-                Targets::new().with_default(Subscriber::DEFAULT_MAX_LEVEL)
-            }
-        };
-        subscriber.with(targets)
+        use crate::layer::SubscriberExt;
+        subscriber.with(targets_from_rust_log(std::env::var("RUST_LOG")))
     };
 
     subscriber.try_init().map_err(Into::into)
+}
+
+#[cfg(not(feature = "env-filter"))]
+fn targets_from_rust_log(
+    value: Result<alloc::string::String, std::env::VarError>,
+) -> crate::filter::Targets {
+    use crate::filter::Targets;
+    use std::{env::VarError, eprintln};
+
+    let default = || Targets::new().with_default(Subscriber::DEFAULT_MAX_LEVEL);
+    match value {
+        Ok(value) => value.parse().unwrap_or_else(|error| {
+            eprintln!("Ignoring `RUST_LOG={value:?}`: {error}");
+            default()
+        }),
+        Err(VarError::NotPresent) => default(),
+        Err(error) => {
+            eprintln!("Ignoring `RUST_LOG`: {error}");
+            default()
+        }
+    }
 }
 
 /// Install a global tracing subscriber that listens for events and
@@ -1346,6 +1352,44 @@ mod test {
         fn make_writer(&'a self) -> Self::Writer {
             MockWriter::new(self.buf.clone())
         }
+    }
+
+    #[cfg(not(feature = "env-filter"))]
+    #[test]
+    fn fmt_audit_invalid_rust_log_uses_the_default_threshold() {
+        use crate::filter::Targets;
+        use std::env::VarError;
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use tracing_core::Level;
+
+        let malformed = "fmt_audit=not_a_level";
+        assert!(malformed.parse::<Targets>().is_err());
+        let default = Targets::new().with_default(Subscriber::DEFAULT_MAX_LEVEL);
+        for input in [
+            Ok(malformed.to_owned()),
+            Err(VarError::NotPresent),
+            Err(VarError::NotUnicode(OsString::from_wide(&[0xd800]))),
+        ] {
+            let filter = super::targets_from_rust_log(input);
+            for level in [
+                Level::ERROR,
+                Level::WARN,
+                Level::INFO,
+                Level::DEBUG,
+                Level::TRACE,
+            ] {
+                assert_eq!(
+                    filter.would_enable("fmt_audit", &level),
+                    default.would_enable("fmt_audit", &level),
+                );
+            }
+        }
+        let debug = super::targets_from_rust_log(Ok("debug".to_owned()));
+        assert!(debug.would_enable("fmt_audit", &Level::DEBUG));
+        assert!(!debug.would_enable("fmt_audit", &Level::TRACE));
+        let off = super::targets_from_rust_log(Ok("off".to_owned()));
+        assert!(!off.would_enable("fmt_audit", &Level::ERROR));
     }
 
     #[test]

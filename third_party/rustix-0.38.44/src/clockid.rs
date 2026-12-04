@@ -3,12 +3,14 @@ use crate::fd::BorrowedFd;
 
 /// `CLOCK_*` constants for use with [`clock_gettime`].
 ///
-/// These constants are always supported at runtime, so `clock_gettime` never
-/// has to fail with `INVAL` due to an unsupported clock. See
-/// [`DynamicClockId`] for a greater set of clocks, with the caveat that not
-/// all of them are always supported.
+/// Use this type with [`clock_gettime`] only for clocks supported by the
+/// running OS. Linux may not support some clocks, such as alarm clocks,
+/// depending on the running kernel's configuration. To handle unsupported
+/// clocks as a returned error, use [`DynamicClockId`] with
+/// [`clock_gettime_dynamic`] instead.
 ///
 /// [`clock_gettime`]: crate::time::clock_gettime
+/// [`clock_gettime_dynamic`]: crate::time::clock_gettime_dynamic
 #[cfg(not(any(apple, target_os = "wasi")))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 #[cfg_attr(not(any(target_os = "aix", target_os = "dragonfly")), repr(i32))]
@@ -25,6 +27,10 @@ pub enum ClockId {
     Monotonic = bitcast!(c::CLOCK_MONOTONIC),
 
     /// `CLOCK_UPTIME`
+    ///
+    /// On FreeBSD 14.3, this is an alias for [`DynamicClockId::Boottime`](https://docs.rs/rustix/*/x86_64-unknown-freebsd/rustix/time/enum.DynamicClockId.html#variant.Boottime).
+    /// On FreeBSD 15.0, `Boottime` instead aliases [`Self::Monotonic`]
+    /// and includes suspended time; this clock advances only while the system runs.
     #[cfg(any(freebsdlike, target_os = "openbsd"))]
     #[doc(alias = "CLOCK_UPTIME")]
     Uptime = c::CLOCK_UPTIME,
@@ -76,10 +82,8 @@ pub enum ClockId {
 
     /// `CLOCK_BOOTTIME`
     ///
-    /// On FreeBSD, use [`Self::Uptime`], as `CLOCK_BOOTTIME` is an alias for
-    /// `CLOCK_UPTIME`.
-    ///
-    /// [`Self::Uptime`]: https://docs.rs/rustix/*/x86_64-unknown-freebsd/rustix/time/enum.ClockId.html#variant.Uptime
+    /// On FreeBSD, use [`DynamicClockId::Boottime`](https://docs.rs/rustix/*/x86_64-unknown-freebsd/rustix/time/enum.DynamicClockId.html#variant.Boottime). See [`ClockId::Uptime`](https://docs.rs/rustix/*/x86_64-unknown-freebsd/rustix/time/enum.ClockId.html#variant.Uptime) for
+    /// FreeBSD's version-dependent suspend semantics.
     #[cfg(any(linux_kernel, target_os = "fuchsia", target_os = "openbsd"))]
     #[doc(alias = "CLOCK_BOOTTIME")]
     Boottime = bitcast!(c::CLOCK_BOOTTIME),
@@ -122,16 +126,16 @@ pub enum ClockId {
 
 /// `CLOCK_*` constants for use with [`clock_gettime_dynamic`].
 ///
-/// These constants may be unsupported at runtime, depending on the OS version,
-/// and `clock_gettime_dynamic` may fail with `INVAL`. See [`ClockId`] for
-/// clocks which are always supported at runtime.
+/// Clock availability depends on the running OS version and configuration.
+/// An unsupported clock may cause `clock_gettime_dynamic` to return `INVAL`.
 ///
 /// [`clock_gettime_dynamic`]: crate::time::clock_gettime_dynamic
 #[cfg(not(target_os = "wasi"))]
 #[derive(Debug, Copy, Clone)]
 #[non_exhaustive]
 pub enum DynamicClockId<'a> {
-    /// `ClockId` values that are always supported at runtime.
+    /// A clock identified by a [`ClockId`] value, which may be unsupported
+    /// by the running OS.
     Known(ClockId),
 
     /// Linux dynamic clocks.

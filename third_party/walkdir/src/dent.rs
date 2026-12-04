@@ -108,16 +108,15 @@ impl DirEntry {
     ///
     /// # Platform behavior
     ///
-    /// This always calls [`std::fs::symlink_metadata`].
-    ///
-    /// If this entry is a symbolic link and [`follow_links`] is enabled, then
-    /// [`std::fs::metadata`] is called instead.
+    /// For a followed symbolic link, this calls [`std::fs::metadata`] to
+    /// get the target's current metadata. Otherwise, on Windows this returns
+    /// the metadata captured when the entry was created. On other platforms
+    /// it calls [`std::fs::symlink_metadata`] for a fresh lookup.
     ///
     /// # Errors
     ///
-    /// Similar to [`std::fs::metadata`], returns errors for path values that
-    /// the program does not have permissions to access or if the path does not
-    /// exist.
+    /// A fresh lookup may fail if the path is inaccessible or no longer
+    /// exists. On Windows, a cached snapshot is still returned in those cases.
     ///
     /// [`WalkDir`]: struct.WalkDir.html
     /// [`follow_links`]: struct.WalkDir.html#method.follow_links

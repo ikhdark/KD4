@@ -23,7 +23,11 @@ impl StreamId {
     /// The maximum allowed stream ID.
     pub const MAX: StreamId = StreamId(u32::MAX >> 1);
 
-    /// Parse the stream ID
+    /// Parse a stream ID from a buffer with at least four bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer than four bytes are available.
     #[inline]
     pub fn parse(buf: &[u8]) -> (StreamId, bool) {
         let mut ubuf = [0; 4];

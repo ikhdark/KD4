@@ -13,7 +13,7 @@ use tower_service::Service;
 
 use bytes::BytesMut;
 
-use super::{Handshaking, SocksError};
+use super::{Handshaking, SocksError, destination, read_message, resolve_local, send_message};
 
 /// Tunnel Proxy via SOCKSv4
 ///
@@ -51,7 +51,7 @@ impl<C> SocksV4<C> {
     /// Resolve domain names locally on the client, rather than on the proxy server.
     ///
     /// Disabled by default as local resolution of domain names can be detected as a
-    /// DNS leak.
+    /// DNS leak. Uses the first IPv4 answer, without retrying other addresses.
     pub fn local_dns(mut self, local_dns: bool) -> Self {
         self.config.local_dns = local_dns;
         self
@@ -65,47 +65,47 @@ impl SocksConfig {
             local_dns: false,
         }
     }
+}
 
-    async fn execute<T, E>(self, mut conn: T, host: String, port: u16) -> Result<T, SocksError<E>>
-    where
-        T: Read + Write + Unpin,
-    {
-        let address = match host.parse::<IpAddr>() {
-            Ok(IpAddr::V6(_)) => return Err(SocksV4Error::IpV6.into()),
-            Ok(IpAddr::V4(ip)) => Address::Socket(SocketAddrV4::new(ip, port)),
-            Err(_) => {
-                if self.local_dns {
-                    (host, port)
-                        .to_socket_addrs()?
-                        .find_map(|s| {
-                            if let SocketAddr::V4(v4) = s {
-                                Some(Address::Socket(v4))
-                            } else {
-                                None
-                            }
-                        })
-                        .ok_or(SocksError::DnsFailure)?
-                } else {
-                    Address::Domain(host, port)
-                }
-            }
-        };
-
-        let mut send_buf = BytesMut::with_capacity(1024);
-        let mut recv_buf = BytesMut::with_capacity(1024);
-
-        // Send Request
-        let req = Request(&address);
-        let n = req.write_to_buf(&mut send_buf)?;
-        crate::rt::write_all(&mut conn, &send_buf[..n]).await?;
-
-        // Read Response
-        let res: Response = super::read_message(&mut conn, &mut recv_buf).await?;
-        if res.0 == Status::Success {
-            Ok(conn)
-        } else {
-            Err(SocksV4Error::Command(res.0).into())
+impl Address {
+    fn from_uri<E>(dst: &Uri) -> Result<Self, SocksError<E>> {
+        let (host, port) = destination(dst)?;
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V6(_)) => Err(SocksV4Error::IpV6.into()),
+            Ok(IpAddr::V4(ip)) => Ok(Self::Socket(SocketAddrV4::new(ip, port))),
+            Err(_) => Ok(Self::Domain(host.to_owned(), port)),
         }
+    }
+}
+
+async fn execute<T, E>(mut conn: T, mut address: Address, local_dns: bool) -> Result<T, SocksError<E>>
+where
+    T: Read + Write + Unpin,
+{
+    if local_dns {
+        if let Address::Domain(host, port) = address {
+            let socket = resolve_local(move || {
+                Ok((host, port).to_socket_addrs()?.find_map(|addr| match addr {
+                    SocketAddr::V4(v4) => Some(v4),
+                    SocketAddr::V6(_) => None,
+                }))
+            })
+            .await?
+            .ok_or(SocksError::DnsFailure)?;
+            address = Address::Socket(socket);
+        }
+    }
+
+    let req = Request(&address);
+    let mut send_buf = BytesMut::with_capacity(req.len());
+    req.write_to_buf(&mut send_buf)?;
+    send_message(&mut conn, &send_buf).await?;
+
+    let res: Response = read_message(&mut conn, &mut [0; 8], |_| 8).await?;
+    if res.0 == Status::Success {
+        Ok(conn)
+    } else {
+        Err(SocksV4Error::Command(res.0).into())
     }
 }
 
@@ -125,23 +125,16 @@ where
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
-        let config = self.config.clone();
-        let connecting = self.inner.call(config.proxy.clone());
+        let validated = Address::from_uri(&dst).map(|address| {
+            let connecting = self.inner.call(self.config.proxy.clone());
+            (address, connecting)
+        });
+        let local_dns = self.config.local_dns;
 
         let fut = async move {
-            let port = dst.port().map(|p| p.as_u16()).unwrap_or(443);
-            let host_from_uri = dst.host().ok_or(SocksError::MissingHost)?;
-
-            // Note: host() returns the host part of the URI which could be a square bracketed IPv6
-            // address. We need to remove any brackets to make it a valid IP address.
-            //
-            // Whilst SOCKSv4 does not support IPv6, this bracket stripping will enable an IPv6
-            // destination to be correctly rejected down the line. Without it, we would end up with
-            // a DNS resolution failure which would be confusing.
-            let host = crate::client::strip_ipv6_brackets(host_from_uri).to_string();
-
+            let (address, connecting) = validated?;
             let conn = connecting.await.map_err(SocksError::Inner)?;
-            config.execute(conn, host, port).await
+            execute(conn, address, local_dns).await
         };
 
         Handshaking {

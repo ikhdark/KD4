@@ -421,6 +421,16 @@ impl DirEntryRaw {
         })
     }
 
+    /// Explicit roots follow symlinks for traversal, but retain their identity.
+    fn from_root(path: PathBuf) -> Result<DirEntryRaw, Error> {
+        let entry = DirEntryRaw::from_symlink(0, &path)?;
+        if entry.path_is_symlink() {
+            DirEntryRaw::from_path(0, path, true)
+        } else {
+            Ok(entry)
+        }
+    }
+
     /// Builds an entry for `path` without following it if it is a symlink.
     ///
     /// Unlike `from_path`, this succeeds for a symlink whose target doesn't
@@ -615,7 +625,6 @@ impl WalkBuilder {
     pub fn build(&self) -> Walk {
         let follow_links = self.follow_links;
         let max_depth = self.max_depth;
-        let min_depth = self.min_depth;
         let sorter = self.sorter.clone();
         let its = self
             .paths
@@ -629,9 +638,6 @@ impl WalkBuilder {
                     wd = wd.same_file_system(self.same_file_system);
                     if let Some(max_depth) = max_depth {
                         wd = wd.max_depth(max_depth);
-                    }
-                    if let Some(min_depth) = min_depth {
-                        wd = wd.min_depth(min_depth);
                     }
                     if let Some(ref sorter) = sorter {
                         match sorter.clone() {
@@ -656,9 +662,13 @@ impl WalkBuilder {
         Walk {
             its,
             it: None,
+            initial_error: (!self.paths.is_empty())
+                .then(|| ig_root.initialization_error())
+                .flatten(),
             ig_root: ig_root.clone(),
-            ig: ig_root.clone(),
+            ig: ig_root,
             max_depth: self.max_depth,
+            min_depth: self.min_depth,
             max_filesize: self.max_filesize,
             skip: self.skip.clone(),
             filter: self.filter.clone(),
@@ -716,6 +726,10 @@ impl WalkBuilder {
     }
 
     /// Use the caller's bounded reader for rule files and Git ignore routing.
+    ///
+    /// This also applies to subsequent calls to [`WalkBuilder::add_ignore`].
+    /// Explicit files already loaded by that method are not read again.
+    /// During traversal, a reader failure is reported and stops the walk.
     pub fn ignore_file_reader(
         &mut self,
         reader: std::sync::Arc<dyn crate::gitignore::IgnoreFileReader>,
@@ -769,8 +783,10 @@ impl WalkBuilder {
         self
     }
 
-    /// The minimum depth to recurse.
+    /// The minimum depth of entries to yield.
     ///
+    /// Shallower directories are still processed for filtering and descent.
+    /// Explicit roots and the standard input entry have depth zero.
     /// The default, `None`, imposes no minimum depth restriction.
     pub fn min_depth(&mut self, depth: Option<usize>) -> &mut WalkBuilder {
         self.min_depth = depth;
@@ -833,8 +849,13 @@ impl WalkBuilder {
             return Some(err.into());
         };
         let mut builder = GitignoreBuilder::new(cwd);
+        builder.set_reader(self.ig_builder.ignore_file_reader());
         let mut errs = PartialErrorBuilder::default();
-        errs.maybe_push(builder.add(path));
+        let err = builder.add(path);
+        if err.as_ref().is_some_and(Error::is_ignore_reader_failure) {
+            return err;
+        }
+        errs.maybe_push(err);
         match builder.build() {
             Ok(gi) => {
                 self.ig_builder.add_ignore(gi);
@@ -1068,9 +1089,9 @@ impl WalkBuilder {
     /// Yields only entries which satisfy the given predicate and skips
     /// descending into directories that do not satisfy the given predicate.
     ///
-    /// The predicate is applied to all entries. If the predicate is
-    /// true, iteration carries on as normal. If the predicate is false, the
-    /// entry is ignored and if it is a directory, it is not descended into.
+    /// Explicit roots (including standard input) are exempt. The predicate
+    /// runs on other entries that pass the built-in filters. If the predicate
+    /// is false, the entry is ignored and, for a directory, not descended into.
     ///
     /// Note that the errors for reading entries that may not satisfy the
     /// predicate will still be yielded.
@@ -1154,7 +1175,9 @@ pub struct Walk {
     it: Option<WalkEventIter>,
     ig_root: Ignore,
     ig: Ignore,
+    initial_error: Option<Error>,
     max_depth: Option<usize>,
+    min_depth: Option<usize>,
     max_filesize: Option<u64>,
     skip: Option<Arc<Handle>>,
     filter: Option<Filter>,
@@ -1179,6 +1202,18 @@ impl Walk {
         paths: I,
     ) -> Walk {
         WalkBuilder::from_iter(paths).build()
+    }
+
+    fn within_min_depth(&self, depth: usize) -> bool {
+        self.min_depth.is_none_or(|min| depth >= min)
+    }
+
+    fn report_error(&mut self, err: Error) -> Result<DirEntry, Error> {
+        if err.is_ignore_reader_failure() {
+            self.it = None;
+            self.its = Vec::new().into_iter();
+        }
+        Err(err)
     }
 
     fn skip_entry(&self, ent: &DirEntry) -> Result<bool, Error> {
@@ -1225,6 +1260,9 @@ impl Iterator for Walk {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Result<DirEntry, Error>> {
+        if let Some(err) = self.initial_error.take() {
+            return Some(self.report_error(err));
+        }
         loop {
             let ev = match self.it.as_mut().and_then(|it| it.next()) {
                 Some(ev) => ev,
@@ -1232,7 +1270,9 @@ impl Iterator for Walk {
                     match self.its.next() {
                         None => return None,
                         Some((_, None)) => {
-                            return Some(Ok(DirEntry::new_stdin()));
+                            if self.within_min_depth(0) {
+                                return Some(Ok(DirEntry::new_stdin()));
+                            }
                         }
                         Some((path, Some(it))) => {
                             self.it = Some(it);
@@ -1240,7 +1280,7 @@ impl Iterator for Walk {
                                 let (ig, err) = self.ig_root.add_parents(path);
                                 self.ig = ig;
                                 if let Some(err) = err {
-                                    return Some(Err(err));
+                                    return Some(self.report_error(err));
                                 }
                             } else {
                                 self.ig = self.ig_root.clone();
@@ -1275,30 +1315,39 @@ impl Iterator for Walk {
                 }
                 Ok(WalkEvent::Dir(ent)) => {
                     let mut ent = DirEntry::new_walkdir(ent, None);
-                    let should_skip = match self.skip_entry(&ent) {
-                        Err(err) => return Some(Err(err)),
-                        Ok(should_skip) => should_skip,
-                    };
-                    if should_skip {
-                        self.it.as_mut().unwrap().it.skip_current_dir();
-                        // Still need to push this on the stack because
-                        // we'll get a WalkEvent::Exit event for this dir.
-                        // Its ignore files cannot apply to any visited entry.
-                        let (igtmp, _) =
-                            self.ig.add_child_with_entries(ent.path(), &[]);
-                        self.ig = igtmp;
-                        continue;
-                    }
-                    let (igtmp, err) = if self.max_depth == Some(ent.depth()) {
-                        self.ig.add_child_with_entries(ent.path(), &[])
+                    let skip = self.skip_entry(&ent);
+                    let at_max = self.max_depth == Some(ent.depth());
+                    if !matches!(skip, Ok(false)) || at_max {
+                        let events = self.it.as_mut().unwrap();
+                        if !matches!(skip, Ok(false)) && !at_max {
+                            events.it.skip_current_dir();
+                        }
+                        // This entry has no ignore frame. Suppress its Exit,
+                        // even on an error after WalkDir yielded the entry.
+                        events.depth -= 1;
+                        match skip {
+                            Err(err) => return Some(Err(err)),
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                        }
                     } else {
-                        self.ig.add_child(ent.path())
-                    };
-                    self.ig = igtmp;
-                    ent.err = err;
-                    return Some(Ok(ent));
+                        let (ig, err) = self.ig.add_child(ent.path());
+                        if let Some(err) = err {
+                            if err.is_ignore_reader_failure() {
+                                return Some(self.report_error(err));
+                            }
+                            ent.err = Some(err);
+                        }
+                        self.ig = ig;
+                    }
+                    if self.within_min_depth(ent.depth()) {
+                        return Some(Ok(ent));
+                    }
                 }
                 Ok(WalkEvent::File(ent)) => {
+                    if !self.within_min_depth(ent.depth()) {
+                        continue;
+                    }
                     let ent = DirEntry::new_walkdir(ent, None);
                     let should_skip = match self.skip_entry(&ent) {
                         Err(err) => return Some(Err(err)),
@@ -1507,6 +1556,12 @@ impl WalkParallel {
         let mut stack = vec![];
         {
             let mut visitor = builder.build();
+            if self.paths.len() > 0 {
+                if let Some(err) = self.ig_root.initialization_error() {
+                    visitor.visit(Err(err));
+                    return;
+                }
+            }
             let mut paths = Vec::new().into_iter();
             std::mem::swap(&mut paths, &mut self.paths);
             // Send the initial set of root paths to the pool of workers. Note
@@ -1530,7 +1585,7 @@ impl WalkParallel {
                             }
                         }
                     };
-                    match DirEntryRaw::from_path(0, path, false) {
+                    match DirEntryRaw::from_root(path) {
                         Ok(dent) => {
                             (DirEntry::new_raw(dent, None), root_device)
                         }
@@ -1620,12 +1675,6 @@ struct Work {
     root_device: Option<u64>,
 }
 
-#[derive(Default)]
-struct ReadDirResult {
-    entries: Vec<fs::DirEntry>,
-    errors: Vec<Error>,
-}
-
 impl Work {
     /// Returns true if and only if this work item is a directory.
     fn is_dir(&self) -> bool {
@@ -1652,48 +1701,25 @@ impl Work {
         err
     }
 
-    /// Adds ignore rules for this directory without reading its contents.
-    fn add_ignore(&mut self) {
-        let (ig, err) = self.ignore.add_child(self.dent.path());
-        self.ignore = ig;
-        self.dent.err = err;
-    }
-
-    /// Reads the directory contents of this work item and adds ignore
-    /// rules for this directory.
+    /// Open the directory and load rules that can apply to its children.
     ///
-    /// If there was a problem with reading the directory contents, then
-    /// an error is returned. If there was a problem reading the ignore
-    /// rules for this directory, then the error is attached to this
-    /// work item's directory entry.
-    fn read_dir(&mut self) -> Result<ReadDirResult, Error> {
-        let readdir = match fs::read_dir(self.dent.path()) {
-            Ok(readdir) => readdir,
-            Err(err) => {
-                let err = Error::from(err)
-                    .with_path(self.dent.path())
-                    .with_depth(self.dent.depth());
+    /// The iterator stays unconsumed until the visitor chooses to descend.
+    /// Nonfatal rule errors remain attached to the directory entry.
+    fn read_dir(&mut self) -> Result<fs::ReadDir, Error> {
+        let readdir = fs::read_dir(self.dent.path()).map_err(|err| {
+            Error::from(err)
+                .with_path(self.dent.path())
+                .with_depth(self.dent.depth())
+        })?;
+        let (ig, err) = self.ignore.add_child(self.dent.path());
+        if let Some(err) = err {
+            if err.is_ignore_reader_failure() {
                 return Err(err);
             }
-        };
-        // Actually descend into the directory and read its contents
-        let mut result = ReadDirResult::default();
-        for entry in readdir {
-            match entry {
-                Ok(entry) => result.entries.push(entry),
-                Err(err) => result.errors.push(
-                    Error::from(err)
-                        .with_path(self.dent.path())
-                        .with_depth(self.dent.depth() + 1),
-                ),
-            }
+            self.dent.err = Some(err);
         }
-        let (ig, err) = self
-            .ignore
-            .add_child_with_entries(self.dent.path(), &result.entries);
         self.ignore = ig;
-        self.dent.err = err;
-        Ok(result)
+        Ok(readdir)
     }
 }
 
@@ -1835,9 +1861,13 @@ impl<'s> Worker<'s> {
             };
         }
         if let Some(err) = work.add_parents() {
+            let fatal = err.is_ignore_reader_failure();
+            if fatal {
+                self.quit_now();
+            }
             let state = self.visitor.visit(Err(err));
-            if state.is_quit() {
-                return state;
+            if fatal || state.is_quit() {
+                return WalkState::Quit;
             }
         }
 
@@ -1864,51 +1894,64 @@ impl<'s> Worker<'s> {
         // In that case we still want to provide the closure with a valid
         // entry before passing the error value.
         let depth = work.dent.depth();
+        if self.is_quit_now() {
+            return WalkState::Quit;
+        }
         let readdir = if descend && self.max_depth.is_none_or(|m| depth < m) {
-            Some(work.read_dir())
+            match work.read_dir() {
+                Err(err) if err.is_ignore_reader_failure() => {
+                    self.quit_now();
+                    self.visitor.visit(Err(err));
+                    return WalkState::Quit;
+                }
+                result => Some(result),
+            }
         } else {
-            work.add_ignore();
             None
         };
+        if self.is_quit_now() {
+            return WalkState::Quit;
+        }
+        let dir_path = work.dent.path().to_path_buf();
         if should_visit {
             let state = self.visitor.visit(Ok(work.dent));
             if !state.is_continue() {
                 return state;
             }
         }
-        if !descend {
-            return WalkState::Skip;
-        }
 
         let readdir = match readdir {
             Some(readdir) => readdir,
             None => return WalkState::Skip,
         };
-        let readdir = match readdir {
+        let mut readdir = match readdir {
             Ok(readdir) => readdir,
             Err(err) => {
                 return self.visitor.visit(Err(err));
             }
         };
 
-        for result in readdir.entries {
-            let state = self.generate_work(
-                &work.ignore,
-                depth + 1,
-                work.root_device,
-                result,
-            );
+        while !self.is_quit_now() {
+            let state = match readdir.next() {
+                None => return WalkState::Continue,
+                Some(Ok(entry)) => self.generate_work(
+                    &work.ignore,
+                    depth + 1,
+                    work.root_device,
+                    entry,
+                ),
+                Some(Err(err)) => {
+                    let err = Error::from(err)
+                        .with_path(&dir_path)
+                        .with_depth(depth + 1);
+                    self.visitor.visit(Err(err))
+                }
+            };
             if state.is_quit() {
                 return state;
             }
         }
-        for err in readdir.errors {
-            let state = self.visitor.visit(Err(err));
-            if state.is_quit() {
-                return state;
-            }
-        }
-        WalkState::Continue
+        WalkState::Quit
     }
 
     /// Decides whether to submit the given directory entry as a file to
@@ -1981,13 +2024,15 @@ impl<'s> Worker<'s> {
             } else {
                 false
             };
-        let should_skip_filtered =
-            if let Some(Filter(predicate)) = &self.filter {
-                !predicate(&dent)
-            } else {
-                false
-            };
-        if !should_skip_filesize && !should_skip_filtered {
+        if should_skip_filesize {
+            return WalkState::Continue;
+        }
+        if let Some(Filter(predicate)) = &self.filter {
+            if self.is_quit_now() || !predicate(&dent) {
+                return WalkState::Continue;
+            }
+        }
+        if !self.is_quit_now() {
             self.send(Work { dent, ignore: ig.clone(), root_device });
         }
         WalkState::Continue
@@ -2555,17 +2600,377 @@ mod tests {
         wfile(leaf.join(".ignore"), "{invalid\n");
 
         let mut builder = WalkBuilder::new(td.path());
-        builder.max_depth(Some(1));
-        let entry = builder
-            .build()
-            .find_map(|result| {
-                let entry = result.unwrap();
-                (entry.path() == leaf).then_some(entry)
-            })
-            .unwrap();
-
-        assert!(entry.error().is_none());
+        let reader = Arc::new(ProbeReader::default());
+        builder
+            .standard_filters(false)
+            .ignore(true)
+            .ignore_file_reader(reader.clone())
+            .max_depth(Some(1));
+        let mut entries = builder.build().collect::<Result<Vec<_>, _>>().unwrap();
+        entries.extend(walk_collect_entries_parallel(&builder));
+        assert_eq!(entries.iter().filter(|entry| entry.path() == leaf).count(), 2);
+        for entry in entries {
+            assert!(entry.error().is_none());
+        }
+        assert!(!reader.files.lock().unwrap().contains(&leaf.join(".ignore")));
         assert_paths(td.path(), &builder, &["leaf"]);
+    }
+
+    #[derive(Debug, Default)]
+    struct ProbeReader {
+        files: Mutex<Vec<std::path::PathBuf>>,
+        deny: Option<std::path::PathBuf>,
+        cancel: Option<std::path::PathBuf>,
+        checks_left: Mutex<usize>,
+    }
+
+    impl crate::gitignore::IgnoreFileReader for ProbeReader {
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.files.lock().unwrap().push(path.to_owned());
+            if self.deny.as_deref() == Some(path) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            let data = fs::read(path)?;
+            if self.cancel.as_deref() == Some(path) {
+                // Fail after one completed rule and before the second.
+                *self.checks_left.lock().unwrap() = 3;
+            }
+            Ok(data)
+        }
+
+        fn check(&self) -> std::io::Result<()> {
+            let mut left = self.checks_left.lock().unwrap();
+            if *left == 0 {
+                return Ok(());
+            }
+            *left -= 1;
+            if *left == 0 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn explicit_ignore_uses_reader_and_does_not_apply_on_rejection() {
+        let td = tmpdir();
+        let root = td.path().join("root");
+        mkdirp(&root);
+        wfile(root.join("listed"), "");
+        let file = td.path().join("explicit");
+        wfile(&file, "listed\n");
+        let reader = Arc::new(ProbeReader {
+            deny: Some(file.clone()),
+            ..ProbeReader::default()
+        });
+        let mut builder = WalkBuilder::new(&root);
+        builder.standard_filters(false).current_dir(root.clone());
+        builder.ignore_file_reader(reader.clone());
+        assert!(builder.add_ignore(&file).unwrap().is_ignore_reader_failure());
+        assert_eq!(*reader.files.lock().unwrap(), [file]);
+        assert_paths(&root, &builder, &["listed"]);
+    }
+
+    #[test]
+    fn reader_interruption_stops_walks_and_is_not_cached() {
+        let td = tmpdir();
+        let root = td.path().join("root");
+        let leaf = root.join("leaf");
+        let ignore = leaf.join(".ignore");
+        mkdirp(&leaf);
+        wfile(&ignore, "first\nsecond\n");
+        wfile(leaf.join("third"), "");
+
+        let reader = Arc::new(ProbeReader {
+            cancel: Some(ignore.clone()),
+            ..ProbeReader::default()
+        });
+        let mut builder = WalkBuilder::new(&root);
+        builder.standard_filters(false).ignore(true).threads(1);
+        builder.ignore_file_reader(reader.clone());
+        let mut walk = builder.build();
+        assert_eq!(walk.next().unwrap().unwrap().path(), root);
+        assert!(walk.next().unwrap().unwrap_err().is_ignore_reader_failure());
+        assert!(walk.next().is_none());
+
+        let results = Mutex::new((Vec::new(), 0));
+        builder.build_parallel().run(|| {
+            let results = &results;
+            Box::new(move |result| {
+                let mut results = results.lock().unwrap();
+                match result {
+                    Ok(entry) => results.0.push(entry.into_path()),
+                    Err(err) => {
+                        assert!(err.is_ignore_reader_failure(), "{err}");
+                        results.1 += 1;
+                    }
+                }
+                WalkState::Continue
+            })
+        });
+        assert_eq!(results.into_inner().unwrap(), (vec![root], 1));
+
+        let mut matcher = builder.build_matchers().pop().unwrap();
+        for _ in 0..2 {
+            let (result, err) = matcher.matched_with_errors("leaf/third", false);
+            assert!(result.is_ignore());
+            assert!(err.unwrap().is_ignore_reader_failure());
+        }
+        let reads = reader.files.lock().unwrap();
+        assert_eq!(reads.iter().filter(|path| **path == ignore).count(), 4);
+    }
+
+    #[test]
+    fn min_depth_filters_and_keeps_serial_stack_balanced() {
+        let td = tmpdir();
+        let root = td.path().join("root");
+        mkdirp(root.join(".hidden"));
+        mkdirp(root.join("visible"));
+        wfile(root.join(".ignore"), "secret\n");
+        wfile(root.join("secret"), "");
+        wfile(root.join(".hidden/leaked"), "");
+        wfile(root.join("visible/file"), "");
+        let mut builder = WalkBuilder::new(&root);
+        builder.git_global(false).min_depth(Some(1));
+        assert_paths(&root, &builder, &["visible", "visible/file"]);
+        builder.min_depth(Some(2));
+        assert_paths(&root, &builder, &["visible/file"]);
+
+        let flat = td.path().join("flat");
+        mkdirp(&flat);
+        wfile(flat.join("file"), "");
+        let mut builder = WalkBuilder::new(&flat);
+        builder.standard_filters(false).min_depth(Some(1));
+        let mut walk = builder.build();
+        assert_eq!(walk.next().unwrap().unwrap().path(), flat.join("file"));
+        assert!(walk.next().is_none());
+        assert!(walk.next().is_none());
+    }
+
+    #[test]
+    fn stdin_has_depth_zero_in_both_modes() {
+        let mut builder = WalkBuilder::new("-");
+        builder.git_global(false);
+        assert!(builder.build().next().unwrap().unwrap().is_stdin());
+        let entries = walk_collect_entries_parallel(&builder);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_stdin());
+
+        builder.min_depth(Some(1));
+        assert!(builder.build().next().is_none());
+        assert!(walk_collect_entries_parallel(&builder).is_empty());
+    }
+
+    #[test]
+    fn explicit_roots_are_not_filtered_and_size_rejection_precedes_predicate() {
+        let td = tmpdir();
+        wfile_size(td.path().join("large"), 9);
+        wfile_size(td.path().join("small"), 1);
+
+        let mut builder = WalkBuilder::new(td.path());
+        builder
+            .standard_filters(false)
+            .max_filesize(Some(8))
+            .filter_entry(|entry| {
+                assert_eq!(entry.file_name(), OsStr::new("small"));
+                false
+            });
+        let entries = builder.build().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), td.path());
+        let entries = walk_collect_entries_parallel(&builder);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), td.path());
+    }
+
+    #[test]
+    fn parallel_checks_quit_while_generating_child_work() {
+        let td = tmpdir();
+        wfile(td.path().join(".ignore"), "{invalid\n");
+        for i in 0..32 {
+            wfile(td.path().join(format!("file-{i}")), "");
+        }
+        let mut builder = WalkBuilder::new(td.path());
+        builder.standard_filters(false).ignore(true).hidden(true);
+        let quit = Arc::new(super::AtomicBool::new(false));
+        let called = Arc::new(super::AtomicUsize::new(0));
+        let filter_quit = quit.clone();
+        let filter_called = called.clone();
+        builder.filter_entry(move |_| {
+            filter_called.fetch_add(1, super::AtomicOrdering::SeqCst);
+            // Like a peer's Quit, arriving while this worker is generating.
+            filter_quit.store(true, super::AtomicOrdering::SeqCst);
+            true
+        });
+        let root = || {
+            DirEntry::new_raw(
+                super::DirEntryRaw::from_root(td.path().to_owned()).unwrap(),
+                None,
+            )
+        };
+        let worker = |visitor: super::FnVisitor<'static>| super::Worker {
+            visitor: Box::new(super::FnVisitorImp { visitor }),
+            stack: super::Stack::new_for_each_thread(1, vec![]).pop().unwrap(),
+            quit_now: quit.clone(),
+            active_workers: Arc::new(super::AtomicUsize::new(1)),
+            max_depth: None,
+            min_depth: None,
+            max_filesize: None,
+            follow_links: false,
+            skip: None,
+            filter: builder.filter.clone(),
+        };
+
+        for state in [WalkState::Skip, WalkState::Quit] {
+            let mut w = worker(Box::new(move |entry| {
+                assert!(entry.unwrap().error().is_some());
+                state
+            }));
+            assert_eq!(
+                w.run_one(super::Work {
+                    dent: root(),
+                    ignore: builder.build_ignore(),
+                    root_device: None,
+                }),
+                state
+            );
+            assert!(w.recv().is_none());
+        }
+        assert_eq!(called.load(super::AtomicOrdering::SeqCst), 0);
+
+        // Force the real device comparison to reject this directory without
+        // depending on the test machine having an accessible second volume.
+        let mut w = worker(Box::new(|entry| {
+            assert!(entry.unwrap().error().is_none());
+            WalkState::Continue
+        }));
+        let foreign = super::device_num(td.path()).unwrap() ^ 1;
+        assert_eq!(
+            w.run_one(super::Work {
+                dent: root(),
+                ignore: builder.build_ignore(),
+                root_device: Some(foreign),
+            }),
+            WalkState::Skip
+        );
+        assert_eq!(called.load(super::AtomicOrdering::SeqCst), 0);
+        assert!(w.recv().is_none());
+
+        let mut w = worker(Box::new(|entry| {
+            assert!(entry.unwrap().error().is_some());
+            WalkState::Continue
+        }));
+        assert_eq!(
+            w.run_one(super::Work {
+                dent: root(),
+                ignore: builder.build_ignore(),
+                root_device: None,
+            }),
+            WalkState::Quit
+        );
+        assert_eq!(called.load(super::AtomicOrdering::SeqCst), 1);
+        assert!(w.recv().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parallel_explicit_symlink_roots_keep_identity_and_target_type() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let td = tmpdir();
+        let file = td.path().join("file");
+        let file_link = td.path().join("file-link");
+        let dir = td.path().join("dir");
+        let dir_link = td.path().join("dir-link");
+        mkdirp(&dir);
+        wfile(&file, "target");
+        wfile(dir.join("child"), "");
+        if let Err(err) = symlink_file(&file, &file_link) {
+            if err.raw_os_error() == Some(1314) {
+                eprintln!("Windows symlink test requires Developer Mode or symlink privilege");
+                return;
+            }
+            panic!("could not create file symlink: {err}");
+        }
+        symlink_dir(&dir, &dir_link).unwrap();
+
+        for follow in [false, true] {
+            let mut builder = WalkBuilder::from_iter([&file_link, &dir_link]);
+            builder.standard_filters(false).follow_links(follow);
+            let entries = walk_collect_entries_parallel(&builder);
+            assert_eq!(entries.len(), 3);
+            for entry in entries {
+                assert_eq!(entry.path_is_symlink(), entry.depth() == 0);
+                let md = entry.metadata().unwrap();
+                assert!(!md.file_type().is_symlink());
+                assert_eq!(md.is_dir(), entry.path() == dir_link);
+                assert_eq!(md.file_type(), entry.file_type().unwrap());
+                if entry.path() == file_link {
+                    assert_eq!(md.len(), 6);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_case_ignore_sources_match_native_lookup() {
+        let td = tmpdir();
+        let root = td.path().join("root");
+        mkdirp(root.join(".GIT"));
+        wfile(root.join(".GITIGNORE"), "git-secret");
+        wfile(root.join(".IGNORE"), "secret");
+        wfile(root.join(".CUSTOM"), "custom-secret");
+        wfile(root.join("git-secret"), "");
+        wfile(root.join("secret"), "");
+        wfile(root.join("custom-secret"), "");
+        wfile(root.join("visible"), "");
+        let mut builder = WalkBuilder::new(&root);
+        builder.git_global(false).add_custom_ignore_filename(".custom");
+        if root.join(".ignore").exists() {
+            eprintln!("observed case-insensitive lookup for fixture");
+            assert_paths(&root, &builder, &["visible"]);
+        } else {
+            assert_paths(
+                &root,
+                &builder,
+                &["visible", "git-secret", "secret", "custom-secret"],
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn serial_directory_identity_error_does_not_pop_parent_rules() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let td = tmpdir();
+        let root = td.path().join("root");
+        let gone = root.join("a-gone");
+        mkdirp(&gone);
+        wfile(root.join(".ignore"), "z-secret\n");
+        wfile(root.join("z-secret"), "");
+        wfile(root.join("b-kept"), "");
+        let capture = td.path().join("capture");
+        wfile(&capture, "");
+
+        let moved = AtomicBool::new(false);
+        let mut builder = WalkBuilder::new(&root);
+        builder.git_global(false).sort_by_file_name(move |a, b| {
+            // WalkDir snapshots entries before invoking the sort comparison.
+            if !moved.swap(true, Ordering::SeqCst) {
+                fs::remove_dir(&gone).unwrap();
+            }
+            a.cmp(b)
+        });
+        builder.skip = Some(Arc::new(same_file::Handle::from_path(capture).unwrap()));
+
+        let mut walk = builder.build();
+        assert_eq!(walk.next().unwrap().unwrap().path(), root);
+        assert!(walk.next().unwrap().unwrap_err().is_io());
+        assert_eq!(walk.next().unwrap().unwrap().file_name(), "b-kept");
+        assert!(walk.next().is_none());
+        assert!(walk.next().is_none());
     }
 
     #[test]

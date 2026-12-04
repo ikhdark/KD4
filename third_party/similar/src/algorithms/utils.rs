@@ -3,8 +3,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 use core::hash::{Hash, Hasher};
-use core::ops::{Add, Index, Range};
+use core::ops::{Index, Range};
 
+use crate::algorithms::DiffHook;
+use crate::deadline_support::{Instant, deadline_exceeded};
 use crate::types::int_key_map_with_capacity;
 
 /// A small bucket that stores its first value inline.
@@ -37,13 +39,48 @@ impl<T> HashBucket<T> {
         core::iter::once(&self.first).chain(self.rest.iter())
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        core::iter::once(&mut self.first).chain(self.rest.iter_mut())
+    pub(crate) fn find_at_deadline(
+        &self,
+        deadline: Option<Instant>,
+        mut predicate: impl FnMut(&T) -> bool,
+    ) -> Option<Option<&T>> {
+        if deadline.is_none() {
+            return Some(self.iter().find(|item| predicate(item)));
+        }
+        for (i, item) in self.iter().enumerate() {
+            if check_deadline(deadline, i) {
+                return None;
+            }
+            if predicate(item) {
+                return Some(Some(item));
+            }
+        }
+        Some(None)
     }
 
-    pub(crate) fn into_iter(self) -> impl Iterator<Item = T> {
-        core::iter::once(self.first).chain(self.rest)
+}
+
+#[test]
+#[cfg(feature = "std")]
+fn test_collision_bucket_checks_deadline_during_scan() {
+    use core::time::Duration;
+    let mut bucket = HashBucket::new(0);
+    for i in 1..4096 {
+        bucket.push(i);
     }
+    let until = Instant::now() + Duration::from_millis(200);
+    let mut comparisons = 0;
+    let found = bucket.find_at_deadline(Some(until), |_| {
+        comparisons += 1;
+        if comparisons == 100 {
+            while let Some(wait) = until.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait + Duration::from_millis(1));
+            }
+        }
+        false
+    });
+    assert!(found.is_none());
+    assert!((100..=256).contains(&comparisons));
 }
 
 /// Utility function to check if a range is empty that works on older rust versions
@@ -304,7 +341,7 @@ pub(crate) fn stable_hash<T: Hash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
-/// Represents an item in the vector returned by [`unique`].
+/// Represents a unique item in a lookup, together with its original index.
 ///
 /// It compares like the underlying item does it was created from but
 /// carries the index it was originally created from.
@@ -372,50 +409,56 @@ where
     }
 }
 
-/// Returns only unique items in the sequence as vector.
-///
-/// Each item is wrapped in a [`UniqueItem`] so that both the value and the
-/// index can be extracted.
-pub fn unique<Idx>(lookup: &Idx, range: Range<usize>) -> Vec<UniqueItem<'_, Idx>>
+/// Returns unique items in their original order. The flags keep iteration
+/// ordered without an uninterruptible sort of the hash-map entries.
+pub(crate) fn unique_at_deadline<Idx>(
+    lookup: &Idx,
+    range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Option<Vec<UniqueItem<'_, Idx>>>
 where
     Idx: Index<usize> + ?Sized,
     Idx::Output: Hash + Eq,
 {
-    // We key buckets by hash to stay compatible with both HashMap and
-    // BTreeMap backends without requiring `Idx::Output: Ord`.
-    let mut by_hash =
-        int_key_map_with_capacity::<u64, HashBucket<(usize, Option<usize>)>>(range.len());
-    for index in range {
-        let hash = stable_hash(&lookup[index]);
-        let Some(bucket) = by_hash.get_mut(&hash) else {
-            by_hash.insert(hash, HashBucket::new((index, Some(index))));
-            continue;
-        };
-
-        let mut found = false;
-        for (representative, unique_index) in bucket.iter_mut() {
-            if lookup[index] == lookup[*representative] {
-                if unique_index.is_some() {
-                    *unique_index = None;
-                }
-                found = true;
-                break;
-            }
+    if deadline_exceeded(deadline) {
+        return None;
+    }
+    // Bucketing by hash works with both the HashMap and BTreeMap backends.
+    let mut by_hash = int_key_map_with_capacity::<u64, HashBucket<usize>>(range.len());
+    let mut is_unique = alloc::vec![false; range.len()];
+    let mut unique_count = 0;
+    for (step, index) in range.clone().enumerate() {
+        if check_deadline(deadline, step) {
+            return None;
         }
-
-        if !found {
-            bucket.push((index, Some(index)));
+        let hash = stable_hash(&lookup[index]);
+        if let Some(bucket) = by_hash.get_mut(&hash) {
+            if let Some(&representative) = bucket.find_at_deadline(deadline, |&rep| lookup[index] == lookup[rep])? {
+                let was_unique = &mut is_unique[representative - range.start];
+                unique_count -= usize::from(*was_unique);
+                *was_unique = false;
+            } else {
+                bucket.push(index);
+                is_unique[step] = true;
+                unique_count += 1;
+            }
+        } else {
+            by_hash.insert(hash, HashBucket::new(index));
+            is_unique[step] = true;
+            unique_count += 1;
         }
     }
 
-    let mut rv = by_hash
-        .into_values()
-        .flat_map(|bucket| bucket.into_iter())
-        .filter_map(|(_, unique_index)| unique_index)
-        .map(|index| UniqueItem { lookup, index })
-        .collect::<Vec<_>>();
-    rv.sort_by_key(|a| a.original_index());
-    rv
+    let mut result = Vec::with_capacity(unique_count);
+    for (i, index) in range.enumerate() {
+        if check_deadline(deadline, i) {
+            return None;
+        }
+        if is_unique[i] {
+            result.push(UniqueItem { lookup, index });
+        }
+    }
+    Some(result)
 }
 
 /// Given two lookups and ranges calculates the length of the common prefix.
@@ -467,6 +510,106 @@ where
         .count()
 }
 
+/// Check long loops at bounded intervals without consulting the clock on the
+/// no-deadline path.
+#[inline]
+pub(crate) fn check_deadline(deadline: Option<Instant>, step: usize) -> bool {
+    step & 255 == 0 && deadline_exceeded(deadline)
+}
+
+pub(crate) fn common_edge_len<Old, New>(
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+    reverse: bool,
+) -> usize
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize> + ?Sized,
+    New::Output: PartialEq<Old::Output>,
+{
+    if deadline.is_none() {
+        return if reverse {
+            common_suffix_len(old, old_range, new, new_range)
+        } else {
+            common_prefix_len(old, old_range, new, new_range)
+        };
+    }
+    (0..old_range.len().min(new_range.len()))
+        .take_while(|&i| {
+            if check_deadline(deadline, i) {
+                return false;
+            }
+            if reverse {
+                new[new_range.end - 1 - i] == old[old_range.end - 1 - i]
+            } else {
+                new[new_range.start + i] == old[old_range.start + i]
+            }
+        })
+        .count()
+}
+
+pub(crate) fn emit_unmatched<D: DiffHook>(
+    d: &mut D,
+    old: Range<usize>,
+    new: Range<usize>,
+) -> Result<(), D::Error> {
+    if !old.is_empty() {
+        d.delete(old.start, old.len(), new.start)?;
+    }
+    if !new.is_empty() {
+        d.insert(old.start, new.start, new.len())?;
+    }
+    Ok(())
+}
+
+/// Match the first occurrence after callers have trimmed known equal edges.
+/// Return false without emitting anything if there is no match or time runs out.
+pub(crate) fn emit_singleton<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<bool, D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize> + ?Sized,
+    New::Output: PartialEq<Old::Output>,
+    D: DiffHook,
+{
+    debug_assert!(old_range.len().min(new_range.len()) == 1);
+    if old_range.len() == 1 {
+        for (i, ni) in new_range.clone().enumerate() {
+            if check_deadline(deadline, i) {
+                break;
+            }
+            if new[ni] == old[old_range.start] {
+                emit_unmatched(d, old_range.start..old_range.start, new_range.start..ni)?;
+                d.equal(old_range.start, ni, 1)?;
+                emit_unmatched(d, old_range.end..old_range.end, ni + 1..new_range.end)?;
+                return Ok(true);
+            }
+        }
+    } else {
+        for (i, oi) in old_range.clone().enumerate() {
+            if check_deadline(deadline, i) {
+                break;
+            }
+            if new[new_range.start] == old[oi] {
+                emit_unmatched(d, old_range.start..oi, new_range.start..new_range.start)?;
+                d.equal(oi, new_range.start, 1)?;
+                emit_unmatched(d, oi + 1..old_range.end, new_range.end..new_range.end)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 struct OffsetLookup<Int> {
     offset: usize,
     vec: Vec<Int>,
@@ -516,9 +659,16 @@ pub struct IdentifyDistinct<Int> {
 
 impl<Int> IdentifyDistinct<Int>
 where
-    Int: Add<Output = Int> + From<u8> + Default + Copy,
+    Int: Copy + TryFrom<usize> + TryInto<usize>,
 {
-    /// Creates an int hasher for two sequences.
+    /// Remaps two sequences to dense IDs starting at zero.
+    ///
+    /// Same-side and cross-side equality must describe a common equivalence
+    /// relation. The two sides may use different hashes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a needed ID cannot round-trip through `Int`.
     pub fn new<Old, New>(
         old: &Old,
         old_range: Range<usize>,
@@ -531,7 +681,23 @@ where
         New: Index<usize> + ?Sized,
         New::Output: Eq + Hash + PartialEq<Old::Output>,
     {
-        Self::build(old, old_range, new, new_range, false)
+        Self::build(old, old_range, new, new_range, false, false, None).unwrap()
+    }
+
+    #[cfg(feature = "text")]
+    pub(crate) fn new_same_at_deadline<Old, New>(
+        old: &Old,
+        old_range: Range<usize>,
+        new: &New,
+        new_range: Range<usize>,
+        deadline: Option<Instant>,
+    ) -> Option<Self>
+    where
+        Old: Index<usize> + ?Sized,
+        Old::Output: Eq + Hash,
+        New: Index<usize, Output = Old::Output> + ?Sized,
+    {
+        Self::build(old, old_range, new, new_range, false, true, deadline)
     }
 
     /// Like [`new`](Self::new), but every value that only occurs in `new`
@@ -541,6 +707,7 @@ where
     /// Hunt, Histogram) never need to tell two new-only values apart, and
     /// skipping them keeps the map proportional to the old side.  This is
     /// not suitable for Patience, which needs uniqueness within `new`.
+    #[cfg(test)]
     pub(crate) fn new_matching_old<Old, New>(
         old: &Old,
         old_range: Range<usize>,
@@ -553,16 +720,36 @@ where
         New: Index<usize> + ?Sized,
         New::Output: Eq + Hash + PartialEq<Old::Output>,
     {
-        Self::build(old, old_range, new, new_range, true)
+        Self::build(old, old_range, new, new_range, true, false, None).unwrap()
     }
 
-    fn build<Old, New>(
+    #[cfg(feature = "text")]
+    pub(crate) fn new_matching_old_same_at_deadline<Old, New>(
+        old: &Old,
+        old_range: Range<usize>,
+        new: &New,
+        new_range: Range<usize>,
+        deadline: Option<Instant>,
+    ) -> Option<Self>
+    where
+        Old: Index<usize> + ?Sized,
+        Old::Output: Eq + Hash,
+        New: Index<usize, Output = Old::Output> + ?Sized,
+    {
+        Self::build(old, old_range, new, new_range, true, true, deadline)
+    }
+
+    // Only pass shared_hash when both lookups have the same output type.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build<Old, New>(
         old: &Old,
         old_range: Range<usize>,
         new: &New,
         new_range: Range<usize>,
         collapse_new_only: bool,
-    ) -> Self
+        shared_hash: bool,
+        deadline: Option<Instant>,
+    ) -> Option<Self>
     where
         Old: Index<usize> + ?Sized,
         Old::Output: Eq + Hash,
@@ -575,69 +762,103 @@ where
             New(usize),
         }
 
+        if deadline_exceeded(deadline) {
+            return None;
+        }
         let mut map =
             int_key_map_with_capacity::<u64, HashBucket<(Representative, Int)>>(old_range.len());
         let mut old_seq = Vec::with_capacity(old_range.len());
         let mut new_seq = Vec::with_capacity(new_range.len());
-        let mut next_id = Int::default();
-        let mut old_distinct = 0usize;
-        let step = Int::from(1);
+        let mut next_id = 0usize;
+        let mut old_representatives = Vec::new();
         let old_start = old_range.start;
         let new_start = new_range.start;
 
-        for idx in old_range {
+        let checked_id = |raw| match Int::try_from(raw) {
+            Ok(id) if matches!(id.try_into(), Ok(round_trip) if round_trip == raw) => id,
+            _ => panic!("IdentifyDistinct identifier does not fit the chosen type"),
+        };
+        let allocate_id = |next_id: &mut usize| {
+            let id = checked_id(*next_id);
+            *next_id = next_id.checked_add(1).expect("IdentifyDistinct count overflow");
+            id
+        };
+
+        for (work, idx) in old_range.enumerate() {
+            if check_deadline(deadline, work) {
+                return None;
+            }
             let hash = stable_hash(&old[idx]);
             let id = if let Some(bucket) = map.get_mut(&hash) {
-                if let Some((_, id)) = bucket.iter().find(
+                if let Some((_, id)) = bucket.find_at_deadline(deadline,
                     |(rep, _)| matches!(rep, Representative::Old(rep_idx) if old[idx] == old[*rep_idx]),
-                ) {
+                )? {
                     *id
                 } else {
-                    let id = next_id;
-                    next_id = next_id + step;
-                    old_distinct += 1;
+                    let id = allocate_id(&mut next_id);
+                    if !shared_hash {
+                        old_representatives.push((idx, id));
+                    }
                     bucket.push((Representative::Old(idx), id));
                     id
                 }
             } else {
-                let id = next_id;
-                next_id = next_id + step;
-                old_distinct += 1;
+                let id = allocate_id(&mut next_id);
+                if !shared_hash {
+                    old_representatives.push((idx, id));
+                }
                 map.insert(hash, HashBucket::new((Representative::Old(idx), id)));
                 id
             };
             old_seq.push(id);
         }
 
-        let new_only_id = next_id;
-        if collapse_new_only {
-            next_id = next_id + step;
-        }
+        let old_distinct = next_id;
 
-        for idx in new_range {
+        for (work, idx) in new_range.enumerate() {
+            if check_deadline(deadline, work) {
+                return None;
+            }
             let hash = stable_hash(&new[idx]);
-            let found = map.get_mut(&hash).map(|bucket| {
+            let found = if let Some(bucket) = map.get_mut(&hash) {
                 let existing = bucket
-                    .iter()
-                    .find(|(rep, _)| match rep {
+                    .find_at_deadline(deadline, |(rep, _)| match rep {
                         Representative::Old(rep_idx) => new[idx] == old[*rep_idx],
                         Representative::New(rep_idx) => new[idx] == new[*rep_idx],
-                    })
+                    })?
                     .map(|(_, id)| *id);
-                (bucket, existing)
-            });
+                Some((bucket, existing))
+            } else {
+                None
+            };
+            // A bucket hit is always verified with equality. A miss only
+            // proves absence when the sides are known to share a hash domain.
+            if !shared_hash && !matches!(found, Some((_, Some(_)))) {
+                let mut old_id = None;
+                for (work, &(old_idx, id)) in old_representatives.iter().enumerate() {
+                    if check_deadline(deadline, work) {
+                        return None;
+                    }
+                    if new[idx] == old[old_idx] {
+                        old_id = Some(id);
+                        break;
+                    }
+                }
+                if let Some(id) = old_id {
+                    new_seq.push(id);
+                    continue;
+                }
+            }
             let id = match found {
                 Some((_, Some(id))) => id,
-                _ if collapse_new_only => new_only_id,
+                _ if collapse_new_only => checked_id(old_distinct),
                 Some((bucket, None)) => {
-                    let id = next_id;
-                    next_id = next_id + step;
+                    let id = allocate_id(&mut next_id);
                     bucket.push((Representative::New(idx), id));
                     id
                 }
                 None => {
-                    let id = next_id;
-                    next_id = next_id + step;
+                    let id = allocate_id(&mut next_id);
                     map.insert(hash, HashBucket::new((Representative::New(idx), id)));
                     id
                 }
@@ -645,7 +866,7 @@ where
             new_seq.push(id);
         }
 
-        IdentifyDistinct {
+        Some(IdentifyDistinct {
             old: OffsetLookup {
                 offset: old_start,
                 vec: old_seq,
@@ -655,14 +876,14 @@ where
                 vec: new_seq,
             },
             old_distinct,
-        }
+        })
     }
 
     /// Returns the number of distinct values that occur in the old lookup.
     ///
     /// Old values are numbered first, so exactly the identifiers below this
     /// count occur in the old lookup; values that only occur in the new
-    /// lookup have larger identifiers.
+    /// lookup have identifiers at or above it.
     pub(crate) fn old_distinct_count(&self) -> usize {
         self.old_distinct
     }
@@ -686,6 +907,60 @@ where
     pub fn new_range(&self) -> Range<usize> {
         self.new.offset..self.new.offset + self.new.vec.len()
     }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn identify_distinct_checks_capacity_before_reusing_ids() {
+    use alloc::vec::Vec;
+    use std::panic::catch_unwind;
+
+    let values = (0..257u16).collect::<Vec<_>>();
+    for count in [255, 256, 257] {
+        for split in [0, count / 2, count] {
+            let ids = catch_unwind(|| {
+                IdentifyDistinct::<u8>::new(&values, 0..split, &values, split..count)
+            });
+            if count == 257 {
+                assert!(ids.is_err(), "accepted 257 distinct IDs at split {split}");
+            } else {
+                let ids = ids.unwrap();
+                for i in 0..split {
+                    assert_eq!(usize::from(ids.old_lookup()[i]), i);
+                }
+                for i in split..count {
+                    assert_eq!(usize::from(ids.new_lookup()[i]), i);
+                }
+            }
+        }
+    }
+
+    // The new-only sentinel must not be converted unless it is used.
+    let old = &values[..256];
+    let existing = IdentifyDistinct::<u8>::new_matching_old(old, 0..256, old, 250..256);
+    assert_eq!(existing.new_lookup()[255], 255);
+    assert!(catch_unwind(|| {
+        IdentifyDistinct::<u8>::new_matching_old(old, 0..256, &values, 255..257)
+    }).is_err());
+
+    #[derive(Clone, Copy)]
+    struct Narrow(u8);
+    impl From<usize> for Narrow {
+        fn from(value: usize) -> Self {
+            Self(value as u8)
+        }
+    }
+    impl From<Narrow> for usize {
+        fn from(value: Narrow) -> Self {
+            value.0.into()
+        }
+    }
+    // Even a lossy converter that returns success cannot silently collide.
+    assert!(catch_unwind(|| {
+        IdentifyDistinct::<Narrow>::new(&values, 0..257, &values, 0..0)
+    }).is_err());
+    let ids = IdentifyDistinct::<Narrow>::new(&values, 0..256, &values, 255..256);
+    assert_eq!(ids.new_lookup()[255].0, 255);
 }
 
 #[test]
@@ -794,7 +1069,7 @@ fn test_stable_hash_quality() {
 
 #[test]
 fn test_unique() {
-    let u = unique(&vec!['a', 'b', 'c', 'd', 'd', 'b'], 0..6)
+    let u = unique_at_deadline(&vec!['a', 'b', 'c', 'd', 'd', 'b'], 0..6, None).unwrap()
         .into_iter()
         .map(|x| (*x.value(), x.original_index()))
         .collect::<Vec<_>>();

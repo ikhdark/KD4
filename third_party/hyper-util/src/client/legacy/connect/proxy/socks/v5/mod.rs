@@ -4,7 +4,9 @@ pub use errors::*;
 pub(super) mod messages;
 use messages::*;
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use http::Uri;
@@ -13,7 +15,7 @@ use tower_service::Service;
 
 use bytes::BytesMut;
 
-use super::{Handshaking, SocksError};
+use super::{Handshaking, SocksError, destination, read_message, resolve_local, send_message};
 
 /// Tunnel Proxy via SOCKSv5
 ///
@@ -26,23 +28,25 @@ pub struct SocksV5<C> {
     config: SocksConfig,
 }
 
-#[derive(Debug, Clone)]
-pub struct SocksConfig {
+#[derive(Clone)]
+struct SocksConfig {
     proxy: Uri,
-    proxy_auth: Option<(String, String)>,
+    proxy_auth: Option<Arc<(String, String)>>,
 
     local_dns: bool,
     optimistic: bool,
 }
 
-#[derive(Debug)]
-enum State {
-    SendingNegReq,
-    ReadingNegRes,
-    SendingAuthReq,
-    ReadingAuthRes,
-    SendingProxyReq,
-    ReadingProxyRes,
+impl fmt::Debug for SocksConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SocksConfig")
+            .field("proxy_host", &self.proxy.host())
+            .field("proxy_port", &self.proxy.port_u16())
+            .field("has_proxy_auth", &self.proxy_auth.is_some())
+            .field("local_dns", &self.local_dns)
+            .field("optimistic", &self.optimistic)
+            .finish()
+    }
 }
 
 impl<C> SocksV5<C> {
@@ -63,25 +67,26 @@ impl<C> SocksV5<C> {
 
     /// Use User/Pass authentication method during handshake.
     ///
-    /// Username and Password must be maximum of 255 characters each.
+    /// Each field may contain at most 255 bytes. Oversized credentials
+    /// cause the connector to return an authentication error before opening a connection.
     /// 0 length strings are allowed despite RFC prohibiting it. This is done for
     /// compatibility with server implementations that use empty credentials
     /// to allow returning error codes during IP authentication.
     pub fn with_auth(mut self, user: String, pass: String) -> Self {
-        self.config.proxy_auth = Some((user, pass));
+        self.config.proxy_auth = Some(Arc::new((user, pass)));
         self
     }
 
     /// Resolve domain names locally on the client, rather than on the proxy server.
     ///
     /// Disabled by default as local resolution of domain names can be detected as a
-    /// DNS leak.
+    /// DNS leak. Uses the first answer, without retrying other addresses.
     pub fn local_dns(mut self, local_dns: bool) -> Self {
         self.config.local_dns = local_dns;
         self
     }
 
-    /// Send all messages of the handshake optmistically (without waiting for server response).
+    /// Send all messages of the handshake optimistically (without waiting for server response).
     ///
     /// A typical SOCKS handshake with user/pass authentication takes 3 round trips Optimistic sending
     /// can reduce round trip times and dramatically increase speed of handshake at the cost of
@@ -107,135 +112,94 @@ impl SocksConfig {
         }
     }
 
-    async fn execute<T, E>(self, mut conn: T, host: String, port: u16) -> Result<T, SocksError<E>>
+    fn authentication(&self) -> Option<AuthenticationReq<'_>> {
+        self.proxy_auth
+            .as_deref()
+            .map(|(user, pass)| AuthenticationReq(user, pass))
+    }
+
+    async fn execute<T, E>(self, mut conn: T, mut address: Address) -> Result<T, SocksError<E>>
     where
         T: Read + Write + Unpin,
     {
-        let address = match host.parse::<IpAddr>() {
-            Ok(ip) => Address::Socket(SocketAddr::new(ip, port)),
-            Err(_) if host.len() <= 255 => {
-                if self.local_dns {
-                    let socket = (host, port)
-                        .to_socket_addrs()?
-                        .next()
-                        .ok_or(SocksError::DnsFailure)?;
-
-                    Address::Socket(socket)
-                } else {
-                    Address::Domain(host, port)
-                }
+        if self.local_dns {
+            if let Address::Domain(host, port) = address {
+                let socket = resolve_local(move || Ok((host, port).to_socket_addrs()?.next()))
+                    .await?
+                    .ok_or(SocksError::DnsFailure)?;
+                address = Address::Socket(socket);
             }
-            Err(_) => return Err(SocksV5Error::HostTooLong.into()),
-        };
+        }
 
-        let method = if self.proxy_auth.is_some() {
+        let auth = self.authentication();
+        let method = if auth.is_some() {
             AuthMethod::UserPass
         } else {
             AuthMethod::NoAuth
         };
+        let request = ProxyReq(&address);
+        let auth_len = auth.as_ref().map_or(0, AuthenticationReq::len);
+        let capacity = if self.optimistic {
+            3 + auth_len + request.len()
+        } else {
+            3.max(auth_len).max(request.len())
+        };
+        let mut send_buf = BytesMut::with_capacity(capacity);
+        // The largest server reply carries a 255-byte domain plus framing.
+        let mut recv_buf = [0; 262];
 
-        let mut recv_buf = BytesMut::with_capacity(513); // Max length of valid recievable message is 513 from Auth Request
-        let mut send_buf = BytesMut::with_capacity(262); // Max length of valid sendable message is 262 from Auth Response
-        let mut state = State::SendingNegReq;
-
-        loop {
-            match state {
-                State::SendingNegReq => {
-                    let req = NegotiationReq(&method);
-
-                    let start = send_buf.len();
-                    req.write_to_buf(&mut send_buf)?;
-                    crate::rt::write_all(&mut conn, &send_buf[start..]).await?;
-
-                    if self.optimistic {
-                        if method == AuthMethod::UserPass {
-                            state = State::SendingAuthReq;
-                        } else {
-                            state = State::SendingProxyReq;
-                        }
-                    } else {
-                        state = State::ReadingNegRes;
-                    }
-                }
-
-                State::ReadingNegRes => {
-                    let res: NegotiationRes = super::read_message(&mut conn, &mut recv_buf).await?;
-
-                    if res.0 == AuthMethod::NoneAcceptable {
-                        return Err(SocksV5Error::Auth(AuthError::Unsupported).into());
-                    }
-
-                    if res.0 != method {
-                        return Err(SocksV5Error::Auth(AuthError::MethodMismatch).into());
-                    }
-
-                    if self.optimistic {
-                        if res.0 == AuthMethod::UserPass {
-                            state = State::ReadingAuthRes;
-                        } else {
-                            state = State::ReadingProxyRes;
-                        }
-                    } else if res.0 == AuthMethod::UserPass {
-                        state = State::SendingAuthReq;
-                    } else {
-                        state = State::SendingProxyReq;
-                    }
-                }
-
-                State::SendingAuthReq => {
-                    let (user, pass) = self.proxy_auth.as_ref().unwrap();
-                    let req = AuthenticationReq(user, pass);
-
-                    let start = send_buf.len();
-                    req.write_to_buf(&mut send_buf)?;
-                    crate::rt::write_all(&mut conn, &send_buf[start..]).await?;
-
-                    if self.optimistic {
-                        state = State::SendingProxyReq;
-                    } else {
-                        state = State::ReadingAuthRes;
-                    }
-                }
-
-                State::ReadingAuthRes => {
-                    let res: AuthenticationRes =
-                        super::read_message(&mut conn, &mut recv_buf).await?;
-
-                    if !res.0 {
-                        return Err(SocksV5Error::Auth(AuthError::Failed).into());
-                    }
-
-                    if self.optimistic {
-                        state = State::ReadingProxyRes;
-                    } else {
-                        state = State::SendingProxyReq;
-                    }
-                }
-
-                State::SendingProxyReq => {
-                    let req = ProxyReq(&address);
-
-                    let start = send_buf.len();
-                    req.write_to_buf(&mut send_buf)?;
-                    crate::rt::write_all(&mut conn, &send_buf[start..]).await?;
-
-                    if self.optimistic {
-                        state = State::ReadingNegRes;
-                    } else {
-                        state = State::ReadingProxyRes;
-                    }
-                }
-
-                State::ReadingProxyRes => {
-                    let res: ProxyRes = super::read_message(&mut conn, &mut recv_buf).await?;
-
-                    if res.0 == Status::Success {
-                        return Ok(conn);
-                    } else {
-                        return Err(SocksV5Error::Command(res.0).into());
-                    }
-                }
+        NegotiationReq(&method).write_to_buf(&mut send_buf);
+        if self.optimistic {
+            if let Some(auth) = &auth {
+                auth.write_to_buf(&mut send_buf).map_err(SocksV5Error::from)?;
             }
+            request.write_to_buf(&mut send_buf)?;
+        }
+        send_message(&mut conn, &send_buf).await?;
+
+        let negotiation: NegotiationRes = read_message(&mut conn, &mut recv_buf, |_| 2).await?;
+        if negotiation.0 == AuthMethod::NoneAcceptable {
+            return Err(SocksV5Error::Auth(AuthError::Unsupported).into());
+        }
+        if negotiation.0 != method {
+            return Err(SocksV5Error::Auth(AuthError::MethodMismatch).into());
+        }
+
+        if let Some(auth) = auth {
+            if !self.optimistic {
+                send_buf.clear();
+                auth.write_to_buf(&mut send_buf).map_err(SocksV5Error::from)?;
+                send_message(&mut conn, &send_buf).await?;
+            }
+
+            let authentication: AuthenticationRes = read_message(&mut conn, &mut recv_buf, |_| 2).await?;
+            if !authentication.0 {
+                return Err(SocksV5Error::Auth(AuthError::Failed).into());
+            }
+        }
+
+        if !self.optimistic {
+            send_buf.clear();
+            request.write_to_buf(&mut send_buf)?;
+            send_message(&mut conn, &send_buf).await?;
+        }
+
+        let response: ProxyRes = read_message(&mut conn, &mut recv_buf, ProxyRes::frame_len).await?;
+        if response.0 == Status::Success {
+            Ok(conn)
+        } else {
+            Err(SocksV5Error::Command(response.0).into())
+        }
+    }
+}
+
+impl Address {
+    fn from_uri<E>(dst: &Uri) -> Result<Self, SocksError<E>> {
+        let (host, port) = destination(dst)?;
+        match host.parse::<IpAddr>() {
+            Ok(ip) => Ok(Self::Socket(SocketAddr::new(ip, port))),
+            Err(_) if host.len() <= 255 => Ok(Self::Domain(host.to_owned(), port)),
+            Err(_) => Err(SocksV5Error::HostTooLong.into()),
         }
     }
 }
@@ -256,19 +220,19 @@ where
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
-        let config = self.config.clone();
-        let connecting = self.inner.call(config.proxy.clone());
+        let validated = (|| {
+            let address = Address::from_uri(&dst)?;
+            if let Some(auth) = self.config.authentication() {
+                auth.lengths().map_err(SocksV5Error::from)?;
+            }
+            let connecting = self.inner.call(self.config.proxy.clone());
+            Ok::<_, SocksError<C::Error>>((address, connecting, self.config.clone()))
+        })();
 
         let fut = async move {
-            let port = dst.port().map(|p| p.as_u16()).unwrap_or(443);
-            let host_from_uri = dst.host().ok_or(SocksError::MissingHost)?;
-
-            // Note: host() returns the host part of the URI which could be a square bracketed IPv6
-            // address. We need to remove any brackets to make it a valid IP address.
-            let host = crate::client::strip_ipv6_brackets(host_from_uri).to_string();
-
+            let (address, connecting, config) = validated?;
             let conn = connecting.await.map_err(SocksError::Inner)?;
-            config.execute(conn, host, port).await
+            config.execute(conn, address).await
         };
 
         Handshaking {

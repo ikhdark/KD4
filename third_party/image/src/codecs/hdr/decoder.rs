@@ -6,7 +6,10 @@ use std::{error, fmt};
 use crate::error::{
     DecodingError, ImageError, ImageFormatHint, ImageResult, UnsupportedError, UnsupportedErrorKind,
 };
+use crate::utils::vec_try_with_capacity;
 use crate::{ColorType, ImageDecoder, ImageFormat, Rgb};
+
+use super::RLE_WIDTHS;
 
 /// Errors that can occur during decoding and parsing of a HDR image
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +20,8 @@ enum DecoderError {
     TruncatedHeader,
     /// EOF instead of image dimensions
     TruncatedDimensions,
+    HeaderTooLong,
+    HeaderLineTooLong,
 
     /// A value couldn't be parsed
     UnparsableF32(LineType, ParseFloatError),
@@ -37,6 +42,8 @@ enum DecoderError {
     WrongScanlineLength(usize, usize),
     /// First pixel of a scanline is a run length marker
     FirstPixelRlMarker,
+    OldRleRunOutOfBounds,
+    TooManyEmptyRlePackets,
 }
 
 impl fmt::Display for DecoderError {
@@ -47,6 +54,8 @@ impl fmt::Display for DecoderError {
             }
             DecoderError::TruncatedHeader => f.write_str("EOF in header"),
             DecoderError::TruncatedDimensions => f.write_str("EOF in dimensions line"),
+            DecoderError::HeaderTooLong => f.write_str("HDR header exceeds 1 MiB"),
+            DecoderError::HeaderLineTooLong => f.write_str("HDR header line exceeds 64 KiB"),
             DecoderError::UnparsableF32(line, pe) => {
                 f.write_fmt(format_args!("Cannot parse {line} value as f32: {pe}"))
             }
@@ -68,6 +77,12 @@ impl fmt::Display for DecoderError {
             )),
             DecoderError::FirstPixelRlMarker => {
                 f.write_str("First pixel of a scanline shouldn't be run length marker")
+            }
+            DecoderError::OldRleRunOutOfBounds => {
+                f.write_str("Old HDR RLE run exceeds the remaining scanline")
+            }
+            DecoderError::TooManyEmptyRlePackets => {
+                f.write_str("Too many empty HDR RLE packets in one component")
             }
         }
     }
@@ -113,9 +128,16 @@ impl fmt::Display for LineType {
 
 /// Radiance HDR file signature
 pub const SIGNATURE: &[u8] = b"#?RADIANCE";
-const SIGNATURE_LENGTH: usize = 10;
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 
-/// An Radiance HDR decoder
+/// A Radiance HDR decoder.
+///
+/// Header lines are limited to 64 KiB and the complete header, including the
+/// dimensions line, to 1 MiB. Both LF and CRLF line endings are accepted.
+/// For files or other unbuffered input, pass an `io::BufReader` (or a mutable
+/// reference to one if you need to continue reading after the image). Parsing
+/// small fields does not read ahead on the supplied reader.
 #[derive(Debug)]
 pub struct HdrDecoder<R> {
     r: R,
@@ -176,65 +198,59 @@ impl<R: Read> HdrDecoder<R> {
     /// Reads Radiance HDR image header from stream `reader`,
     /// if the header is valid, creates `HdrDecoder`.
     ///
-    /// strict enables strict mode
-    ///
-    /// Warning! Reading wrong file in non-strict mode
-    ///   could consume file size worth of memory in the process.
+    /// `strict` enables strict mode.
     pub fn with_strictness(mut reader: R, strict: bool) -> ImageResult<HdrDecoder<R>> {
         let mut attributes = HdrMetadata::new();
+        let mut line = Vec::new();
+        let mut remaining = MAX_HEADER_BYTES;
 
+        if strict {
+            let mut signature = [0; SIGNATURE.len()];
+            reader.read_exact(&mut signature)?;
+            if signature != SIGNATURE {
+                return Err(DecoderError::RadianceHdrSignatureInvalid.into());
+            }
+            remaining -= signature.len();
+            // Consume the rest of the signature line without retaining it.
+            read_header_line(
+                &mut reader,
+                &mut line,
+                &mut remaining,
+                MAX_HEADER_LINE_BYTES - signature.len(),
+                |_| true,
+            )?;
+        }
+
+        loop {
+            match read_header_line(
+                &mut reader,
+                &mut line,
+                &mut remaining,
+                MAX_HEADER_LINE_BYTES,
+                |first| first == b'#',
+            )? {
+                HeaderLine::EndOfInput => return Err(DecoderError::TruncatedHeader.into()),
+                HeaderLine::Discarded => {}
+                HeaderLine::Text if line.is_empty() => break,
+                HeaderLine::Text => {
+                    attributes.update_header_info(&String::from_utf8_lossy(&line), strict)?;
+                }
+            }
+        }
+
+        if read_header_line(
+            &mut reader,
+            &mut line,
+            &mut remaining,
+            MAX_HEADER_LINE_BYTES,
+            |_| false,
+        )? == HeaderLine::EndOfInput
         {
-            // scope to make borrowck happy
-            let r = &mut reader;
-            if strict {
-                let mut signature = [0; SIGNATURE_LENGTH];
-                r.read_exact(&mut signature)?;
-                if signature != SIGNATURE {
-                    return Err(DecoderError::RadianceHdrSignatureInvalid.into());
-                } // no else
-                  // skip signature line ending
-                read_line_u8(r)?;
-            } else {
-                // Old Radiance HDR files (*.pic) don't use signature
-                // Let them be parsed in non-strict mode
-            }
-            // read header data until empty line
-            loop {
-                match read_line_u8(r)? {
-                    None => {
-                        // EOF before end of header
-                        return Err(DecoderError::TruncatedHeader.into());
-                    }
-                    Some(line) => {
-                        if line.is_empty() {
-                            // end of header
-                            break;
-                        } else if line[0] == b'#' {
-                            // line[0] will not panic, line.len() == 0 is false here
-                            // skip comments
-                            continue;
-                        } // no else
-                          // process attribute line
-                        let line = String::from_utf8_lossy(&line[..]);
-                        attributes.update_header_info(&line, strict)?;
-                    } // <= Some(line)
-                } // match read_line_u8()
-            } // loop
-        } // scope to end borrow of reader
-          // parse dimensions
-        let (width, height) = match read_line_u8(&mut reader)? {
-            None => {
-                // EOF instead of image dimensions
-                return Err(DecoderError::TruncatedDimensions.into());
-            }
-            Some(dimensions) => {
-                let dimensions = String::from_utf8_lossy(&dimensions[..]);
-                parse_dimensions_line(&dimensions, strict)?
-            }
-        };
+            return Err(DecoderError::TruncatedDimensions.into());
+        }
+        let (width, height) = parse_dimensions_line(&String::from_utf8_lossy(&line), strict)?;
 
-        // color type is always rgb8
-        if crate::utils::check_dimension_overflow(width, height, ColorType::Rgb8.bytes_per_pixel())
+        if crate::utils::check_dimension_overflow(width, height, ColorType::Rgb32F.bytes_per_pixel())
         {
             return Err(ImageError::Unsupported(
                 UnsupportedError::from_format_and_kind(
@@ -280,7 +296,8 @@ impl<R: Read> ImageDecoder for HdrDecoder<R> {
             return Ok(());
         }
 
-        let mut scanline = vec![Default::default(); self.meta.width as usize];
+        let mut scanline = vec_try_with_capacity(self.meta.width as usize)?;
+        scanline.resize(self.meta.width as usize, Rgbe8Pixel::default());
 
         const PIXEL_SIZE: usize = size_of::<Rgb<f32>>();
         let line_bytes = self.meta.width as usize * PIXEL_SIZE;
@@ -310,7 +327,11 @@ fn read_scanline<R: Read>(r: &mut R, buf: &mut [Rgbe8Pixel]) -> ImageResult<()> 
     let width = buf.len();
     // first 4 bytes in scanline allow to determine compression method
     let fb = read_rgbe(r)?;
-    if fb.c[0] == 2 && fb.c[1] == 2 && fb.c[2] < 128 {
+    if RLE_WIDTHS.contains(&width) && fb.c[0] == 2 && fb.c[1] == 2 && fb.c[2] < 128 {
+        let marker_width = usize::from(u16::from_be_bytes([fb.c[2], fb.e]));
+        if marker_width != width {
+            return Err(DecoderError::WrongScanlineLength(marker_width, width).into());
+        }
         // denormalized pixel value (2,2,<128,_) indicates new per component RLE method
         // decode_component guarantees that offset is within 0 .. width
         // therefore we can skip bounds checking here, but we will not
@@ -341,10 +362,20 @@ fn decode_component<R: Read, S: FnMut(usize, u8)>(
 ) -> ImageResult<()> {
     let mut buf = [0; 128];
     let mut pos = 0;
+    let mut empty_packets = 0;
     while pos < width {
         // increment position by a number of decompressed values
         pos += {
             let rl = read_byte(r)?;
+            if rl == 0 {
+                // Permit legacy empty packets, but keep the work proportional
+                // to the decoded scanline rather than the input length.
+                empty_packets += 1;
+                if empty_packets > width {
+                    return Err(DecoderError::TooManyEmptyRlePackets.into());
+                }
+                continue;
+            }
             if rl <= 128 {
                 // sanity check
                 if pos + rl as usize > width {
@@ -401,36 +432,30 @@ fn decode_old_rle<R: Read>(r: &mut R, fb: Rgbe8Pixel, buf: &mut [Rgbe8Pixel]) ->
     }
     buf[0] = fb; // set first pixel of scanline
 
-    let mut x_off = 1; // current offset from beginning of a scanline
-    let mut rl_mult = 1; // current run length multiplier
+    let mut x_off = 1;
+    let mut rl_mult = Some(1usize);
     let mut prev_pixel = fb;
     while x_off < width {
         let pix = read_rgbe(r)?;
-        // it's harder to forget to increase x_off if I write this this way.
-        x_off += {
-            if let Some(rl) = rl_marker(pix) {
-                // rl_mult takes care of consecutive RL markers
-                let rl = rl * rl_mult;
-                rl_mult *= 256;
-                if x_off + rl <= width {
-                    // do run
-                    for b in &mut buf[x_off..x_off + rl] {
-                        *b = prev_pixel;
-                    }
-                } else {
-                    return Err(DecoderError::WrongScanlineLength(x_off + rl, width).into());
-                };
-                rl // value to increase x_off by
-            } else {
-                rl_mult = 1; // chain of consecutive RL markers is broken
-                prev_pixel = pix;
-                buf[x_off] = pix;
-                1 // value to increase x_off by
-            }
-        };
-    }
-    if x_off != width {
-        return Err(DecoderError::WrongScanlineLength(x_off, width).into());
+        if let Some(digit) = rl_marker(pix) {
+            let run = rl_mult
+                .and_then(|mult| digit.checked_mul(mult))
+                .filter(|&run| run <= width - x_off)
+                .ok_or(DecoderError::OldRleRunOutOfBounds)?;
+            buf[x_off..x_off + run].fill(prev_pixel);
+            x_off += run;
+
+            // A low-order zero digit can be followed by a useful higher-order
+            // digit. Once even a 1 no longer fits, only a literal can follow.
+            rl_mult = rl_mult
+                .and_then(|mult| mult.checked_mul(256))
+                .filter(|&mult| mult <= width - x_off);
+        } else {
+            rl_mult = Some(1);
+            prev_pixel = pix;
+            buf[x_off] = pix;
+            x_off += 1;
+        }
     }
     Ok(())
 }
@@ -493,15 +518,10 @@ impl HdrMetadata {
         // split line at first '='
         // old Radiance HDR files (*.pic) feature tabs in key, so                vvv trim
         let maybe_key_value = split_at_first(line, "=").map(|(key, value)| (key.trim(), value));
-        // save all header lines in custom_attributes
-        match maybe_key_value {
-            Some((key, val)) => self
-                .custom_attributes
-                .push((key.to_owned(), val.to_owned())),
-            None => self
-                .custom_attributes
-                .push((String::new(), line.to_owned())),
-        }
+        // Save the attributes using fallible allocations within the header budget.
+        let (key, value) = maybe_key_value.unwrap_or(("", line));
+        self.custom_attributes.try_reserve(1)?;
+        self.custom_attributes.push((copy_text(key)?, copy_text(value)?));
         // parse known attributes
         match maybe_key_value {
             Some(("FORMAT", val)) => {
@@ -579,6 +599,13 @@ impl HdrMetadata {
         } // match attributes
         Ok(())
     }
+}
+
+fn copy_text(value: &str) -> ImageResult<String> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(value.len())?;
+    copy.push_str(value);
+    Ok(copy)
 }
 
 fn parse_space_separated_f32(line: &str, vals: &mut [f32], line_tp: LineType) -> ImageResult<bool> {
@@ -666,23 +693,60 @@ fn split_at_first<'a>(s: &'a str, separator: &str) -> Option<(&'a str, &'a str)>
     }
 }
 
-// Reads input until b"\n" or EOF
-// Returns vector of read bytes NOT including end of line characters
-//   or return None to indicate end of file
-fn read_line_u8<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
-    // keeping repeated redundant allocations to avoid added complexity of having a `&mut tmp` argument
-    #[allow(clippy::disallowed_methods)]
-    let mut ret = Vec::with_capacity(16);
+#[derive(Debug, PartialEq, Eq)]
+enum HeaderLine {
+    EndOfInput,
+    Discarded,
+    Text,
+}
+
+// Don't read past the line: the next byte may already be binary raster data.
+fn read_header_line<R: Read>(
+    r: &mut R,
+    line: &mut Vec<u8>,
+    remaining: &mut usize,
+    line_limit: usize,
+    discard_line: impl Fn(u8) -> bool,
+) -> ImageResult<HeaderLine> {
+    line.clear();
+    let mut line_bytes = 0;
+    let mut discard = false;
     loop {
-        let mut byte = [0];
-        if r.read(&mut byte)? == 0 || byte[0] == b'\n' {
-            if ret.is_empty() && byte[0] != b'\n' {
-                return Ok(None);
-            }
-            return Ok(Some(ret));
+        if *remaining == 0 {
+            return Err(DecoderError::HeaderTooLong.into());
         }
-        ret.push(byte[0]);
+        let mut buf = [0];
+        let byte = match r.read(&mut buf) {
+            Ok(0) if line_bytes == 0 => return Ok(HeaderLine::EndOfInput),
+            Ok(0) => break,
+            Ok(_) => buf[0],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        *remaining -= 1;
+        if byte == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            break;
+        }
+        if line_bytes == line_limit {
+            return Err(DecoderError::HeaderLineTooLong.into());
+        }
+        if line_bytes == 0 {
+            discard = discard_line(byte);
+        }
+        line_bytes += 1;
+        if !discard {
+            line.try_reserve(1)?;
+            line.push(byte);
+        }
     }
+    Ok(if discard {
+        HeaderLine::Discarded
+    } else {
+        HeaderLine::Text
+    })
 }
 
 #[cfg(test)]
@@ -716,16 +780,31 @@ mod tests {
     }
 
     #[test]
-    fn read_line_u8_test() {
-        let buf: Vec<_> = (&b"One\nTwo\nThree\nFour\n\n\n"[..]).into();
-        let input = &mut Cursor::new(buf);
-        assert_eq!(&read_line_u8(input).unwrap().unwrap()[..], &b"One"[..]);
-        assert_eq!(&read_line_u8(input).unwrap().unwrap()[..], &b"Two"[..]);
-        assert_eq!(&read_line_u8(input).unwrap().unwrap()[..], &b"Three"[..]);
-        assert_eq!(&read_line_u8(input).unwrap().unwrap()[..], &b"Four"[..]);
-        assert_eq!(&read_line_u8(input).unwrap().unwrap()[..], &b""[..]);
-        assert_eq!(&read_line_u8(input).unwrap().unwrap()[..], &b""[..]);
-        assert_eq!(read_line_u8(input).unwrap(), None);
+    fn read_header_line_test() {
+        let mut input = Cursor::new(b"One\n# Two\r\nThree\r\n\r\nFour");
+        let mut line = Vec::new();
+        let mut remaining = MAX_HEADER_BYTES;
+        for (kind, bytes) in [
+            (HeaderLine::Text, &b"One"[..]),
+            (HeaderLine::Discarded, &b""[..]),
+            (HeaderLine::Text, &b"Three"[..]),
+            (HeaderLine::Text, &b""[..]),
+            (HeaderLine::Text, &b"Four"[..]),
+            (HeaderLine::EndOfInput, &b""[..]),
+        ] {
+            assert_eq!(
+                read_header_line(
+                    &mut input,
+                    &mut line,
+                    &mut remaining,
+                    MAX_HEADER_LINE_BYTES,
+                    |first| first == b'#',
+                )
+                .unwrap(),
+                kind
+            );
+            assert_eq!(line, bytes);
+        }
     }
 
     #[test]

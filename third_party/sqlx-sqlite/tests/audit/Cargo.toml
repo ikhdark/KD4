@@ -1,0 +1,13 @@
+[package]
+name = "kd4-sqlx-sqlite-audit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+core_under_test = { package = "sqlx-core", path = "../../../sqlx-core", features = ["_rt-tokio"] }
+sqlx-sqlite = { path = "../..", features = ["bundled", "chrono", "json", "migrate", "time", "uuid"] }
+futures-util = "0.3.32"
+
+[patch.crates-io]
+sqlx-core = { path = "../../../sqlx-core" }

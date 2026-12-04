@@ -178,6 +178,8 @@ pub mod udiff;
 #[cfg(feature = "text")]
 pub mod utils;
 
+#[cfg(all(test, feature = "text"))]
+mod audit_tests;
 mod common;
 mod deadline_support;
 mod lookup;

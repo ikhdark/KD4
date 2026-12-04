@@ -25,40 +25,8 @@ use tracing::trace;
 
 const MAX_SSE_EVENT_BYTES: usize = 32 * 1024 * 1024;
 
-fn prepare_sse_frame(
-    mut frame: bytes::Bytes,
-    first_frame: &mut bool,
-) -> Result<bytes::Bytes, codex_client::TransportError> {
-    // eventsource-stream retains every invalid suffix until EOF, including
-    // permanent errors. Validate each bounded frame once, without allocating,
-    // so one bad byte cannot accumulate the rest of the response in its decoder.
-    // An incomplete suffix is possible only in the final, unterminated frame:
-    // leave that to the decoder's distinct truncated-at-EOF error path.
-    if let Err(error) = std::str::from_utf8(&frame) {
-        if error.error_len().is_some() {
-            trace!(target: "codex_network_stream_observation", frame_bytes = frame.len(), "sse_invalid_utf8");
-            return Err(codex_client::TransportError::Build(
-                "invalid UTF-8 in SSE event".into(),
-            ));
-        }
-        trace!(target: "codex_network_stream_observation", incomplete_bytes = frame.len() - error.valid_up_to(), "sse_incomplete_utf8_eof");
-    }
-    if *first_frame {
-        *first_frame = false;
-        // The dependency slices a leading BOM at byte 1 rather than byte 3.
-        // Raw framing has already joined split wire chunks, so remove exactly
-        // one stream-leading BOM at its complete byte boundary, without copying.
-        if frame.starts_with(b"\xef\xbb\xbf") {
-            trace!(target: "codex_network_stream_observation", "sse_bom_removed");
-            frame = frame.slice(3..);
-        }
-    }
-    Ok(frame)
-}
-
 // Bound parser accumulation before UTF-8/JSON decoding. Scan raw bytes once,
-// recognizing LF, CRLF and CR even across chunks. Only pass complete events to
-// eventsource-stream: partial payloads make it repeatedly scan the same line.
+// recognizing LF, CRLF and CR even across chunks.
 fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
     struct Framing {
         stream: ByteStream,
@@ -70,7 +38,6 @@ fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
         finished: bool,
         since_yield: usize,
         observed_body_byte: bool,
-        first_frame: bool,
     }
     let state = Framing {
         stream,
@@ -82,7 +49,6 @@ fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
         finished: false,
         since_yield: 0,
         observed_body_byte: false,
-        first_frame: true,
     };
     futures::stream::unfold(state, move |mut state| async move {
         if state.finished {
@@ -118,16 +84,17 @@ fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
                             None
                         } else {
                             let frame = state.event.split().freeze();
-                            let frame = prepare_sse_frame(frame, &mut state.first_frame);
-                            Some((frame, state))
+                            Some((Ok(frame), state))
                         };
                     }
                 }
             }
             if state.after_cr && state.bytes == 0 && state.pending.first() == Some(&b'\n') {
-                // The previous empty CR line was already terminated below.
-                let _ = state.pending.split_to(1);
+                // The previous event completed at CR. Pass the optional LF
+                // through to the parser without charging it to the next event.
+                let lf = state.pending.split_to(1);
                 state.after_cr = false;
+                return Some((Ok(lf), state));
             }
             let len = state.pending.len().min(SCAN_CHUNK_BYTES);
             let chunk = &state.pending[..len];
@@ -193,17 +160,9 @@ fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
                 if !complete {
                     continue;
                 }
-                if state.after_cr {
-                    // nom's streaming CRLF parser needs lookahead after CR.
-                    // Finish an empty CR line without waiting for another event;
-                    // swallow its optional wire LF on the next iteration.
-                    state.event.extend_from_slice(b"\n");
-                }
                 state.event.split().freeze()
             };
-            let frame = prepare_sse_frame(frame, &mut state.first_frame);
-            state.finished = frame.is_err();
-            return Some((frame, state));
+            return Some((Ok(frame), state));
         }
     })
     .boxed()
@@ -257,15 +216,7 @@ async fn process_sse_with_metadata(
     metadata: ResponsesStreamMetadata,
     turn_state: Option<Arc<OnceLock<String>>>,
 ) {
-    // Initialize the dependency with a protocol no-op so it never runs its
-    // byte-incorrect BOM slicing. prepare_sse_frame removes exactly one wire
-    // BOM; a second BOM must remain ordinary field data, not panic the parser.
-    let parser_prefix = futures::stream::once(futures::future::ready(
-        Ok::<_, codex_client::TransportError>(bytes::Bytes::from_static(b":\n")),
-    ));
-    let mut stream = parser_prefix
-        .chain(bound_sse_events(stream, MAX_SSE_EVENT_BYTES))
-        .eventsource();
+    let mut stream = bound_sse_events(stream, MAX_SSE_EVENT_BYTES).eventsource();
     let mut interpreter = ResponsesEventInterpreter::new(&metadata, turn_state);
     let mut poll_ordinal = 0_u64;
     let mut received_events = 0_u64;
@@ -479,5 +430,51 @@ async fn process_sse_with_metadata(
         if interpreter.take_model_progress() {
             progress_deadline = Instant::now() + idle_timeout;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use eventsource_stream::EventStreamError;
+
+    fn chunks(parts: &'static [&'static [u8]]) -> ByteStream {
+        futures::stream::iter(parts.iter().map(|part| Ok(Bytes::from_static(part)))).boxed()
+    }
+
+    #[tokio::test]
+    async fn bounded_events_stream_owns_wire_bom_and_crlf() {
+        let mut stream = bound_sse_events(
+            chunks(&[b"\xef\xbb", b"\xbfdata:first\r\r", b"\n\ndata:second\n\n"]),
+            64,
+        )
+        .eventsource();
+        assert_eq!(stream.next().await.unwrap().unwrap().data, "first");
+        assert_eq!(stream.next().await.unwrap().unwrap().data, "second");
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_events_keep_limit_and_decoder_error_distinct() {
+        let mut oversized = bound_sse_events(chunks(&[b"data: too long\n\n"]), 10)
+            .eventsource();
+        assert!(matches!(
+            oversized.next().await,
+            Some(Err(EventStreamError::Transport(codex_client::TransportError::Build(message))))
+                if message.contains("10-byte framing limit")
+        ));
+
+        let mut invalid = bound_sse_events(chunks(&[b"data:\xff\n\n"]), 64).eventsource();
+        assert!(matches!(
+            invalid.next().await,
+            Some(Err(EventStreamError::Utf8(error))) if error.utf8_error().error_len().is_some()
+        ));
+
+        let mut truncated = bound_sse_events(chunks(&[b"data:\xc3"]), 64).eventsource();
+        assert!(matches!(
+            truncated.next().await,
+            Some(Err(EventStreamError::Utf8(error))) if error.utf8_error().error_len().is_none()
+        ));
     }
 }

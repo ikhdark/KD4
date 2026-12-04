@@ -523,7 +523,38 @@ inherits = "release"
 incremental = false
 
 [patch.crates-io]
-# Local production sources at the existing lockfile versions; see third_party/KD4-CARGO-VENDOR.md.
+# The pinned Smithy TLS client accepts the buffered CONNECT transport.
+aws-smithy-http-client = { path = "../third_party/aws-smithy-http-client" }
+referencing = { path = "../third_party/referencing" }
+# Local production sources at the existing lockfile versions; see .cargo/CARGO-SOURCE-MIRROR.md.
+age-core = { path = "../third_party/age-core-0.13.0" }
+ahash = { path = "../third_party/ahash-0.8.12" }
+allocative_derive = { path = "../third_party/allocative_derive-0.3.6" }
+aho-corasick = { path = "../third_party/aho-corasick" }
+age = { path = "../third_party/age" }
+allocative = { path = "../third_party/allocative" }
+allocator-api2 = { path = "../third_party/allocator-api2" }
+annotate-snippets = { path = "../third_party/annotate-snippets" }
+anstyle = { path = "../third_party/anstyle" }
+anstyle-parse = { path = "../third_party/anstyle-parse" }
+anstyle-query = { path = "../third_party/anstyle-query" }
+anstyle-wincon = { path = "../third_party/anstyle-wincon" }
+# Keep both AEAD APIs on their locked versions with the KD4 audit fixes.
+aead-05 = { package = "aead", path = "../third_party/aead-0.5.2" }
+aead-06 = { package = "aead", path = "../third_party/aead-0.6.1" }
+aes = { path = "../third_party/aes-0.9.4" }
+async-channel = { path = "../third_party/async-channel" }
+anstream = { path = "../third_party/anstream" }
+anyhow = { path = "../third_party/anyhow" }
+arrayvec = { path = "../third_party/arrayvec" }
+atoi = { path = "../third_party/atoi" }
+autocfg = { path = "../third_party/autocfg" }
+arc-swap = { path = "../third_party/arc-swap" }
+async-trait = { path = "../third_party/async-trait" }
+axum = { path = "../third_party/axum" }
+axum-core = { path = "../third_party/axum-core" }
+atomic = { path = "../third_party/atomic" }
+lock_free_hashtable = { path = "../third_party/lock_free_hashtable" }
 bm25 = { path = "../third_party/bm25" }
 eventsource-stream = { path = "../third_party/eventsource-stream" }
 flate2 = { path = "../third_party/flate2" }
@@ -539,14 +570,17 @@ process-wrap = { path = "../third_party/process-wrap" }
 rustix-038 = { package = "rustix", path = "../third_party/rustix-0.38.44" }
 rustix-1 = { package = "rustix", path = "../third_party/rustix-1.1.6" }
 serde_json = { path = "../third_party/serde_json" }
+sharded-slab = { path = "../third_party/sharded-slab" }
 similar = { path = "../third_party/similar" }
 sqlx-core = { path = "../third_party/sqlx-core" }
 sqlx-sqlite = { path = "../third_party/sqlx-sqlite" }
 sse-stream = { path = "../third_party/sse-stream" }
 tiktoken-rs = { path = "../third_party/tiktoken-rs" }
+tracing-core = { path = "../third_party/tracing-core" }
 tracing-subscriber = { path = "../third_party/tracing-subscriber" }
 tree-sitter = { path = "../third_party/tree-sitter" }
 walkdir = { path = "../third_party/walkdir" }
+zlib-rs = { path = "../third_party/zlib-rs" }
 zstd = { path = "../third_party/zstd" }
 
 # TraceState in released 0.33.1 rejects valid 14-character system IDs.

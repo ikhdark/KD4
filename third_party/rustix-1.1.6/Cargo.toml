@@ -1,6 +1,8 @@
 # KD4 local adaptation: omit the Linux raw backend and its dependency.
 [package]
 edition = "2021"
+# This is the package baseline. The no_std + net combination requires
+# Rust 1.77 or newer because it reexports core::net.
 rust-version = "1.65"
 name = "rustix"
 version = "1.1.6"
@@ -130,6 +132,10 @@ use-libc-auxv = []
 [lib]
 name = "rustix"
 path = "src/lib.rs"
+
+[[test]]
+name = "owned_socket_close"
+path = "tests/owned_socket_close.rs"
 
 [[bench]]
 name = "mod"

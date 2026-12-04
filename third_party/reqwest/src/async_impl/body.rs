@@ -31,7 +31,7 @@ pin_project! {
     /// body be streamed before the deadline is reached.
     pub(crate) struct TotalTimeoutBody<B> {
         #[pin]
-        inner: B,
+        inner: Option<B>,
         timeout: Pin<Box<Sleep>>,
     }
 }
@@ -39,7 +39,7 @@ pin_project! {
 pin_project! {
     pub(crate) struct ReadTimeoutBody<B> {
         #[pin]
-        inner: B,
+        inner: Option<B>,
         #[pin]
         sleep: Option<Sleep>,
         timeout: Duration,
@@ -279,14 +279,14 @@ impl HttpBody for Body {
 
 pub(crate) fn total_timeout<B>(body: B, timeout: Pin<Box<Sleep>>) -> TotalTimeoutBody<B> {
     TotalTimeoutBody {
-        inner: body,
+        inner: Some(body),
         timeout,
     }
 }
 
 pub(crate) fn with_read_timeout<B>(body: B, timeout: Duration) -> ReadTimeoutBody<B> {
     ReadTimeoutBody {
-        inner: body,
+        inner: Some(body),
         sleep: None,
         timeout,
     }
@@ -304,24 +304,33 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.project();
-        if let Poll::Ready(()) = this.timeout.as_mut().poll(cx) {
+        let mut this = self.project();
+        if this.inner.as_ref().as_pin_ref().is_none_or(|inner| inner.is_end_stream()) {
+            this.inner.set(None);
+            return Poll::Ready(None);
+        }
+        if this.timeout.as_mut().poll(cx).is_ready() {
+            this.inner.set(None);
             return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));
         }
-        Poll::Ready(
-            ready!(this.inner.poll_frame(cx))
-                .map(|opt_chunk| opt_chunk.map_err(crate::error::body)),
-        )
+        let item = ready!(this.inner.as_mut().as_pin_mut().unwrap().poll_frame(cx));
+        if !matches!(item, Some(Ok(_))) {
+            this.inner.set(None);
+        }
+        Poll::Ready(item.map(|frame| frame.map_err(crate::error::body)))
     }
 
     #[inline]
     fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
+        self.inner.as_ref().map_or_else(
+            || http_body::SizeHint::with_exact(0),
+            |inner| inner.size_hint(),
+        )
     }
 
     #[inline]
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.inner.as_ref().is_none_or(|inner| inner.is_end_stream())
     }
 }
 
@@ -338,37 +347,66 @@ where
         cx: &mut Context,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
-
-        let deadline = tokio::time::Instant::now() + *this.timeout;
-        let sleep_pinned = if let Some(some) = this.sleep.as_mut().as_pin_mut() {
-            some
-        } else {
-            this.sleep.set(Some(tokio::time::sleep_until(deadline)));
-            this.sleep.as_mut().as_pin_mut().unwrap()
-        };
-
-        // Error if the timeout has expired.
-        if let Poll::Ready(()) = sleep_pinned.poll(cx) {
-            return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));
+        if this.inner.as_ref().as_pin_ref().is_none_or(|inner| inner.is_end_stream()) {
+            this.inner.set(None);
+            this.sleep.set(None);
+            return Poll::Ready(None);
         }
 
-        let item = ready!(this.inner.poll_frame(cx))
-            .map(|opt_chunk| opt_chunk.map_err(crate::error::body));
-        // a ready frame means timeout is reset for the next chunk
-        if let Some(some) = this.sleep.as_mut().as_pin_mut() {
-            some.reset(tokio::time::Instant::now() + *this.timeout);
+        if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
+            if sleep.poll(cx).is_ready() {
+                this.inner.set(None);
+                this.sleep.set(None);
+                return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));
+            }
         }
-        Poll::Ready(item)
+
+        match this.inner.as_mut().as_pin_mut().unwrap().poll_frame(cx) {
+            Poll::Ready(item) => {
+                // No read is pending while the caller consumes the frame.
+                this.sleep.set(None);
+                if !matches!(item, Some(Ok(_))) {
+            this.inner.set(None);
+        }
+                Poll::Ready(item.map(|frame| frame.map_err(crate::error::body)))
+            }
+            Poll::Pending => {
+                if this.sleep.is_none() {
+                    // A duration beyond the range of Instant has no effective deadline.
+                    if let Some(deadline) = tokio::time::Instant::now().checked_add(*this.timeout) {
+                        this.sleep.set(Some(tokio::time::sleep_until(deadline)));
+                        if this
+                            .sleep
+                            .as_mut()
+                            .as_pin_mut()
+                            .unwrap()
+                            .poll(cx)
+                            .is_ready()
+                        {
+                            this.inner.set(None);
+                            this.sleep.set(None);
+                            return Poll::Ready(Some(Err(crate::error::body(
+                                crate::error::TimedOut,
+                            ))));
+                        }
+                    }
+                }
+                Poll::Pending
+            }
+        }
     }
 
     #[inline]
     fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
+        self.inner.as_ref().map_or_else(
+            || http_body::SizeHint::with_exact(0),
+            |inner| inner.size_hint(),
+        )
     }
 
     #[inline]
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.inner.as_ref().is_none_or(|inner| inner.is_end_stream())
     }
 }
 
@@ -455,4 +493,158 @@ where
     }
 }
 
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Empty};
+    use std::convert::Infallible;
 
+    struct TestBody {
+        frames: u8,
+        pending: bool,
+    }
+
+    impl HttpBody for TestBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+            if self.pending {
+                Poll::Pending
+            } else if self.frames != 0 {
+                self.frames -= 1;
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(b"x")))))
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audited_body_timeout_drops_underlying_stream_before_caller_drops_wrapper() {
+        struct DropProbe(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        impl HttpBody for DropProbe {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _: &mut Context,
+            ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+                Poll::Pending
+            }
+        }
+        for use_total_timeout in [false, true] {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let budget = Duration::from_millis(10);
+            let mut body = response(
+                DropProbe(dropped.clone()),
+                use_total_timeout.then(|| Box::pin(tokio::time::sleep(budget))),
+                (!use_total_timeout).then_some(budget),
+            );
+            assert!(body.frame().await.unwrap().is_err());
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(body.frame().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn audited_body_read_deadline_excludes_consumer_time() {
+        let timeout = Duration::from_millis(10);
+        let mut body = std::pin::pin!(with_read_timeout(
+            TestBody {
+                frames: 2,
+                pending: false
+            },
+            timeout,
+        ));
+        for _ in 0..2 {
+            assert!(body.frame().await.unwrap().is_ok());
+            tokio::time::sleep(timeout * 3).await;
+        }
+        assert!(body.frame().await.is_none());
+        assert!(body.is_end_stream());
+        tokio::time::sleep(timeout * 3).await;
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn audited_body_read_deadline_handles_pending_zero_and_extreme_durations() {
+        for duration in [Duration::ZERO, Duration::from_millis(10)] {
+            let mut body = std::pin::pin!(with_read_timeout(
+                TestBody {
+                    frames: 0,
+                    pending: true
+                },
+                duration,
+            ));
+            let result = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("a pending read should be bounded");
+            assert!(result.unwrap().unwrap_err().is_timeout());
+            assert!(body.is_end_stream());
+            assert!(body.frame().await.is_none());
+        }
+
+        let mut body = std::pin::pin!(with_read_timeout(
+            TestBody {
+                frames: 1,
+                pending: true
+            },
+            Duration::MAX,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(body.as_mut().poll_frame(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        body.as_mut().project().inner.as_pin_mut().unwrap().get_mut().pending = false;
+        assert!(body.frame().await.unwrap().is_ok());
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn audited_body_total_deadline_respects_eof_and_still_bounds_reads() {
+        let mut empty = total_timeout(
+            Empty::<Bytes>::new(),
+            Box::pin(tokio::time::sleep(Duration::ZERO)),
+        );
+        assert!(empty.is_end_stream());
+        assert!(empty.frame().await.is_none());
+
+        let interval = Duration::from_millis(15);
+        let mut drained = total_timeout(
+            TestBody {
+                frames: 0,
+                pending: false,
+            },
+            Box::pin(tokio::time::sleep(interval)),
+        );
+        assert!(drained.frame().await.is_none());
+        tokio::time::sleep(interval * 3).await;
+        assert!(drained.is_end_stream());
+        assert_eq!(drained.size_hint().exact(), Some(0));
+        assert!(drained.frame().await.is_none());
+
+        let mut pending = total_timeout(
+            TestBody {
+                frames: 0,
+                pending: true,
+            },
+            Box::pin(tokio::time::sleep(interval)),
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(2), pending.frame())
+            .await
+            .expect("pending total deadline failed to complete");
+        assert!(frame.unwrap().unwrap_err().is_timeout());
+        assert!(pending.frame().await.is_none());
+    }
+}

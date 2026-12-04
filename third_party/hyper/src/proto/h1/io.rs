@@ -155,7 +155,16 @@ where
     }
 
     pub(crate) fn can_buffer(&self) -> bool {
-        self.flush_pipeline || self.write_buf.can_buffer()
+        self.write_buf.can_buffer()
+    }
+
+    pub(super) fn has_unflushed_oversized_frame(&self) -> bool {
+        matches!(self.write_buf.strategy, WriteStrategy::FlattenQueued)
+    }
+
+    // Only an immediately available next exchange may benefit from batching.
+    pub(crate) fn can_pipeline(&self) -> bool {
+        self.flush_pipeline && !self.read_buf.is_empty() && self.can_buffer()
     }
 
     pub(crate) fn consume_leading_lines(&mut self) {
@@ -179,6 +188,7 @@ where
     where
         S: Http1Transaction,
     {
+        let mut budget = super::ParseBudget::new();
         loop {
             if let Some(msg) = super::role::parse_headers::<S>(
                 &mut self.read_buf,
@@ -196,11 +206,18 @@ where
                     #[cfg(feature = "client")]
                     on_informational: parse_ctx.on_informational,
                 },
+                &mut budget,
             )? {
                 debug!("parsed {} headers", msg.head.headers.len());
                 self.partial_len = None;
                 return Poll::Ready(Ok(msg));
             } else {
+                if budget.exhausted() {
+                    // The next head (possibly complete) hasn't been parsed.
+                    self.partial_len = None;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 let curr_len = self.read_buf.len();
                 if let Some(max_header_size) = parse_ctx.h1_max_header_size {
                     if curr_len >= max_header_size {
@@ -238,6 +255,12 @@ where
                 .max()
                 .saturating_sub(self.read_buf.len()),
         );
+        if next == 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP read buffer is full",
+            )));
+        }
         if self.read_buf_remaining_mut() < next {
             self.read_buf.reserve(next);
         }
@@ -245,7 +268,7 @@ where
         // SAFETY: ReadBuf and poll_read promise not to set any uninitialized
         // bytes onto `dst`.
         let dst = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
-        let mut buf = ReadBuf::uninit(dst);
+        let mut buf = ReadBuf::uninit(&mut dst[..next]);
         match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
             Poll::Ready(Ok(())) => {
                 let n = buf.filled().len();
@@ -276,13 +299,13 @@ where
     }
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.flush_pipeline && !self.read_buf.is_empty() {
-            Poll::Ready(Ok(()))
-        } else if self.write_buf.remaining() == 0 {
+        if self.write_buf.remaining() == 0 {
             Pin::new(&mut self.io).poll_flush(cx)
         } else {
-            if let WriteStrategy::Flatten = self.write_buf.strategy {
-                return self.poll_flush_flattened(cx);
+            match self.write_buf.strategy {
+                WriteStrategy::Flatten => return self.poll_flush_flattened(cx),
+                WriteStrategy::FlattenQueued => return self.poll_flush_oversized_scalar(cx),
+                WriteStrategy::Queue => {}
             }
 
             const MAX_WRITEV_BUFS: usize = 64;
@@ -309,6 +332,20 @@ where
             }
             Pin::new(&mut self.io).poll_flush(cx)
         }
+    }
+
+    // A non-vectored transport still receives scalar writes, in the order of
+    // the header prefix, encoded frame, and any queued chunk terminator.
+    fn poll_flush_oversized_scalar(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_buf.has_remaining() {
+            let n = ready!(Pin::new(&mut self.io).poll_write(cx, self.write_buf.chunk()))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.write_buf.advance(n);
+        }
+        self.write_buf.strategy = WriteStrategy::Flatten;
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     /// Specialized version of `flush` when strategy is Flatten.
@@ -349,8 +386,40 @@ where
 impl<T: Unpin, B> Unpin for Buffered<T, B> {}
 
 // TODO: This trait is old... at least rename to PollBytes or something...
+pub(crate) enum TrailerRead {
+    Text(usize),
+    Cr,
+    Lf,
+    Eof,
+}
+
 pub(crate) trait MemRead {
     fn read_mem(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>>;
+
+    /// Reads trailer text, or one delimiter. The caller bounds work and capacity.
+    fn read_trailer_text(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut BytesMut,
+        limit: usize,
+    ) -> Poll<io::Result<TrailerRead>> {
+        use bytes::BufMut;
+        Poll::Ready(Ok(match ready!(self.read_byte(cx))? {
+            None => TrailerRead::Eof,
+            Some(b'\r') => TrailerRead::Cr,
+            Some(b'\n') => TrailerRead::Lf,
+            Some(byte) => {
+                if limit == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunk trailers bytes over limit",
+                    )));
+                }
+                dst.put_u8(byte);
+                TrailerRead::Text(1)
+            }
+        }))
+    }
 
     /// Reads one byte, `None` on EOF.
     fn read_byte(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<u8>>> {
@@ -371,6 +440,44 @@ where
             let n = ready!(self.poll_read_from_io(cx))?;
             Poll::Ready(Ok(self.read_buf.split_to(::std::cmp::min(len, n)).freeze()))
         }
+    }
+
+    fn read_trailer_text(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut BytesMut,
+        limit: usize,
+    ) -> Poll<io::Result<TrailerRead>> {
+        if self.read_buf.is_empty() && ready!(self.poll_read_from_io(cx))? == 0 {
+            return Poll::Ready(Ok(TrailerRead::Eof));
+        }
+
+        let line_end = match self.read_buf[0] {
+            b'\r' => Some(TrailerRead::Cr),
+            b'\n' => Some(TrailerRead::Lf),
+            _ => None,
+        };
+        if let Some(line_end) = line_end {
+            self.read_buf.advance(1);
+            return Poll::Ready(Ok(line_end));
+        }
+
+        let available = self.read_buf.len().min(limit);
+        if available == 0 {
+            self.read_buf.advance(1);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk trailers bytes over limit",
+            )));
+        }
+
+        let len = self.read_buf[1..available]
+            .iter()
+            .position(|&byte| matches!(byte, b'\r' | b'\n'))
+            .map_or(available, |n| n + 1);
+        dst.extend_from_slice(&self.read_buf[..len]);
+        self.read_buf.advance(len);
+        Poll::Ready(Ok(TrailerRead::Text(len)))
     }
 
     // Skips the split/freeze (and its refcount traffic) of `read_mem` for chunk framing bytes.
@@ -502,6 +609,11 @@ impl Cursor<Vec<u8>> {
             return;
         }
 
+        // Moving the live suffix must cost no more than the prefix that
+        // was already written. Otherwise let Vec grow geometrically.
+        if self.pos < self.bytes.len() - self.pos {
+            return;
+        }
         self.bytes.drain(0..self.pos);
         self.pos = 0;
     }
@@ -567,12 +679,20 @@ impl<B: Buf> WriteBuf<B> {
         debug_assert!(buf.has_remaining());
         match self.strategy {
             WriteStrategy::Flatten => {
+                let len = buf.remaining();
+                if len >= self.max_buf_size {
+                    // Do not duplicate an exceptional body frame in the reusable
+                    // header allocation. Any terminating bytes must follow it.
+                    self.strategy = WriteStrategy::FlattenQueued;
+                    self.queue.push(buf.into());
+                    return;
+                }
                 let head = self.headers_mut();
 
-                head.maybe_unshift(buf.remaining());
+                head.maybe_unshift(len);
                 trace!(
                     self.len = head.remaining(),
-                    buf.len = buf.remaining(),
+                    buf.len = len,
                     "buffer.flatten"
                 );
                 //perf: This is a little faster than <Vec as BufMut>>::put,
@@ -589,7 +709,7 @@ impl<B: Buf> WriteBuf<B> {
                     buf.advance(adv);
                 }
             }
-            WriteStrategy::Queue => {
+            WriteStrategy::FlattenQueued | WriteStrategy::Queue => {
                 trace!(
                     self.len = self.remaining(),
                     buf.len = buf.remaining(),
@@ -602,7 +722,8 @@ impl<B: Buf> WriteBuf<B> {
 
     fn can_buffer(&self) -> bool {
         match self.strategy {
-            WriteStrategy::Flatten => self.remaining() < self.max_buf_size,
+            WriteStrategy::Flatten => self.headers.remaining() < self.max_buf_size,
+            WriteStrategy::FlattenQueued => false,
             WriteStrategy::Queue => {
                 self.queue.bufs_cnt() < MAX_BUF_LIST_BUFFERS && self.remaining() < self.max_buf_size
             }
@@ -665,6 +786,8 @@ impl<B: Buf> Buf for WriteBuf<B> {
 #[derive(Debug)]
 enum WriteStrategy {
     Flatten,
+    /// An exceptional frame is queued but must still use scalar writes.
+    FlattenQueued,
     Queue,
 }
 
@@ -672,9 +795,125 @@ enum WriteStrategy {
 mod tests {
     use super::*;
     use crate::common::io::Compat;
+    #[cfg(feature = "client")]
     use std::time::Duration;
 
     use tokio_test::io::Builder as Mock;
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn audit_http1_fragmented_http09_and_read_budget() {
+        use crate::proto::h1::ClientTransaction;
+
+        for (first, rest, expected) in [
+            (&b"H"[..], &b"ello world"[..], http::Version::HTTP_09),
+            (
+                &b"H"[..],
+                &b"TTP/1.1 200 OK\r\n\r\n"[..],
+                http::Version::HTTP_11,
+            ),
+        ] {
+            let mock = Mock::new().read(first).read(rest).build();
+            let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+            let msg = futures_util::future::poll_fn(|cx| {
+                buffered.parse::<ClientTransaction>(
+                    cx,
+                    ParseContext {
+                        cached_headers: &mut None,
+                        req_method: &mut None,
+                        h1_parser_config: Default::default(),
+                        h1_max_headers: None,
+                        h1_max_header_size: None,
+                        preserve_header_case: false,
+                        #[cfg(feature = "ffi")]
+                        preserve_header_order: false,
+                        h09_responses: true,
+                        on_informational: &mut None,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(msg.head.version, expected);
+            if expected == http::Version::HTTP_09 {
+                assert_eq!(&buffered.read_buf[..], b"Hello world");
+            }
+        }
+
+        let mock = Mock::new().read(b"abcdefghijkl").build();
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        buffered.read_buf = BytesMut::with_capacity(64);
+        buffered.read_buf.extend_from_slice(b"abcd");
+        buffered.read_buf_strategy = ReadStrategy::Exact(12);
+        let n = futures_util::future::poll_fn(|cx| buffered.poll_read_from_io(cx))
+            .await
+            .unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(buffered.read_buf.len(), 12);
+        buffered.read_buf.clear();
+        assert_eq!(
+            futures_util::future::poll_fn(|cx| buffered.poll_read_from_io(cx))
+                .await
+                .unwrap(),
+            4
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn audit_http1_informational_parse_budget() {
+        use crate::proto::h1::ClientTransaction;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut bytes = b"HTTP/1.1 103 Early Hints\r\n\r\n".repeat(32);
+        bytes.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut buffered =
+            Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(Mock::new().read(&bytes).build()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut req = http::Request::new(());
+        let seen = count.clone();
+        crate::ext::on_informational(&mut req, move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut callback = req.extensions_mut().remove();
+        let mut poll = || {
+            let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+            buffered.parse::<ClientTransaction>(
+                &mut cx,
+                ParseContext {
+                    cached_headers: &mut None,
+                    req_method: &mut None,
+                    h1_parser_config: Default::default(),
+                    h1_max_headers: None,
+                    h1_max_header_size: None,
+                    preserve_header_case: false,
+                    #[cfg(feature = "ffi")]
+                    preserve_header_order: false,
+                    h09_responses: false,
+                    on_informational: &mut callback,
+                },
+            )
+        };
+        assert!(poll().is_pending());
+        assert_eq!(count.load(Ordering::Relaxed), 16);
+        assert!(poll().is_pending());
+        assert_eq!(count.load(Ordering::Relaxed), 32);
+        assert!(matches!(poll(), Poll::Ready(Ok(msg)) if msg.head.subject == http::StatusCode::OK));
+    }
+
+    #[test]
+    fn audit_http1_flatten_compaction_is_amortized() {
+        let mut buf = Cursor::new(Vec::with_capacity(8192));
+        buf.bytes.resize(8192, 0u8);
+        buf.advance(1);
+        buf.maybe_unshift(1);
+        assert_eq!(buf.pos, 1);
+        buf.advance(4095);
+        buf.maybe_unshift(1);
+        assert_eq!(buf.pos, 0);
+        assert_eq!(buf.bytes.len(), 4096);
+    }
 
     #[tokio::test]
     #[ignore]
@@ -697,7 +936,7 @@ mod tests {
         // io_buf.flush().await.expect("should short-circuit flush");
     }
 
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "client", not(miri)))]
     #[tokio::test]
     async fn parse_reads_until_blocked() {
         use crate::proto::h1::ClientTransaction;
@@ -930,10 +1169,12 @@ mod tests {
         let rem1 = write_buf.remaining();
         let cap = write_buf.headers.bytes.capacity();
 
-        // but when this would go over capacity, don't copy the old bytes
+        // Growing with a longer live suffix must not copy it just to discard the prefix.
         write_buf.buffer(Cursor::new(vec![b'X'; cap]));
         assert_eq!(write_buf.remaining(), cap + rem1);
-        assert_eq!(write_buf.headers.pos, 0);
+        assert_eq!(write_buf.headers.pos, 11);
+        assert_eq!(&write_buf.chunk()[..rem1], b", it's hyper!");
+        assert!(write_buf.chunk()[rem1..].iter().all(|&b| b == b'X'));
     }
 
     #[cfg(not(miri))]

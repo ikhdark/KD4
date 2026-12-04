@@ -28,8 +28,13 @@ impl<T> StatementCache<T> {
 
     /// Inserts a new statement to the cache, returning the least recently used
     /// statement id if the cache is full, or if inserting with an existing key,
-    /// the replaced existing statement.
+    /// the replaced existing statement. If the cache is disabled (capacity zero),
+    /// returns the supplied statement without storing it.
     pub fn insert(&mut self, k: &str, v: T) -> Option<T> {
+        if !self.is_enabled() {
+            return Some(v);
+        }
+
         let mut lru_item = None;
 
         if self.capacity() == self.len() && !self.contains_key(k) {
@@ -76,5 +81,50 @@ impl<T> StatementCache<T> {
     #[allow(dead_code)] // Only used for some `cfg`s
     pub fn is_enabled(&self) -> bool {
         self.capacity() > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StatementCache;
+    use std::cell::Cell;
+
+    #[test]
+    fn disabled_cache_returns_ownership_without_dropping_value() {
+        struct CountDrop<'a>(&'a Cell<usize>);
+
+        impl Drop for CountDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Cell::new(0);
+        let mut cache = StatementCache::new(0);
+        let rejected = cache.insert("select 1", CountDrop(&drops));
+        assert!(!cache.is_enabled());
+        assert!(cache.is_empty());
+        assert!(rejected.is_some());
+        assert_eq!(drops.get(), 0);
+        drop(rejected);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn positive_capacity_preserves_replacement_and_recency() {
+        let mut single = StatementCache::new(1);
+        assert_eq!(single.insert("a", 1), None);
+        assert_eq!(single.insert("a", 2), Some(1));
+        assert_eq!(single.insert("b", 3), Some(2));
+        assert_eq!(single.get_mut("b"), Some(&mut 3));
+
+        let mut cache = StatementCache::new(2);
+        assert_eq!(cache.insert("a", 1), None);
+        assert_eq!(cache.insert("b", 2), None);
+        assert_eq!(cache.insert("a", 3), Some(1));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.insert("c", 4), Some(2));
+        assert_eq!(cache.get_mut("a"), Some(&mut 3));
+        assert_eq!(cache.insert("d", 5), Some(4));
     }
 }

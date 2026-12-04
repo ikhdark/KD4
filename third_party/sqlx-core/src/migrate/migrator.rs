@@ -1,7 +1,7 @@
 use crate::acquire::Acquire;
 use crate::migrate::{AppliedMigration, Migrate, MigrateError, Migration, MigrationSource};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::slice;
 
@@ -63,10 +63,8 @@ impl Migrator {
     where
         S: MigrationSource<'s>,
     {
-        Ok(Self {
-            migrations: Cow::Owned(source.resolve().await.map_err(MigrateError::Source)?),
-            ..Self::DEFAULT
-        })
+        let migrations = source.resolve().await.map_err(MigrateError::Source)?;
+        Ok(Self::with_migrations(migrations))
     }
 
     /// Creates a new instance with the given migrations.
@@ -233,68 +231,14 @@ impl Migrator {
     where
         C: Migrate,
     {
-        // lock the database for exclusive access by the migrator
-        if self.locking {
-            conn.lock().await?;
-        }
-
-        for schema_name in self.create_schemas.iter() {
-            conn.create_schema_if_not_exists(schema_name).await?;
-        }
-
-        // creates [_migrations] table only if needed
-        // eventually this will likely migrate previous versions of the table
-        conn.ensure_migrations_table(&self.table_name).await?;
-
-        let version = conn.dirty_version(&self.table_name).await?;
-        if let Some(version) = version {
-            return Err(MigrateError::Dirty(version));
-        }
-
-        let applied_migrations = conn.list_applied_migrations(&self.table_name).await?;
-        validate_applied_migrations(&applied_migrations, self)?;
-
-        let applied_migrations: HashMap<_, _> = applied_migrations
-            .into_iter()
-            .map(|m| (m.version, m))
-            .collect();
-
-        for migration in self.iter() {
-            if target.is_some_and(|target| target < migration.version) {
-                // Target version reached
-                break;
-            }
-
-            if migration.migration_type.is_down_migration() {
-                continue;
-            }
-
-            match applied_migrations.get(&migration.version) {
-                Some(applied_migration) => {
-                    if migration.checksum != applied_migration.checksum {
-                        return Err(MigrateError::VersionMismatch(migration.version));
-                    }
-                }
-                None => {
-                    if skip {
-                        conn.skip(&self.table_name, migration).await?;
-                    } else {
-                        conn.apply(&self.table_name, migration).await?;
-                    }
-                }
-            }
-        }
-
-        // unlock the migrator to allow other migrators to run
-        // but do nothing as we already migrated
-        if self.locking {
-            conn.unlock().await?;
-        }
-
-        Ok(())
+        self.migrate(conn, MigrationOperation::Forward { target, skip })
+            .await
     }
 
-    /// Run down migrations against the database until a specific version.
+    /// Run down migrations against the database, leaving applied versions at or below `target`.
+    ///
+    /// Checks applied history and requires a down migration for every applied version above
+    /// `target` before running any down SQL.
     ///
     /// # Examples
     ///
@@ -318,63 +262,341 @@ impl Migrator {
     {
         let mut conn = migrator.acquire().await?;
 
-        // lock the database for exclusive access by the migrator
+        self.migrate(&mut *conn, MigrationOperation::Undo { target })
+            .await
+    }
+
+    async fn migrate<C: Migrate>(
+        &self,
+        conn: &mut C,
+        operation: MigrationOperation,
+    ) -> Result<(), MigrateError> {
+        let plan = MigrationPlan::new(self.iter())?;
+
         if self.locking {
             conn.lock().await?;
         }
 
-        // creates [_migrations] table only if needed
-        // eventually this will likely migrate previous versions of the table
+        let result = self.migrate_locked(conn, plan, operation).await;
+
+        if self.locking {
+            let unlock = conn.unlock().await;
+            if result.is_ok() {
+                return unlock;
+            }
+            if let Err(error) = unlock {
+                tracing::warn!(%error, "failed to release migration lock after a migration error");
+            }
+        }
+
+        result
+    }
+
+    async fn migrate_locked<C: Migrate>(
+        &self,
+        conn: &mut C,
+        plan: MigrationPlan<'_>,
+        operation: MigrationOperation,
+    ) -> Result<(), MigrateError> {
+        for schema_name in self.create_schemas.iter() {
+            conn.create_schema_if_not_exists(schema_name).await?;
+        }
         conn.ensure_migrations_table(&self.table_name).await?;
 
-        let version = conn.dirty_version(&self.table_name).await?;
-        if let Some(version) = version {
+        if let Some(version) = conn.dirty_version(&self.table_name).await? {
             return Err(MigrateError::Dirty(version));
         }
 
-        let applied_migrations = conn.list_applied_migrations(&self.table_name).await?;
-        validate_applied_migrations(&applied_migrations, self)?;
-
-        let applied_migrations: HashMap<_, _> = applied_migrations
+        let applied = conn
+            .list_applied_migrations(&self.table_name)
+            .await?
             .into_iter()
-            .map(|m| (m.version, m))
-            .collect();
+            .map(|migration| (migration.version, migration))
+            .collect::<BTreeMap<_, _>>();
 
-        for migration in self
-            .iter()
-            .rev()
-            .filter(|m| m.migration_type.is_down_migration())
-            .filter(|m| applied_migrations.contains_key(&m.version))
-            .filter(|m| m.version > target)
-        {
-            conn.revert(&self.table_name, migration).await?;
-        }
+        plan.validate_history(&applied, self.ignore_missing)?;
 
-        // unlock the migrator to allow other migrators to run
-        // but do nothing as we already migrated
-        if self.locking {
-            conn.unlock().await?;
+        match operation {
+            MigrationOperation::Forward { target, skip } => {
+                for (&version, migration) in &plan.up {
+                    if target.is_some_and(|target| target < version) {
+                        break;
+                    }
+                    if !applied.contains_key(&version) {
+                        if skip {
+                            conn.skip(&self.table_name, migration).await?;
+                        } else {
+                            conn.apply(&self.table_name, migration).await?;
+                        }
+                    }
+                }
+            }
+            MigrationOperation::Undo { target } => {
+                let versions = applied
+                    .keys()
+                    .rev()
+                    .take_while(|&&version| version > target);
+                let down = versions
+                    .map(|version| {
+                        plan.down
+                            .get(version)
+                            .copied()
+                            .ok_or(MigrateError::NoDownMigration(*version))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for migration in down {
+                    conn.revert(&self.table_name, migration).await?;
+                }
+            }
         }
 
         Ok(())
     }
 }
 
-fn validate_applied_migrations(
-    applied_migrations: &[AppliedMigration],
-    migrator: &Migrator,
-) -> Result<(), MigrateError> {
-    if migrator.ignore_missing {
-        return Ok(());
+enum MigrationOperation {
+    Forward { target: Option<i64>, skip: bool },
+    Undo { target: i64 },
+}
+
+#[derive(Default)]
+struct MigrationPlan<'a> {
+    up: BTreeMap<i64, &'a Migration>,
+    down: BTreeMap<i64, &'a Migration>,
+}
+
+impl<'a> MigrationPlan<'a> {
+    fn new(migrations: impl Iterator<Item = &'a Migration>) -> Result<Self, MigrateError> {
+        let mut plan = Self::default();
+        for migration in migrations {
+            let direction = if migration.migration_type.is_up_migration() {
+                &mut plan.up
+            } else {
+                &mut plan.down
+            };
+            if direction.insert(migration.version, migration).is_some() {
+                return Err(MigrateError::DuplicateVersion {
+                    version: migration.version,
+                    direction: migration.migration_type.label(),
+                });
+            }
+        }
+        Ok(plan)
     }
 
-    let migrations: HashSet<_> = migrator.iter().map(|m| m.version).collect();
+    fn validate_history(
+        &self,
+        applied: &BTreeMap<i64, AppliedMigration>,
+        ignore_missing: bool,
+    ) -> Result<(), MigrateError> {
+        for (&version, applied) in applied {
+            match self.up.get(&version) {
+                None if !ignore_missing => return Err(MigrateError::VersionMissing(version)),
+                Some(migration) if migration.checksum != applied.checksum => {
+                    return Err(MigrateError::VersionMismatch(version));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
 
-    for applied_migration in applied_migrations {
-        if !migrations.contains(&applied_migration.version) {
-            return Err(MigrateError::VersionMissing(applied_migration.version));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::MigrationType::{ReversibleDown, ReversibleUp, Simple};
+    use crate::sql_str::SqlSafeStr;
+    use futures_core::future::BoxFuture;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Backend {
+        calls: Vec<&'static str>,
+        fail: Option<&'static str>,
+        fail_unlock: bool,
+        applied: Vec<AppliedMigration>,
+        dirty: Option<i64>,
+    }
+
+    impl Backend {
+        fn record(&mut self, call: &'static str) -> Result<(), MigrateError> {
+            self.calls.push(call);
+            if self.fail == Some(call) || (call == "unlock" && self.fail_unlock) {
+                return Err(MigrateError::CreateSchemasNotSupported(call.into()));
+            }
+            Ok(())
         }
     }
 
-    Ok(())
+    impl Migrate for Backend {
+        fn create_schema_if_not_exists<'a>(
+            &'a mut self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<(), MigrateError>> {
+            Box::pin(async { self.record("schema") })
+        }
+        fn ensure_migrations_table<'a>(
+            &'a mut self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<(), MigrateError>> {
+            Box::pin(async { self.record("table") })
+        }
+        fn dirty_version<'a>(
+            &'a mut self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<i64>, MigrateError>> {
+            Box::pin(async { Ok(self.dirty) })
+        }
+        fn list_applied_migrations<'a>(
+            &'a mut self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<AppliedMigration>, MigrateError>> {
+            Box::pin(async { Ok(self.applied.clone()) })
+        }
+        fn lock(&mut self) -> BoxFuture<'_, Result<(), MigrateError>> {
+            Box::pin(async { self.record("lock") })
+        }
+        fn unlock(&mut self) -> BoxFuture<'_, Result<(), MigrateError>> {
+            Box::pin(async { self.record("unlock") })
+        }
+        fn apply<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: &'a Migration,
+        ) -> BoxFuture<'a, Result<Duration, MigrateError>> {
+            Box::pin(async {
+                self.record("apply")?;
+                Ok(Duration::ZERO)
+            })
+        }
+        fn revert<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: &'a Migration,
+        ) -> BoxFuture<'a, Result<Duration, MigrateError>> {
+            Box::pin(async {
+                self.record("revert")?;
+                Ok(Duration::ZERO)
+            })
+        }
+        fn skip<'a>(
+            &'a mut self,
+            _: &'a str,
+            _: &'a Migration,
+        ) -> BoxFuture<'a, Result<(), MigrateError>> {
+            Box::pin(async { self.record("skip") })
+        }
+    }
+
+    fn script(kind: crate::migrate::MigrationType) -> Migration {
+        Migration::new(1, "test".into(), kind, "SELECT 1;".into_sql_str(), false)
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(f).poll(&mut context) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => panic!("fake backend is synchronous"),
+        }
+    }
+
+    #[test]
+    fn migration_unlocks_on_completion_and_failures_it_owns() {
+        let up = script(ReversibleUp);
+        let mut migrator = Migrator::with_migrations(vec![up.clone(), script(ReversibleDown)]);
+        migrator.create_schema("test");
+        for failing in ["schema", "table", "apply", "skip", "revert"] {
+            let mut backend = Backend {
+                fail: Some(failing),
+                fail_unlock: true,
+                ..Backend::default()
+            };
+            let operation = if failing == "revert" {
+                backend.applied = vec![AppliedMigration {
+                    version: 1,
+                    checksum: up.checksum.clone(),
+                }];
+                MigrationOperation::Undo { target: 0 }
+            } else {
+                MigrationOperation::Forward {
+                    target: None,
+                    skip: failing == "skip",
+                }
+            };
+            assert!(matches!(
+                run(migrator.migrate(&mut backend, operation)),
+                Err(MigrateError::CreateSchemasNotSupported(step)) if step == failing
+            ));
+            assert_eq!(backend.calls.first(), Some(&"lock"));
+            assert_eq!(backend.calls.last(), Some(&"unlock"));
+        }
+
+        let mut backend = Backend {
+            fail_unlock: true,
+            ..Backend::default()
+        };
+        assert!(matches!(
+            run(migrator.run_direct(None, &mut backend, false)),
+            Err(MigrateError::CreateSchemasNotSupported(step)) if step == "unlock"
+        ));
+        assert_eq!(
+            backend.calls,
+            ["lock", "schema", "table", "apply", "unlock"]
+        );
+
+        let mut backend = Backend {
+            fail: Some("lock"),
+            ..Backend::default()
+        };
+        assert!(run(migrator.run_direct(None, &mut backend, false)).is_err());
+        assert_eq!(backend.calls, ["lock"]);
+        backend.calls.clear();
+        migrator.set_locking(false);
+        run(migrator.run_direct(None, &mut backend, false)).unwrap();
+        assert_eq!(backend.calls, ["schema", "table", "apply"]);
+    }
+
+    #[test]
+    fn migration_unlocks_on_dirty_version_and_checksum_mismatch() {
+        let migrator = Migrator::with_migrations(vec![script(Simple)]);
+        let mut backend = Backend {
+            dirty: Some(1),
+            ..Backend::default()
+        };
+        assert!(matches!(
+            run(migrator.run_direct(None, &mut backend, false)),
+            Err(MigrateError::Dirty(1))
+        ));
+        assert_eq!(backend.calls, ["lock", "table", "unlock"]);
+
+        backend.calls.clear();
+        backend.dirty = None;
+        backend.applied = vec![AppliedMigration {
+            version: 1,
+            checksum: Cow::Borrowed(&[]),
+        }];
+        assert!(matches!(
+            run(migrator.run_direct(Some(0), &mut backend, false)),
+            Err(MigrateError::VersionMismatch(1))
+        ));
+        assert_eq!(backend.calls, ["lock", "table", "unlock"]);
+    }
+
+    #[test]
+    fn migration_rejects_duplicate_directions_before_any_db_callback() {
+        for kinds in [
+            [Simple, Simple],
+            [Simple, ReversibleUp],
+            [ReversibleDown, ReversibleDown],
+        ] {
+            let migrator = Migrator::with_migrations(kinds.into_iter().map(script).collect());
+            let mut backend = Backend::default();
+            assert!(matches!(
+                run(migrator.run_direct(None, &mut backend, false)),
+                Err(MigrateError::DuplicateVersion { version: 1, .. })
+            ));
+            assert!(backend.calls.is_empty());
+        }
+    }
 }

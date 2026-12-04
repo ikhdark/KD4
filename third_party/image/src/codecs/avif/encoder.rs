@@ -3,21 +3,15 @@
 /// The [AVIF] specification defines an image derivative of the AV1 bitstream, an open video codec.
 ///
 /// [AVIF]: https://aomediacodec.github.io/av1-avif/
-use std::borrow::Cow;
-use std::cmp::min;
 use std::io::Write;
-use std::mem::size_of;
 
-use crate::buffer::ConvertBuffer;
 use crate::color::{FromColor, Luma, LumaA, Rgb, Rgba};
 use crate::error::{
     EncodingError, ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
 };
-use crate::{ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat, Pixel};
+use crate::{ExtendedColorType, ImageEncoder, ImageFormat, Pixel};
 use crate::{ImageError, ImageResult};
 
-use bytemuck::{try_cast_slice, try_cast_slice_mut, Pod, PodCastError};
-use num_traits::Zero;
 use ravif::{BitDepth, Encoder, Img, RGB8, RGBA8};
 use rgb::AsPixels;
 
@@ -35,7 +29,7 @@ pub struct AvifEncoder<W> {
 pub enum ColorSpace {
     /// sRGB colorspace
     Srgb,
-    /// BT.709 colorspace
+    /// Legacy name for the encoder's YCbCr mode, currently encoded with BT.601 coefficients.
     Bt709,
 }
 
@@ -65,8 +59,8 @@ impl<W: Write> AvifEncoder<W> {
     /// `quality` accepts a value in the range 1-100, where 1 is the worst and 100 is the best.
     pub fn new_with_speed_quality(w: W, speed: u8, quality: u8) -> Self {
         // Clamp quality and speed to range
-        let quality = min(quality, 100);
-        let speed = min(speed, 10);
+        let quality = quality.clamp(1, 100);
+        let speed = speed.clamp(1, 10);
 
         let encoder = Encoder::new()
             .with_quality(f32::from(quality))
@@ -115,6 +109,11 @@ impl<W: Write> ImageEncoder for AvifEncoder<W> {
             data.len(),
         );
 
+        if width == 0 || height == 0 {
+            return Err(ImageError::Parameter(ParameterError::from_kind(
+                ParameterErrorKind::DimensionMismatch,
+            )));
+        }
         self.set_color(color);
         // `ravif` needs strongly typed data so let's convert. We can either use a temporarily
         // owned version in our own buffer or zero-copy if possible by using the input buffer.
@@ -151,134 +150,77 @@ impl<W: Write> AvifEncoder<W> {
         height: u32,
         color: ExtendedColorType,
     ) -> ImageResult<RgbColor<'buf>> {
-        // Error wrapping utility for color dependent buffer dimensions.
-        fn try_from_raw<P: Pixel + 'static>(
-            data: &[P::Subpixel],
-            width: u32,
-            height: u32,
-        ) -> ImageResult<ImageBuffer<P, &[P::Subpixel]>> {
-            ImageBuffer::from_raw(width, height, data).ok_or_else(|| {
-                ImageError::Parameter(ParameterError::from_kind(
+        fn stage<P, Q>(buf: &mut Vec<u8>, pixels: impl ExactSizeIterator<Item = P>) -> ImageResult<()>
+        where
+            Q: Pixel<Subpixel = u8> + FromColor<P>,
+            P: Pixel,
+        {
+            let len = pixels
+                .len()
+                .checked_mul(usize::from(Q::CHANNEL_COUNT))
+                .ok_or_else(|| ImageError::Parameter(ParameterError::from_kind(
                     ParameterErrorKind::DimensionMismatch,
-                ))
-            })
+                )))?;
+            buf.clear();
+            buf.try_reserve_exact(len)?;
+            let mut converted = Q::from_slice(&[0; 4][..usize::from(Q::CHANNEL_COUNT)]).to_owned();
+            for pixel in pixels {
+                converted.from_color(&pixel);
+                buf.extend_from_slice(converted.channels());
+            }
+            Ok(())
         }
 
-        // Convert to target color type using few buffer allocations.
-        fn convert_into<'buf, P>(
-            buf: &'buf mut Vec<u8>,
-            image: ImageBuffer<P, &[P::Subpixel]>,
-        ) -> Img<&'buf [RGBA8]>
+        fn stage_16<P, Q, const N: usize>(buf: &mut Vec<u8>, data: &[u8]) -> ImageResult<()>
         where
-            P: Pixel + 'static,
-            Rgba<u8>: FromColor<P>,
+            P: Pixel<Subpixel = u16>,
+            Q: Pixel<Subpixel = u8> + FromColor<P>,
         {
-            let (width, height) = image.dimensions();
-            // TODO: conversion re-using the target buffer?
-            let image: ImageBuffer<Rgba<u8>, _> = image.convert();
-            *buf = image.into_raw();
-            Img::new(buf.as_pixels(), width as usize, height as usize)
-        }
-
-        // Cast the input slice using few buffer allocations if possible.
-        // In particular try not to allocate if the caller did the infallible reverse.
-        fn cast_buffer<Channel>(buf: &[u8]) -> ImageResult<Cow<'_, [Channel]>>
-        where
-            Channel: Pod + Zero,
-        {
-            match try_cast_slice(buf) {
-                Ok(slice) => Ok(Cow::Borrowed(slice)),
-                Err(PodCastError::OutputSliceWouldHaveSlop) => Err(ImageError::Parameter(
-                    ParameterError::from_kind(ParameterErrorKind::DimensionMismatch),
-                )),
-                Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned) => {
-                    // Sad, but let's allocate.
-                    // bytemuck checks alignment _before_ slop but size mismatch before this..
-                    if !buf.len().is_multiple_of(size_of::<Channel>()) {
-                        Err(ImageError::Parameter(ParameterError::from_kind(
-                            ParameterErrorKind::DimensionMismatch,
-                        )))
-                    } else {
-                        let len = buf.len() / size_of::<Channel>();
-                        let mut data = vec![Channel::zero(); len];
-                        let view = try_cast_slice_mut::<_, u8>(data.as_mut_slice()).unwrap();
-                        view.copy_from_slice(buf);
-                        Ok(Cow::Owned(data))
-                    }
-                }
-                Err(err) => {
-                    // Are you trying to encode a ZST??
-                    Err(ImageError::Parameter(ParameterError::from_kind(
-                        ParameterErrorKind::Generic(format!("{err:?}")),
-                    )))
-                }
+            if let Ok(aligned) = bytemuck::try_cast_slice::<_, u16>(data) {
+                let pixels = aligned.as_chunks::<N>().0;
+                stage::<P, Q>(buf, pixels.iter().map(|p| *P::from_slice(p)))
+            } else {
+                let pixels = data.as_chunks::<2>().0.as_chunks::<N>().0;
+                stage::<P, Q>(buf, pixels.iter().map(|p| {
+                    *P::from_slice(&p.map(u16::from_ne_bytes))
+                }))
             }
         }
+
+        // write_image checks nonzero dimensions and an exact input byte count.
+        let rgb = |data: &'buf [u8]| {
+            RgbColor::Rgb8(Img::new(data.as_pixels(), width as usize, height as usize))
+        };
+        let rgba = |data: &'buf [u8]| {
+            RgbColor::Rgba8(Img::new(data.as_pixels(), width as usize, height as usize))
+        };
 
         match color {
-            ExtendedColorType::Rgb8 => {
-                // ravif doesn't do any checks but has some asserts, so we do the checks.
-                let img = try_from_raw::<Rgb<u8>>(data, width, height)?;
-                // Now, internally ravif uses u32 but it takes usize. We could do some checked
-                // conversion but instead we use that a non-empty image must be addressable.
-                if img.pixels().len() == 0 {
-                    return Err(ImageError::Parameter(ParameterError::from_kind(
-                        ParameterErrorKind::DimensionMismatch,
-                    )));
-                }
-
-                Ok(RgbColor::Rgb8(Img::new(
-                    AsPixels::as_pixels(data),
-                    width as usize,
-                    height as usize,
-                )))
-            }
-            ExtendedColorType::Rgba8 => {
-                // ravif doesn't do any checks but has some asserts, so we do the checks.
-                let img = try_from_raw::<Rgba<u8>>(data, width, height)?;
-                // Now, internally ravif uses u32 but it takes usize. We could do some checked
-                // conversion but instead we use that a non-empty image must be addressable.
-                if img.pixels().len() == 0 {
-                    return Err(ImageError::Parameter(ParameterError::from_kind(
-                        ParameterErrorKind::DimensionMismatch,
-                    )));
-                }
-
-                Ok(RgbColor::Rgba8(Img::new(
-                    AsPixels::as_pixels(data),
-                    width as usize,
-                    height as usize,
-                )))
-            }
-            // we need a separate buffer..
+            ExtendedColorType::Rgb8 => Ok(rgb(data)),
+            ExtendedColorType::Rgba8 => Ok(rgba(data)),
             ExtendedColorType::L8 => {
-                let image = try_from_raw::<Luma<u8>>(data, width, height)?;
-                Ok(RgbColor::Rgba8(convert_into(fallback, image)))
+                stage::<_, Rgb<u8>>(fallback, data.iter().map(|&v| Luma([v])))?;
+                Ok(rgb(fallback))
             }
             ExtendedColorType::La8 => {
-                let image = try_from_raw::<LumaA<u8>>(data, width, height)?;
-                Ok(RgbColor::Rgba8(convert_into(fallback, image)))
+                stage::<_, Rgba<u8>>(fallback, data.as_chunks::<2>().0.iter().copied().map(LumaA))?;
+                Ok(rgba(fallback))
             }
-            // we need to really convert data..
             ExtendedColorType::L16 => {
-                let buffer = cast_buffer(data)?;
-                let image = try_from_raw::<Luma<u16>>(&buffer, width, height)?;
-                Ok(RgbColor::Rgba8(convert_into(fallback, image)))
+                stage_16::<Luma<u16>, Rgb<u8>, 1>(fallback, data)?;
+                Ok(rgb(fallback))
             }
             ExtendedColorType::La16 => {
-                let buffer = cast_buffer(data)?;
-                let image = try_from_raw::<LumaA<u16>>(&buffer, width, height)?;
-                Ok(RgbColor::Rgba8(convert_into(fallback, image)))
+                stage_16::<LumaA<u16>, Rgba<u8>, 2>(fallback, data)?;
+                Ok(rgba(fallback))
             }
             ExtendedColorType::Rgb16 => {
-                let buffer = cast_buffer(data)?;
-                let image = try_from_raw::<Rgb<u16>>(&buffer, width, height)?;
-                Ok(RgbColor::Rgba8(convert_into(fallback, image)))
+                stage_16::<Rgb<u16>, Rgb<u8>, 3>(fallback, data)?;
+                Ok(rgb(fallback))
             }
             ExtendedColorType::Rgba16 => {
-                let buffer = cast_buffer(data)?;
-                let image = try_from_raw::<Rgba<u16>>(&buffer, width, height)?;
-                Ok(RgbColor::Rgba8(convert_into(fallback, image)))
+                stage_16::<Rgba<u16>, Rgba<u8>, 4>(fallback, data)?;
+                Ok(rgba(fallback))
             }
             // for cases we do not support at all?
             _ => Err(ImageError::Unsupported(
@@ -288,5 +230,84 @@ impl<W: Write> AvifEncoder<W> {
                 ),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn avif_encoder_rejects_empty_images() {
+        for (width, height) in [(0, 2), (2, 0), (0, 0)] {
+            assert!(AvifEncoder::new(Vec::new())
+                .write_image(&[], width, height, ExtendedColorType::L16)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn avif_converted_inputs_stage_only_required_channels() {
+        use crate::buffer::ConvertBuffer;
+        use crate::ImageBuffer;
+
+        let samples = [0u16, 1, 129, 257, 1023, 32768, 65404, 65535];
+        #[repr(align(2))]
+        struct Aligned([u8; 17]);
+        let mut unaligned = Aligned([0; 17]);
+        unaligned.0[1..].copy_from_slice(bytemuck::cast_slice(&samples));
+
+        fn verify<P, Q>(color: ExtendedColorType, input: &[u16], unaligned: &[u8])
+        where
+            P: Pixel<Subpixel = u16> + 'static,
+            Q: Pixel<Subpixel = u8> + FromColor<P>,
+        {
+            let width = 2;
+            let height = 1;
+            let sample_count = 2 * usize::from(P::CHANNEL_COUNT);
+            let source = &input[..sample_count];
+            let image = ImageBuffer::<P, _>::from_raw(width, height, source).unwrap();
+            let expected: ImageBuffer<Q, Vec<u8>> = image.convert();
+            let mut bitstreams = Vec::new();
+            for data in [bytemuck::cast_slice(source), &unaligned[..2 * sample_count]] {
+                let mut scratch = Vec::new();
+                let staged =
+                    AvifEncoder::<Vec<u8>>::encode_as_img(&mut scratch, data, width, height, color)
+                        .unwrap();
+                assert_eq!(matches!(staged, RgbColor::Rgba8(_)), Q::CHANNEL_COUNT == 4);
+                assert_eq!(&scratch, expected.as_raw());
+
+                let mut encoded = Vec::new();
+                AvifEncoder::new(&mut encoded)
+                    .with_num_threads(Some(1))
+                    .write_image(data, width, height, color)
+                    .unwrap();
+                assert!(!encoded.is_empty());
+                bitstreams.push(encoded);
+            }
+            assert_eq!(bitstreams[0], bitstreams[1]);
+        }
+
+        verify::<Luma<u16>, Rgb<u8>>(ExtendedColorType::L16, &samples, &unaligned.0[1..]);
+        verify::<LumaA<u16>, Rgba<u8>>(ExtendedColorType::La16, &samples, &unaligned.0[1..]);
+        verify::<Rgb<u16>, Rgb<u8>>(ExtendedColorType::Rgb16, &samples, &unaligned.0[1..]);
+        verify::<Rgba<u16>, Rgba<u8>>(ExtendedColorType::Rgba16, &samples, &unaligned.0[1..]);
+
+        let mut scratch = Vec::new();
+        let staged = AvifEncoder::<Vec<u8>>::encode_as_img(
+            &mut scratch, &[0, 193], 2, 1, ExtendedColorType::L8,
+        ).unwrap();
+        assert!(matches!(staged, RgbColor::Rgb8(_)));
+        assert_eq!(scratch, [0, 0, 0, 193, 193, 193]);
+    }
+
+    #[test]
+    fn avif_encoder_clamps_options_to_backend_range() {
+        let mut out = Vec::new();
+        let pixels = [80, 60, 40, 128].repeat(16);
+        AvifEncoder::new_with_speed_quality(&mut out, 0, 0)
+            .write_image(&pixels, 4, 4, ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(out.windows(4).any(|bytes| bytes == b"avif"));
     }
 }

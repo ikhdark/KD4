@@ -58,8 +58,16 @@ impl Encoder {
     }
 
     /// Returns a fully-written header block buffer for reuse.
-    pub(crate) fn return_scratch(&mut self, scratch: BytesMut) {
-        self.scratch = scratch;
+    pub(crate) fn return_scratch(&mut self, mut scratch: BytesMut, original_capacity: usize) {
+        const RETAINED_SCRATCH_LIMIT: usize = 64 * 1024;
+        // After split_to, capacity() counts only the tail even though BytesMut
+        // still owns the full original allocation.
+        if original_capacity <= RETAINED_SCRATCH_LIMIT {
+            scratch.clear();
+            if scratch.try_reclaim(original_capacity) {
+                self.scratch = scratch;
+            }
+        }
     }
 
     /// Queues a max size update.
@@ -97,9 +105,21 @@ impl Encoder {
         }
     }
 
-    /// Encode a set of headers into the provide buffer
+    /// Encode a set of headers into the provided buffer.
+    #[cfg(any(test, feature = "unstable"))]
     pub fn encode<I>(&mut self, headers: I, dst: &mut BytesMut)
     where
+        I: IntoIterator<Item = Header<Option<HeaderName>>>,
+    {
+        self.encode_with_sensitivity(headers, 0, dst);
+    }
+
+    pub(crate) fn encode_with_sensitivity<I>(
+        &mut self,
+        headers: I,
+        sensitive_pseudo: u8,
+        dst: &mut BytesMut,
+    ) where
         I: IntoIterator<Item = Header<Option<HeaderName>>>,
     {
         let span = tracing::trace_span!("hpack::encode");
@@ -114,6 +134,16 @@ impl Encoder {
                 // The header has an associated name. In which case, try to
                 // index it in the table.
                 Ok(header) => {
+                    if header.pseudo_mask() & sensitive_pseudo != 0 {
+                        encode_not_indexed2(
+                            header.name().as_slice(),
+                            header.value_slice(),
+                            true,
+                            dst,
+                        );
+                        last_index = None;
+                        continue;
+                    }
                     let index = self.table.index(header);
                     self.encode_header(&index, dst);
 
@@ -254,49 +284,20 @@ fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut Byt
 }
 
 fn encode_str(val: &[u8], dst: &mut BytesMut) {
-    if !val.is_empty() {
-        let idx = position(dst);
-
-        // Push a placeholder byte for the length header
+    if val.is_empty() {
         dst.put_u8(0);
+        return;
+    }
 
-        // Encode with huffman
+    let huff_len = huffman::encoded_len(val);
+    // Both forms use the same monotone HPACK length prefix, so the smaller
+    // payload is also the smaller representation. Keep Huffman on ties.
+    if huff_len <= val.len() {
+        encode_int(huff_len, 7, 0x80, dst);
         huffman::encode(val, dst);
-
-        let huff_len = position(dst) - (idx + 1);
-
-        if encode_int_one_byte(huff_len, 7) {
-            // Write the string head
-            dst[idx] = 0x80 | huff_len as u8;
-        } else {
-            // Write the head to a placeholder
-            const PLACEHOLDER_LEN: usize = 8;
-            let mut buf = [0u8; PLACEHOLDER_LEN];
-
-            let head_len = {
-                let mut head_dst = &mut buf[..];
-                encode_int(huff_len, 7, 0x80, &mut head_dst);
-                PLACEHOLDER_LEN - head_dst.remaining_mut()
-            };
-
-            // This is just done to reserve space in the destination
-            dst.put_slice(&buf[1..head_len]);
-
-            // Shift the header forward
-            for i in 0..huff_len {
-                let src_i = idx + 1 + (huff_len - (i + 1));
-                let dst_i = idx + head_len + (huff_len - (i + 1));
-                dst[dst_i] = dst[src_i];
-            }
-
-            // Copy in the head
-            for i in 0..head_len {
-                dst[idx + i] = buf[i];
-            }
-        }
     } else {
-        // Write an empty string
-        dst.put_u8(0);
+        encode_int(val.len(), 7, 0, dst);
+        dst.put_slice(val);
     }
 }
 
@@ -330,10 +331,6 @@ fn encode_int<B: BufMut>(
 /// Returns true if the in the int can be fully encoded in the first byte.
 fn encode_int_one_byte(value: usize, prefix_bits: usize) -> bool {
     value < (1 << prefix_bits) - 1
-}
-
-fn position(buf: &BytesMut) -> usize {
-    buf.len()
 }
 
 #[cfg(test)]
@@ -743,12 +740,6 @@ mod test {
         encoder.encode_size_updates(&mut dst);
         assert_eq!([63, 225, 31], &dst[..]);
         assert_eq!(DEFAULT_MAX_ALLOWED_SIZE, encoder.table.max_size());
-    }
-
-    #[test]
-    #[ignore]
-    fn test_evicted_overflow() {
-        // Not sure what the best way to do this is.
     }
 
     fn encode(e: &mut Encoder, hdrs: Vec<Header<Option<HeaderName>>>) -> BytesMut {

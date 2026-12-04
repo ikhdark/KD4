@@ -2,12 +2,12 @@
 
 #![allow(unused_macros)]
 
-// Ensure that the source and destination types are both primitive integer
-// types and the same size, and then bitcast.
+// Convert between same-size integer types without changing their bits.
+// The type checks also allow a bool source for a one-byte integer destination.
 macro_rules! bitcast {
     ($x:expr) => {{
         if false {
-            // Ensure the source and destinations are primitive integer types.
+            // Check the source operations and require an integer destination.
             let _ = !$x;
             let _ = $x as u8;
             0

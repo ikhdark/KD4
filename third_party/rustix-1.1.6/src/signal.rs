@@ -219,10 +219,11 @@ impl Signal {
     ///
     /// `sig` must be a valid and non-zero signal number.
     ///
-    /// And, if `sig` is a signal number reserved by the libc, such as a value
-    /// from the libc [`SIGRTMIN`] to the libc [`SIGRTMAX`], inclusive, then
-    /// the resulting `Signal` must not be used to send, consume, or block any
-    /// signals or alter any signal handlers.
+    /// If `sig` is reserved by libc, the resulting `Signal` must not be used
+    /// to send, consume, or block signals or alter signal handlers. For
+    /// example, glibc on Linux reserves the signals between the kernel's
+    /// real-time minimum (inclusive) and libc's [`SIGRTMIN`] (exclusive).
+    /// Libc's [`SIGRTMIN`] through [`SIGRTMAX`] is the usable interval.
     ///
     /// [`Signal::from_raw`]: https://docs.rs/rustix-libc-wrappers/*/rustix_libc_wrappers/trait.SignalExt.html#tymethod.from_raw
     /// [rustix-libc-wrappers]: https://docs.rs/rustix-libc-wrappers
@@ -242,15 +243,13 @@ impl Signal {
     ///
     /// `sig` must be a valid signal number.
     ///
-    /// And, if `sig` is a signal number reserved by the libc, such as a value
-    /// from [`SIGRTMIN`] to [`SIGRTMAX`] inclusive, then the resulting
-    /// `Signal` must not be used to send, consume, or block any signals or
-    /// alter any signal handlers.
+    /// If `sig` is reserved by libc, the resulting `Signal` must not be used
+    /// to send, consume, or block signals or alter signal handlers. See
+    /// [`Self::from_raw_unchecked`] for how the libc and kernel real-time
+    /// signal ranges differ on glibc/Linux.
     ///
     /// [`Signal::from_raw_nonzero`]: https://docs.rs/rustix-libc-wrappers/*/rustix_libc_wrappers/trait.SignalExt.html#tymethod.from_raw_nonzero
     /// [rustix-libc-wrappers]: https://docs.rs/rustix-libc-wrappers
-    /// [`SIGRTMIN`]: https://docs.rs/libc/*/libc/fn.SIGRTMIN.html
-    /// [`SIGRTMAX`]: https://docs.rs/libc/*/libc/fn.SIGRTMAX.html
     #[inline]
     pub const unsafe fn from_raw_nonzero_unchecked(sig: NonZeroI32) -> Self {
         Self(sig)

@@ -68,8 +68,8 @@ pub fn compression_level_range(
 
 /// How large a buffer a compressed block might need, at worst.
 ///
-/// This is what to reserve before [`bulk::compress_to_buffer()`], which writes
-/// into a destination you provide rather than allocating one.
+/// Use this to size the destination slice for [`bulk::compress_to_buffer()`],
+/// or to reserve vector capacity for [`bulk::Compressor::compress_to_buffer()`].
 ///
 /// Re-exported from `zstd_safe`, where it lives alongside the rest of the
 /// direct bindings.
@@ -83,12 +83,17 @@ pub use crate::stream::{
 
 /// An error reported by the zstd library.
 ///
-/// When zstd itself fails, the `io::Error` this crate returns carries one of
-/// these, so you can tell what went wrong without matching on the message.
-/// The exception is zstd running out of memory: that is an error of kind
-/// [`io::ErrorKind::OutOfMemory`], with nothing inside, since wrapping the
-/// code would need an allocation. (With `rust-backend`, the Rust port of
-/// zstd reports some of those as other errors.)
+/// When zstd returns an explicit error code, the wrapping `io::Error`
+/// normally carries this type. Native memory-allocation error codes are
+/// instead mapped to [`io::ErrorKind::OutOfMemory`] without an inner error,
+/// since wrapping the code would need an allocation. (With `rust-backend`,
+/// the Rust port of zstd reports some allocation failures as other errors.)
+///
+/// Prepared-dictionary constructors only report whether a dictionary could
+/// be loaded, so their `try_*` wrappers return [`io::ErrorKind::Other`]
+/// without an inner error for native load failures. This API does not
+/// guarantee recovery from every allocation failure: for example, standard
+/// I/O buffers and caller-provided I/O implementations can allocate.
 ///
 /// ```
 /// let mut small = [0u8; 4];
@@ -135,8 +140,8 @@ impl std::error::Error for Error {}
 ///
 /// Except when zstd could not allocate memory: wrapping the code would need
 /// another allocation, which aborts the process if the allocator still fails.
-/// That one is a plain `OutOfMemory` error, as for the allocations this crate
-/// makes itself.
+/// That one is a plain `OutOfMemory` error, as for fallible allocations made
+/// directly by this crate.
 fn map_error_code(code: usize) -> io::Error {
     use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation;
     if zstd_safe::is_error_kind(code, ZSTD_error_memory_allocation) {
@@ -145,11 +150,11 @@ fn map_error_code(code: usize) -> io::Error {
     io::Error::new(io::ErrorKind::Other, Error { code })
 }
 
-/// Returns an empty `Vec` with room for exactly `capacity` bytes.
+/// Returns an empty `Vec` with room for at least `capacity` elements.
 ///
 /// Unlike `Vec::with_capacity`, this fails with an `OutOfMemory` error instead
 /// of aborting the process when that much memory cannot be allocated.
-fn vec_with_capacity(capacity: usize) -> io::Result<Vec<u8>> {
+fn vec_with_capacity<T>(capacity: usize) -> io::Result<Vec<T>> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(capacity)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
@@ -196,7 +201,9 @@ where
     test_cycle(data, |data| f(data).unwrap(), |data| g(data).unwrap())
 }
 
-/// Compressible data, `len` bytes, different for each seed.
+/// Compressible data, exactly `len` bytes. The first eight bytes encode the
+/// seed, so different seeds yield distinct payloads when `len` is at least
+/// eight.
 ///
 /// The worker thread tests use it in the sizes that keep a job busy long
 /// enough to be caught running.
@@ -204,8 +211,9 @@ where
 fn test_words(len: usize, seed: u64) -> Vec<u8> {
     let words: [&[u8]; 6] =
         [b"lorem ", b"ipsum ", b"dolor ", b"sit ", b"amet ", b"elit "];
-    let mut x = seed | 1;
+    let mut x = seed;
     let mut data = Vec::with_capacity(len + 8);
+    data.extend_from_slice(&seed.to_le_bytes());
     while data.len() < len {
         x ^= x << 13;
         x ^= x >> 7;
@@ -214,6 +222,20 @@ fn test_words(len: usize, seed: u64) -> Vec<u8> {
     }
     data.truncate(len);
     data
+}
+
+#[cfg(all(test, feature = "zstdmt"))]
+#[test]
+fn test_words_distinguishes_adjacent_seeds() {
+    for seed in [0, 2, 100] {
+        let data = test_words(512, seed);
+        assert_ne!(data, test_words(512, seed + 1));
+        assert_eq!(data, test_words(512, seed));
+        assert_eq!(&data[..8], &seed.to_le_bytes());
+    }
+    for len in 0..8 {
+        assert_eq!(test_words(len, 0).len(), len);
+    }
 }
 
 #[test]

@@ -780,6 +780,10 @@ impl<F: Json> SchemaNode<F> {
     pub(crate) fn location(&self) -> &Location {
         &self.location
     }
+
+    pub(crate) fn absolute_path(&self) -> Option<&Arc<Uri<String>>> {
+        self.absolute_path.as_ref()
+    }
 }
 
 fn stamp_absolute_location(errors: &mut [ValidationError<'_>], uri: Option<&Arc<Uri<String>>>) {
@@ -1052,6 +1056,11 @@ impl<'a, F: Json> Iterator for NodeValidatorsIter<'a, F> {
         }
     }
 
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+
     fn all<T>(&mut self, mut f: T) -> bool
     where
         Self: Sized,
@@ -1070,9 +1079,62 @@ impl<F: Json> ExactSizeIterator for NodeValidatorsIter<'_, F> {
     fn len(&self) -> usize {
         match self {
             Self::NoValidator => 0,
-            Self::BooleanValidators(..) => 1,
+            Self::BooleanValidators(i) => i.len(),
             Self::KeywordValidators(v) => v.len(),
             Self::ArrayValidators(v) => v.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod validator_iterator_tests {
+    use super::*;
+    use crate::SerdeJson;
+
+    #[test]
+    fn exact_remaining_lengths() {
+        fn check<F: Json>(mut iter: NodeValidatorsIter<'_, F>, len: usize) {
+            assert_eq!(iter.len(), len);
+            assert_eq!(iter.size_hint(), (len, Some(len)));
+
+            assert_eq!(iter.all(|_| false), len == 0);
+            let remaining = len.saturating_sub(1);
+            assert_eq!(iter.len(), remaining);
+            assert_eq!(iter.size_hint(), (remaining, Some(remaining)));
+
+            for i in (0..remaining).rev() {
+                assert!(iter.next().is_some());
+                assert_eq!(iter.len(), i);
+                assert_eq!(iter.size_hint(), (i, Some(i)));
+            }
+            assert!(iter.next().is_none());
+            assert!(iter.all(|_| true));
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+        }
+        let boxed = || -> BoxedValidator<SerdeJson> { Box::new(PendingSchemaNode::new()) };
+        let boolean = boxed();
+        let keywords = std::array::from_fn::<_, 3, _>(|_| KeywordValidator {
+            validator: boxed(),
+            is_leaf: true,
+        });
+        let array = std::array::from_fn::<_, 3, _>(|_| ArrayValidatorEntry {
+            validator: boxed(),
+            location: Location::new(),
+            absolute_location: None,
+            formatted_schema_location: OnceLock::new(),
+        });
+
+        check(NodeValidatorsIter::<SerdeJson>::NoValidator, 0);
+        check(
+            NodeValidatorsIter::BooleanValidators(std::iter::once(&boolean)),
+            1,
+        );
+        check(NodeValidatorsIter::KeywordValidators(keywords.iter()), 3);
+        check(NodeValidatorsIter::ArrayValidators(array.iter()), 3);
+
+        let mut boolean = NodeValidatorsIter::BooleanValidators(std::iter::once(&boolean));
+        assert!(boolean.next().is_some());
+        assert_eq!(boolean.len(), 0);
+        assert_eq!(boolean.size_hint(), (0, Some(0)));
     }
 }

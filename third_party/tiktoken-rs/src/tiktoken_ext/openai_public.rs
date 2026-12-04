@@ -17,12 +17,12 @@ use crate::{CoreBPE, Rank};
 pub fn r50k_base() -> Result<CoreBPE> {
     let bpe_file = include_str!("../../assets/r50k_base.tiktoken");
 
-    let mut encoder = HashMap::default();
+    let mut encoder = HashMap::with_capacity_and_hasher(50256, Default::default());
     for line in bpe_file.lines() {
         let mut parts = line.split(' ');
-        let token = &general_purpose::STANDARD.decode(parts.next().unwrap())?;
+        let token = general_purpose::STANDARD.decode(parts.next().unwrap())?;
         let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token.clone(), rank);
+        encoder.insert(token, rank);
     }
 
     let mut special_tokens = HashMap::default();
@@ -41,13 +41,13 @@ pub fn r50k_base() -> Result<CoreBPE> {
 pub fn p50k_base() -> Result<CoreBPE> {
     let bpe_file = include_str!("../../assets/p50k_base.tiktoken");
 
-    let mut encoder = HashMap::default();
+    let mut encoder = HashMap::with_capacity_and_hasher(50280, Default::default());
     for line in bpe_file.lines() {
         let mut parts = line.split(' ');
         let raw = parts.next().unwrap();
-        let token = &general_purpose::STANDARD.decode(raw)?;
+        let token = general_purpose::STANDARD.decode(raw)?;
         let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token.clone(), rank);
+        encoder.insert(token, rank);
     }
 
     let mut special_tokens = HashMap::default();
@@ -66,13 +66,13 @@ pub fn p50k_base() -> Result<CoreBPE> {
 pub fn p50k_edit() -> Result<CoreBPE> {
     let bpe_file = include_str!("../../assets/p50k_base.tiktoken");
 
-    let mut encoder = HashMap::default();
+    let mut encoder = HashMap::with_capacity_and_hasher(50280, Default::default());
     for line in bpe_file.lines() {
         let mut parts = line.split(' ');
         let raw = parts.next().unwrap();
-        let token = &general_purpose::STANDARD.decode(raw)?;
+        let token = general_purpose::STANDARD.decode(raw)?;
         let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token.clone(), rank);
+        encoder.insert(token, rank);
     }
 
     let mut special_tokens = HashMap::default();
@@ -94,13 +94,13 @@ pub fn p50k_edit() -> Result<CoreBPE> {
 pub fn cl100k_base() -> Result<CoreBPE> {
     let cl100k_base = include_str!("../../assets/cl100k_base.tiktoken");
 
-    let mut encoder = HashMap::default();
+    let mut encoder = HashMap::with_capacity_and_hasher(100256, Default::default());
     for line in cl100k_base.lines() {
         let mut parts = line.split(' ');
         let raw = parts.next().unwrap();
-        let token = &general_purpose::STANDARD.decode(raw)?;
+        let token = general_purpose::STANDARD.decode(raw)?;
         let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token.clone(), rank);
+        encoder.insert(token, rank);
     }
 
     let mut special_tokens = HashMap::default();
@@ -139,13 +139,13 @@ pub const O200K_BASE_PAT_STR: &str = concat!(
 pub fn o200k_base() -> Result<CoreBPE> {
     let o200k_base = include_str!("../../assets/o200k_base.tiktoken");
 
-    let mut encoder = HashMap::default();
+    let mut encoder = HashMap::with_capacity_and_hasher(199998, Default::default());
     for line in o200k_base.lines() {
         let mut parts = line.split(' ');
         let raw = parts.next().unwrap();
-        let token = &general_purpose::STANDARD.decode(raw)?;
+        let token = general_purpose::STANDARD.decode(raw)?;
         let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token.clone(), rank);
+        encoder.insert(token, rank);
     }
 
     let mut special_tokens = HashMap::default();
@@ -161,17 +161,18 @@ pub fn o200k_base() -> Result<CoreBPE> {
 pub fn o200k_harmony() -> Result<CoreBPE> {
     let o200k_harmony = include_str!("../../assets/o200k_base.tiktoken");
 
-    let mut encoder = HashMap::default();
+    let mut encoder = HashMap::with_capacity_and_hasher(199998, Default::default());
     for line in o200k_harmony.lines() {
         let mut parts = line.split(' ');
         let raw = parts.next().unwrap();
-        let token = &general_purpose::STANDARD.decode(raw)?;
+        let token = general_purpose::STANDARD.decode(raw)?;
         let rank: Rank = parts.next().unwrap().parse().unwrap();
-        encoder.insert(token.clone(), rank);
+        encoder.insert(token, rank);
     }
 
-    let mut special_tokens = HashMap::default();
+    let mut special_tokens = HashMap::with_capacity_and_hasher(1091, Default::default());
 
+    special_tokens.insert(String::from(ENDOFPROMPT), 200018);
     special_tokens.insert(String::from("<|startoftext|>"), 199998);
     special_tokens.insert(String::from("<|endoftext|>"), 199999);
     special_tokens.insert(String::from("<|reserved_200000|>"), 200000);

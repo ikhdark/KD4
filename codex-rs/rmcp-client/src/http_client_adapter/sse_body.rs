@@ -5,6 +5,7 @@ use futures::StreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use memchr::memchr2;
+use rmcp::transport::streamable_http_client::SseEventTooLarge;
 use sse_stream::Sse;
 use sse_stream::SseStream;
 
@@ -18,7 +19,9 @@ pub(super) fn sse_stream_from_body(
             let oversized = || {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("MCP SSE event exceeded the {max_event_size}-byte limit"),
+                    SseEventTooLarge {
+                        max_size: max_event_size,
+                    },
                 )
             };
             if failed {
@@ -130,5 +133,57 @@ impl EventBudget {
         }
         self.line_size = 0;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_http_client::HttpClientBuilder;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn loopback_sse_preserves_valid_event_before_terminal_size_error() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/sse", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    assert!(head.len() < 8192);
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(b"GET /sse "));
+                let body = "data: ready\n\ndata: a-second-event-beyond-the-configured-budget\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let client = HttpClientBuilder::new().build_direct().unwrap();
+            let response = client.get(&url).send().await.unwrap();
+            let mut events = sse_stream_from_body(HttpResponseBodyStream::local(response), 20);
+            let good = events.next().await.unwrap().unwrap();
+            assert_eq!(good.data.as_deref(), Some("ready"));
+            let Err(sse_stream::Error::Body(error)) = events.next().await.unwrap() else {
+                panic!("expected a typed terminal body error");
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::get_ref)
+                    .and_then(|error| error.downcast_ref::<SseEventTooLarge>())
+                    .map(|error| error.max_size),
+                Some(20)
+            );
+            assert!(events.next().await.is_none());
+            server.await.unwrap();
+        })
+        .await
+        .expect("local response and consumer must finish");
     }
 }

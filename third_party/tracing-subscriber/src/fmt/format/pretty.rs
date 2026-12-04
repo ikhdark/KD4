@@ -249,9 +249,9 @@ where
 
         writer.write_char(' ')?;
 
-        let mut v = PrettyVisitor::new(writer.by_ref(), true).with_style(style);
-        event.record(&mut v);
-        v.finish()?;
+        let mut fields_writer = writer.by_ref();
+        fields_writer.pretty_style = style;
+        ctx.format_fields(fields_writer, event)?;
         writer.write_char('\n')?;
 
         let dimmed = if writer.has_ansi_escapes() {
@@ -294,12 +294,7 @@ where
         }
 
         let bold = writer.bold();
-        let span = event
-            .parent()
-            .and_then(|id| ctx.span(id))
-            .or_else(|| ctx.lookup_current());
-
-        let scope = span.into_iter().flat_map(|span| span.scope());
+        let scope = ctx.event_scope().into_iter().flatten();
 
         for span in scope {
             let meta = span.metadata();
@@ -320,13 +315,12 @@ where
                 )?;
             }
 
-            let ext = span.extensions();
-            let fields = &ext
-                .get::<FormattedFields<N>>()
-                .expect("Unable to find FormattedFields in extensions; this is a bug");
-            if !fields.is_empty() {
-                write!(writer, " {} {}", dimmed.paint("with"), fields)?;
-            }
+            ctx.with_span_fields(&span, |fields| {
+                if let Some(fields) = fields.filter(|fields| !fields.is_empty()) {
+                    write!(writer, " {} {}", dimmed.paint("with"), fields)?;
+                }
+                Ok(())
+            })?;
             writer.write_char('\n')?;
         }
 
@@ -406,16 +400,17 @@ impl<'a> PrettyVisitor<'a> {
     /// - `is_empty`: whether or not any fields have been previously written to
     ///   that writer.
     pub fn new(writer: Writer<'a>, is_empty: bool) -> Self {
+        let style = if writer.has_ansi_escapes() {
+            writer.pretty_style
+        } else {
+            Style::new()
+        };
         Self {
             writer,
             is_empty,
-            style: Style::default(),
+            style,
             result: Ok(()),
         }
-    }
-
-    pub(crate) fn with_style(self, style: Style) -> Self {
-        Self { style, ..self }
     }
 
     fn write_padded(&mut self, value: &impl fmt::Debug) {
@@ -426,6 +421,21 @@ impl<'a> PrettyVisitor<'a> {
             ", "
         };
         self.result = write!(self.writer, "{}{:?}", padding, value);
+    }
+
+    fn format_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let bold = self.bold();
+        match field.name() {
+            "message" => self.write_padded(&format_args!("{}{value:?}", self.style.prefix())),
+            #[cfg(feature = "tracing-log")]
+            name if name.starts_with("log.") => {}
+            name => self.write_padded(&format_args!(
+                "{}{}{}: {value:?}",
+                bold.prefix(),
+                name.strip_prefix("r#").unwrap_or(name),
+                bold.infix(self.style),
+            )),
+        }
     }
 
     fn bold(&self) -> Style {
@@ -451,10 +461,13 @@ impl field::Visit for PrettyVisitor<'_> {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        if self.result.is_err() {
+            return;
+        }
         let sanitize = self.writer.sanitizes_ansi_escapes();
         if let Some(source) = value.source() {
             let bold = self.bold();
-            self.record_debug(
+            self.format_debug(
                 field,
                 &format_args!(
                     "{}, {}{}.sources{}: {}",
@@ -466,7 +479,7 @@ impl field::Visit for PrettyVisitor<'_> {
                 ),
             )
         } else {
-            self.record_debug(
+            self.format_debug(
                 field,
                 &EscapeGuard::new(format_args!("{}", value), sanitize),
             )
@@ -477,41 +490,15 @@ impl field::Visit for PrettyVisitor<'_> {
         if self.result.is_err() {
             return;
         }
-        let bold = self.bold();
-        match field.name() {
-            "message" => {
-                // Escape ANSI characters to prevent malicious patterns (e.g., terminal injection attacks)
-                self.write_padded(&format_args!(
-                    "{}{:?}",
-                    self.style.prefix(),
-                    EscapeGuard::new(value, self.writer.sanitizes_ansi_escapes())
-                ))
-            }
-            // Skip fields that are actually log metadata that have already been handled
-            #[cfg(feature = "tracing-log")]
-            name if name.starts_with("log.") => self.result = Ok(()),
-            name if name.starts_with("r#") => self.write_padded(&format_args!(
-                "{}{}{}: {:?}",
-                bold.prefix(),
-                &name[2..],
-                bold.infix(self.style),
-                value
-            )),
-            name => self.write_padded(&format_args!(
-                "{}{}{}: {:?}",
-                bold.prefix(),
-                name,
-                bold.infix(self.style),
-                value
-            )),
-        };
+        let value = EscapeGuard::new(value, self.writer.sanitizes_ansi_escapes());
+        self.format_debug(field, &value);
     }
 }
 
 impl VisitOutput<fmt::Result> for PrettyVisitor<'_> {
     fn finish(mut self) -> fmt::Result {
-        write!(&mut self.writer, "{}", self.style.suffix())?;
-        self.result
+        self.result?;
+        write!(&mut self.writer, "{}", self.style.suffix())
     }
 }
 

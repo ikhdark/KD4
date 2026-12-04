@@ -23,16 +23,15 @@
 //! general fallback at the cost of occasionally producing a non-minimal edit
 //! script. [`diff_deadline_raw`] retains the raw shortest-path search.
 //!
-//! Both modes additionally apply exactness-preserving local shortcuts inside
-//! the core recursion (prefix/suffix trimming, front-anchor peeling, and a
-//! small-side exact fallback), with the optional deadline as a final safeguard.
+//! Both modes trim common edges and use a small-side exact fallback.
+//! Only heuristic mode may commit to a promising but nonminimal front anchor.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::hash::Hash;
 use core::ops::{Index, IndexMut, Range};
 
-use crate::algorithms::utils::{common_prefix_len, common_suffix_len, is_empty_range};
+use crate::algorithms::utils::{check_deadline, common_edge_len, emit_singleton, emit_unmatched};
 use crate::algorithms::{DiffHook, preflight};
 use crate::deadline_support::{Instant, deadline_exceeded};
 
@@ -77,7 +76,46 @@ where
     Old::Output: Hash + Eq,
     New::Output: PartialEq<Old::Output> + Hash + Eq,
 {
-    match preflight::reduce_for_myers(old, old_range.clone(), new, new_range.clone(), deadline) {
+    diff_deadline_with_hash(d, old, old_range, new, new_range, deadline, false)
+}
+
+pub(crate) fn diff_deadline_same<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize, Output = Old::Output> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+{
+    diff_deadline_with_hash(d, old, old_range, new, new_range, deadline, true)
+}
+
+// Set shared_hash only when equal values have the same hash representation.
+pub(super) fn diff_deadline_with_hash<Old, New, D>(
+    d: &mut D,
+    old: &Old,
+    old_range: Range<usize>,
+    new: &New,
+    new_range: Range<usize>,
+    deadline: Option<Instant>,
+    shared_hash: bool,
+) -> Result<(), D::Error>
+where
+    Old: Index<usize> + ?Sized,
+    New: Index<usize> + ?Sized,
+    D: DiffHook,
+    Old::Output: Hash + Eq,
+    New::Output: PartialEq<Old::Output> + Hash + Eq,
+{
+    match preflight::reduce_for_myers(
+        old, old_range.clone(), new, new_range.clone(), deadline, shared_hash,
+    ) {
         Some(preflight::MyersPreflight::Reduced(reduced)) => diff_reduced(d, &reduced, deadline),
         Some(preflight::MyersPreflight::Trimmed(trimmed)) => {
             diff_deadline_pretrimmed(d, old, new, &trimmed, deadline, MyersMode::Heuristic)
@@ -281,11 +319,11 @@ where
     // This is particularly important for large files with sparse edits: the
     // Myers vectors are linear in the ranges they are sized from, while a long
     // common prefix or suffix needs no search storage at all.
-    let common_prefix_len = common_prefix_len(old, old_range.clone(), new, new_range.clone());
+    let common_prefix_len = common_edge_len(old, old_range.clone(), new, new_range.clone(), deadline, false);
     let after_prefix_old = old_range.start + common_prefix_len..old_range.end;
     let after_prefix_new = new_range.start + common_prefix_len..new_range.end;
     let common_suffix_len =
-        common_suffix_len(old, after_prefix_old.clone(), new, after_prefix_new.clone());
+        common_edge_len(old, after_prefix_old.clone(), new, after_prefix_new.clone(), deadline, true);
     let trimmed = preflight::TrimmedDiffInput {
         old_range: after_prefix_old.start..after_prefix_old.end - common_suffix_len,
         new_range: after_prefix_new.start..after_prefix_new.end - common_suffix_len,
@@ -334,17 +372,12 @@ where
             trimmed.new_range.start,
         )?;
     } else {
-        let max_d = max_d(trimmed.old_range.len(), trimmed.new_range.len());
-        let mut vb = V::new(max_d);
-        let mut vf = V::new(max_d);
         conquer(
             d,
             old,
             trimmed.old_range.clone(),
             new,
             trimmed.new_range.clone(),
-            &mut vf,
-            &mut vb,
             MyersSearch { deadline, mode },
         )?;
     }
@@ -915,10 +948,8 @@ where
                 continue;
             }
 
-            // Keep this heuristic exactness-preserving by only peeling one-sided
-            // shifts, and only from the larger side.  On repetitive inputs,
-            // deleting from the smaller side (or inserting into it) can commit
-            // to a locally long but globally suboptimal alignment.
+            // Only consider one-sided shifts, from the larger side. Even
+            // then this local choice can be globally suboptimal.
             if old_skip != 0 && new_skip != 0 {
                 continue;
             }
@@ -1151,6 +1182,9 @@ where
         // Forward path
         let mut k = d;
         while k >= -d {
+            if check_deadline(search.deadline, (d - k) as usize) {
+                return None;
+            }
             let mut x = if k == -d || (k != d && vf[k - 1] < vf[k + 1]) {
                 vf[k + 1]
             } else {
@@ -1161,14 +1195,21 @@ where
             // The coordinate of the start of a snake
             let (x0, y0) = (x, y);
             if x < n && y < m {
-                let advance = common_prefix_len_at(
-                    old,
-                    old_range.start + x,
-                    old_range.end,
-                    new,
-                    new_range.start + y,
-                    new_range.end,
-                );
+                let advance = if search.deadline.is_none() {
+                    common_prefix_len_at(
+                        old,
+                        old_range.start + x,
+                        old_range.end,
+                        new,
+                        new_range.start + y,
+                        new_range.end,
+                    )
+                } else {
+                    common_prefix_len_at_deadline(
+                        old, old_range.start + x, old_range.end,
+                        new, new_range.start + y, new_range.end, search.deadline,
+                    )?
+                };
                 x += advance;
             }
             let snake_len = x - x0;
@@ -1225,6 +1266,9 @@ where
         // Backward path
         let mut k = d;
         while k >= -d {
+            if check_deadline(search.deadline, (d - k) as usize) {
+                return None;
+            }
             let mut x = if k == -d || (k != d && vb[k - 1] < vb[k + 1]) {
                 vb[k + 1]
             } else {
@@ -1234,14 +1278,26 @@ where
             let x0 = x;
 
             if x < n && y < m {
-                let advance = common_suffix_len_at(
-                    old,
-                    old_range.start,
-                    old_range.start + n - x,
-                    new,
-                    new_range.start,
-                    new_range.start + m - y,
-                );
+                let advance = if search.deadline.is_none() {
+                    common_suffix_len_at(
+                        old,
+                        old_range.start,
+                        old_range.start + n - x,
+                        new,
+                        new_range.start,
+                        new_range.start + m - y,
+                    )
+                } else {
+                    let len = common_edge_len(
+                        old, old_range.start..old_range.start + n - x,
+                        new, new_range.start..new_range.start + m - y,
+                        search.deadline, true,
+                    );
+                    if deadline_exceeded(search.deadline) {
+                        return None;
+                    }
+                    len
+                };
                 x += advance;
                 y += advance;
             }
@@ -1330,15 +1386,12 @@ where
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn conquer<Old, New, D>(
     d: &mut D,
     old: &Old,
-    mut old_range: Range<usize>,
+    old_range: Range<usize>,
     new: &New,
-    mut new_range: Range<usize>,
-    vf: &mut V,
-    vb: &mut V,
+    new_range: Range<usize>,
     search: MyersSearch,
 ) -> Result<(), D::Error>
 where
@@ -1347,96 +1400,180 @@ where
     D: DiffHook,
     New::Output: PartialEq<Old::Output>,
 {
-    // Check for common prefix
-    let common_prefix_len = common_prefix_len(old, old_range.clone(), new, new_range.clone());
-    if common_prefix_len > 0 {
-        d.equal(old_range.start, new_range.start, common_prefix_len)?;
+    enum Task {
+        Diff(Range<usize>, Range<usize>, MyersSearch),
+        Equal(usize, usize, usize),
     }
-    old_range.start += common_prefix_len;
-    new_range.start += common_prefix_len;
 
-    // Check for common suffix
-    let common_suffix_len = common_suffix_len(old, old_range.clone(), new, new_range.clone());
-    let common_suffix = (
-        old_range.end - common_suffix_len,
-        new_range.end - common_suffix_len,
-    );
-    old_range.end -= common_suffix_len;
-    new_range.end -= common_suffix_len;
+    // Process left before right and defer each suffix until its middle has
+    // been emitted. A skewed split may add many pending tasks, but doesn't
+    // consume the caller's thread stack.
+    let mut pending = Vec::new();
+    let mut next = Some(Task::Diff(old_range, new_range, search));
+    let mut workspace = None;
+    while let Some(task) = next.take().or_else(|| pending.pop()) {
+        let (mut old_range, mut new_range, search) = match task {
+            Task::Equal(old_index, new_index, len) => {
+                d.equal(old_index, new_index, len)?;
+                continue;
+            }
+            Task::Diff(old_range, new_range, search) => (old_range, new_range, search),
+        };
+        if deadline_exceeded(search.deadline) {
+            emit_unmatched(d, old_range, new_range)?;
+            continue;
+        }
 
-    while old_range.start < old_range.end && new_range.start < new_range.end {
-        let old_start_before = old_range.start;
-        let new_start_before = new_range.start;
-        try_emit_front_anchor(d, old, &mut old_range, new, &mut new_range, search.deadline)?;
-        if old_range.start == old_start_before && new_range.start == new_start_before {
-            break;
+        let common_prefix_len =
+            common_edge_len(old, old_range.clone(), new, new_range.clone(), search.deadline, false);
+        if common_prefix_len > 0 {
+            d.equal(old_range.start, new_range.start, common_prefix_len)?;
+        }
+        old_range.start += common_prefix_len;
+        new_range.start += common_prefix_len;
+
+        let common_suffix_len =
+            common_edge_len(old, old_range.clone(), new, new_range.clone(), search.deadline, true);
+        old_range.end -= common_suffix_len;
+        new_range.end -= common_suffix_len;
+        let suffix = (old_range.end, new_range.end, common_suffix_len);
+
+        while search.mode == MyersMode::Heuristic
+            && !old_range.is_empty()
+            && !new_range.is_empty()
+        {
+            let old_start_before = old_range.start;
+            let new_start_before = new_range.start;
+            try_emit_front_anchor(d, old, &mut old_range, new, &mut new_range, search.deadline)?;
+            if old_range.start == old_start_before && new_range.start == new_start_before {
+                break;
+            }
+        }
+
+        if old_range.is_empty() {
+            if !new_range.is_empty() {
+                d.insert(old_range.start, new_range.start, new_range.len())?;
+            }
+        } else if new_range.is_empty() {
+            d.delete(old_range.start, old_range.len(), new_range.start)?;
+        } else if old_range.len().min(new_range.len()) == 1 {
+            if !emit_singleton(d, old, old_range.clone(), new, new_range.clone(), search.deadline)? {
+                emit_unmatched(d, old_range, new_range)?;
+            }
+        } else if maybe_emit_small_side_exact(
+            d,
+            old,
+            old_range.clone(),
+            new,
+            new_range.clone(),
+            search.deadline,
+        )? {
+            // Exact fallback emitted the script.
+        } else {
+            let split = if deadline_exceeded(search.deadline) {
+                None
+            } else {
+                // Allocate for the first task that actually needs search,
+                // which is at least as large as every subsequent search task.
+                let (vf, vb) = workspace.get_or_insert_with(|| {
+                    let max_d = max_d(old_range.len(), new_range.len());
+                    (V::new(max_d), V::new(max_d))
+                });
+                find_middle_snake(old, old_range.clone(), new, new_range.clone(), vf, vb, search)
+            };
+            if let Some(split) = split {
+                let (old_a, old_b) = split_at(old_range, split.old_index);
+                let (new_a, new_b) = split_at(new_range, split.new_index);
+                if common_suffix_len > 0 {
+                    pending.push(Task::Equal(suffix.0, suffix.1, suffix.2));
+                }
+                pending.push(Task::Diff(old_b, new_b, search.with_mode(split.right_mode)));
+                next = Some(Task::Diff(old_a, new_a, search.with_mode(split.left_mode)));
+                continue;
+            }
+            emit_unmatched(d, old_range, new_range)?;
+        }
+
+        if common_suffix_len > 0 {
+            d.equal(suffix.0, suffix.1, suffix.2)?;
         }
     }
 
-    if is_empty_range(&old_range) && is_empty_range(&new_range) {
-        // Do nothing
-    } else if is_empty_range(&new_range) {
-        d.delete(old_range.start, old_range.len(), new_range.start)?;
-    } else if is_empty_range(&old_range) {
-        d.insert(old_range.start, new_range.start, new_range.len())?;
-    } else if maybe_emit_small_side_exact(
-        d,
-        old,
-        old_range.clone(),
-        new,
-        new_range.clone(),
-        search.deadline,
-    )? {
-        // exact fallback emitted the script
-    } else if let Some(split) = find_middle_snake(
-        old,
-        old_range.clone(),
-        new,
-        new_range.clone(),
-        vf,
-        vb,
-        search,
-    ) {
-        let (old_a, old_b) = split_at(old_range, split.old_index);
-        let (new_a, new_b) = split_at(new_range, split.new_index);
-        conquer(
-            d,
-            old,
-            old_a,
-            new,
-            new_a,
-            vf,
-            vb,
-            search.with_mode(split.left_mode),
-        )?;
-        conquer(
-            d,
-            old,
-            old_b,
-            new,
-            new_b,
-            vf,
-            vb,
-            search.with_mode(split.right_mode),
-        )?;
-    } else {
-        d.delete(
-            old_range.start,
-            old_range.end - old_range.start,
-            new_range.start,
-        )?;
-        d.insert(
-            old_range.start,
-            new_range.start,
-            new_range.end - new_range.start,
-        )?;
-    }
-
-    if common_suffix_len > 0 {
-        d.equal(common_suffix.0, common_suffix.1, common_suffix_len)?;
-    }
-
     Ok(())
+}
+
+#[test]
+fn test_raw_front_anchor_family_against_lcs_oracle() {
+    use crate::algorithms::Capture;
+    fn lcs_len(a: &[u8], b: &[u8]) -> usize {
+        let mut row = vec![0; b.len() + 1];
+        for x in a {
+            let mut diagonal = 0;
+            for (j, y) in b.iter().enumerate() {
+                let prev = row[j + 1];
+                row[j + 1] = if x == y { diagonal + 1 } else { prev.max(row[j]) };
+                diagonal = prev;
+            }
+        }
+        row[b.len()]
+    }
+    for skip in 1..=4 {
+        for ones in 94..=100 {
+            let mut a = vec![0];
+            a.resize(1 + ones, 1u8);
+            let mut b = vec![1; skip];
+            b.push(0);
+            b.resize(ones + 1, 1);
+            b.resize(2 * (ones + 1), 2);
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                let mut h = Capture::new();
+                diff_deadline_raw(&mut h, a, 0..a.len(), b, 0..b.len(), None).unwrap();
+                assert_eq!(edit_cost(h.ops()), a.len() + b.len() - 2 * lcs_len(a, b), "skip={skip}, ones={ones}");
+                for op in h.ops().iter().filter(|op| op.tag() == crate::DiffTag::Equal) {
+                    assert_eq!(&a[op.old_range()], &b[op.new_range()]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "std")]
+fn test_myers_small_thread_stack_child() {
+    const CHILD: &str = "SIMILAR_MYERS_SMALL_STACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "algorithms::myers::test_myers_small_thread_stack_child"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "small-stack subprocess failed: {status}");
+        return;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Old(u8);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct New(u8);
+    impl PartialEq<Old> for New {
+        fn eq(&self, old: &Old) -> bool { self.0 == old.0 }
+    }
+    std::thread::Builder::new().stack_size(64 * 1024).spawn(|| {
+        for (a_len, b_len) in [(50_000, 50_000), (50_000, 51_000)] {
+            let old = vec![Old(0); a_len];
+            let new = vec![New(1); b_len];
+            let mut h = crate::algorithms::Capture::new();
+            diff(&mut h, &old, 0..a_len, &new, 0..b_len).unwrap();
+            assert_eq!(h.ops().iter().map(|op| op.old_range().len()).sum::<usize>(), a_len);
+            assert_eq!(h.ops().iter().map(|op| op.new_range().len()).sum::<usize>(), b_len);
+            assert_eq!(edit_cost(h.ops()), a_len + b_len);
+        }
+        let mut h = crate::algorithms::Capture::new();
+        let a = b"same-prefix--old--suffix";
+        let b = b"same-prefix--new--suffix";
+        diff(&mut h, a, 0..a.len(), b, 0..b.len()).unwrap();
+        assert_eq!(edit_cost(h.ops()), 6);
+    }).unwrap().join().unwrap();
 }
 
 #[test]
@@ -1576,7 +1713,7 @@ fn test_myers_preflight_reuses_common_context_scan() {
             Some(deadline),
         )
         .unwrap();
-        assert_eq!(comparisons.get(), old.len());
+        assert_eq!(comparisons.get(), 0);
     }
 }
 
@@ -1605,7 +1742,8 @@ fn test_myers_reduction_and_raw_myers_preserve_sparse_match() {
 
 #[test]
 fn test_myers_reduction_preserves_subrange_offsets() {
-    use crate::{Algorithm, DiffOp, capture_diff};
+    use crate::common::capture_diff_deadline_same;
+    use crate::{Algorithm, DiffOp};
 
     let mut old = vec![99_999];
     old.extend(0..1024u32);
@@ -1616,7 +1754,7 @@ fn test_myers_reduction_preserves_subrange_offsets() {
     new[513] = old[257];
 
     assert_eq!(
-        capture_diff(Algorithm::Myers, &old, 1..1025, &new, 1..1025),
+        capture_diff_deadline_same(Algorithm::Myers, &old, 1..1025, &new, 1..1025, None),
         vec![
             DiffOp::Replace {
                 old_index: 1,

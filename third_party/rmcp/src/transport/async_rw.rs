@@ -15,7 +15,7 @@ use tokio_util::{
     codec::{Decoder, Encoder, FramedWrite},
 };
 
-use super::{IntoTransport, Transport};
+use super::{IntoTransport, Transport, sink_stream::SendOrder};
 use crate::{
     model::{ErrorData, RequestId},
     service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
@@ -78,7 +78,9 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     /// can still receive an Invalid Request response after the line is drained.
     oversized_line_prefix: Vec<u8>,
     write: Arc<Mutex<Option<TransportWriter<Role, W>>>>,
+    send_order: SendOrder,
     pending_error_response: Option<PendingErrorResponse>,
+    legacy_unknown_error_id: bool,
     _role: PhantomData<fn() -> Role>,
 }
 
@@ -116,9 +118,26 @@ where
             discarding: false,
             oversized_line_prefix: Vec::new(),
             write,
+            send_order: SendOrder::default(),
             pending_error_response: None,
+            legacy_unknown_error_id: false,
             _role: PhantomData,
         }
+    }
+
+    /// A ChildStdin is an independent pipe: dropping it sends EOF immediately,
+    /// without waiting on a partial write to a child that is not reading.
+    #[cfg(feature = "transport-child-process")]
+    pub(super) async fn close_child_stdin(&mut self) {
+        self.send_order.closed.cancel();
+        self.write.lock().await.take();
+    }
+
+    /// Drain unparsed teardown output without waiting for a line delimiter or
+    /// sending protocol errors while the child is closing its pipes.
+    #[cfg(feature = "transport-child-process")]
+    pub(super) async fn drain_child_stdout(&mut self) -> std::io::Result<u64> {
+        tokio::io::copy(&mut self.read, &mut tokio::io::sink()).await
     }
 
     /// Override the maximum size of a single incoming line.
@@ -357,6 +376,18 @@ where
     }
 }
 
+fn queue_legacy_error<W: AsyncWrite, T>(
+    framed: &mut FramedWrite<W, JsonRpcMessageCodec<T>>,
+    error: &crate::model::JsonRpcError,
+) -> std::io::Result<()> {
+    // Prepare a complete frame before changing the writer; an encoding error
+    // cannot leave a partial JSON message in the output buffer.
+    let mut bytes = serde_json::to_vec(&error.as_legacy_wire())?;
+    bytes.push(b'\n');
+    framed.write_buffer_mut().extend_from_slice(&bytes);
+    Ok(())
+}
+
 impl<Role: ServiceRole, R, W> Transport<Role> for AsyncRwTransport<Role, R, W>
 where
     R: Send + AsyncRead + Unpin,
@@ -364,20 +395,40 @@ where
 {
     type Error = std::io::Error;
 
+    fn set_peer_protocol_version(&mut self, version: &crate::model::ProtocolVersion) {
+        self.legacy_unknown_error_id = version.has_initialize();
+    }
+
     fn send(
         &mut self,
         item: TxJsonRpcMessage<Role>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let lock = self.write.clone();
+        let legacy_unknown_error_id = self.legacy_unknown_error_id;
+        let turn = self.send_order.enqueue();
+        let closed = self.send_order.closed.clone();
         async move {
-            let mut write = lock.lock().await;
-            if let Some(ref mut write) = *write {
-                write.send(item).await.map_err(Into::into)
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "Transport is closed",
-                ))
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected, "Transport is closed",
+                )),
+                result = async {
+                    turn.wait().await;
+                    let mut write = lock.lock().await;
+                    let write = write.as_mut().ok_or_else(|| std::io::Error::new(
+                        std::io::ErrorKind::NotConnected, "Transport is closed",
+                    ))?;
+                    if legacy_unknown_error_id {
+                        if let TxJsonRpcMessage::<Role>::Error(error) = &item {
+                            if error.id.is_none() {
+                                queue_legacy_error(write, error)?;
+                                return write.flush().await.map_err(Into::into);
+                            }
+                        }
+                    }
+                    write.send(item).await.map_err(Into::into)
+                } => result,
             }
         }
     }
@@ -392,7 +443,14 @@ where
                         ErrorData::invalid_request("Invalid request", None),
                         id.clone(),
                     );
-                    if framed.feed(response).await.is_err() {
+                    if self.legacy_unknown_error_id && id.is_none() {
+                        let TxJsonRpcMessage::<Role>::Error(error) = response else {
+                            unreachable!("error constructor returned a non-error message");
+                        };
+                        if queue_legacy_error(framed, &error).is_err() {
+                            return None;
+                        }
+                    } else if framed.feed(response).await.is_err() {
                         return None;
                     }
                     *state = PendingErrorResponse::Flush;
@@ -472,9 +530,16 @@ where
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
+        self.send_order.closed.cancel();
         let mut write = self.write.lock().await;
-        drop(write.take());
-        Ok(())
+        let Some(framed) = write.as_mut() else {
+            return Ok(());
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), framed.close())
+            .await
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error));
+        write.take();
+        result?.map_err(Into::into)
     }
 }
 
@@ -493,11 +558,13 @@ impl<T> Default for JsonRpcMessageCodec<T> {
 }
 
 impl<T> JsonRpcMessageCodec<T> {
+    /// Construct a newline-delimited codec with the standard MCP frame limit.
+    /// Use `new_with_max_length(usize::MAX)` for trusted unbounded input.
     pub fn new() -> Self {
         Self {
             _marker: PhantomData,
             next_index: 0,
-            max_length: usize::MAX,
+            max_length: DEFAULT_MAX_LINE_LENGTH,
             is_discarding: false,
         }
     }
@@ -567,10 +634,12 @@ fn is_standard_notification(method: &str) -> bool {
 
 /// Determines if a notification should be ignored for compatibility.
 fn should_ignore_notification(json_value: &serde_json::Value, method: &str) -> bool {
-    let is_notification = json_value.get("id").is_none();
+    if json_value.get("id").is_some() {
+        return false;
+    }
 
-    // Ignore non-MCP notifications (like LSP messages) for compatibility
-    if is_notification && !is_standard_method(method) {
+    // Ignore non-MCP notifications (like LSP messages) for compatibility.
+    if !is_standard_method(method) {
         tracing::trace!(
             "Ignoring non-MCP notification '{}' for compatibility",
             method
@@ -578,14 +647,7 @@ fn should_ignore_notification(json_value: &serde_json::Value, method: &str) -> b
         return true;
     }
 
-    // Ignore non-standard MCP notifications
-    matches!(
-        (
-            method.starts_with("notifications/"),
-            is_standard_notification(method)
-        ),
-        (true, false)
-    )
+    false
 }
 
 /// Try to parse a message with compatibility handling for non-standard notifications
@@ -691,12 +753,11 @@ impl<T: DeserializeOwned> Decoder for JsonRpcMessageCodec<T> {
                     let line = &line[..line.len() - 1];
                     let line = without_carriage_return(line);
 
-                    // Use compatibility handling function
-                    let item = match try_parse_with_compatibility(line, "decode")? {
-                        Some(item) => item,
-                        None => return Ok(None), // Skip non-standard message
-                    };
-                    return Ok(Some(item));
+                    if let Some(item) = try_parse_with_compatibility(line, "decode")? {
+                        return Ok(Some(item));
+                    }
+                    // A skipped notification does not ask FramedRead for more input.
+                    // There may already be another complete frame in the buffer.
                 }
                 (false, None) if buf.len() > self.max_length => {
                     // Reached the maximum length without finding a
@@ -755,6 +816,82 @@ mod test {
     use tokio_util::codec::FramedRead;
 
     use super::*;
+
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    struct CodecFrame {
+        value: u32,
+    }
+
+    #[tokio::test]
+    async fn framed_read_skips_compatibility_notification_in_same_read() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        writer
+            .write_all(b"{\"method\":\"notifications/custom\"}\n{\"value\":1}\n")
+            .await
+            .unwrap();
+        let mut frames = FramedRead::new(reader, JsonRpcMessageCodec::<CodecFrame>::new());
+        let received = tokio::time::timeout(std::time::Duration::from_secs(1), frames.next())
+            .await
+            .expect("the still-open writer did not need to write again");
+        assert_eq!(received.unwrap().unwrap(), CodecFrame { value: 1 });
+    }
+
+    #[test]
+    fn decode_eof_skips_notification_and_reads_remaining_frames_individually() {
+        let mut codec = JsonRpcMessageCodec::<CodecFrame>::new();
+        let mut buf = BytesMut::from(
+            &b"{\"method\":\"notifications/custom\"}\n{\"value\":1}\n{\"value\":2}"[..],
+        );
+        assert_eq!(
+            codec.decode_eof(&mut buf).unwrap(),
+            Some(CodecFrame { value: 1 })
+        );
+        assert_eq!(
+            codec.decode_eof(&mut buf).unwrap(),
+            Some(CodecFrame { value: 2 })
+        );
+        assert_eq!(codec.decode_eof(&mut buf).unwrap(), None);
+    }
+
+    #[test]
+    fn standalone_codec_rejects_an_over_limit_unterminated_frame() {
+        let mut codec = JsonRpcMessageCodec::<CodecFrame>::new();
+        let mut buf = BytesMut::from(vec![b' '; DEFAULT_MAX_LINE_LENGTH + 1].as_slice());
+        assert!(matches!(
+            codec.decode(&mut buf),
+            Err(JsonRpcMessageCodecError::MaxLineLengthExceeded)
+        ));
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(buf.is_empty());
+        assert_eq!(
+            JsonRpcMessageCodec::<CodecFrame>::new_with_max_length(usize::MAX).max_length(),
+            usize::MAX
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn closing_combined_transport_shuts_down_the_write_half() {
+        use tokio::io::AsyncReadExt;
+        let (transport_io, mut peer_io) = tokio::io::duplex(1024);
+        let mut transport =
+            IntoTransport::<crate::RoleServer, _, TransportAdapterAsyncCombinedRW>::into_transport(
+                transport_io,
+            );
+        transport.close().await.unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), peer_io.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        // Keep the read half alive until after the EOF observation.
+        drop(transport);
+    }
 
     #[rstest::rstest]
     #[case::malformed_value(br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"value":]}"#)]
@@ -1130,6 +1267,80 @@ mod test {
 
     #[cfg(feature = "server")]
     #[tokio::test]
+    async fn legacy_stdio_handshake_selects_explicit_null_error_id() {
+        use crate::{RoleServer, ServerHandler, service::serve_server};
+        use tokio::io::AsyncWriteExt;
+
+        struct Server;
+        impl ServerHandler for Server {}
+
+        let (peer, server) = tokio::io::duplex(4096);
+        let (server_r, server_w) = tokio::io::split(server);
+        let (peer_r, mut peer_w) = tokio::io::split(peer);
+        let mut peer_r = BufReader::new(peer_r);
+        let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_r, server_w);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let server = tokio::spawn(async move { serve_server(Server, transport).await.unwrap() });
+            peer_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n").await.unwrap();
+            let mut response = String::new();
+            peer_r.read_line(&mut response).await.unwrap();
+            let init: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+
+            let service = server.await.unwrap();
+            peer_w.write_all(b"{\"foo\":\"bar\"}\n").await.unwrap();
+            response.clear();
+            peer_r.read_line(&mut response).await.unwrap();
+            let error: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.get("id"), Some(&serde_json::Value::Null));
+            assert_eq!(error["error"]["code"], -32600);
+            peer_w.shutdown().await.unwrap();
+            service.waiting().await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn unknown_request_id_uses_negotiated_stdio_wire_shape() {
+        use crate::{RoleServer, model::ProtocolVersion};
+        use tokio::io::AsyncReadExt;
+
+        for (version, has_null_id) in [
+            (ProtocolVersion::V_2025_11_25, true),
+            (ProtocolVersion::LATEST, false),
+        ] {
+            let input = b"{\"foo\":\"bar\"}\n";
+            let (writer, mut peer) = tokio::io::duplex(4096);
+            let mut transport = AsyncRwTransport::<RoleServer, _, _>::new(&input[..], writer);
+            transport.set_peer_protocol_version(&version);
+            assert!(transport.receive().await.is_none());
+            transport
+                .send(TxJsonRpcMessage::<RoleServer>::error(
+                    ErrorData::invalid_request("No request identifier", None),
+                    None,
+                ))
+                .await
+                .unwrap();
+            transport.close().await.unwrap();
+
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).await.unwrap();
+            let replies: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(replies.len(), 2);
+            for reply in replies {
+                assert_eq!(reply["error"]["code"], -32600);
+                assert_eq!(reply.get("id"), has_null_id.then_some(&serde_json::Value::Null));
+            }
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
     async fn protocol_error_reply_survives_cancellation_during_flush() {
         use tokio::io::AsyncReadExt;
 
@@ -1169,7 +1380,41 @@ mod test {
     }
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn receive_rejects_request_with_unusable_id() {
+    async fn byte_stream_writes_keep_send_call_order_on_reverse_poll() {
+        use crate::RoleServer;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (write, read) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<RoleServer, _, _>::new(tokio::io::empty(), write);
+        let request = serde_json::from_value(serde_json::json!({
+            "jsonrpc":"2.0", "id":7, "method":"ping",
+        }))
+        .unwrap();
+        let cancelled = serde_json::from_value(serde_json::json!({
+            "jsonrpc":"2.0", "method":"notifications/cancelled",
+            "params":{"requestId":7},
+        }))
+        .unwrap();
+        let send = transport.send(request);
+        let mut cancel = Box::pin(transport.send(cancelled));
+        assert!(futures::poll!(cancel.as_mut()).is_pending());
+        send.await.unwrap();
+        cancel.await.unwrap();
+        transport.close().await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        let request: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let cancelled: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(request["id"], 7);
+        assert_eq!(cancelled["params"]["requestId"], 7);
+    }
+
+    #[cfg(feature = "server")]
+    #[rstest::rstest]
+    #[case("tools/list")]
+    #[case("notifications/custom")]
+    #[tokio::test]
+    async fn receive_rejects_request_with_unusable_id(#[case] method: &str) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         use crate::{RoleServer, transport::Transport};
@@ -1185,7 +1430,7 @@ mod test {
         // notification and dropped, or the peer waits for a response forever.
         client_w
             .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"{method}\"}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n").as_bytes(),
             )
             .await
             .unwrap();

@@ -52,13 +52,15 @@ pub trait Migrate {
         table_name: &'e str,
     ) -> BoxFuture<'e, Result<Vec<AppliedMigration>, MigrateError>>;
 
-    // Should acquire a database lock so that only one migration process
-    // can run at a time. [`Migrate`] will call this function before applying
-    // any migrations.
+    /// Acquire the backend's migration lock, if supported.
+    ///
+    /// The migrator calls `unlock` after a successful acquisition on completion or
+    /// ordinary failure. A cancelled future cannot await `unlock`. With a backend
+    /// that holds a session lock, the caller must close the session rather than
+    /// reuse it if acquisition or a locked migration was interrupted.
     fn lock(&mut self) -> BoxFuture<'_, Result<(), MigrateError>>;
 
-    // Should release the lock. [`Migrate`] will call this function after all
-    // migrations have been run.
+    /// Release the backend's successfully acquired migration lock.
     fn unlock(&mut self) -> BoxFuture<'_, Result<(), MigrateError>>;
 
     // run SQL from migration in a DDL transaction

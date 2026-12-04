@@ -1030,39 +1030,10 @@ pub(crate) fn union(branches: Vec<Schema>, ctx: &CanonicalizationContext) -> Sch
             SchemaKind::Array(leaf) => arrays.insert(leaf.into_inner()),
             // An object leaf accepts a property-count window; collect it with the other object branches.
             SchemaKind::Object(leaf) => objects.insert(leaf.into_inner()),
-            SchemaKind::Not(schema) => {
-                let negation = Schema::new(SchemaKind::Not(schema));
-                if !symbolic_branches
-                    .iter()
-                    .any(|existing| existing == &negation)
-                {
-                    symbolic_branches.push(negation);
-                }
-            }
-            SchemaKind::AllOf(branches) => {
-                let all_of = Schema::new(SchemaKind::AllOf(branches));
-                if !symbolic_branches.iter().any(|existing| existing == &all_of) {
-                    symbolic_branches.push(all_of);
-                }
-            }
-            SchemaKind::OneOf(branches) => {
-                let exclusive = Schema::new(SchemaKind::OneOf(branches));
-                if !symbolic_branches
-                    .iter()
-                    .any(|existing| existing == &exclusive)
-                {
-                    symbolic_branches.push(exclusive);
-                }
-            }
-            SchemaKind::Reference(uri) => {
-                let reference = Schema::new(SchemaKind::Reference(uri));
-                if !symbolic_branches
-                    .iter()
-                    .any(|existing| existing == &reference)
-                {
-                    symbolic_branches.push(reference);
-                }
-            }
+            symbolic @ (SchemaKind::Not(_)
+            | SchemaKind::AllOf(_)
+            | SchemaKind::OneOf(_)
+            | SchemaKind::Reference(_)) => symbolic_branches.push(Schema::new(symbolic)),
             // `Raw` is whole-document and never nested in a combinator, so union never sees it.
             SchemaKind::Raw(_) => {
                 unreachable!("`Raw` is whole-document; combinators never contain it")
@@ -1853,36 +1824,22 @@ fn united_sole_key(
 
 /// The single key whose required status or property entry separates the two leaves.
 fn sole_differing_key(left: &ObjectLeaf, right: &ObjectLeaf) -> Option<Arc<str>> {
-    let mut differing: Vec<Arc<str>> = Vec::new();
-    let note = |key: &Arc<str>, differing: &mut Vec<Arc<str>>| {
-        if !differing.iter().any(|seen| seen == key) {
-            differing.push(Arc::clone(key));
+    let required = align_sorted_entries(
+        left.required.iter().map(|key| (key, ())),
+        right.required.iter().map(|key| (key, ())),
+    );
+    let properties = align_sorted_entries(left.properties.iter(), right.properties.iter());
+    let mut differing = None;
+    for key in required
+        .filter_map(|(key, left, right)| (left != right).then_some(key))
+        .chain(properties.filter_map(|(key, left, right)| (left != right).then_some(key)))
+    {
+        if differing.is_some_and(|seen| seen != key) {
+            return None;
         }
-    };
-    for key in &left.required {
-        if !right.required.contains(key) {
-            note(key, &mut differing);
-        }
+        differing = Some(key);
     }
-    for key in &right.required {
-        if !left.required.contains(key) {
-            note(key, &mut differing);
-        }
-    }
-    for (key, schema) in &left.properties {
-        if right.properties.get(key) != Some(schema) {
-            note(key, &mut differing);
-        }
-    }
-    for (key, schema) in &right.properties {
-        if left.properties.get(key) != Some(schema) {
-            note(key, &mut differing);
-        }
-    }
-    match differing.as_slice() {
-        [_] => differing.pop(),
-        _ => None,
-    }
+    differing.cloned()
 }
 
 /// Collapse the leaves to the bare object type when together they admit every object: no leaf is
@@ -2642,13 +2599,14 @@ fn widen_entry_covered_by_sibling(
                         //                         gains nothing
                         let narrowed = computed_exactly(ctx, || {
                             let united = union(vec![entry.clone(), other.clone()], ctx);
-                            widened.properties.insert(Arc::clone(&key), united);
-                            merge_matching_patterns(
-                                &mut widened.properties,
+                            let united = merge_matching_patterns(
+                                Some(united),
                                 &leaves[index].pattern_properties,
                                 &key,
                                 ctx,
-                            );
+                            )
+                            .expect("merging matching patterns retains the named property");
+                            widened.properties.insert(Arc::clone(&key), united);
                         });
                         if narrowed.is_none() {
                             continue;
@@ -3303,8 +3261,7 @@ pub(crate) fn number_leaf(leaf: NumberLeaf, ctx: &CanonicalizationContext) -> Sc
             .sole()
             .is_some_and(BoundRational::admits_only_whole)
     {
-        // Snapping can move an end past the representable integers, leaving the number leaf as the
-        // only form able to carry it.
+        // Both endpoints can be represented in integer bounds; keep the divisors too.
         if let Some(bounds) = integer_bounds_within(&leaf) {
             return integer_leaf(
                 IntegerLeaf {
@@ -3824,10 +3781,8 @@ fn element_constraint(leaf: &ArrayLeaf, index: usize) -> Schema {
 /// Whether any two elements are the same value. Members are normalized, so `1` and `1.0` compare
 /// equal here just as they do at validation.
 fn has_duplicate_elements(elements: &[Value]) -> bool {
-    elements
-        .iter()
-        .enumerate()
-        .any(|(index, element)| elements[..index].contains(element))
+    let mut seen = AHashSet::new();
+    elements.iter().any(|element| !seen.insert(element))
 }
 
 /// Whether the elements repeat, or do not, as the leaf demands.
@@ -3882,17 +3837,7 @@ fn contains_verdict(
                     possible += 1;
                 }
                 Verdict::Unknown => possible += 1,
-                // Draft 4 reads `1` and `1.0` as one value but gives them different types, so a
-                // demand for `integer` takes the first and refuses the second. The element then
-                // meets the demand on part of what it stands for, which counts toward the ceiling
-                // but not toward the floor.
-                Verdict::Rejects => {
-                    if matches!(ctx.draft(), Draft::Draft4)
-                        && !rejects_value(&facet.schema, element, ctx)
-                    {
-                        possible += 1;
-                    }
-                }
+                Verdict::Rejects => {}
             }
         }
         let definite = BoundCardinality::from(definite);
@@ -3943,24 +3888,13 @@ fn restrict_array_member(
     if !satisfies_distinctness(leaf, elements) {
         return MemberRestriction::Empty;
     }
-    // Counting the elements of a finite member leaves the demand undecided only across a symbolic
-    // reference, which must survive on the member. A facet no checker covers already counted, both
-    // toward the floor and toward the ceiling.
+    // An exact but unresolved match count leaves the original contains demand on the pinned array.
     let (mut full, contains) =
         match contains_verdict(&leaf.contains, elements, UncheckableFacet::Skipped, ctx) {
             Verdict::Rejects => return MemberRestriction::Empty,
             Verdict::Unknown => (false, leaf.contains.clone()),
             Verdict::Admits => (true, Vec::new()),
         };
-    debug_assert!(
-        contains.is_empty()
-            || matches!(ctx.draft(), Draft::Draft4)
-            || leaf
-                .contains
-                .iter()
-                .any(|facet| contains_reference(&facet.schema)),
-        "outside Draft 4 only reference-bearing contains facets survive an undecidable finite member"
-    );
     let mut restricted = Vec::with_capacity(elements.len());
     for (index, element) in elements.iter().enumerate() {
         let pin = Schema::new(SchemaKind::Const(CanonicalJson::from_value(element)));
@@ -4222,7 +4156,137 @@ pub(crate) fn object_leaf(mut leaf: ObjectLeaf, ctx: &CanonicalizationContext) -
             &Value::Object(serde_json::Map::new()),
         )));
     }
+    if ctx.draft() == Draft::Draft4 && !draft4_key_constraints_fit(leaf.get()) {
+        // Parsing retains the compact original document; set operations use their existing
+        // exact symbolic fallback. Neither path may hand an oversized CNF to the emitter.
+        ctx.record_inexact_intersection();
+        return Schema::falsy();
+    }
     Schema::new(SchemaKind::Object(leaf))
+}
+
+/// Bound construction work before Draft 4 expands key predicates into closed maps.
+/// The number of clauses alone is not enough: each product also copies keys and patterns.
+fn draft4_key_constraints_fit(leaf: &ObjectLeaf) -> bool {
+    const WORK_LIMIT: usize = 8 * 1024 * 1024;
+    let mut remaining = WORK_LIMIT;
+    leaf.property_names
+        .iter()
+        .chain(leaf.violations.iter().filter_map(|violation| match violation {
+            ObjectViolation::NameFails(names) => Some(names),
+            _ => None,
+        }))
+        .all(|names| draft4_key_clause_cost(names, &mut remaining).is_some())
+}
+
+/// Returns (clause count, total bytes weighted by per-entry storage). Charge both leaves and
+/// every intermediate product; all counts are upper bounds before any emitter deduplication.
+fn draft4_key_clause_cost(names: &Schema, remaining: &mut usize) -> Option<(usize, usize)> {
+    const CLAUSE_COST: usize = 128;
+    const ITEM_COST: usize = 64;
+
+    fn charge(remaining: &mut usize, count: usize, entries: usize) -> Option<()> {
+        let work = count.checked_mul(CLAUSE_COST)?.checked_add(entries)?;
+        *remaining = remaining.checked_sub(work)?;
+        Some(())
+    }
+
+    let (count, bytes) = match names.kind() {
+        SchemaKind::Const(value) => (1, ITEM_COST + value.as_value().as_str()?.len()),
+        SchemaKind::Enum(values) => (
+            1,
+            values.as_slice().iter().try_fold(0usize, |sum, value| {
+                sum.checked_add(ITEM_COST + value.as_value().as_str()?.len())
+            })?,
+        ),
+        SchemaKind::String(leaf) => {
+            let patterns = &leaf.get().patterns;
+            (
+                patterns.len(),
+                patterns.iter().try_fold(0usize, |sum, pattern| {
+                    sum.checked_add(ITEM_COST + pattern.len())
+                })?,
+            )
+        }
+        SchemaKind::AnyOf(branches) => {
+            let mut count = 1usize;
+            let mut bytes = 0usize;
+            for branch in branches.as_slice() {
+                let (branch_count, branch_bytes) = draft4_key_clause_cost(branch, remaining)?;
+                bytes = bytes
+                    .checked_mul(branch_count)?
+                    .checked_add(branch_bytes.checked_mul(count)?)?;
+                count = count.checked_mul(branch_count)?;
+                charge(remaining, count, bytes)?;
+            }
+            return Some((count, bytes));
+        }
+        // Other forms are not expressible with the emitter's closed-map representation.
+        _ => return None,
+    };
+    charge(remaining, count, bytes)?;
+    Some((count, bytes))
+}
+
+#[cfg(test)]
+mod draft4_key_emission_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn key_clause_cost_charges_intermediate_products() {
+        let patterns = |left: &str, right: &str| {
+            let ctx = CanonicalizationContext::new(Draft::Draft4, Default::default(), false);
+            string_leaf(
+                StringLeaf {
+                    patterns: vec![Arc::from(left), Arc::from(right)],
+                    ..StringLeaf::default()
+                },
+                &ctx,
+            )
+        };
+        let branches = AtLeastTwo::new(vec![patterns("^a", "x$"), patterns("^b", "y$")])
+            .ok()
+            .unwrap();
+        let names = Schema::new(SchemaKind::AnyOf(branches));
+        let mut budget = usize::MAX;
+        let (count, _) = draft4_key_clause_cost(&names, &mut budget).unwrap();
+        assert_eq!(count, 4);
+        let consumed = usize::MAX - budget;
+        let mut short = consumed - 1;
+        assert!(draft4_key_clause_cost(&names, &mut short).is_none());
+        let mut exact = consumed;
+        assert!(draft4_key_clause_cost(&names, &mut exact).is_some());
+        assert_eq!(exact, 0);
+    }
+
+    #[test]
+    fn small_draft4_closed_maps_keep_exact_key_membership() {
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "object",
+            "allOf": [
+                {"patternProperties": {"^a": {}, "^b": {}}, "additionalProperties": false},
+                {"patternProperties": {"x$": {}, "y$": {}}, "additionalProperties": false}
+            ]
+        });
+        let original = crate::draft4::new(&schema).unwrap();
+        let emitted = crate::canonicalize(&schema).unwrap().to_json_schema();
+        assert_ne!(schema, emitted, "small products should remain modeled");
+        let canonical = crate::draft4::new(&emitted).unwrap();
+        for instance in [
+            json!({}),
+            json!({"ax": 1, "by": 2}),
+            json!({"az": 1}),
+            json!({"cx": 1}),
+        ] {
+            assert_eq!(
+                canonical.is_valid(&instance),
+                original.is_valid(&instance),
+                "{instance}"
+            );
+        }
+    }
 }
 
 /// Bring a key constraint into normal form: dropped when it admits every string, and read as an
@@ -4430,40 +4494,46 @@ fn normalize_pattern_properties(leaf: &mut ObjectLeaf, ctx: &CanonicalizationCon
     //       =>  {"type": "object", "propertyNames": {"const": "b"}}
     if let Some(keys) = admitted_keys(leaf) {
         let patterns = std::mem::take(&mut leaf.pattern_properties);
-        for key in keys {
-            merge_matching_patterns(&mut leaf.properties, &patterns, &key, ctx);
-        }
+        // Normalization already removed every name outside this finite key set. Merge any
+        // named schema and every matching pattern without inserting into the existing map.
+        leaf.properties = PropertyMap::from_sorted(
+            align_sorted_entries(
+                keys.iter().map(|key| (key, None)),
+                leaf.properties.iter().map(|(key, schema)| (key, Some(schema))),
+            )
+            .filter_map(|(key, _, schema)| {
+                let schema =
+                    merge_matching_patterns(schema.flatten().cloned(), &patterns, key, ctx)?;
+                Some((Arc::clone(key), schema))
+            })
+            .collect(),
+        );
         return;
     }
     // A named key is checked by its own schema and by every pattern matching it, so the two fold
     // together. The pattern stays: it still reaches the keys the property map does not name.
-    // e.g.  {"type": "object", "properties": {"ab": {"type": "string"}},
-    //        "patternProperties": {"^a": {"minLength": 2}}}
-    //       =>  properties `ab` carries both, and `^a` still governs `ac`
-    let patterns = leaf.pattern_properties.clone();
-    let keys: Vec<Arc<str>> = leaf.properties.keys().cloned().collect();
-    for key in keys {
-        merge_matching_patterns(&mut leaf.properties, &patterns, &key, ctx);
+    for (key, schema) in leaf.properties.iter_mut() {
+        *schema = merge_matching_patterns(Some(schema.clone()), &leaf.pattern_properties, key, ctx)
+            .expect("merging matching patterns retains the named property");
     }
 }
 
-/// Intersect into `properties` what every pattern matching `key` demands of it.
+/// Intersect a named demand (if any) with every pattern matching `key`.
 fn merge_matching_patterns(
-    properties: &mut PropertyMap,
+    mut held: Option<Schema>,
     patterns: &PropertyMap,
-    key: &Arc<str>,
+    key: &str,
     ctx: &CanonicalizationContext,
-) {
+) -> Option<Schema> {
     for (pattern, schema) in patterns {
-        if !matches_key(pattern, key, ctx) {
-            continue;
+        if matches_key(pattern, key, ctx) {
+            held = Some(match held {
+                Some(existing) => intersect(existing, schema.clone(), ctx),
+                None => schema.clone(),
+            });
         }
-        let merged = match properties.remove(key) {
-            Some(existing) => intersect(existing, schema.clone(), ctx),
-            None => schema.clone(),
-        };
-        properties.insert(Arc::clone(key), merged);
     }
+    held
 }
 
 /// The keys a finite key constraint admits, when the leaf carries one.
@@ -4597,23 +4667,12 @@ fn admits_key(names: &Schema, key: &str, ctx: &CanonicalizationContext) -> Verdi
     }
 }
 
-/// Whether `schema` admits no value of `value`'s equality class, which refutes `value` itself. The
-/// only question a refutation may rest on: [`admits_value`] says `Rejects` for a schema taking `1`
-/// but not `1.0`, where `1` is admitted all the same.
+/// Whether `schema` admits no value in `value`'s equality class.
 pub(crate) fn rejects_value(schema: &Schema, value: &Value, ctx: &CanonicalizationContext) -> bool {
-    // An unresolvable pointer says nothing about the value; a resolvable one is handled by the
-    // intersection below like any other node.
-    if holds_unreadable_reference(schema, ctx) {
-        return false;
-    }
-    let member = Schema::new(SchemaKind::Const(CanonicalJson::from_value(value)));
-    matches!(
-        intersect(schema.clone(), member, ctx).kind(),
-        SchemaKind::False
-    )
+    admits_value(schema, value, UncheckableFacet::Undecided, ctx) == Verdict::Rejects
 }
 
-/// Whether `schema` admits every value in `value`'s equality class.
+/// Whether `schema` admits the whole equality class, rejects all of it, or leaves it undecided.
 pub(crate) fn admits_value(
     schema: &Schema,
     value: &Value,
@@ -4626,29 +4685,29 @@ pub(crate) fn admits_value(
         return Verdict::Unknown;
     }
     let member = Schema::new(SchemaKind::Const(CanonicalJson::from_value(value)));
-    // Non-`False` is not enough: under Draft 4 the intersection can pin a nested whole number to
-    // its integer form (a typed group), a strict subset of the member's equality class - the
-    // member `1` also matches `1.0`, which an integer-typed property schema rejects.
-    // Both sides are compared through what their pointers name, or a pointer handed back in place
-    // of the schema it references would read as a strictly narrower set than the member.
-    // Out of intersections the result is `true`, which is wider than the member rather than
-    // narrower - no refutation at all. Recorded again so the caller reads the approximation too.
+    // An exact intersection can be a strict subset (e.g. Draft 4 integer tokens within the
+    // equality class of `1` and `1.0`) or an unreduced symbolic conjunction. Only an empty
+    // intersection proves rejection. Out of intersections the result may approximate either answer.
     let (intersection, inexact) = ctx.probe(|| intersect(schema.clone(), member.clone(), ctx));
     if inexact {
         ctx.record_inexact_intersection();
         return Verdict::Unknown;
     }
-    if resolved(intersection, ctx) != member {
-        return Verdict::Rejects;
-    }
-    // Intersection reads a facet no checker covers the way a validator without one does, so its
-    // "yes" is definite only when the schema carries none.
+    // A facet no checker covers is interpreted like a validator without one. It may change the
+    // result in either direction (for example when negated), so neither proof is definite.
     if matches!(uncheckable, UncheckableFacet::Undecided)
         && has_uncheckable_string_facet(schema, ctx)
     {
         return Verdict::Unknown;
     }
-    Verdict::Admits
+    let intersection = resolved(intersection, ctx);
+    if intersection == member {
+        Verdict::Admits
+    } else if matches!(intersection.kind(), SchemaKind::False) {
+        Verdict::Rejects
+    } else {
+        Verdict::Unknown
+    }
 }
 
 /// Whether `schema` contains a `$ref` this run cannot resolve: one whose target is not in the map.
@@ -5066,6 +5125,32 @@ fn intersect_property_entries(
     PropertyMap::from_sorted(entries)
 }
 
+/// Walk two key-ordered entry streams together, yielding each key once.
+fn align_sorted_entries<'a, T: Copy + 'a>(
+    left: impl Iterator<Item = (&'a Arc<str>, T)> + 'a,
+    right: impl Iterator<Item = (&'a Arc<str>, T)> + 'a,
+) -> impl Iterator<Item = (&'a Arc<str>, Option<T>, Option<T>)> + 'a {
+    let mut left = left.peekable();
+    let mut right = right.peekable();
+    std::iter::from_fn(move || {
+        let order = match (left.peek(), right.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some((left, _)), Some((right, _))) => left.cmp(right),
+        };
+        match order {
+            std::cmp::Ordering::Less => left.next().map(|(key, value)| (key, Some(value), None)),
+            std::cmp::Ordering::Greater => right.next().map(|(key, value)| (key, None, Some(value))),
+            std::cmp::Ordering::Equal => {
+                let (key, value) = left.next().expect("matched left key");
+                let (_, other) = right.next().expect("matched right key");
+                Some((key, Some(value), Some(other)))
+            }
+        }
+    })
+}
+
 /// The pattern entries of both leaves, intersected where they share a pattern. A side carrying no pattern
 /// of its own sends every key the other side's patterns match to its `additionalProperties`, which
 /// is intersected into each of those entries.
@@ -5074,14 +5159,18 @@ fn intersect_pattern_entries(
     second: &ObjectLeaf,
     ctx: &CanonicalizationContext,
 ) -> PropertyMap {
-    let mut entries = first.pattern_properties.clone();
-    for (pattern, schema) in &second.pattern_properties {
-        let entry = match entries.remove(pattern) {
-            Some(existing) => intersect(existing, schema.clone(), ctx),
-            None => schema.clone(),
-        };
-        entries.insert(Arc::clone(pattern), entry);
-    }
+    let mut entries = PropertyMap::from_sorted(
+        align_sorted_entries(first.pattern_properties.iter(), second.pattern_properties.iter())
+            .map(|(pattern, left, right)| {
+                let entry = match (left, right) {
+                    (Some(left), Some(right)) => intersect(left.clone(), right.clone(), ctx),
+                    (Some(entry), None) | (None, Some(entry)) => entry.clone(),
+                    (None, None) => unreachable!("a pattern belongs to at least one input"),
+                };
+                (Arc::clone(pattern), entry)
+            })
+            .collect(),
+    );
     let additional = match (
         first.pattern_properties.is_empty(),
         second.pattern_properties.is_empty(),
@@ -5221,18 +5310,15 @@ fn restrict_object_member(
                     {
                         continue;
                     }
-                    // The demand needs this value to fail `additional`, but `admits_value` asks
-                    // about its whole equality class: under Draft 4 `1` shares one with `1.0`,
-                    // which an integer schema turns away while `1` passes. Only a schema sharing
-                    // nothing with the class fails the value; less than that leaves it undecided.
-                    if rejects_value(additional, value, ctx) {
-                        satisfied = Verdict::Admits;
-                        break;
-                    }
-                    if admits_value(additional, value, UncheckableFacet::Undecided, ctx)
-                        != Verdict::Admits
-                    {
-                        satisfied = Verdict::Unknown;
+                    // Draft 4 gives 1 and 1.0 different integer-type results within a single
+                    // equality class. A partially rejected or unresolved class cannot erase a pin.
+                    match admits_value(additional, value, UncheckableFacet::Undecided, ctx) {
+                        Verdict::Rejects => {
+                            satisfied = Verdict::Admits;
+                            break;
+                        }
+                        Verdict::Unknown => satisfied = Verdict::Unknown,
+                        Verdict::Admits => {}
                     }
                 }
                 match satisfied {
@@ -5253,14 +5339,13 @@ fn restrict_object_member(
                     if !matches_key(pattern, key, ctx) {
                         continue;
                     }
-                    if rejects_value(schema, value, ctx) {
-                        satisfied = Verdict::Admits;
-                        break;
-                    }
-                    if admits_value(schema, value, UncheckableFacet::Undecided, ctx)
-                        != Verdict::Admits
-                    {
-                        satisfied = Verdict::Unknown;
+                    match admits_value(schema, value, UncheckableFacet::Undecided, ctx) {
+                        Verdict::Rejects => {
+                            satisfied = Verdict::Admits;
+                            break;
+                        }
+                        Verdict::Unknown => satisfied = Verdict::Unknown,
+                        Verdict::Admits => {}
                     }
                 }
                 match satisfied {
@@ -5443,7 +5528,15 @@ fn snap_to_progression(leaf: NumberLeaf) -> NumberLeaf {
         return leaf;
     };
     let snap = |bound: Option<BoundNumber>, direction: Round| match bound {
-        Some(bound) => step.multiple_beyond(&bound, direction).or(Some(bound)),
+        Some(bound) => step
+            .multiple_beyond(&bound, direction)
+            // A number interval may still be intersected with the integer type. Retain the
+            // original bound (and the divisor) if the snapped one cannot participate in that.
+            .filter(|snapped| {
+                leaf.excludes_integers
+                    || BoundInteger::round_from_number(&snapped.to_number(), direction).is_some()
+            })
+            .or(Some(bound)),
         None => None,
     };
     NumberLeaf {
@@ -5887,3 +5980,7 @@ fn string_leaf_admits_text(
             })),
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/canonical_algebra_audit.rs"]
+mod canonical_algebra_audit;

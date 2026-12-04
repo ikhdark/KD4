@@ -2,7 +2,7 @@
 use crate::canonical::{
     algebra,
     context::CanonicalizationContext,
-    ir::{Schema, Verdict},
+    ir::{Schema, SchemaKind, Verdict},
 };
 
 /// Whether `outer` admits every value `inner` admits.
@@ -10,12 +10,13 @@ use crate::canonical::{
 /// Intersecting the two and getting `inner` back proves it. Anything else is `Unknown`, since two
 /// schemas can accept the same values in different forms.
 pub(crate) fn covers(outer: &Schema, inner: &Schema, ctx: &CanonicalizationContext) -> Verdict {
-    // A facet no checker covers reads here as met, so the equality below would prove a containment
-    // a validator carrying that checker does not have - unless `inner` demands those facets too,
-    // where its own values carry them.
-    let unchecked = algebra::uncheckable_string_facets(outer, ctx);
-    if !unchecked.is_empty()
-        && !unchecked.is_subset(&algebra::uncheckable_string_facets(inner, ctx))
+    if outer == inner || matches!(outer.kind(), SchemaKind::True) || matches!(inner.kind(), SchemaKind::False) {
+        return Verdict::Admits;
+    }
+    // A custom predicate can occur in different branches, polarities or locations, even
+    // when both operands mention its name. The default checker cannot prove this relation.
+    if algebra::has_uncheckable_string_facet(outer, ctx)
+        || algebra::has_uncheckable_string_facet(inner, ctx)
     {
         return Verdict::Unknown;
     }

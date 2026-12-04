@@ -36,6 +36,7 @@ pub(crate) mod rfc3986;
 pub(crate) mod type_;
 pub(crate) mod unevaluated_items;
 pub(crate) mod unevaluated_properties;
+mod unevaluated_shared;
 pub(crate) mod unique_items;
 use core::fmt;
 

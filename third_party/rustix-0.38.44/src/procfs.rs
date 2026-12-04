@@ -18,17 +18,18 @@
 //! namespace. So with the checking here, they may fail, but they won't be able
 //! to succeed with bogus results.
 
-use crate::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use crate::ffi::CStr;
 use crate::fs::{
-    fstat, fstatfs, major, openat, renameat, seek, FileType, FsWord, Mode, OFlags, RawDir,
-    SeekFrom, Stat, CWD, PROC_SUPER_MAGIC,
+    fcntl_setfl, fstat, fstatfs, major, openat, renameat, FileType, FsWord, Mode, OFlags, RawDir,
+    Stat, CWD, PROC_SUPER_MAGIC,
 };
 use crate::io;
 use crate::path::DecInt;
 #[cfg(feature = "rustc-dep-of-std")]
 use core::lazy::OnceCell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicI32, Ordering};
 #[cfg(not(feature = "rustc-dep-of-std"))]
 use once_cell::sync::OnceCell;
 
@@ -139,7 +140,7 @@ fn check_proc_root(entry: BorrowedFd<'_>, stat: &Stat) -> io::Result<()> {
     }
 
     // Check that "/proc" is a mountpoint.
-    if !is_mountpoint(entry) {
+    if !is_mountpoint(entry)? {
         return Err(io::Errno::NOTSUP);
     }
 
@@ -158,7 +159,7 @@ fn check_proc_subdir(
     check_proc_nonroot(stat, proc_stat)?;
 
     // Check that subdirectories of "/proc" are not mount points.
-    if is_mountpoint(entry) {
+    if is_mountpoint(entry)? {
         return Err(io::Errno::NOTSUP);
     }
 
@@ -213,14 +214,15 @@ fn check_procfs(file: BorrowedFd<'_>) -> io::Result<()> {
 }
 
 /// Check whether the given directory handle is a mount point.
-fn is_mountpoint(file: BorrowedFd<'_>) -> bool {
+fn is_mountpoint(file: BorrowedFd<'_>) -> io::Result<bool> {
     // We use a `renameat` call that would otherwise fail, but which fails with
-    // `XDEV` first if it would cross a mount point.
-    let err = renameat(file, cstr!("../."), file, cstr!(".")).unwrap_err();
-    match err {
-        io::Errno::XDEV => true,  // the rename failed due to crossing a mount point
-        io::Errno::BUSY => false, // the rename failed normally
-        _ => panic!("Unexpected error from `renameat`: {:?}", err),
+    // `XDEV` first if it would cross a mount point. Reject any other result
+    // that does not establish whether the directory is a mount point.
+    match renameat(file, cstr!("../."), file, cstr!(".")) {
+        Err(io::Errno::XDEV) => Ok(true),
+        Err(io::Errno::BUSY) => Ok(false),
+        Err(err) => Err(err),
+        Ok(()) => Err(io::Errno::NOTSUP),
     }
 }
 
@@ -243,18 +245,17 @@ fn proc_opendirat<P: crate::path::Arg, Fd: AsFd>(dirfd: Fd, path: P) -> io::Resu
 ///
 /// [Linux]: https://man7.org/linux/man-pages/man5/proc.5.html
 fn proc() -> io::Result<(BorrowedFd<'static>, &'static Stat)> {
-    static PROC: StaticFd = StaticFd::new();
+    static PROC: OnceCell<(OwnedFd, Stat)> = OnceCell::new();
 
-    // `OnceBox` is “racy” in that the initialization function may run
-    // multiple times. We're ok with that, since the initialization function
-    // has no side effects.
+    // Cache the validated procfs root on successful initialization. This
+    // directory, unlike the directories below /proc/self, is process-independent.
     PROC.get_or_try_init(|| {
         // Open "/proc".
         let proc = proc_opendirat(CWD, cstr!("/proc"))?;
         let proc_stat =
             check_proc_entry(Kind::Proc, proc.as_fd(), None).map_err(|_err| io::Errno::NOTSUP)?;
 
-        Ok(new_static_fd(proc, proc_stat))
+        Ok((proc, proc_stat))
     })
     .map(|(fd, stat)| (fd.as_fd(), stat))
 }
@@ -269,35 +270,23 @@ fn proc() -> io::Result<(BorrowedFd<'static>, &'static Stat)> {
 ///
 /// [Linux]: https://man7.org/linux/man-pages/man5/proc.5.html
 #[allow(unsafe_code)]
-fn proc_self() -> io::Result<(BorrowedFd<'static>, &'static Stat)> {
-    static PROC_SELF: StaticFd = StaticFd::new();
+fn proc_self() -> io::Result<(OwnedFd, Stat)> {
+    let (proc, proc_stat) = proc()?;
 
-    // The init function here may run multiple times; see above.
-    PROC_SELF
-        .get_or_try_init(|| {
-            let (proc, proc_stat) = proc()?;
+    // Resolve "self" at each use: an opened numeric PID directory continues
+    // to refer to the same process even when inherited by a child. `getpid`
+    // would give us a PID in our namespace, not the one used by this procfs.
+    let self_symlink = open_and_check_file(proc, proc_stat, cstr!("self"), Kind::Symlink)?;
+    let mut buf = [MaybeUninit::<u8>::uninit(); 20];
+    let len = crate::backend::fs::syscalls::readlinkat(self_symlink.as_fd(), cstr!(""), &mut buf)?;
+    let pid: &[u8] = unsafe { core::mem::transmute(&buf[..len]) };
 
-            // `getpid` would return our pid in our own pid namespace, so
-            // instead use `readlink` on the `self` symlink to learn our pid in
-            // the procfs namespace.
-            let self_symlink = open_and_check_file(proc, proc_stat, cstr!("self"), Kind::Symlink)?;
-            let mut buf = [MaybeUninit::<u8>::uninit(); 20];
-            let len = crate::backend::fs::syscalls::readlinkat(
-                self_symlink.as_fd(),
-                cstr!(""),
-                &mut buf,
-            )?;
-            let pid: &[u8] = unsafe { core::mem::transmute(&buf[..len]) };
+    // Open the numeric directory without following a symlink.
+    let proc_self = proc_opendirat(proc, pid)?;
+    let proc_self_stat = check_proc_entry(Kind::Pid, proc_self.as_fd(), Some(proc_stat))
+        .map_err(|_err| io::Errno::NOTSUP)?;
 
-            // Open "/proc/self". Use our pid to compute the name rather than
-            // literally using "self", as "self" is a symlink.
-            let proc_self = proc_opendirat(proc, pid)?;
-            let proc_self_stat = check_proc_entry(Kind::Pid, proc_self.as_fd(), Some(proc_stat))
-                .map_err(|_err| io::Errno::NOTSUP)?;
-
-            Ok(new_static_fd(proc_self, proc_self_stat))
-        })
-        .map(|(owned, stat)| (owned.as_fd(), stat))
+    Ok((proc_self, proc_self_stat))
 }
 
 /// Returns a handle to Linux's `/proc/self/fd` directory.
@@ -305,73 +294,83 @@ fn proc_self() -> io::Result<(BorrowedFd<'static>, &'static Stat)> {
 /// This ensures that `/proc/self/fd` is `procfs`, that nothing is mounted on
 /// top of it, and that it looks normal.
 ///
+/// Descriptors returned before a fork still refer to the original directory.
+/// Call this function again in the child to get the child's directory.
+///
 /// # References
 ///  - [Linux]
 ///
 /// [Linux]: https://man7.org/linux/man-pages/man5/proc.5.html
+#[allow(unsafe_code)]
 #[cfg_attr(docsrs, doc(cfg(feature = "procfs")))]
 pub fn proc_self_fd() -> io::Result<BorrowedFd<'static>> {
-    static PROC_SELF_FD: StaticFd = StaticFd::new();
+    static PROC_SELF_FD: AtomicI32 = AtomicI32::new(-1);
 
-    // The init function here may run multiple times; see above.
-    PROC_SELF_FD
-        .get_or_try_init(|| {
-            let (_, proc_stat) = proc()?;
+    // Identify the current directory by comparing it with a newly opened,
+    // validated one. A PID alone can be reused or refer to a different
+    // process in another namespace.
+    let (fd, stat) = proc_self_subdir(cstr!("fd"))?;
+    let mut cached_raw = PROC_SELF_FD.load(Ordering::Acquire);
+    loop {
+        if cached_raw != -1 {
+            // SAFETY: Published descriptors are kept open for the life of
+            // the process, even when the cache is updated after a fork.
+            let cached = unsafe { BorrowedFd::borrow_raw(cached_raw) };
+            let cached_stat = fstat(cached)?;
+            if cached_stat.st_dev == stat.st_dev && cached_stat.st_ino == stat.st_ino {
+                return Ok(cached);
+            }
+        }
 
-            let (proc_self, _proc_self_stat) = proc_self()?;
-
-            // Open "/proc/self/fd".
-            let proc_self_fd = proc_opendirat(proc_self, cstr!("fd"))?;
-            let proc_self_fd_stat =
-                check_proc_entry(Kind::Fd, proc_self_fd.as_fd(), Some(proc_stat))
-                    .map_err(|_err| io::Errno::NOTSUP)?;
-
-            Ok(new_static_fd(proc_self_fd, proc_self_fd_stat))
-        })
-        .map(|(owned, _stat)| owned.as_fd())
+        match PROC_SELF_FD.compare_exchange(
+            cached_raw,
+            fd.as_raw_fd(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: The published descriptor is deliberately never
+                // closed. Existing static borrows may still be in use, even
+                // after the process that opened the directory exits.
+                return Ok(unsafe { BorrowedFd::borrow_raw(fd.into_raw_fd()) });
+            }
+            Err(current) => cached_raw = current,
+        }
+    }
 }
 
-type StaticFd = OnceCell<(OwnedFd, Stat)>;
-
-#[inline]
-fn new_static_fd(fd: OwnedFd, stat: Stat) -> (OwnedFd, Stat) {
-    (fd, stat)
+fn proc_self_subdir(name: &CStr) -> io::Result<(OwnedFd, Stat)> {
+    let (proc_self, proc_self_stat) = proc_self()?;
+    let subdir = proc_opendirat(&proc_self, name)?;
+    let stat = check_proc_entry(Kind::Fd, subdir.as_fd(), Some(&proc_self_stat))
+        .map_err(|_err| io::Errno::NOTSUP)?;
+    Ok((subdir, stat))
 }
 
 /// Returns a handle to Linux's `/proc/self/fdinfo` directory.
 ///
 /// This ensures that `/proc/self/fdinfo` is `procfs`, that nothing is mounted
 /// on top of it, and that it looks normal. It also returns the `Stat` of
-/// `/proc/self/fd`.
+/// `/proc/self/fdinfo`.
 ///
 /// # References
 ///  - [Linux]
 ///
 /// [Linux]: https://man7.org/linux/man-pages/man5/proc.5.html
-fn proc_self_fdinfo() -> io::Result<(BorrowedFd<'static>, &'static Stat)> {
-    static PROC_SELF_FDINFO: StaticFd = StaticFd::new();
-
-    PROC_SELF_FDINFO
-        .get_or_try_init(|| {
-            let (_, proc_stat) = proc()?;
-
-            let (proc_self, _proc_self_stat) = proc_self()?;
-
-            // Open "/proc/self/fdinfo".
-            let proc_self_fdinfo = proc_opendirat(proc_self, cstr!("fdinfo"))?;
-            let proc_self_fdinfo_stat =
-                check_proc_entry(Kind::Fd, proc_self_fdinfo.as_fd(), Some(proc_stat))
-                    .map_err(|_err| io::Errno::NOTSUP)?;
-
-            Ok((proc_self_fdinfo, proc_self_fdinfo_stat))
-        })
-        .map(|(owned, stat)| (owned.as_fd(), stat))
+fn proc_self_fdinfo() -> io::Result<(OwnedFd, Stat)> {
+    proc_self_subdir(cstr!("fdinfo"))
 }
 
 /// Returns a handle to a Linux `/proc/self/fdinfo/<fd>` file.
 ///
 /// This ensures that `/proc/self/fdinfo/<fd>` is `procfs`, that nothing is
 /// mounted on top of it, and that it looks normal.
+///
+/// Pass a borrow of the target descriptor and keep it open while reading the
+/// returned file. Passing an owned descriptor by value drops it when this
+/// function returns. The returned file does not pin the target descriptor
+/// number: after the target is closed, reads can fail or describe a
+/// replacement that reused that number.
 ///
 /// # References
 ///  - [Linux]
@@ -387,8 +386,8 @@ fn _proc_self_fdinfo(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     let (proc_self_fdinfo, proc_self_fdinfo_stat) = proc_self_fdinfo()?;
     let fd_str = DecInt::from_fd(fd);
     open_and_check_file(
-        proc_self_fdinfo,
-        proc_self_fdinfo_stat,
+        proc_self_fdinfo.as_fd(),
+        &proc_self_fdinfo_stat,
         fd_str.as_c_str(),
         Kind::File,
     )
@@ -444,7 +443,7 @@ pub fn proc_self_status() -> io::Result<OwnedFd> {
 /// Open a file under `/proc/self`.
 fn proc_self_file(name: &CStr) -> io::Result<OwnedFd> {
     let (proc_self, proc_self_stat) = proc_self()?;
-    open_and_check_file(proc_self, proc_self_stat, name, Kind::File)
+    open_and_check_file(proc_self.as_fd(), &proc_self_stat, name, Kind::File)
 }
 
 /// Open a procfs file within in `dir` and check it for bind mounts.
@@ -466,6 +465,10 @@ fn open_and_check_file(
     if let Kind::Symlink = kind {
         // Open symlinks with `O_PATH`.
         oflags |= OFlags::PATH;
+    } else {
+        // A FIFO mounted over the expected file must not block this open
+        // before we can validate it.
+        oflags |= OFlags::NONBLOCK;
     }
     let file = openat(dir, name, oflags, Mode::empty()).map_err(|_err| io::Errno::NOTSUP)?;
     let file_stat = fstat(&file)?;
@@ -499,9 +502,6 @@ fn open_and_check_file(
         return Err(io::Errno::NOTSUP);
     }
 
-    // Position the directory iteration at the start.
-    seek(&dir, SeekFrom::Start(0))?;
-
     let mut buf = [MaybeUninit::uninit(); 2048];
     let mut iter = RawDir::new(dir, &mut buf);
     while let Some(entry) = iter.next() {
@@ -521,11 +521,17 @@ fn open_and_check_file(
             // We found ".", and it's the right ".".
             found_dot = true;
         }
+
+        if found_file && found_dot {
+            // NONBLOCK was only for the preliminary open. Do not expose it
+            // on a validated regular file. No other settable status flags
+            // were requested.
+            if let Kind::File = kind {
+                fcntl_setfl(&file, OFlags::empty())?;
+            }
+            return Ok(file);
+        }
     }
 
-    if found_file && found_dot {
-        Ok(file)
-    } else {
-        Err(io::Errno::NOTSUP)
-    }
+    Err(io::Errno::NOTSUP)
 }

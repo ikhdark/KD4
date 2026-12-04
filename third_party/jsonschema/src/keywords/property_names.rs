@@ -59,10 +59,7 @@ impl<F: Json> Validate<F> for PropertyNamesObjectValidator<F> {
                         .map_err(ValidationError::to_owned)
                 });
                 if let Err(error) = result {
-                    let schema_path = error.schema_path().clone();
                     return Err(ValidationError::property_names(
-                        schema_path.clone(),
-                        crate::paths::capture_evaluation_path(tracker, &schema_path),
                         location.into(),
                         instance.lazy_value(),
                         error,
@@ -94,10 +91,7 @@ impl<F: Json> Validate<F> for PropertyNamesObjectValidator<F> {
                 name_errors.extend(collected.into_iter().map(ValidationError::to_owned));
             });
             for error in name_errors.drain(..) {
-                let schema_path = error.schema_path().clone();
                 errors.push(ValidationError::property_names(
-                    schema_path.clone(),
-                    crate::paths::capture_evaluation_path(tracker, &schema_path),
                     location.into(),
                     instance.lazy_value(),
                     error,
@@ -189,6 +183,67 @@ mod tests {
     use crate::tests_util;
     use serde_json::{json, Value};
     use test_case::test_case;
+
+    #[test]
+    fn schema_audit_property_names_preserves_reference_paths() {
+        let root = "https://example.com/root";
+        let external = "https://example.com/name";
+        let target = json!({"$id": external, "pattern": "^[a-z]+$"});
+        let registry = crate::Registry::new()
+            .add(external, target)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        for (schema, canonical, evaluation_path, absolute) in [
+            (
+                json!({"$id": root, "$defs": {"Name": {"pattern": "^[a-z]+$"}},
+                       "propertyNames": {"$ref": "#/$defs/Name"}}),
+                "/$defs/Name/pattern",
+                "/propertyNames/$ref/pattern",
+                "https://example.com/root#/$defs/Name/pattern",
+            ),
+            (
+                json!({"$id": root, "propertyNames": {"$ref": external}}),
+                "/pattern",
+                "/propertyNames/$ref/pattern",
+                "https://example.com/name#/pattern",
+            ),
+            (
+                json!({"$id": root, "$defs": {"Object": {"propertyNames": {"$ref": external}}},
+                       "$ref": "#/$defs/Object"}),
+                "/pattern",
+                "/$ref/propertyNames/$ref/pattern",
+                "https://example.com/name#/pattern",
+            ),
+        ] {
+            let validator = crate::options()
+                .with_registry(&registry)
+                .build(&schema)
+                .unwrap();
+            let instance = json!({"1": null});
+            assert!(validator.is_valid(&json!({"valid": null})));
+            assert!(!validator.is_valid(&instance));
+            for error in std::iter::once(validator.validate(&instance).unwrap_err())
+                .chain(validator.iter_errors(&instance))
+            {
+                assert_eq!(error.schema_path().as_str(), canonical);
+                assert_eq!(error.evaluation_path().as_str(), evaluation_path);
+                assert_eq!(
+                    error.absolute_keyword_location().unwrap().as_str(),
+                    absolute
+                );
+                assert_eq!(error.instance_path().as_str(), "");
+            }
+            let evaluation = validator.evaluate(&instance);
+            let list = serde_json::to_value(evaluation.list()).unwrap();
+            assert!(
+                list["details"].as_array().unwrap().iter().any(|entry| {
+                    entry["evaluationPath"] == evaluation_path && entry["instanceLocation"] == ""
+                }),
+                "{list}"
+            );
+        }
+    }
 
     // Each key is validated on its own, not concatenated with the ones before it
     #[test_case(&json!({"propertyNames": {"maxLength": 3}}), &json!({"abc": 1, "de": 1}))]

@@ -1,12 +1,13 @@
 use crate::{
     compiler,
     error::ValidationError,
+    evaluation::{Annotations, ChildList},
     keywords::CompilationResult,
     node::SchemaNode,
     paths::{LazyLocation, Location, RefTracker},
     types::{JsonType, JsonTypeSet},
-    validator::{Validate, ValidationContext},
-    Array, Json, LazyInstance, Node, SerdeJson,
+    validator::{evaluate_assertion, EvaluationResult, Validate, ValidationContext},
+    Array, Draft, Json, LazyInstance, Node, SerdeJson,
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -14,6 +15,7 @@ use std::borrow::Cow;
 pub(crate) struct AdditionalItemsObjectValidator<F: Json = SerdeJson> {
     node: SchemaNode<F>,
     items_count: usize,
+    annotate: bool,
 }
 impl AdditionalItemsObjectValidator {
     #[inline]
@@ -26,6 +28,7 @@ impl AdditionalItemsObjectValidator {
         Ok(Box::new(AdditionalItemsObjectValidator {
             node,
             items_count,
+            annotate: ctx.draft() == Draft::Draft201909,
         }))
     }
 }
@@ -73,28 +76,57 @@ impl<F: Json> Validate<F> for AdditionalItemsObjectValidator<F> {
                 .collect_errors(&item, &location.push(idx), tracker, ctx, errors);
         }
     }
+    fn evaluate(
+        &self,
+        instance: &F::Node<'_>,
+        location: &LazyLocation,
+        tracker: Option<&RefTracker>,
+        ctx: &mut ValidationContext,
+    ) -> EvaluationResult {
+        let Some(array) = instance
+            .as_array()
+            .filter(|array| array.len() > self.items_count)
+        else {
+            return EvaluationResult::valid_empty();
+        };
+        let mut children = ChildList::default();
+        for (idx, item) in array.elements().enumerate().skip(self.items_count) {
+            let child = self
+                .node
+                .evaluate_instance_below(&item, &location.push(idx), tracker, ctx);
+            children.push(&mut ctx.arena, child);
+        }
+        let mut result = EvaluationResult::from_children(children);
+        if self.annotate {
+            result.annotate(Annotations::new(Value::Bool(true)));
+        }
+        result
+    }
 }
 
 pub(crate) struct AdditionalItemsBooleanValidator {
     items_count: usize,
     location: Location,
+    allow: bool,
 }
 impl AdditionalItemsBooleanValidator {
     #[inline]
     pub(crate) fn compile<'a, F: Json>(
         items_count: usize,
         location: Location,
+        allow: bool,
     ) -> CompilationResult<'a, F> {
         Ok(Box::new(AdditionalItemsBooleanValidator {
             items_count,
             location,
+            allow,
         }))
     }
 }
 impl<F: Json> Validate<F> for AdditionalItemsBooleanValidator {
     fn is_valid(&self, instance: &F::Node<'_>, _ctx: &mut ValidationContext) -> bool {
         if let Some(array) = instance.as_array() {
-            if array.len() > self.items_count {
+            if !self.allow && array.len() > self.items_count {
                 return false;
             }
         }
@@ -109,7 +141,7 @@ impl<F: Json> Validate<F> for AdditionalItemsBooleanValidator {
         _ctx: &mut ValidationContext,
     ) -> Result<(), ValidationError<'i>> {
         if let Some(array) = instance.as_array() {
-            if array.len() > self.items_count {
+            if !self.allow && array.len() > self.items_count {
                 return Err(ValidationError::additional_items(
                     self.location.clone(),
                     crate::paths::capture_evaluation_path(tracker, &self.location),
@@ -120,6 +152,25 @@ impl<F: Json> Validate<F> for AdditionalItemsBooleanValidator {
             }
         }
         Ok(())
+    }
+    fn evaluate(
+        &self,
+        instance: &F::Node<'_>,
+        location: &LazyLocation,
+        tracker: Option<&RefTracker>,
+        ctx: &mut ValidationContext,
+    ) -> EvaluationResult {
+        if !self.allow {
+            return evaluate_assertion::<F, Self>(self, instance, location, tracker, ctx);
+        }
+        let mut result = EvaluationResult::valid_empty();
+        if instance
+            .as_array()
+            .is_some_and(|array| array.len() > self.items_count)
+        {
+            result.annotate(Annotations::new(Value::Bool(true)));
+        }
+        result
     }
 }
 
@@ -140,11 +191,14 @@ pub(crate) fn compile<'a, F: Json>(
                         schema,
                         items_count,
                     )),
-                    Value::Bool(false) => Some(AdditionalItemsBooleanValidator::compile(
-                        items_count,
-                        kctx.location().clone(),
-                    )),
-                    Value::Bool(true) => None,
+                    Value::Bool(allow) if !allow || ctx.draft() == Draft::Draft201909 => {
+                        Some(AdditionalItemsBooleanValidator::compile(
+                            items_count,
+                            kctx.location().clone(),
+                            *allow,
+                        ))
+                    }
+                    Value::Bool(_) => None,
                     // Anything else is not a schema; fail the build like `additionalProperties`.
                     _ => {
                         let location = kctx.location().clone();
@@ -275,6 +329,83 @@ mod tests {
     fn boolean_items_still_rejects_elements(schema: &Value) {
         let validator = validator_with(Draft::Draft7, schema);
         tests_util::is_not_valid_with(&validator, &json!([1]));
+    }
+
+    #[test]
+    fn evaluation_includes_each_tail_child_and_aggregate() {
+        let schema = json!({
+            "items": [{"title": "prefix"}],
+            "additionalItems": {"type": "integer", "title": "tail"}
+        });
+        let validator = validator_with(Draft::Draft201909, &schema);
+        let instance = json!(["skip prefix", 1, 2]);
+        tests_util::is_valid_with(&validator, &instance);
+        let output = validator.evaluate(&instance);
+        let annotations: Vec<_> = output
+            .iter_annotations()
+            .filter(|entry| entry.schema_location == "/additionalItems")
+            .map(|entry| (entry.instance_location.as_str(), entry.annotations.value()))
+            .collect();
+        assert_eq!(
+            annotations,
+            [
+                ("", &json!(true)),
+                ("/1", &json!({"title": "tail"})),
+                ("/2", &json!({"title": "tail"})),
+            ]
+        );
+        for instance in [json!([]), json!(["only prefix"]), json!(null)] {
+            let output = validator.evaluate(&instance);
+            assert!(output.is_valid());
+            assert!(!output
+                .iter_annotations()
+                .any(|entry| entry.schema_location == "/additionalItems"));
+        }
+        let bad = json!(["skip prefix", "bad", 2, false]);
+        assert!(!validator.is_valid(&bad));
+        assert_eq!(
+            validator
+                .validate(&bad)
+                .unwrap_err()
+                .instance_path()
+                .as_str(),
+            "/1"
+        );
+        assert_eq!(validator.iter_errors(&bad).count(), 2);
+        let output = validator.evaluate(&bad);
+        assert!(!output.is_valid());
+        let errors: Vec<_> = output
+            .iter_errors()
+            .map(|entry| (entry.instance_location.as_str(), entry.schema_location))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                ("/1", "/additionalItems/type"),
+                ("/3", "/additionalItems/type")
+            ]
+        );
+    }
+
+    #[test]
+    fn additional_items_true_annotates_a_tail_in_2019_09() {
+        let schema = json!({"items": [{}], "additionalItems": true});
+        let validator = validator_with(Draft::Draft201909, &schema);
+        for (instance, expected) in [
+            (json!([1, 2]), true),
+            (json!([1]), false),
+            (json!(null), false),
+        ] {
+            let output = validator.evaluate(&instance);
+            assert!(output.is_valid());
+            assert_eq!(
+                output
+                    .iter_annotations()
+                    .find(|entry| entry.schema_location == "/additionalItems")
+                    .map(|entry| entry.annotations.value()),
+                expected.then(|| &Value::Bool(true)),
+            );
+        }
     }
 
     // Beside a boolean `items` no additionalItems validator exists, so `/items` is the only

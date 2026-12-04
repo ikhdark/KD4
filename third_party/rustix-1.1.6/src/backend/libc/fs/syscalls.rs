@@ -101,11 +101,27 @@ weak!(fn __utimensat64(c::c_int, *const ffi::c_char, *const LibcTimespec, c::c_i
 #[cfg(all(target_env = "gnu", fix_y2038))]
 weak!(fn __futimens64(c::c_int, *const LibcTimespec) -> c::c_int);
 
+#[cfg(linux_kernel)]
+#[inline]
+fn raw_open_flags(oflags: OFlags) -> OFlags {
+    // libc's open wrappers arrange large-file support on 32-bit targets.
+    // Do not add it to O_PATH: openat2 rejects that combination.
+    #[cfg(target_pointer_width = "32")]
+    if !oflags.contains(OFlags::PATH) {
+        return oflags | OFlags::LARGEFILE;
+    }
+
+    oflags
+}
+
 /// Use a direct syscall (via libc) for `open`.
 ///
 /// This is only currently necessary as a workaround for old glibc; see below.
 #[cfg(all(unix, target_env = "gnu"))]
 fn open_via_syscall(path: &CStr, oflags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
+    #[cfg(linux_kernel)]
+    let oflags = raw_open_flags(oflags);
+
     // Linux on aarch64, loongarch64 and riscv64 has no `open` syscall so use
     // `openat`.
     #[cfg(any(
@@ -187,6 +203,9 @@ fn openat_via_syscall(
     oflags: OFlags,
     mode: Mode,
 ) -> io::Result<OwnedFd> {
+    #[cfg(linux_kernel)]
+    let oflags = raw_open_flags(oflags);
+
     syscall! {
         fn openat(
             base_dirfd: c::c_int,
@@ -284,7 +303,7 @@ pub(crate) fn statvfs(filename: &CStr) -> io::Result<StatVfs> {
 
 #[cfg(feature = "alloc")]
 #[inline]
-pub(crate) fn readlink(path: &CStr, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn readlink(path: &CStr, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
     unsafe { ret_usize(c::readlink(c_str(path), buf.as_mut_ptr().cast(), buf.len()) as isize) }
 }
 
@@ -798,12 +817,7 @@ fn statat_old(dirfd: BorrowedFd<'_>, path: &CStr, flags: AtFlags) -> io::Result<
     }
 }
 
-#[cfg(not(any(
-    target_os = "espidf",
-    target_os = "horizon",
-    target_os = "emscripten",
-    target_os = "vita"
-)))]
+#[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "vita")))]
 pub(crate) fn access(path: &CStr, access: Access) -> io::Result<()> {
     unsafe { ret(c::access(c_str(path), access.bits())) }
 }
@@ -866,18 +880,27 @@ pub(crate) fn accessat(
 }
 
 #[cfg(target_os = "emscripten")]
-pub(crate) fn access(_path: &CStr, _access: Access) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(target_os = "emscripten")]
 pub(crate) fn accessat(
-    _dirfd: BorrowedFd<'_>,
-    _path: &CStr,
-    _access: Access,
-    _flags: AtFlags,
+    dirfd: BorrowedFd<'_>,
+    path: &CStr,
+    access: Access,
+    flags: AtFlags,
 ) -> io::Result<()> {
-    Ok(())
+    if flags.bits() & !(AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW).bits() != 0 {
+        return Err(io::Errno::INVAL);
+    }
+    // The Emscripten JS filesystem only handles zero or AT_EACCESS here.
+    if flags.contains(AtFlags::SYMLINK_NOFOLLOW) {
+        return Err(io::Errno::NOTSUP);
+    }
+    unsafe {
+        ret(c::faccessat(
+            borrowed_fd(dirfd),
+            c_str(path),
+            bitflags_bits!(access),
+            bitflags_bits!(flags),
+        ))
+    }
 }
 
 #[cfg(not(any(
@@ -970,88 +993,84 @@ pub(crate) fn utimensat(
         #[cfg(any(target_os = "tvos", target_os = "watchos"))]
         return Err(io::Errno::NOSYS);
 
-        // Convert `times`. We only need this in the child, but do it before
-        // calling `fork` because it might fail.
         #[cfg(not(any(target_os = "tvos", target_os = "watchos")))]
-        let (attrbuf_size, times, attrs) = times_to_attrlist(times)?;
-
-        // `setattrlistat` was introduced in 10.13 along with `utimensat`, so
-        // if we don't have `utimensat`, we don't have `setattrlistat` either.
-        // Emulate it using `fork`, and `fchdir` and [`setattrlist`].
-        //
-        // [`setattrlist`]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setattrlist.2.html
-        #[cfg(not(any(target_os = "tvos", target_os = "watchos")))]
-        match c::fork() {
-            -1 => Err(io::Errno::IO),
-            0 => {
-                if c::fchdir(borrowed_fd(dirfd)) != 0 {
-                    let code = match libc_errno::errno().0 {
-                        c::EACCES => 2,
-                        c::ENOTDIR => 3,
-                        _ => 1,
-                    };
-                    c::_exit(code);
-                }
-
-                let mut flags_arg = 0;
-                if flags.contains(AtFlags::SYMLINK_NOFOLLOW) {
-                    flags_arg |= FSOPT_NOFOLLOW;
-                }
-
-                if setattrlist(
-                    c_str(path),
-                    &attrs,
-                    as_ptr(&times).cast(),
-                    attrbuf_size,
-                    flags_arg,
-                ) != 0
-                {
-                    // Translate expected `errno` codes into ad-hoc integer
-                    // values suitable for exit statuses.
-                    let code = match libc_errno::errno().0 {
-                        c::EACCES => 2,
-                        c::ENOTDIR => 3,
-                        c::EPERM => 4,
-                        c::EROFS => 5,
-                        c::ELOOP => 6,
-                        c::ENOENT => 7,
-                        c::ENAMETOOLONG => 8,
-                        c::EINVAL => 9,
-                        c::ESRCH => 10,
-                        c::ENOTSUP => 11,
-                        _ => 1,
-                    };
-                    c::_exit(code);
-                }
-
-                c::_exit(0);
+        {
+            if flags.bits() & !AtFlags::SYMLINK_NOFOLLOW.bits() != 0 {
+                return Err(io::Errno::INVAL);
             }
-            child_pid => {
-                let mut wstatus = 0;
-                let _ = ret_c_int(c::waitpid(child_pid, &mut wstatus, 0))?;
-                if c::WIFEXITED(wstatus) {
-                    // Translate our ad-hoc exit statuses back to `errno`
-                    // codes.
-                    match c::WEXITSTATUS(wstatus) {
-                        0 => Ok(()),
-                        2 => Err(io::Errno::ACCESS),
-                        3 => Err(io::Errno::NOTDIR),
-                        4 => Err(io::Errno::PERM),
-                        5 => Err(io::Errno::ROFS),
-                        6 => Err(io::Errno::LOOP),
-                        7 => Err(io::Errno::NOENT),
-                        8 => Err(io::Errno::NAMETOOLONG),
-                        9 => Err(io::Errno::INVAL),
-                        10 => Err(io::Errno::SRCH),
-                        11 => Err(io::Errno::NOTSUP),
-                        _ => Err(io::Errno::IO),
-                    }
-                } else {
-                    Err(io::Errno::IO)
+            let nofollow = flags.contains(AtFlags::SYMLINK_NOFOLLOW);
+            let attrs = if both_times_now(times) && !nofollow {
+                // Passing NULL retains permission for a non-owner with write
+                // access. Legacy lutimes emulates NOFOLLOW with setattrlist,
+                // which has the same owner requirement as the fallback below.
+                None
+            } else {
+                Some(times_to_attrlist(times)?)
+            };
+            let update = || match &attrs {
+                None => ret(c::utimes(c_str(path), core::ptr::null())),
+                Some((size, times, attrs)) => ret(setattrlist(
+                    c_str(path),
+                    attrs,
+                    as_ptr(times).cast(),
+                    *size,
+                    if nofollow { FSOPT_NOFOLLOW } else { 0 },
+                )),
+            };
+
+            // Absolute paths ignore dirfd; AT_FDCWD means the current directory.
+            if path.to_bytes().first() == Some(&b'/') || borrowed_fd(dirfd) == c::AT_FDCWD {
+                return update();
+            }
+
+            // setattrlistat was introduced alongside utimensat. For a
+            // directory-relative path, do not change this process's CWD.
+            match c::fork() {
+                -1 => Err(io::Errno::last_os_error()),
+                0 => {
+                    let result = ret(c::fchdir(borrowed_fd(dirfd))).and_then(|()| update());
+                    // Darwin errno values fit in an 8-bit exit status.
+                    let status = match result {
+                        Ok(()) => 0,
+                        Err(err) => match err.raw_os_error() {
+                            raw @ 1..=255 => raw,
+                            _ => c::EIO,
+                        },
+                    };
+                    c::_exit(status);
                 }
+                child_pid => loop {
+                    let mut status = 0;
+                    match ret_c_int(c::waitpid(child_pid, &mut status, 0)) {
+                        Err(io::Errno::INTR) => continue,
+                        Err(err) => return Err(err),
+                        Ok(_) if c::WIFEXITED(status) => {
+                            return match c::WEXITSTATUS(status) {
+                                0 => Ok(()),
+                                raw => Err(io::Errno::from_raw_os_error(raw)),
+                            };
+                        }
+                        Ok(_) if c::WIFSIGNALED(status) => return Err(io::Errno::IO),
+                        Ok(_) => continue,
+                    }
+                },
             }
         }
     }
+}
+
+#[cfg(all(fix_y2038, not(apple)))]
+fn old_utimens_timespec(time: &crate::timespec::Timespec) -> io::Result<c::timespec> {
+    use crate::timespec::Nsecs;
+
+    // For these sentinels the caller's seconds value is ignored.
+    let tv_sec = if time.tv_nsec == c::UTIME_NOW as Nsecs || time.tv_nsec == c::UTIME_OMIT as Nsecs {
+        0
+    } else {
+        time.tv_sec.try_into().map_err(|_| io::Errno::OVERFLOW)?
+    };
+    let tv_nsec = time.tv_nsec.try_into().map_err(|_| io::Errno::OVERFLOW)?;
+    Ok(c::timespec { tv_sec, tv_nsec })
 }
 
 #[cfg(all(fix_y2038, not(apple)))]
@@ -1062,30 +1081,8 @@ fn utimensat_old(
     flags: AtFlags,
 ) -> io::Result<()> {
     let old_times = [
-        c::timespec {
-            tv_sec: times
-                .last_access
-                .tv_sec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-            tv_nsec: times
-                .last_access
-                .tv_nsec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-        },
-        c::timespec {
-            tv_sec: times
-                .last_modification
-                .tv_sec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-            tv_nsec: times
-                .last_modification
-                .tv_nsec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-        },
+        old_utimens_timespec(&times.last_access)?,
+        old_utimens_timespec(&times.last_modification)?,
     ];
     unsafe {
         ret(c::utimensat(
@@ -1643,7 +1640,7 @@ fn libc_statvfs_to_statvfs(from: c::statvfs) -> StatVfs {
         f_bavail: from.f_bavail as u64,
         f_files: from.f_files as u64,
         f_ffree: from.f_ffree as u64,
-        f_favail: from.f_ffree as u64,
+        f_favail: from.f_favail as u64,
         #[cfg(not(target_os = "aix"))]
         f_fsid: from.f_fsid as u64,
         #[cfg(target_os = "aix")]
@@ -1705,6 +1702,11 @@ pub(crate) fn futimens(fd: BorrowedFd<'_>, times: &Timestamps) -> io::Result<()>
             return ret(have_futimens(borrowed_fd(fd), as_ptr(times).cast()));
         }
 
+        // A null native times argument preserves both-NOW permission semantics.
+        if both_times_now(times) {
+            return ret(c::futimes(borrowed_fd(fd), core::ptr::null()));
+        }
+
         // Otherwise use `fsetattrlist`.
         let (attrbuf_size, times, attrs) = times_to_attrlist(times)?;
 
@@ -1721,30 +1723,8 @@ pub(crate) fn futimens(fd: BorrowedFd<'_>, times: &Timestamps) -> io::Result<()>
 #[cfg(all(fix_y2038, not(apple)))]
 fn futimens_old(fd: BorrowedFd<'_>, times: &Timestamps) -> io::Result<()> {
     let old_times = [
-        c::timespec {
-            tv_sec: times
-                .last_access
-                .tv_sec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-            tv_nsec: times
-                .last_access
-                .tv_nsec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-        },
-        c::timespec {
-            tv_sec: times
-                .last_modification
-                .tv_sec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-            tv_nsec: times
-                .last_modification
-                .tv_nsec
-                .try_into()
-                .map_err(|_| io::Errno::OVERFLOW)?,
-        },
+        old_utimens_timespec(&times.last_access)?,
+        old_utimens_timespec(&times.last_modification)?,
     ];
 
     unsafe { ret(c::futimens(borrowed_fd(fd), old_times.as_ptr())) }
@@ -1786,7 +1766,9 @@ pub(crate) fn fallocate(
 
     #[cfg(not(any(linux_kernel, target_os = "fuchsia")))]
     {
-        assert!(mode.is_empty());
+        if !mode.is_empty() {
+            return Err(io::Errno::INVAL);
+        }
         let err = unsafe { c::posix_fallocate(borrowed_fd(fd), offset, len) };
 
         // `posix_fallocate` returns its error status rather than using
@@ -1806,13 +1788,14 @@ pub(crate) fn fallocate(
     offset: u64,
     len: u64,
 ) -> io::Result<()> {
-    let offset: i64 = offset.try_into().map_err(|_e| io::Errno::INVAL)?;
-    let len = len as i64;
-
-    assert!(mode.is_empty());
+    if !mode.is_empty() || len == 0 {
+        return Err(io::Errno::INVAL);
+    }
+    let offset: i64 = offset.try_into().map_err(|_| io::Errno::INVAL)?;
+    let len: i64 = len.try_into().map_err(|_| io::Errno::INVAL)?;
 
     let new_len = offset.checked_add(len).ok_or(io::Errno::FBIG)?;
-    let store = c::fstore_t {
+    let mut store = c::fstore_t {
         // Allocate the full length or fail; don't accept partial success.
         fst_flags: c::F_ALLOCATEALL,
         fst_posmode: c::F_PEOFPOSMODE,
@@ -1821,13 +1804,18 @@ pub(crate) fn fallocate(
         fst_bytesalloc: 0,
     };
     unsafe {
-        ret(c::fcntl(borrowed_fd(fd), c::F_PREALLOCATE, &store))?;
+        ret(c::fcntl(
+            borrowed_fd(fd),
+            c::F_PREALLOCATE,
+            core::ptr::addr_of_mut!(store),
+        ))?;
 
-        // Apple platforms have no way to perform the `posix_fallocate`
-        // behavior of increasing the file size if `new_len` is greater
-        // than the file's original size, but not decreasing if it's
-        // less, so we just use `ftruncate`, which does decrease the
-        // size, and document it.
+        // Do not truncate a file that already covers the range. This check
+        // is not atomic with ftruncate; growth must be serialized by the
+        // caller against other changes to the file size.
+        if fstat(fd)?.st_size >= new_len {
+            return Ok(());
+        }
         ret(c::ftruncate(borrowed_fd(fd), new_len))
     }
 }
@@ -1891,10 +1879,10 @@ pub(crate) fn openat2(
             pathname: *const ffi::c_char,
             how: *mut open_how,
             size: usize
-        ) via SYS_OPENAT2 -> c::c_int
+        ) via SYS_openat2 -> c::c_int
     }
 
-    let oflags = oflags.bits();
+    let oflags = raw_open_flags(oflags).bits();
     let mut open_how = open_how {
         flags: u64::from(oflags),
         mode: u64::from(mode.bits()),
@@ -1910,10 +1898,6 @@ pub(crate) fn openat2(
         ))
     }
 }
-#[cfg(all(linux_kernel, target_pointer_width = "32"))]
-const SYS_OPENAT2: i32 = 437;
-#[cfg(all(linux_kernel, target_pointer_width = "64"))]
-const SYS_OPENAT2: i64 = 437;
 
 #[cfg(linux_kernel)]
 pub(crate) fn sendfile(
@@ -2274,6 +2258,14 @@ pub(crate) fn fcntl_global_nocache(fd: BorrowedFd<'_>, value: bool) -> io::Resul
             value as c::c_int,
         ))
     }
+}
+
+#[cfg(apple)]
+fn both_times_now(times: &Timestamps) -> bool {
+    use crate::timespec::Nsecs;
+
+    times.last_access.tv_nsec == c::UTIME_NOW as Nsecs
+        && times.last_modification.tv_nsec == c::UTIME_NOW as Nsecs
 }
 
 /// Convert `times` from a `futimens`/`utimensat` argument into `setattrlist`

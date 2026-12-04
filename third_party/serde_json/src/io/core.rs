@@ -9,19 +9,18 @@ pub enum ErrorKind {
     Other,
 }
 
-// I/O errors can never occur in no-std mode. All our no-std I/O implementations
-// are infallible.
-pub struct Error;
+// No-std writers can fail, for example when a formatting sink rejects output.
+pub struct Error(&'static str);
 
 impl Display for Error {
-    fn fmt(&self, _formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unreachable!()
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
     }
 }
 
 impl Error {
-    pub(crate) fn new(_kind: ErrorKind, _error: &'static str) -> Error {
-        Error
+    pub(crate) fn new(_kind: ErrorKind, error: &'static str) -> Error {
+        Error(error)
     }
 }
 
@@ -30,12 +29,14 @@ pub type Result<T> = result::Result<T, Error>;
 pub trait Write {
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
 
-    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        // All our Write impls in no_std mode always write the whole buffer in
-        // one call infallibly.
-        let result = self.write(buf);
-        debug_assert!(result.is_ok());
-        debug_assert_eq!(result.unwrap_or(0), buf.len());
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let written = tri!(self.write(buf));
+            if written == 0 {
+                return Err(Error::new(ErrorKind::Other, "failed to write whole buffer"));
+            }
+            buf = &buf[written..];
+        }
         Ok(())
     }
 

@@ -36,7 +36,11 @@ impl Head {
         }
     }
 
-    /// Parse an HTTP/2 frame header
+    /// Parse an HTTP/2 frame header from a complete frame header prefix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `header` has fewer than `HEADER_LEN` bytes.
     pub fn parse(header: &[u8]) -> Head {
         let (stream_id, _) = StreamId::parse(&header[5..]);
 
@@ -63,7 +67,12 @@ impl Head {
         super::HEADER_LEN
     }
 
+    /// Writes a frame header. Panics if the payload length exceeds 24 bits.
     pub fn encode<T: BufMut>(&self, payload_len: usize, dst: &mut T) {
+        assert!(
+            payload_len <= super::MAX_MAX_FRAME_SIZE as usize,
+            "frame payload exceeds 24 bits"
+        );
         debug_assert!(self.encode_len() <= dst.remaining_mut());
 
         dst.put_uint(payload_len as u64, 3);
@@ -90,5 +99,28 @@ impl Kind {
             9 => Kind::Continuation,
             _ => Kind::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_length_wire_boundary() {
+        let head = Head::new(Kind::Data, 0, StreamId::from(1));
+        let mut bytes = bytes::BytesMut::new();
+        head.encode(crate::frame::MAX_MAX_FRAME_SIZE as usize, &mut bytes);
+        assert_eq!(&bytes[..3], &[0xff; 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "frame payload exceeds 24 bits")]
+    fn frame_length_cannot_be_truncated() {
+        let head = Head::new(Kind::Data, 0, StreamId::from(1));
+        head.encode(
+            (crate::frame::MAX_MAX_FRAME_SIZE as usize) + 1,
+            &mut bytes::BytesMut::new(),
+        );
     }
 }

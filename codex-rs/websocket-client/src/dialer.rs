@@ -18,20 +18,21 @@ use codex_http_client::TransportIntervalObserver;
 use codex_http_client::current_transport_interval_observer;
 use codex_http_client::proxy_bypasses_url;
 use futures::StreamExt;
-use futures::channel::oneshot;
 use futures::stream::FuturesUnordered;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::runtime::Id;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio::time::sleep_until;
 use tokio::time::timeout_at;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::client_async_with_config;
-use tokio_tungstenite::proxy::connect_via_proxy;
+use tokio_tungstenite::proxy::{connect_tcp_via_proxy, connect_via_proxy};
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
+use tokio_tungstenite::tungstenite::client::uri_port;
 use tokio_tungstenite::tungstenite::error::TlsError;
 use tokio_tungstenite::tungstenite::error::UrlError;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -448,7 +449,7 @@ async fn connect_routed_stream(
             let stream = connect_tcp(proxy.config.authority(), tcp_nodelay, observer)
                 .await
                 .map_err(WebSocketError::Io)?;
-            let stream: Box<dyn AsyncIo> = if proxy.tls {
+            let tunnel: Box<dyn AsyncIo> = if proxy.tls {
                 let server_name = proxy_server_name(&proxy.config.host)?;
                 let stream = observe_dial_interval(
                     observer,
@@ -458,17 +459,23 @@ async fn connect_routed_stream(
                 )
                 .await
                 .map_err(WebSocketError::Io)?;
-                Box::new(stream)
+                Box::new(observe_dial_interval(
+                    observer,
+                    "proxy_connect",
+                    "websocket_proxy_tunnel",
+                    connect_via_proxy(stream, &proxy.config, host, port),
+                )
+                .await?)
             } else {
-                Box::new(stream)
+                Box::new(observe_dial_interval(
+                    observer,
+                    "proxy_connect",
+                    "websocket_proxy_tunnel",
+                    connect_tcp_via_proxy(stream, &proxy.config, host, port),
+                )
+                .await?)
             };
-            observe_dial_interval(
-                observer,
-                "proxy_connect",
-                "websocket_proxy_tunnel",
-                connect_via_proxy(stream, &proxy.config, host, port),
-            )
-            .await?
+            tunnel
         }
     };
 
@@ -550,15 +557,7 @@ fn websocket_host(request: &Request) -> Result<&str, WebSocketError> {
 }
 
 fn websocket_port(request: &Request) -> Result<u16, WebSocketError> {
-    request
-        .uri()
-        .port_u16()
-        .or_else(|| match request.uri().scheme_str() {
-            Some("ws") => Some(80),
-            Some("wss") => Some(443),
-            _ => None,
-        })
-        .ok_or(WebSocketError::Url(UrlError::UnsupportedUrlScheme))
+    uri_port(request.uri())
 }
 
 fn host_port(host: &str, port: u16) -> String {
@@ -735,3 +734,72 @@ fn take_next_address(addresses: &mut VecDeque<SocketAddr>) -> io::Result<SocketA
         .ok_or_else(|| io::Error::other("connection address queue unexpectedly empty"))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    #[test]
+    fn explicit_http_proxy_reaches_the_websocket_consumer() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(explicit_http_proxy());
+    }
+
+    async fn explicit_http_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let request = "ws://example.invalid:80/a"
+            .into_client_request()
+            .unwrap();
+        let roots = rustls::RootCertStore::empty();
+        let config = tokio_tungstenite::tungstenite::client::rustls_client_config(roots)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let connection = connect(
+            request,
+            WebSocketConfig::default(),
+            Arc::new(config),
+            OutboundProxyRoute::Proxy {
+                url: format!("http://{proxy}"),
+                no_proxy: None,
+            },
+            TcpNodelay::Enabled,
+            false,
+            deadline,
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"CONNECT example.invalid:80 HTTP/1.1\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            use futures::SinkExt;
+            ws.send(tokio_tungstenite::tungstenite::Message::text("ready"))
+                .await
+                .unwrap();
+        };
+        timeout_at(deadline, async {
+            let (connected, _) = futures::future::join(connection, server).await;
+            let (mut stream, nodelay, response) = connected.unwrap();
+            assert!(nodelay);
+            assert_eq!(response.status().as_u16(), 101);
+            use futures::StreamExt;
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(first.into_text().unwrap(), "ready");
+        })
+        .await
+        .unwrap();
+    }
+}

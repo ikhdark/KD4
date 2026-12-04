@@ -186,7 +186,7 @@ macro_rules! impl_type_checking {
             fn param_type_for_id(
                 info: &Self::TypeInfo,
                 preferred_crates: &$crate::config::macros::PreferredCrates,
-            ) -> Result<&'static str, $crate::type_checking::Error> {
+            ) -> ::core::result::Result<&'static str, $crate::type_checking::Error> {
                 use $crate::config::macros::{DateTimeCrate, NumericCrate};
                 use $crate::type_checking::Error;
 
@@ -194,14 +194,14 @@ macro_rules! impl_type_checking {
                 // ---------------------
                 $(
                     $(#[$meta])?
-                    if <$ty as sqlx_core::types::Type<$database>>::type_info() == *info {
+                    if <$ty as $crate::types::Type<$database>>::type_info() == *info {
                         return Ok($crate::select_input_type!($ty $(, $input)?));
                     }
                 )*
 
                 $(
                     $(#[$meta])?
-                    if <$ty as sqlx_core::types::Type<$database>>::compatible(info) {
+                    if <$ty as $crate::types::Type<$database>>::compatible(info) {
                         return Ok($crate::select_input_type!($ty $(, $input)?));
                     }
                 )*
@@ -211,11 +211,21 @@ macro_rules! impl_type_checking {
                 // Due to legacy reasons, `time` takes precedent over `chrono` if both are enabled.
                 // Any crates added later should be _lower_ priority than `chrono` to avoid breakages.
                 // ----------------------------------------
+                // Keep each independent type list at the same repetition depth.
+                #[cfg(all(feature = "time", feature = "chrono"))]
+                let matches_chrono = || false $(||
+                    <$chrono_ty as $crate::types::Type<$database>>::type_info() == *info
+                    || <$chrono_ty as $crate::types::Type<$database>>::compatible(info)
+                )*;
+
                 #[cfg(feature = "time")]
                 if matches!(preferred_crates.date_time, DateTimeCrate::Time | DateTimeCrate::Inferred) {
                     $(
-                        if <$time_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
-                            if preferred_crates.date_time == DateTimeCrate::Inferred && cfg!(feature = "chrono") {
+                        if <$time_ty as $crate::types::Type<$database>>::type_info() == *info {
+                            #[cfg(feature = "chrono")]
+                            if preferred_crates.date_time == DateTimeCrate::Inferred
+                                && matches_chrono()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousDateTimeType {
                                     fallback: $crate::select_input_type!($time_ty $(, $time_input)?),
                                 });
@@ -226,8 +236,11 @@ macro_rules! impl_type_checking {
                     )*
 
                     $(
-                        if <$time_ty as sqlx_core::types::Type<$database>>::compatible(info) {
-                            if preferred_crates.date_time == DateTimeCrate::Inferred && cfg!(feature = "chrono") {
+                        if <$time_ty as $crate::types::Type<$database>>::compatible(info) {
+                            #[cfg(feature = "chrono")]
+                            if preferred_crates.date_time == DateTimeCrate::Inferred
+                                && matches_chrono()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousDateTimeType {
                                     fallback: $crate::select_input_type!($time_ty $(, $time_input)?),
                                 });
@@ -246,13 +259,13 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "chrono")]
                 if matches!(preferred_crates.date_time, DateTimeCrate::Chrono | DateTimeCrate::Inferred) {
                     $(
-                        if <$chrono_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
+                        if <$chrono_ty as $crate::types::Type<$database>>::type_info() == *info {
                             return Ok($crate::select_input_type!($chrono_ty $(, $chrono_input)?));
                         }
                     )*
 
                     $(
-                        if <$chrono_ty as sqlx_core::types::Type<$database>>::compatible(info) {
+                        if <$chrono_ty as $crate::types::Type<$database>>::compatible(info) {
                             return Ok($crate::select_input_type!($chrono_ty $(, $chrono_input)?));
                         }
                     )*
@@ -268,11 +281,21 @@ macro_rules! impl_type_checking {
                 // Due to legacy reasons, `bigdecimal` takes precedent over `rust_decimal` if
                 // both are enabled.
                 // ----------------------------------------
+                // Keep each independent type list at the same repetition depth.
+                #[cfg(all(feature = "bigdecimal", feature = "rust_decimal"))]
+                let matches_rust_decimal = || false $(||
+                    <$rust_decimal_ty as $crate::types::Type<$database>>::type_info() == *info
+                    || <$rust_decimal_ty as $crate::types::Type<$database>>::compatible(info)
+                )*;
+
                 #[cfg(feature = "bigdecimal")]
                 if matches!(preferred_crates.numeric, NumericCrate::BigDecimal | NumericCrate::Inferred) {
                     $(
-                        if <$bigdecimal_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
-                            if preferred_crates.numeric == NumericCrate::Inferred && cfg!(feature = "rust_decimal") {
+                        if <$bigdecimal_ty as $crate::types::Type<$database>>::type_info() == *info {
+                            #[cfg(feature = "rust_decimal")]
+                            if preferred_crates.numeric == NumericCrate::Inferred
+                                && matches_rust_decimal()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousNumericType {
                                     fallback: $crate::select_input_type!($bigdecimal_ty $(, $bigdecimal_input)?),
                                 });
@@ -283,8 +306,11 @@ macro_rules! impl_type_checking {
                     )*
 
                     $(
-                        if <$bigdecimal_ty as sqlx_core::types::Type<$database>>::compatible(info) {
-                            if preferred_crates.numeric == NumericCrate::Inferred && cfg!(feature = "rust_decimal") {
+                        if <$bigdecimal_ty as $crate::types::Type<$database>>::compatible(info) {
+                            #[cfg(feature = "rust_decimal")]
+                            if preferred_crates.numeric == NumericCrate::Inferred
+                                && matches_rust_decimal()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousNumericType {
                                     fallback: $crate::select_input_type!($bigdecimal_ty $(, $bigdecimal_input)?),
                                 });
@@ -303,13 +329,13 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "rust_decimal")]
                 if matches!(preferred_crates.numeric, NumericCrate::RustDecimal | NumericCrate::Inferred) {
                     $(
-                        if <$rust_decimal_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
+                        if <$rust_decimal_ty as $crate::types::Type<$database>>::type_info() == *info {
                             return Ok($crate::select_input_type!($rust_decimal_ty $(, $rust_decimal_input)?));
                         }
                     )*
 
                     $(
-                        if <$rust_decimal_ty as sqlx_core::types::Type<$database>>::compatible(info) {
+                        if <$rust_decimal_ty as $crate::types::Type<$database>>::compatible(info) {
                             return Ok($crate::select_input_type!($rust_decimal_ty $(, $rust_decimal_input)?));
                         }
                     )*
@@ -326,7 +352,7 @@ macro_rules! impl_type_checking {
             fn return_type_for_id(
                 info: &Self::TypeInfo,
                 preferred_crates: &$crate::config::macros::PreferredCrates,
-            ) -> Result<&'static str, $crate::type_checking::Error> {
+            ) -> ::core::result::Result<&'static str, $crate::type_checking::Error> {
                 use $crate::config::macros::{DateTimeCrate, NumericCrate};
                 use $crate::type_checking::Error;
 
@@ -334,14 +360,14 @@ macro_rules! impl_type_checking {
                 // ---------------------
                 $(
                     $(#[$meta])?
-                    if <$ty as sqlx_core::types::Type<$database>>::type_info() == *info {
+                    if <$ty as $crate::types::Type<$database>>::type_info() == *info {
                         return Ok(stringify!($ty));
                     }
                 )*
 
                 $(
                     $(#[$meta])?
-                    if <$ty as sqlx_core::types::Type<$database>>::compatible(info) {
+                    if <$ty as $crate::types::Type<$database>>::compatible(info) {
                         return Ok(stringify!($ty));
                     }
                 )*
@@ -351,11 +377,21 @@ macro_rules! impl_type_checking {
                 // Due to legacy reasons, `time` takes precedent over `chrono` if both are enabled.
                 // Any crates added later should be _lower_ priority than `chrono` to avoid breakages.
                 // ----------------------------------------
+                // Keep each independent type list at the same repetition depth.
+                #[cfg(all(feature = "time", feature = "chrono"))]
+                let matches_chrono = || false $(||
+                    <$chrono_ty as $crate::types::Type<$database>>::type_info() == *info
+                    || <$chrono_ty as $crate::types::Type<$database>>::compatible(info)
+                )*;
+
                 #[cfg(feature = "time")]
                 if matches!(preferred_crates.date_time, DateTimeCrate::Time | DateTimeCrate::Inferred) {
                     $(
-                        if <$time_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
-                            if preferred_crates.date_time == DateTimeCrate::Inferred && cfg!(feature = "chrono") {
+                        if <$time_ty as $crate::types::Type<$database>>::type_info() == *info {
+                            #[cfg(feature = "chrono")]
+                            if preferred_crates.date_time == DateTimeCrate::Inferred
+                                && matches_chrono()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousDateTimeType {
                                     fallback: stringify!($time_ty),
                                 });
@@ -366,8 +402,11 @@ macro_rules! impl_type_checking {
                     )*
 
                     $(
-                        if <$time_ty as sqlx_core::types::Type<$database>>::compatible(info) {
-                            if preferred_crates.date_time == DateTimeCrate::Inferred && cfg!(feature = "chrono") {
+                        if <$time_ty as $crate::types::Type<$database>>::compatible(info) {
+                            #[cfg(feature = "chrono")]
+                            if preferred_crates.date_time == DateTimeCrate::Inferred
+                                && matches_chrono()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousDateTimeType {
                                     fallback: stringify!($time_ty),
                                 });
@@ -386,13 +425,13 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "chrono")]
                 if matches!(preferred_crates.date_time, DateTimeCrate::Chrono | DateTimeCrate::Inferred) {
                     $(
-                        if <$chrono_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
+                        if <$chrono_ty as $crate::types::Type<$database>>::type_info() == *info {
                             return Ok(stringify!($chrono_ty));
                         }
                     )*
 
                     $(
-                        if <$chrono_ty as sqlx_core::types::Type<$database>>::compatible(info) {
+                        if <$chrono_ty as $crate::types::Type<$database>>::compatible(info) {
                             return Ok(stringify!($chrono_ty));
                         }
                     )*
@@ -408,11 +447,21 @@ macro_rules! impl_type_checking {
                 // Due to legacy reasons, `bigdecimal` takes precedent over `rust_decimal` if
                 // both are enabled.
                 // ----------------------------------------
+                // Keep each independent type list at the same repetition depth.
+                #[cfg(all(feature = "bigdecimal", feature = "rust_decimal"))]
+                let matches_rust_decimal = || false $(||
+                    <$rust_decimal_ty as $crate::types::Type<$database>>::type_info() == *info
+                    || <$rust_decimal_ty as $crate::types::Type<$database>>::compatible(info)
+                )*;
+
                 #[cfg(feature = "bigdecimal")]
                 if matches!(preferred_crates.numeric, NumericCrate::BigDecimal | NumericCrate::Inferred) {
                     $(
-                        if <$bigdecimal_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
-                            if preferred_crates.numeric == NumericCrate::Inferred && cfg!(feature = "rust_decimal") {
+                        if <$bigdecimal_ty as $crate::types::Type<$database>>::type_info() == *info {
+                            #[cfg(feature = "rust_decimal")]
+                            if preferred_crates.numeric == NumericCrate::Inferred
+                                && matches_rust_decimal()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousNumericType {
                                     fallback: stringify!($bigdecimal_ty),
                                 });
@@ -423,8 +472,11 @@ macro_rules! impl_type_checking {
                     )*
 
                     $(
-                        if <$bigdecimal_ty as sqlx_core::types::Type<$database>>::compatible(info) {
-                            if preferred_crates.numeric == NumericCrate::Inferred && cfg!(feature = "rust_decimal") {
+                        if <$bigdecimal_ty as $crate::types::Type<$database>>::compatible(info) {
+                            #[cfg(feature = "rust_decimal")]
+                            if preferred_crates.numeric == NumericCrate::Inferred
+                                && matches_rust_decimal()
+                            {
                                 return Err($crate::type_checking::Error::AmbiguousNumericType {
                                     fallback: stringify!($bigdecimal_ty),
                                 });
@@ -443,14 +495,14 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "rust_decimal")]
                 if matches!(preferred_crates.numeric, NumericCrate::RustDecimal | NumericCrate::Inferred) {
                     $(
-                        if <$rust_decimal_ty as sqlx_core::types::Type<$database>>::type_info() == *info {
-                            return Ok($crate::select_input_type!($rust_decimal_ty $(, $rust_decimal_input)?));
+                        if <$rust_decimal_ty as $crate::types::Type<$database>>::type_info() == *info {
+                            return Ok(stringify!($rust_decimal_ty));
                         }
                     )*
 
                     $(
-                        if <$rust_decimal_ty as sqlx_core::types::Type<$database>>::compatible(info) {
-                            return Ok($crate::select_input_type!($rust_decimal_ty $(, $rust_decimal_input)?));
+                        if <$rust_decimal_ty as $crate::types::Type<$database>>::compatible(info) {
+                            return Ok(stringify!($rust_decimal_ty));
                         }
                     )*
                 }
@@ -475,7 +527,7 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "time")]
                 {
                     $(
-                        if <$time_ty as sqlx_core::types::Type<$database>>::compatible(&info) {
+                        if <$time_ty as $crate::types::Type<$database>>::compatible(&info) {
                             return $crate::type_checking::FmtValue::debug::<$time_ty>(value);
                         }
                     )*
@@ -484,7 +536,7 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "chrono")]
                 {
                     $(
-                        if <$chrono_ty as sqlx_core::types::Type<$database>>::compatible(&info) {
+                        if <$chrono_ty as $crate::types::Type<$database>>::compatible(&info) {
                             return $crate::type_checking::FmtValue::debug::<$chrono_ty>(value);
                         }
                     )*
@@ -493,7 +545,7 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "bigdecimal")]
                 {
                     $(
-                        if <$bigdecimal_ty as sqlx_core::types::Type<$database>>::compatible(&info) {
+                        if <$bigdecimal_ty as $crate::types::Type<$database>>::compatible(&info) {
                             return $crate::type_checking::FmtValue::debug::<$bigdecimal_ty>(value);
                         }
                     )*
@@ -502,7 +554,7 @@ macro_rules! impl_type_checking {
                 #[cfg(feature = "rust_decimal")]
                 {
                     $(
-                        if <$rust_decimal_ty as sqlx_core::types::Type<$database>>::compatible(&info) {
+                        if <$rust_decimal_ty as $crate::types::Type<$database>>::compatible(&info) {
                             return $crate::type_checking::FmtValue::debug::<$rust_decimal_ty>(value);
                         }
                     )*
@@ -510,7 +562,7 @@ macro_rules! impl_type_checking {
 
                 $(
                     $(#[$meta])?
-                    if <$ty as sqlx_core::types::Type<$database>>::compatible(&info) {
+                    if <$ty as $crate::types::Type<$database>>::compatible(&info) {
                         return $crate::type_checking::FmtValue::debug::<$ty>(value);
                     }
                 )*

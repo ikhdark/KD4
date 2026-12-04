@@ -94,6 +94,8 @@ pub struct FsEventWatcher {
     event_handler: Arc<Mutex<dyn EventHandler>>,
     runloop: Option<RunLoopHandle>,
     watches: HashMap<PathBuf, WatchEntry>,
+    // A single spelling may have been watched again after resolving to a different target.
+    targets_by_request: HashMap<PathBuf, Vec<PathBuf>>,
     // Mirrors `watches` for subtree lookups; paths sort by component.
     watch_paths: BTreeSet<PathBuf>,
     event_kinds: EventKindMask,
@@ -105,6 +107,7 @@ pub struct FsEventWatcher {
 // context, which must stay `Send + Sync`.
 #[derive(Debug)]
 struct WatchEntry {
+    requested_absolute: PathBuf,
     info: WatchInfo,
     cf_path: cf::CFRetained<cf::CFString>,
     device: u64,
@@ -422,6 +425,7 @@ impl FsEventWatcher {
             event_handler,
             runloop: None,
             watches: HashMap::new(),
+            targets_by_request: HashMap::new(),
             watch_paths: BTreeSet::new(),
             event_kinds,
             path_reservation: FseventsPathReservation::new(&ACTIVE_FSEVENTS_PATHS),
@@ -637,20 +641,25 @@ impl FsEventWatcher {
 
     /// The path that the watch on `path` is registered under.
     fn watched_path(&self, path: &Path) -> Result<PathBuf> {
-        let p = path
-            .canonicalize()
-            .ok()
-            .or_else(|| {
-                self.watches
-                    .iter()
-                    .find(|(_, entry)| entry.info.reported_path == path)
-                    .map(|(path, _)| path.clone())
-            })
-            .or_else(|| absolute_path(path).ok())
-            .unwrap_or_else(|| path.to_owned());
+        let requested = absolute_path(path)?;
+        if let Some(targets) = self.targets_by_request.get(&requested) {
+            return match targets.as_slice() {
+                // The spelling still identifies its original registration, even if
+                // the symlink now points at a different watched file.
+                [target] => Ok(target.clone()),
+                // A caller explicitly watched the same spelling after it changed targets.
+                // Use the current target only if it identifies one of those registrations.
+                _ => requested
+                    .canonicalize()
+                    .ok()
+                    .filter(|target| targets.contains(target))
+                    .ok_or_else(|| Error::watch_not_found().add_path(path.to_path_buf())),
+            };
+        }
 
-        if self.watches.contains_key(&p) {
-            Ok(p)
+        let target = requested.canonicalize().unwrap_or(requested);
+        if self.watches.contains_key(&target) {
+            Ok(target)
         } else {
             Err(Error::watch_not_found())
         }
@@ -673,17 +682,18 @@ impl FsEventWatcher {
         path: &Path,
         config: crate::WatchPathConfig,
     ) -> Result<(PathBuf, WatchEntry)> {
-        if !path.exists() {
-            return Err(Error::path_not_found().add_path(path.into()));
-        }
-        let canonical_path = path.to_path_buf().canonicalize()?;
+        let requested_absolute = absolute_path(path).map_err(|err| err.add_path(path.into()))?;
+        let watch_error = |err| Error::io_watch(err).add_path(path.into());
+        let canonical_path = requested_absolute.canonicalize().map_err(watch_error)?;
+        let metadata = std::fs::metadata(&canonical_path).map_err(watch_error)?;
         let Some(cf_path) = path_to_cfstring_ref(&canonical_path) else {
-            // Most likely the directory was deleted, or permissions changed,
-            // while the above code was running.
-            return Err(Error::path_not_found().add_path(path.into()));
+            // Keep an actual I/O error if the path disappeared or became inaccessible.
+            // The Core Foundation conversion itself only reports success or failure.
+            std::fs::metadata(&canonical_path).map_err(watch_error)?;
+            return Err(
+                Error::generic("unable to resolve the path for FSEvents").add_path(path.into()),
+            );
         };
-
-        let metadata = std::fs::metadata(&canonical_path)?;
         let (device, inode) = (metadata.dev(), metadata.ino());
 
         // Keep queued events when rewatching the same target; only newly added
@@ -707,6 +717,7 @@ impl FsEventWatcher {
         };
 
         let entry = WatchEntry {
+            requested_absolute,
             info: WatchInfo {
                 is_recursive,
                 reported_path: path.to_path_buf(),
@@ -721,10 +732,23 @@ impl FsEventWatcher {
         Ok((canonical_path, entry))
     }
 
-    /// Updates the watch map and path index, returning the previous entry.
+    /// Updates the watch map and both path indexes, returning the previous entry.
     fn set_watch(&mut self, path: PathBuf, entry: Option<WatchEntry>) -> Option<WatchEntry> {
+        if let Some(previous) = self.watches.get(&path)
+            && let std::collections::hash_map::Entry::Occupied(mut request) =
+                self.targets_by_request.entry(previous.requested_absolute.clone())
+        {
+            request.get_mut().retain(|target| target != &path);
+            if request.get().is_empty() {
+                request.remove();
+            }
+        }
         match entry {
             Some(entry) => {
+                self.targets_by_request
+                    .entry(entry.requested_absolute.clone())
+                    .or_default()
+                    .push(path.clone());
                 self.watch_paths.insert(path.clone());
                 self.watches.insert(path, entry)
             }

@@ -612,17 +612,9 @@ impl SearchIgnoreReader {
 
 impl ignore::gitignore::IgnoreFileReader for SearchIgnoreReader {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let result = self.read_bounded(path);
-        // The matcher normally ignores I/O errors (including global config
-        // probe failures). Report bounded-reader failures at the walk owner.
-        if let Err(error) = &result
-            && !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::Interrupted)
-        {
-            self.inner.walk_diagnostics.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record(FileSearchIncompletenessReason::IgnoreFileError, None, Some(path), error);
-        }
-        result
+        // The matcher returns reader failures to the walk owner with path
+        // context. Record each failure there, never once here and once there.
+        self.read_bounded(path)
     }
 
     fn check(&self) -> io::Result<()> {
@@ -696,7 +688,14 @@ fn walker_worker(
         // its root/ancestor ignore state even when the root has no children.
         // This synthetic name is matched only; no source path is opened.
         if let (_, Some(error)) = ignore.matched_with_errors(".codex-ignore-initialization", true) {
+            if stopped() {
+                break 'roots;
+            }
+            let fatal = error.is_ignore_reader_failure();
             diagnostics().record(Reason::IgnoreFileError, None, Some(&root), error);
+            if fatal {
+                continue 'roots;
+            }
         }
         let depth_probe = limits.max_depth.saturating_add(1);
         let mut walk = walkdir::WalkDir::new(&root)
@@ -779,7 +778,14 @@ fn walker_worker(
             let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
             let (matched, error) = ignore.matched_with_errors(relative, is_dir);
             if let Some(error) = error {
+                if stopped() {
+                    break 'roots;
+                }
+                let fatal = error.is_ignore_reader_failure();
                 diagnostics().record(Reason::IgnoreFileError, None, Some(entry.path()), error);
+                if fatal {
+                    continue 'roots;
+                }
             }
             if matched.is_ignore() {
                 if is_dir {
@@ -1271,3 +1277,34 @@ impl RunReporter {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_ignore_is_reported_once_and_other_roots_continue() -> anyhow::Result<()> {
+        let bad = tempfile::tempdir()?;
+        let good = tempfile::tempdir()?;
+        fs::write(bad.path().join(".ignore"), vec![b'a'; MAX_IGNORE_FILE_BYTES + 1])?;
+        fs::write(bad.path().join("needle-bad.txt"), [])?;
+        fs::write(good.path().join("needle-good.txt"), [])?;
+
+        let result = run(
+            "needle",
+            vec![bad.path().to_owned(), good.path().to_owned()],
+            FileSearchOptions::default(),
+            None,
+        )?;
+        assert!(!result.walk_complete);
+        let details: Vec<_> = result
+            .incompleteness_details
+            .iter()
+            .filter(|detail| detail.reason == FileSearchIncompletenessReason::IgnoreFileError)
+            .collect();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].occurrences, 1);
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].full_path(), good.path().join("needle-good.txt"));
+        Ok(())
+    }
+}

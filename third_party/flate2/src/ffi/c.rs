@@ -312,9 +312,19 @@ impl Backend for Inflate {
 #[derive(Debug)]
 pub struct Deflate {
     pub inner: Stream<DirCompress>,
+    pending_level: Option<c_int>,
+    finished: bool,
 }
 
 impl Deflate {
+    pub fn set_level(&mut self, level: Compression) -> Result<(), CompressError> {
+        if level.level() > 9 {
+            return mem::compress_failed(ErrorMessage(Some("invalid compression level")));
+        }
+        self.pending_level = Some(level.level() as c_int);
+        Ok(())
+    }
+
     unsafe fn compress_inner(
         &mut self,
         input: &[u8],
@@ -329,11 +339,25 @@ impl Deflate {
         unsafe {
             (*raw).msg = ptr::null_mut();
             (*raw).next_in = input.as_ptr() as *mut _;
-            (*raw).avail_in = input.len().min(c_uint::MAX as usize) as c_uint;
+            (*raw).avail_in = 0;
             (*raw).next_out = output_ptr;
             (*raw).avail_out = output_len.min(c_uint::MAX as usize) as c_uint;
 
-            let rc = mz_deflate(raw, flush as c_int);
+            // Applying the requested level can emit the old level's pending
+            // block. Give it real output space, without consuming new input.
+            let mut rc = MZ_OK;
+            if !self.finished {
+                if let Some(level) = self.pending_level {
+                    rc = deflateParams(raw, level, MZ_DEFAULT_STRATEGY);
+                    if rc == MZ_OK {
+                        self.pending_level = None;
+                    }
+                }
+            }
+            if rc == MZ_OK {
+                (*raw).avail_in = input.len().min(c_uint::MAX as usize) as c_uint;
+                rc = mz_deflate(raw, flush as c_int);
+            }
 
             // Unfortunately the total counters provided by zlib might be only
             // 32 bits wide and overflow while processing large amounts of data.
@@ -349,7 +373,10 @@ impl Deflate {
             match rc {
                 MZ_OK => Ok(Status::Ok),
                 MZ_BUF_ERROR => Ok(Status::BufError),
-                MZ_STREAM_END => Ok(Status::StreamEnd),
+                MZ_STREAM_END => {
+                    self.finished = true;
+                    Ok(Status::StreamEnd)
+                }
                 MZ_STREAM_ERROR => mem::compress_failed(self.inner.msg()),
                 c => panic!("unknown return code: {}", c),
             }
@@ -381,6 +408,8 @@ impl DeflateBackend for Deflate {
                     total_out: 0,
                     _marker: marker::PhantomData,
                 },
+                pending_level: None,
+                finished: false,
             }
         }
     }
@@ -401,6 +430,7 @@ impl DeflateBackend for Deflate {
         unsafe { self.compress_inner(input, output.as_mut_ptr() as *mut _, output.len(), flush) }
     }
     fn reset(&mut self) {
+        self.finished = false;
         self.inner.total_in = 0;
         self.inner.total_out = 0;
         let rc = unsafe { mz_deflateReset(self.inner.stream_wrapper.inner) };

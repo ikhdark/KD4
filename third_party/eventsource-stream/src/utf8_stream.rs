@@ -1,179 +1,129 @@
 #[cfg(not(feature = "std"))]
-use alloc::{
-    string::{FromUtf8Error, String},
-    vec::Vec,
-};
+use alloc::string::{FromUtf8Error, String};
 
 #[cfg(feature = "std")]
 use std::string::FromUtf8Error;
 
-use core::pin::Pin;
-use futures_core::stream::Stream;
-use futures_core::task::{Context, Poll};
-use pin_project_lite::pin_project;
+use core::str;
 
-pin_project! {
-pub struct Utf8Stream<S> {
-    #[pin]
-    stream: S,
-    buffer: Vec<u8>,
-    terminated: bool,
-}
+#[derive(Default)]
+pub(crate) struct Utf8Decoder {
+    // An incomplete Unicode scalar can retain at most three bytes.
+    prefix: [u8; 4],
+    len: usize,
 }
 
-impl<S> Utf8Stream<S> {
-    pub fn new(stream: S) -> Self {
-        Self {
-            stream,
-            buffer: Vec::new(),
-            terminated: false,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Utf8StreamError<E> {
-    Utf8(FromUtf8Error),
-    Transport(E),
-}
-
-impl<E> From<FromUtf8Error> for Utf8StreamError<E> {
-    fn from(err: FromUtf8Error) -> Self {
-        Self::Utf8(err)
-    }
-}
-
-impl<S, B, E> Stream for Utf8Stream<S>
-where
-    S: Stream<Item = Result<B, E>>,
-    B: AsRef<[u8]>,
-{
-    type Item = Result<String, Utf8StreamError<E>>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        if *this.terminated {
-            return Poll::Ready(None);
-        }
-        match this.stream.poll_next(cx) {
-            Poll::Ready(Some(Ok(bytes))) => {
-                this.buffer.extend_from_slice(bytes.as_ref());
-                let bytes = core::mem::take(this.buffer);
-                match String::from_utf8(bytes) {
-                    Ok(string) => Poll::Ready(Some(Ok(string))),
-                    Err(err) => {
-                        let valid_size = err.utf8_error().valid_up_to();
-                        let mut bytes = err.into_bytes();
-                        let rem = bytes.split_off(valid_size);
-                        *this.buffer = rem;
-                        Poll::Ready(Some(Ok(unsafe { String::from_utf8_unchecked(bytes) })))
-                    }
+impl Utf8Decoder {
+    /// Append decoded text from this bounded fragment. On a permanent error,
+    /// leave the valid prefix in `text` so preceding events can still be read.
+    pub(crate) fn decode(
+        &mut self,
+        mut bytes: &[u8],
+        text: &mut String,
+    ) -> Result<(), FromUtf8Error> {
+        while self.len != 0 && !bytes.is_empty() {
+            self.prefix[self.len] = bytes[0];
+            self.len += 1;
+            bytes = &bytes[1..];
+            match str::from_utf8(&self.prefix[..self.len]) {
+                Ok(scalar) => {
+                    text.push_str(scalar);
+                    self.len = 0;
                 }
-            }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(Utf8StreamError::Transport(err)))),
-            Poll::Ready(None) => {
-                *this.terminated = true;
-                if this.buffer.is_empty() {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Ready(Some(
-                        String::from_utf8(core::mem::take(this.buffer))
-                            .map_err(Utf8StreamError::Utf8),
-                    ))
+                Err(err) if err.error_len().is_some() => {
+                    return Err(invalid(&self.prefix[..self.len]));
                 }
+                Err(_) => {}
             }
-            Poll::Pending => Poll::Pending,
+        }
+
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match str::from_utf8(bytes) {
+            Ok(valid) => text.push_str(valid),
+            Err(err) => {
+                let (valid, suffix) = bytes.split_at(err.valid_up_to());
+                // SAFETY: valid_up_to explicitly identifies a valid UTF-8 prefix.
+                text.push_str(unsafe { str::from_utf8_unchecked(valid) });
+                if err.error_len().is_some() {
+                    // Preserve enough context to distinguish a permanent error
+                    // from an incomplete scalar without owning the rest of the chunk.
+                    return Err(invalid(&suffix[..suffix.len().min(4)]));
+                }
+                self.prefix[..suffix.len()].copy_from_slice(suffix);
+                self.len = suffix.len();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> Result<(), FromUtf8Error> {
+        if self.len == 0 {
+            Ok(())
+        } else {
+            Err(invalid(&self.prefix[..self.len]))
         }
     }
+}
+
+fn invalid(bytes: &[u8]) -> FromUtf8Error {
+    String::from_utf8(bytes.to_vec()).unwrap_err()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::prelude::*;
 
-    #[tokio::test]
-    async fn valid_streams() {
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![Ok::<_, ()>(b"Hello, world!")]))
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap(),
-            vec!["Hello, world!"]
-        );
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![Ok::<_, ()>("Hello, world!")]))
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap(),
-            vec!["Hello, world!"]
-        );
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![Ok::<_, ()>("")]))
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap(),
-            vec![""]
-        );
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![
-                Ok::<_, ()>("Hello"),
-                Ok::<_, ()>(", world!")
-            ]))
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap(),
-            vec!["Hello", ", world!"]
-        );
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![Ok::<_, ()>(vec![
-                240, 159, 145, 141
-            ]),]))
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap(),
-            vec!["👍"]
-        );
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![
-                Ok::<_, ()>(vec![240, 159]),
-                Ok::<_, ()>(vec![145, 141])
-            ]))
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap(),
-            vec!["", "👍"]
-        );
-        assert_eq!(
-            Utf8Stream::new(futures::stream::iter(vec![
-                Ok::<_, ()>(vec![240, 159]),
-                Ok::<_, ()>(vec![145, 141, 240, 159, 145, 141])
-            ]))
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap(),
-            vec!["", "👍👍"]
-        );
+    #[test]
+    fn valid_fragments_and_split_scalars() {
+        let mut decoder = Utf8Decoder::default();
+        let mut text = String::new();
+        for bytes in [b"Hello".as_slice(), b"", b", world!"] {
+            decoder.decode(bytes, &mut text).unwrap();
+        }
+        decoder.finish().unwrap();
+        assert_eq!(text, "Hello, world!");
+        text.clear();
+        for (bytes, expect) in [
+            (b"\xf0\x9f".as_slice(), ""),
+            (b"\x91\x8d\xf0\x9f\x91\x8d", "👍👍"),
+        ] {
+            decoder.decode(bytes, &mut text).unwrap();
+            assert_eq!(text, expect);
+        }
+        decoder.finish().unwrap();
     }
 
-    #[tokio::test]
-    async fn invalid_streams() {
-        let results = Utf8Stream::new(futures::stream::iter(vec![Ok::<_, ()>(vec![240, 159])]))
-            .collect::<Vec<_>>()
-            .await;
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0], Ok("".to_string()));
-        assert!(matches!(results[1], Err(Utf8StreamError::Utf8(_))));
-
-        let results = Utf8Stream::new(futures::stream::iter(vec![
-            Ok::<_, ()>(vec![240, 159]),
-            Ok::<_, ()>(vec![145, 141, 240, 159, 145]),
-        ]))
-        .collect::<Vec<_>>()
-        .await;
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0], Ok("".to_string()));
-        assert_eq!(results[1], Ok("👍".to_string()));
-        assert!(matches!(results[2], Err(Utf8StreamError::Utf8(_))));
+    #[test]
+    fn incomplete_is_distinct_from_permanently_invalid() {
+        for (fragments, expected) in [
+            ([b"".as_slice(), b"\xf0\x9f"], ""),
+            ([b"\xf0\x9f".as_slice(), b"\x91\x8d\xf0\x9f\x91"], "👍"),
+        ] {
+            let mut decoder = Utf8Decoder::default();
+            let mut text = String::new();
+            for fragment in fragments {
+                decoder.decode(fragment, &mut text).unwrap();
+                assert!(decoder.len <= 3);
+            }
+            assert_eq!(text, expected);
+            assert_eq!(decoder.finish().unwrap_err().utf8_error().error_len(), None);
+        }
+        for bytes in [
+            b"valid\xffbad".as_slice(),
+            b"valid\xe2bad",
+            b"valid\xf0\x9f\x91bad",
+        ] {
+            for split in 0..=bytes.len() {
+                let mut decoder = Utf8Decoder::default();
+                let mut text = String::new();
+                let result = decoder
+                    .decode(&bytes[..split], &mut text)
+                    .and_then(|()| decoder.decode(&bytes[split..], &mut text));
+                assert!(result.unwrap_err().utf8_error().error_len().is_some());
+                assert_eq!(text, "valid");
+            }
+        }
     }
 }

@@ -107,7 +107,7 @@ impl Retrieve for OfflineRetriever {
     fn retrieve(
         &self,
         uri: &Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Value, RetrievalError> {
         Err(format!("Retrieval is disabled, cannot fetch {uri}").into())
     }
 }
@@ -119,12 +119,124 @@ impl referencing::AsyncRetrieve for OfflineRetriever {
     async fn retrieve(
         &self,
         uri: &Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Value, RetrievalError> {
         Err(format!("Retrieval is disabled, cannot fetch {uri}").into())
     }
 }
 
-pub(crate) struct DefaultRetriever;
+#[derive(Default)]
+pub(crate) struct DefaultRetriever {
+    #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
+    blocking: std::sync::OnceLock<reqwest::blocking::Client>,
+    #[cfg(all(feature = "resolve-http", feature = "resolve-async", not(target_arch = "wasm32")))]
+    asynchronous: std::sync::OnceLock<reqwest::Client>,
+}
+
+type RetrievalError = Box<dyn std::error::Error + Send + Sync>;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn normalized_scheme(uri: &Uri<String>) -> &str {
+    let scheme = uri.scheme().as_str();
+    if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("file") {
+        "file"
+    } else {
+        scheme
+    }
+}
+
+#[cfg(all(
+    feature = "resolve-http",
+    any(not(target_arch = "wasm32"), all(feature = "resolve-async", target_os = "none"))
+))]
+fn require_success(status: reqwest::StatusCode, uri: &Uri<String>) -> Result<(), RetrievalError> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("Schema retrieval for {uri} returned HTTP {status}").into())
+    }
+}
+
+#[cfg(all(feature = "resolve-file", not(target_arch = "wasm32")))]
+fn file_path(uri: &Uri<String>) -> Result<std::path::PathBuf, RetrievalError> {
+    use percent_encoding::percent_decode_str;
+    use std::path::PathBuf;
+
+    if let Some(authority) = uri.authority() {
+        let host = authority.host();
+        if authority.userinfo().is_some()
+            || authority.port().is_some()
+            || !(host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+        {
+            return Err("Only local file URIs without credentials or a port are supported".into());
+        }
+    }
+
+    let path = uri
+        .path()
+        .as_str()
+        .strip_prefix('/')
+        .ok_or("File URI must have an absolute path")?;
+
+    #[cfg(windows)]
+    {
+        let (drive, tail) = path.split_once('/').ok_or("File URI must have an absolute drive path")?;
+        let drive = percent_decode_str(drive).decode_utf8()?;
+        if !matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            return Err("File URI must have an absolute drive path".into());
+        }
+        let mut native = PathBuf::from(format!("{drive}\\"));
+        for segment in tail.split('/') {
+            let segment = percent_decode_str(segment).decode_utf8()?;
+            if segment.contains(['/', '\\', ':', '\0']) {
+                return Err("Invalid character in file URI path segment".into());
+            }
+            native.push(segment.as_ref());
+        }
+        Ok(native)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let mut native = PathBuf::from("/");
+        for segment in path.split('/') {
+            let decoded: Vec<_> = percent_decode_str(segment).collect();
+            if decoded.iter().any(|byte| matches!(byte, b'/' | 0)) {
+                return Err("Invalid character in file URI path segment".into());
+            }
+            native.push(OsStr::from_bytes(&decoded));
+        }
+        Ok(native)
+    }
+}
+
+#[cfg(all(feature = "resolve-file", target_arch = "wasm32", not(target_os = "unknown")))]
+fn file_path(uri: &Uri<String>) -> Result<std::path::PathBuf, RetrievalError> {
+    Ok(std::path::PathBuf::from(uri.path().as_str()))
+}
+
+#[cfg(all(feature = "resolve-file", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+fn read_file(path: &std::path::Path) -> Result<Value, RetrievalError> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err("Schema file URI must refer to a regular file".into());
+    }
+    let file = std::fs::File::open(path)?;
+    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+}
+
+#[cfg(all(
+    feature = "resolve-file",
+    feature = "resolve-async",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+async fn read_file_async(uri: &Uri<String>) -> Result<Value, RetrievalError> {
+    // Started blocking reads are not interruptible. Only regular files are supported.
+    let path = file_path(uri)?;
+    tokio::task::spawn_blocking(move || read_file(&path)).await?
+}
 
 /// HTTP-based schema retriever with configurable client options.
 ///
@@ -174,26 +286,17 @@ impl Retrieve for HttpRetriever {
     fn retrieve(
         &self,
         uri: &Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        match uri.scheme().as_str() {
-            "http" | "https" => Ok(self.client.get(uri.as_str()).send()?.json()?),
+    ) -> Result<Value, RetrievalError> {
+        match normalized_scheme(uri) {
+            "http" | "https" => {
+                let response = self.client.get(uri.as_str()).send()?.error_for_status()?;
+                require_success(response.status(), uri)?;
+                Ok(response.json()?)
+            }
             "file" => {
                 #[cfg(feature = "resolve-file")]
                 {
-                    let path = uri.path().as_str();
-                    let path = {
-                        #[cfg(windows)]
-                        {
-                            let path = path.trim_start_matches('/').replace('/', "\\");
-                            std::path::PathBuf::from(path)
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            std::path::PathBuf::from(path)
-                        }
-                    };
-                    let file = std::fs::File::open(path)?;
-                    Ok(serde_json::from_reader(file)?)
+                    read_file(&file_path(uri)?)
                 }
                 #[cfg(not(feature = "resolve-file"))]
                 {
@@ -253,32 +356,17 @@ impl referencing::AsyncRetrieve for AsyncHttpRetriever {
     async fn retrieve(
         &self,
         uri: &Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        match uri.scheme().as_str() {
-            "http" | "https" => Ok(self.client.get(uri.as_str()).send().await?.json().await?),
+    ) -> Result<Value, RetrievalError> {
+        match normalized_scheme(uri) {
+            "http" | "https" => {
+                let response = self.client.get(uri.as_str()).send().await?.error_for_status()?;
+                require_success(response.status(), uri)?;
+                Ok(response.json().await?)
+            }
             "file" => {
                 #[cfg(feature = "resolve-file")]
                 {
-                    let path = uri.path().as_str().to_string();
-                    let contents = tokio::task::spawn_blocking(
-                        move || -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-                            let path = {
-                                #[cfg(windows)]
-                                {
-                                    let path = path.trim_start_matches('/').replace('/', "\\");
-                                    std::path::PathBuf::from(path)
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    std::path::PathBuf::from(path)
-                                }
-                            };
-                            let file = std::fs::File::open(path)?;
-                            Ok(serde_json::from_reader(file)?)
-                        },
-                    )
-                    .await??;
-                    Ok(contents)
+                    read_file_async(uri).await
                 }
                 #[cfg(not(feature = "resolve-file"))]
                 {
@@ -295,19 +383,27 @@ impl Retrieve for DefaultRetriever {
     fn retrieve(
         &self,
         uri: &Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Value, RetrievalError> {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             Err("External references are not supported on wasm32-unknown-unknown".into())
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        match uri.scheme().as_str() {
+        match normalized_scheme(uri) {
             "http" | "https" => {
                 #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
                 {
-                    install_tls_provider();
-
-                    Ok(reqwest::blocking::get(uri.as_str())?.json()?)
+                    let client = match self.blocking.get() {
+                        Some(client) => client,
+                        None => {
+                            install_tls_provider();
+                            let client = reqwest::blocking::Client::builder().build()?;
+                            self.blocking.get_or_init(|| client)
+                        }
+                    };
+                    let response = client.get(uri.as_str()).send()?.error_for_status()?;
+                    require_success(response.status(), uri)?;
+                    Ok(response.json()?)
                 }
                 #[cfg(all(feature = "resolve-http", target_arch = "wasm32"))]
                 {
@@ -321,21 +417,7 @@ impl Retrieve for DefaultRetriever {
             "file" => {
                 #[cfg(feature = "resolve-file")]
                 {
-                    let path = uri.path().as_str();
-                    let path = {
-                        #[cfg(windows)]
-                        {
-                            // Remove the leading slash and replace forward slashes with backslashes
-                            let path = path.trim_start_matches('/').replace('/', "\\");
-                            std::path::PathBuf::from(path)
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            std::path::PathBuf::from(path)
-                        }
-                    };
-                    let file = std::fs::File::open(path)?;
-                    Ok(serde_json::from_reader(file)?)
+                    read_file(&file_path(uri)?)
                 }
                 #[cfg(not(feature = "resolve-file"))]
                 {
@@ -355,19 +437,27 @@ impl referencing::AsyncRetrieve for DefaultRetriever {
     async fn retrieve(
         &self,
         uri: &Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Value, RetrievalError> {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             Err("External references are not supported on wasm32-unknown-unknown".into())
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        match uri.scheme().as_str() {
+        match normalized_scheme(uri) {
             "http" | "https" => {
                 #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
                 {
-                    install_tls_provider();
-
-                    Ok(reqwest::get(uri.as_str()).await?.json().await?)
+                    let client = match self.asynchronous.get() {
+                        Some(client) => client,
+                        None => {
+                            install_tls_provider();
+                            let client = reqwest::Client::builder().build()?;
+                            self.asynchronous.get_or_init(|| client)
+                        }
+                    };
+                    let response = client.get(uri.as_str()).send().await?.error_for_status()?;
+                    require_success(response.status(), uri)?;
+                    Ok(response.json().await?)
                 }
                 #[cfg(all(
                     feature = "resolve-http",
@@ -375,7 +465,9 @@ impl referencing::AsyncRetrieve for DefaultRetriever {
                     any(target_os = "unknown", target_os = "none"),
                 ))]
                 {
-                    Ok(reqwest::get(uri.as_str()).await?.json().await?)
+                    let response = reqwest::get(uri.as_str()).await?.error_for_status()?;
+                    require_success(response.status(), uri)?;
+                    Ok(response.json().await?)
                 }
                 #[cfg(all(
                     feature = "resolve-http",
@@ -391,27 +483,7 @@ impl referencing::AsyncRetrieve for DefaultRetriever {
             "file" => {
                 #[cfg(feature = "resolve-file")]
                 {
-                    // File operations are blocking, so we use tokio's spawn_blocking
-                    let path = uri.path().as_str().to_string();
-                    let contents = tokio::task::spawn_blocking(
-                        move || -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-                            let path = {
-                                #[cfg(windows)]
-                                {
-                                    let path = path.trim_start_matches('/').replace('/', "\\");
-                                    std::path::PathBuf::from(path)
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    std::path::PathBuf::from(path)
-                                }
-                            };
-                            let file = std::fs::File::open(path)?;
-                            Ok(serde_json::from_reader(file)?)
-                        },
-                    )
-                    .await??;
-                    Ok(contents)
+                    read_file_async(uri).await
                 }
                 #[cfg(not(feature = "resolve-file"))]
                 {
@@ -516,6 +588,11 @@ mod tests {
     /// Serve `body` as JSON to one request on a local port and return the URL it answers on.
     #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
     fn serve_once(body: &serde_json::Value) -> String {
+        serve_once_status("200 OK", body)
+    }
+
+    #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
+    fn serve_once_status(status: &'static str, body: &serde_json::Value) -> String {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds a local port");
@@ -531,7 +608,7 @@ mod tests {
             }
             write!(
                 reader.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .expect("writes the response");
@@ -568,6 +645,117 @@ mod tests {
 
         let invalid = json!({"user": {}});
         assert!(!validator.is_valid(&invalid));
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "resolve-file"))]
+    fn test_local_file_uri_identity() {
+        use referencing::{Retrieve, Uri};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b%#é.json");
+        std::fs::write(&file, b"true").unwrap();
+        let path_uri = path_to_uri(&file);
+        let uri = Uri::parse(path_uri.replacen("file://", "FiLe://LoCaLhOsT", 1)).unwrap();
+        assert_eq!(super::file_path(&uri).unwrap(), file);
+        assert_eq!(super::DefaultRetriever::default().retrieve(&uri).unwrap(), json!(true));
+
+        for invalid in ["file:///relative/schema.json", "file://remote/share/schema.json"] {
+            assert!(super::file_path(&Uri::parse(invalid.to_owned()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
+    fn test_http_retrievers_require_a_successful_final_status() {
+        use referencing::{Retrieve, Uri};
+
+        let configured = HttpRetriever::new(&HttpOptions::new()).unwrap();
+        let default = super::DefaultRetriever::default();
+        for retriever in [&configured as &dyn Retrieve, &default] {
+            let uri = Uri::parse(serve_once_status("304 Not Modified", &json!(null))).unwrap();
+            let error = retriever.retrieve(&uri).unwrap_err();
+            assert!(error.to_string().contains("304"), "{error}");
+            let uri = Uri::parse(serve_once(&json!({"type": "integer"})).replacen("http:", "HtTp:", 1)).unwrap();
+            assert_eq!(retriever.retrieve(&uri).unwrap(), json!({"type": "integer"}));
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
+    fn distinct_schemas_reuse_the_default_http_connection() {
+        use referencing::{Retrieve, Uri};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        fn sample(use_default: bool) -> usize {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut accepts = 0;
+                let mut requests = 0;
+                while requests < 3 && Instant::now() < deadline {
+                    let (stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(error) => panic!("{error}"),
+                    };
+                    accepts += 1;
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 {
+                            break;
+                        }
+                        assert!(line.starts_with(&format!("GET /schema-{requests}.json ")));
+                        while line != "\r\n" {
+                            line.clear();
+                            assert!(reader.read_line(&mut line).unwrap() > 0);
+                        }
+                        let body = format!("{{\"const\":{requests}}}");
+                        write!(reader.get_mut(),
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()).unwrap();
+                        requests += 1;
+                        if requests == 3 {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(requests, 3);
+                accepts
+            });
+            let retriever = super::DefaultRetriever::default();
+            for i in 0..3 {
+                let uri = Uri::parse(format!("http://{address}/schema-{i}.json")).unwrap();
+                let value: serde_json::Value = if use_default {
+                    retriever.retrieve(&uri).unwrap()
+                } else {
+                    reqwest::blocking::get(uri.as_str()).unwrap().json().unwrap()
+                };
+                assert_eq!(value, json!({"const": i}));
+            }
+            server.join().unwrap()
+        }
+        assert_eq!(sample(false), 3);
+        assert_eq!(sample(true), 1);
+    }
+
+    #[test]
+    #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
+    fn test_http_retriever_rejects_empty_certificate_file() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let options = HttpOptions::new().add_root_certificate(temp.path());
+        let error = HttpRetriever::new(&options).unwrap_err();
+        assert!(matches!(error, HttpRetrieverError::ClientBuild(_)), "{error}");
     }
 
     #[test]
@@ -628,11 +816,42 @@ mod tests {
     #[test]
     #[cfg(all(feature = "resolve-http", not(target_arch = "wasm32")))]
     fn test_http_retriever_with_valid_certificate() {
-        // Test certificate file generated with:
-        // openssl req -x509 -newkey rsa:2048 -keyout /dev/null -out cert.pem -days 3650 -nodes -subj "/CN=test"
-        let cert_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/test_cert.pem");
-        let options = HttpOptions::new().add_root_certificate(&cert_path);
+        // Public ISRG Root X1 certificate from webpki-roots 1.0.12.
+        // It is used only for parsing; no system trust store is modified.
+        let cert = "-----BEGIN CERTIFICATE-----\n\
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n\
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh\n\
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4\n\
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu\n\
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY\n\
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc\n\
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+\n\
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U\n\
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW\n\
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH\n\
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC\n\
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv\n\
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn\n\
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn\n\
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw\n\
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI\n\
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV\n\
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq\n\
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL\n\
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n\
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\n\
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\n\
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\n\
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\n\
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\n\
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n\
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\n\
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\n\
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n\
+-----END CERTIFICATE-----\n";
+        let mut fixture = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut fixture, cert.as_bytes()).unwrap();
+        let options = HttpOptions::new().add_root_certificate(fixture.path());
         let retriever = HttpRetriever::new(&options);
         assert!(retriever.is_ok(), "Failed: {:?}", retriever.err());
     }
@@ -890,7 +1109,7 @@ mod async_tests {
 
         let validator = crate::async_options()
             .with_base_uri("http://example.com/schema")
-            .with_retriever(DefaultRetriever)
+            .with_retriever(DefaultRetriever::default())
             .build(&schema)
             .await
             .expect("Invalid schema");
@@ -912,7 +1131,7 @@ mod async_tests {
         });
 
         let result = Registry::new()
-            .async_retriever(DefaultRetriever)
+            .async_retriever(DefaultRetriever::default())
             .add("http://example.com/schema", schema)
             .expect("Resource should be accepted")
             .async_prepare()
@@ -955,7 +1174,7 @@ mod async_tests {
 
         let validator = crate::async_options()
             .with_base_uri("http://example.com/schema")
-            .with_retriever(DefaultRetriever)
+            .with_retriever(DefaultRetriever::default())
             .build(&schema)
             .await
             .expect("Invalid schema");

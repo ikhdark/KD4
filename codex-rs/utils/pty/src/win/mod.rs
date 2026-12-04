@@ -158,10 +158,6 @@ unsafe extern "system" fn process_wait_callback(
     }
 }
 
-fn clone_process_handle(process: &OwnedHandle) -> IoResult<OwnedHandle> {
-    process.try_clone().map_err(IoError::other)
-}
-
 #[derive(Debug)]
 pub struct WinChild {
     proc: Arc<Mutex<OwnedHandle>>,
@@ -204,13 +200,12 @@ impl WinChild {
         // SAFETY: proc owns a live process handle and status is writable DWORD storage for the
         // exit-code output.
         let res = unsafe { GetExitCodeProcess(proc.as_raw_handle() as _, &mut status) };
-        drop(proc);
-        if res != 0 {
-            self.preserve_descendants();
-            Ok(Some(ExitStatus::with_exit_code(status)))
-        } else {
-            Err(IoError::last_os_error())
+        if res == 0 {
+            return Err(IoError::last_os_error());
         }
+        drop(proc);
+        self.preserve_descendants();
+        Ok(Some(ExitStatus::with_exit_code(status)))
     }
 
     fn do_kill(&mut self) -> IoResult<()> {
@@ -297,15 +292,15 @@ impl Child for WinChild {
         if let Some(status) = self.try_wait()? {
             return Ok(status);
         }
-        let proc = clone_process_handle(
-            &*self
-                .proc
-                .lock()
-                .map_err(|_| IoError::other("process handle lock poisoned"))?,
-        )?;
-        // SAFETY: proc owns the duplicated process handle throughout the wait, so it cannot be
-        // closed concurrently.
-        let wait_result = unsafe { WaitForSingleObject(proc.as_raw_handle() as _, INFINITE) };
+        let process = self
+            .proc
+            .lock()
+            .map_err(|_| IoError::other("process handle lock poisoned"))?
+            .as_raw_handle();
+        // SAFETY: self owns the process for this call; other owners can
+        // terminate it but cannot replace or close its handle. Do not hold
+        // the lock across the wait, since a concurrent killer may need it.
+        let wait_result = unsafe { WaitForSingleObject(process.cast(), INFINITE) };
         if wait_result == WAIT_FAILED_RESULT {
             return Err(IoError::last_os_error());
         }
@@ -315,9 +310,8 @@ impl Child for WinChild {
             )));
         }
         let mut status: DWORD = 0;
-        // SAFETY: proc remains owned and status is writable DWORD storage for the duration of
-        // GetExitCodeProcess.
-        let res = unsafe { GetExitCodeProcess(proc.as_raw_handle() as _, &mut status) };
+        // SAFETY: self keeps process live, and status is writable DWORD storage.
+        let res = unsafe { GetExitCodeProcess(process.cast(), &mut status) };
         if res != 0 {
             self.preserve_descendants();
             Ok(ExitStatus::with_exit_code(status))
@@ -329,12 +323,13 @@ impl Child for WinChild {
     fn process_id(&self) -> Option<u32> {
         // SAFETY: The mutex guard keeps the owned process handle live while GetProcessId reads
         // its process identity.
-        let res = unsafe { GetProcessId(self.proc.lock().unwrap().as_raw_handle() as _) };
+        let proc = self.proc.lock().ok()?;
+        let res = unsafe { GetProcessId(proc.as_raw_handle() as _) };
         if res == 0 { None } else { Some(res) }
     }
 
     fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
-        let proc = self.proc.lock().unwrap();
+        let proc = self.proc.lock().ok()?;
         Some(proc.as_raw_handle())
     }
 }

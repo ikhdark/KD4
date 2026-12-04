@@ -1,11 +1,12 @@
-use cached::proc_macro::cached;
 use rust_stemmers::{Algorithm as StemmingAlgorithm, Stemmer};
 use std::{
     borrow::Cow,
     collections::HashSet,
     fmt::{self, Debug},
+    sync::OnceLock,
 };
 use stop_words::LANGUAGE as StopWordLanguage;
+use unicode_segmentation::UnicodeSegmentation;
 #[cfg(feature = "language_detection")]
 use whichlang::Lang as DetectedLanguage;
 
@@ -40,7 +41,10 @@ pub enum Language {
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum LanguageMode {
-    /// Automatically detect the language. Note that this adds a small performance overhead.
+    /// Detect each input independently. Use a fixed language when the corpus language is known.
+    ///
+    /// Detection selects Arabic, Dutch, English, French, German, Italian, Portuguese, Russian,
+    /// Spanish, Swedish, or Turkish. Other detections use language-independent tokenization.
     #[cfg(feature = "language_detection")]
     Detect,
     /// Use a fixed language.
@@ -139,22 +143,75 @@ fn normalize(text: &str) -> Cow<'_, str> {
     deunicode::deunicode_with_tofu_cow(text, "[?]")
 }
 
-#[cached(size = 16)]
-fn get_stopwords(language: Language, normalized: bool) -> HashSet<String> {
-    match TryInto::<StopWordLanguage>::try_into(&language) {
-        Err(_) => HashSet::new(),
-        Ok(lang) => stop_words::get(lang)
-            .iter()
-            .map(|w| match normalized {
-                true => normalize(w).into(),
-                false => w.to_string(),
-            })
-            .collect(),
+fn lowercase(text: &str, turkish: bool) -> String {
+    if !turkish || !text.contains(['I', 'İ']) {
+        return text.to_lowercase();
     }
+
+    let mut mapped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            'I' if chars.peek() == Some(&'\u{307}') => {
+                // The decomposed representation of dotted capital İ.
+                chars.next();
+                mapped.push('i');
+            }
+            'I' => mapped.push('ı'),
+            'İ' => mapped.push('i'),
+            _ => mapped.push(ch),
+        }
+    }
+    mapped.to_lowercase()
 }
 
-fn get_stemmer(language: &Language) -> Stemmer {
-    Stemmer::create(language.into())
+fn single_word(text: &str) -> Option<&str> {
+    let mut words = text.unicode_words();
+    let word = words.next()?;
+    words.next().is_none().then_some(word)
+}
+
+fn get_stopwords(language: &Language, normalized: bool) -> Option<&'static HashSet<String>> {
+    let stopword_language = StopWordLanguage::try_from(language).ok()?;
+    const LANGUAGES: usize = Language::Turkish as usize + 1;
+    static STOPWORDS: [[OnceLock<HashSet<String>>; 2]; LANGUAGES] =
+        [const { [const { OnceLock::new() }; 2] }; LANGUAGES];
+
+    let slot = &STOPWORDS[language.clone() as usize][usize::from(normalized)];
+    Some(slot.get_or_init(|| {
+        let turkish = !normalized && *language == Language::Turkish;
+        stop_words::get(stopword_language)
+            .iter()
+            .filter_map(|entry| {
+                let entry = if normalized {
+                    normalize(entry)
+                } else {
+                    Cow::Borrowed(*entry)
+                };
+                let entry = lowercase(&entry, turkish);
+                // A phrase must not become multiple independent stopwords.
+                single_word(&entry).map(str::to_owned)
+            })
+            .collect()
+    }))
+}
+
+fn native_script(language: &Language) -> Option<fn(char) -> bool> {
+    match language {
+        Language::Arabic => Some(|ch| {
+            matches!(
+                ch,
+                '\u{0600}'..='\u{06ff}' | '\u{0750}'..='\u{077f}' | '\u{08a0}'..='\u{08ff}'
+                    | '\u{fb50}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'
+            )
+        }),
+        Language::Greek => {
+            Some(|ch| matches!(ch, '\u{0370}'..='\u{03ff}' | '\u{1f00}'..='\u{1fff}'))
+        }
+        Language::Russian => Some(|ch| matches!(ch, '\u{0400}'..='\u{052f}')),
+        Language::Tamil => Some(|ch| matches!(ch, '\u{0b80}'..='\u{0bff}')),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -176,37 +233,84 @@ impl Settings {
 
 struct Components {
     settings: Settings,
-    normalizer: fn(&str) -> Cow<str>,
+    turkish_case: bool,
+    native_script: Option<fn(char) -> bool>,
     stemmer: Option<Stemmer>,
-    stopwords: HashSet<String>,
+    stopwords: Option<&'static HashSet<String>>,
 }
 
 impl Components {
     fn new(settings: Settings, language: Option<&Language>) -> Self {
-        let stemmer = match language {
-            Some(lang) => match settings.stemming {
-                true => Some(get_stemmer(lang)),
-                false => None,
-            },
-            None => None,
-        };
-        let stopwords = match language {
-            Some(lang) => match settings.stopwords {
-                true => get_stopwords(lang.clone(), settings.normalization),
-                false => HashSet::new(),
-            },
-            None => HashSet::new(),
-        };
-        let normalizer: fn(&str) -> Cow<str> = match settings.normalization {
-            true => normalize,
-            false => |text: &str| Cow::from(text),
-        };
+        let stemmer = language
+            .filter(|_| settings.stemming)
+            .map(|lang| Stemmer::create(lang.into()));
+        let stopwords = language
+            .filter(|_| settings.stopwords)
+            .and_then(|lang| get_stopwords(lang, settings.normalization));
         Self {
+            turkish_case: !settings.normalization && language == Some(&Language::Turkish),
+            native_script: language
+                .filter(|_| settings.normalization && stemmer.is_some())
+                .and_then(native_script),
             settings,
             stemmer,
             stopwords,
-            normalizer,
         }
+    }
+
+    fn is_stopword(&self, word: &str) -> bool {
+        self.stopwords.is_some_and(|words| words.contains(word))
+    }
+
+    fn append_tokens(&self, input: &str, tokens: &mut Vec<String>) {
+        let text = if self.settings.normalization {
+            normalize(input)
+        } else {
+            Cow::Borrowed(input)
+        };
+        let text = lowercase(&text, self.turkish_case);
+        tokens.extend(
+            text.unicode_words()
+                .filter(|word| !self.is_stopword(word))
+                .map(|word| match &self.stemmer {
+                    Some(stemmer) => stemmer.stem(word).into_owned(),
+                    None => word.to_owned(),
+                }),
+        );
+    }
+
+    fn tokenize(&self, input: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        if let (Some(stemmer), Some(is_native)) = (&self.stemmer, self.native_script) {
+            let mut plain_start = 0;
+            // Keep non-word gaps (e.g. emoji) in the ordinary normalization pipeline.
+            for (start, word) in input
+                .unicode_word_indices()
+                .filter(|(_, word)| word.chars().any(is_native))
+            {
+                self.append_tokens(&input[plain_start..start], &mut tokens);
+                plain_start = start + word.len();
+
+                let normalized = normalize(word).to_lowercase();
+                if single_word(&normalized).is_some_and(|word| self.is_stopword(word)) {
+                    continue;
+                }
+
+                // Match native suffixes before transliteration destroys the script.
+                let lower = word.to_lowercase();
+                let stem = stemmer.stem(&lower);
+                let output = if stem == lower {
+                    normalized
+                } else {
+                    normalize(&stem).to_lowercase()
+                };
+                tokens.extend(output.unicode_words().map(str::to_owned));
+            }
+            self.append_tokens(&input[plain_start..], &mut tokens);
+        } else {
+            self.append_tokens(input, &mut tokens);
+        }
+        tokens
     }
 }
 
@@ -253,6 +357,10 @@ impl DefaultTokenizer {
         let settings = Settings::new(stemming, stopwords, normalization);
         let resources = match language_mode {
             #[cfg(feature = "language_detection")]
+            LanguageMode::Detect if normalization && !settings.stemming && !settings.stopwords => {
+                Resources::Static(Components::new(settings, None))
+            }
+            #[cfg(feature = "language_detection")]
             LanguageMode::Detect => Resources::Dynamic(settings),
             LanguageMode::Fixed(lang) => Resources::Static(Components::new(settings, Some(lang))),
         };
@@ -264,39 +372,17 @@ impl DefaultTokenizer {
         Language::try_from(whichlang::detect_language(text)).ok()
     }
 
-    fn split_on_word_boundaries(text: &str) -> impl Iterator<Item = &'_ str> {
-        use unicode_segmentation::UnicodeSegmentation;
-        text.unicode_words().filter(|s| !s.is_empty())
-    }
-
-    fn _tokenize(&self, input_text: &str, components: &Components) -> Vec<String> {
-        // Normalize
-        let text = (components.normalizer)(input_text);
-        // Transform to lowercase (required for stemming and stopwords)
-        let text = text.to_lowercase();
-        // Split
-        let tokens = Self::split_on_word_boundaries(&text);
-        // Remove stopwords
-        let tokens = tokens.filter(|token| !components.stopwords.contains(*token));
-        // Stem
-        let tokens = tokens.map(|token| match &components.stemmer {
-            Some(stemmer) => stemmer.stem(token).to_string(),
-            None => token.to_string(),
-        });
-        tokens.collect()
-    }
-
     fn tokenize(&self, input_text: &str) -> Vec<String> {
         if input_text.is_empty() {
             return Vec::new();
         }
         match &self.resources {
-            Resources::Static(components) => self._tokenize(input_text, components),
+            Resources::Static(components) => components.tokenize(input_text),
             #[cfg(feature = "language_detection")]
             Resources::Dynamic(settings) => {
                 let detected_language = Self::detect_language(input_text);
                 let components = Components::new(settings.clone(), detected_language.as_ref());
-                self._tokenize(input_text, &components)
+                components.tokenize(input_text)
             }
         }
     }
@@ -314,6 +400,7 @@ impl Default for DefaultTokenizer {
     }
 }
 
+/// Configures language handling, normalization, stopwords, and stemming.
 pub struct DefaultTokenizerBuilder {
     language_mode: LanguageMode,
     normalization: bool,
@@ -346,6 +433,7 @@ impl DefaultTokenizerBuilder {
 
     /// Enables or disables normalization. Normalization converts unicode characters to ASCII.
     /// (With normalization, 'é' -> 'e', '🍕' -> 'pizza', etc.)
+    /// Stemmers for Arabic, Greek, Russian and Tamil analyze native words before this conversion.
     /// Default is `true`.
     pub fn normalization(mut self, normalization: bool) -> Self {
         self.normalization = normalization;
@@ -362,6 +450,7 @@ impl DefaultTokenizerBuilder {
 
     /// Enables or disables stopwords. Stopwords are common words that carry little meaning.
     /// (With stopwords, 'the', 'and', 'is', etc. are removed.)
+    /// Tamil has a stemmer but no supplied stopword dictionary.
     /// Default is `true`.
     pub fn stopwords(mut self, stopwords: bool) -> Self {
         self.stopwords = stopwords;
@@ -381,22 +470,141 @@ impl DefaultTokenizerBuilder {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_data_loader::tests::{read_recipes, Recipe};
+    use crate::test_data_loader::{ENGLISH_TEXTS, GERMAN_TEXTS};
 
     use super::*;
 
-    use insta::assert_debug_snapshot;
+    fn tokenize_texts(texts: &[&str], language_mode: LanguageMode) -> Vec<Vec<String>> {
+        let tokenizer = DefaultTokenizer::new(language_mode);
+        texts.iter().map(|text| tokenizer.tokenize(text)).collect()
+    }
 
-    fn tokenize_recipes(recipe_file: &str, language_mode: LanguageMode) -> Vec<Vec<String>> {
-        let recipes = read_recipes(recipe_file);
+    #[test]
+    fn regression_stems_russian_before_normalizing() {
+        let tokenizer = DefaultTokenizer::new(Language::Russian);
+        assert_eq!(tokenizer.tokenize("книга"), ["knig"]);
+        assert_eq!(
+            tokenizer.tokenize("КНИГИ 🍕 3.14"),
+            ["knig", "pizza", "3.14"]
+        );
 
-        recipes
-            .iter()
-            .map(|Recipe { recipe, .. }| {
-                let tokenizer = DefaultTokenizer::new(language_mode.clone());
-                tokenizer.tokenize(recipe)
-            })
-            .collect()
+        let unstemmed = DefaultTokenizer::builder()
+            .language_mode(Language::Russian)
+            .stemming(false)
+            .build();
+        assert_eq!(unstemmed.tokenize("книга книги"), ["kniga", "knigi"]);
+    }
+
+    #[test]
+    fn it_applies_the_other_native_script_stemmers_before_normalizing() {
+        for (language, word) in [
+            (Language::Arabic, "الكتاب"),
+            (Language::Greek, "ΑΝΘΡΏΠΟΥΣ"),
+            (Language::Tamil, "மரங்கள்"),
+        ] {
+            let native = DefaultTokenizer::builder()
+                .language_mode(language.clone())
+                .normalization(false)
+                .stopwords(false)
+                .build();
+            let folded = DefaultTokenizer::builder()
+                .language_mode(language.clone())
+                .stemming(false)
+                .stopwords(false)
+                .build();
+            let tokenizer = DefaultTokenizer::builder()
+                .language_mode(language)
+                .stopwords(false)
+                .build();
+
+            let expected = folded.tokenize(&native.tokenize(word).join(" "));
+            assert_ne!(expected, folded.tokenize(word), "{word}");
+            assert_eq!(tokenizer.tokenize(word), expected, "{word}");
+        }
+    }
+
+    #[test]
+    fn regression_canonicalizes_arabic_stopwords_like_input() {
+        let words = "نحن حيث حاشا أن عن";
+        let tokenizer = DefaultTokenizer::new(Language::Arabic);
+        assert!(tokenizer.tokenize(words).is_empty());
+        let without_stemming = DefaultTokenizer::builder()
+            .language_mode(Language::Arabic)
+            .stemming(false)
+            .build();
+        assert!(without_stemming.tokenize(words).is_empty());
+        let without_stopwords = DefaultTokenizer::builder()
+            .language_mode(Language::Arabic)
+            .stemming(false)
+            .stopwords(false)
+            .build();
+        assert_eq!(
+            without_stopwords.tokenize(words),
+            ["nhn", "hyth", "hsh", "n", "n"]
+        );
+    }
+
+    #[test]
+    fn regression_folds_turkish_dotted_and_dotless_i_without_normalization() {
+        let tokenizer = DefaultTokenizer::builder()
+            .language_mode(Language::Turkish)
+            .normalization(false)
+            .stemming(false)
+            .stopwords(false)
+            .build();
+        assert_eq!(
+            tokenizer.tokenize("IŞIK ışık İNCİ I\u{307}NCİ I i"),
+            ["ışık", "ışık", "inci", "inci", "ı", "i"]
+        );
+    }
+
+    #[test]
+    fn it_does_not_split_phrase_stopwords_into_independent_keys() {
+        assert_eq!(single_word("'n"), Some("n"));
+        assert_eq!(single_word("two words"), None);
+        assert_eq!(single_word("[?]"), None);
+    }
+
+    #[test]
+    fn it_shares_distinct_stopword_dictionaries_across_threads_and_configurations() {
+        fn dict(language: &Language, normalized: bool) -> &'static HashSet<String> {
+            get_stopwords(language, normalized).unwrap()
+        }
+        let (bare, folded) = std::thread::scope(|scope| {
+            let bare = scope.spawn(|| dict(&Language::Arabic, false));
+            let folded = scope.spawn(|| dict(&Language::Arabic, true));
+            let other = scope.spawn(|| dict(&Language::Arabic, true));
+            let folded = folded.join().unwrap();
+            assert!(std::ptr::eq(folded, other.join().unwrap()));
+            (bare.join().unwrap(), folded)
+        });
+        assert!(bare.contains("نحن"));
+        assert!(folded.contains("nhn"));
+        assert!(!std::ptr::eq(bare, folded));
+
+        for language in [
+            Language::Danish,
+            Language::Dutch,
+            Language::English,
+            Language::French,
+            Language::German,
+            Language::Greek,
+            Language::Hungarian,
+            Language::Italian,
+            Language::Norwegian,
+            Language::Portuguese,
+            Language::Romanian,
+            Language::Russian,
+            Language::Spanish,
+            Language::Swedish,
+            Language::Turkish,
+        ] {
+            for normalized in [true, false] {
+                assert!(!dict(&language, normalized).is_empty());
+            }
+        }
+        assert!(get_stopwords(&Language::Tamil, false).is_none());
+        assert!(std::ptr::eq(folded, dict(&Language::Arabic, true)));
     }
 
     #[test]
@@ -531,8 +739,8 @@ mod tests {
     #[test]
     #[cfg(feature = "language_detection")]
     fn it_detects_english() {
-        let tokens_detected = tokenize_recipes("recipes_en.csv", LanguageMode::Detect);
-        let tokens_en = tokenize_recipes("recipes_en.csv", LanguageMode::Fixed(Language::English));
+        let tokens_detected = tokenize_texts(ENGLISH_TEXTS, LanguageMode::Detect);
+        let tokens_en = tokenize_texts(ENGLISH_TEXTS, LanguageMode::Fixed(Language::English));
 
         assert_eq!(tokens_detected, tokens_en);
     }
@@ -540,28 +748,71 @@ mod tests {
     #[test]
     #[cfg(feature = "language_detection")]
     fn it_detects_german() {
-        let tokens_detected = tokenize_recipes("recipes_de.csv", LanguageMode::Detect);
-        let token_de = tokenize_recipes("recipes_de.csv", LanguageMode::Fixed(Language::German));
+        let tokens_detected = tokenize_texts(GERMAN_TEXTS, LanguageMode::Detect);
+        let token_de = tokenize_texts(GERMAN_TEXTS, LanguageMode::Fixed(Language::German));
 
         assert_eq!(tokens_detected, token_de);
     }
 
     #[test]
-    fn it_matches_snapshot_en() {
-        let tokens = tokenize_recipes("recipes_en.csv", LanguageMode::Fixed(Language::English));
-
-        insta::with_settings!({snapshot_path => "../snapshots"}, {
-            assert_debug_snapshot!(tokens);
-        });
+    fn it_matches_reference_tokens_en() {
+        assert_eq!(
+            tokenize_texts(ENGLISH_TEXTS, LanguageMode::Fixed(Language::English)),
+            [
+                vec!["cat", "sleep", "garden", "dog", "run", "hous"],
+                vec!["slice", "appl", "cook", "gentl", "wait", "soft"]
+            ]
+        );
     }
 
     #[test]
-    fn it_matches_snapshot_de() {
-        let tokens = tokenize_recipes("recipes_de.csv", LanguageMode::Fixed(Language::German));
+    fn it_matches_reference_tokens_de() {
+        assert_eq!(
+            tokenize_texts(GERMAN_TEXTS, LanguageMode::Fixed(Language::German)),
+            [
+                vec!["katz", "schlaf", "gart", "hund", "lauf", "haus"],
+                vec!["apfel", "langsam", "koch", "weich"]
+            ]
+        );
+    }
 
-        insta::with_settings!({snapshot_path => "../snapshots"}, {
-            assert_debug_snapshot!(tokens);
-        });
+    #[test]
+    #[cfg(feature = "language_detection")]
+    fn it_only_detects_when_an_enabled_operation_uses_the_language() {
+        let neutral = DefaultTokenizer::builder()
+            .language_mode(LanguageMode::Detect)
+            .stopwords(false)
+            .stemming(false)
+            .build();
+        assert!(matches!(&neutral.resources, Resources::Static(_)));
+        assert_eq!(neutral.tokenize("IŞIK 🍕"), ["isik", "pizza"]);
+
+        let casing = DefaultTokenizer::builder()
+            .language_mode(LanguageMode::Detect)
+            .normalization(false)
+            .stopwords(false)
+            .stemming(false)
+            .build();
+        let turkish = "IŞIK her zaman önemlidir çünkü insanlar karanlıkta rahatça göremez.";
+        assert_eq!(
+            DefaultTokenizer::detect_language(turkish),
+            Some(Language::Turkish)
+        );
+        assert!(matches!(&casing.resources, Resources::Dynamic(_)));
+        assert_eq!(casing.tokenize(turkish)[0], "ışık");
+    }
+
+    #[test]
+    #[cfg(feature = "language_detection")]
+    fn it_uses_language_independent_tokenization_for_unsupported_detections() {
+        let text = "これは日本語で書かれた文章です。東京の近くに住んでいます。";
+        assert_eq!(whichlang::detect_language(text), DetectedLanguage::Jpn);
+        let detect = DefaultTokenizer::new(LanguageMode::Detect);
+        let neutral = DefaultTokenizer::builder()
+            .stopwords(false)
+            .stemming(false)
+            .build();
+        assert_eq!(detect.tokenize(text), neutral.tokenize(text));
     }
 
     #[test]

@@ -147,6 +147,10 @@ pub fn sched_getaffinity(pid: Option<Pid>) -> io::Result<CpuSet> {
 
 /// `sched_getcpu()`—Get the CPU that the current thread is currently on.
 ///
+/// # Panics
+///
+/// Panics if the operating system fails to return a CPU index.
+///
 /// # References
 ///  - [Linux]
 ///  - [DragonFly BSD]

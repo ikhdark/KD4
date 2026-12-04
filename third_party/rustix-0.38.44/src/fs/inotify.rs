@@ -173,6 +173,8 @@ impl<'buf, Fd: AsFd> Reader<'buf, Fd> {
     /// This is similar to `[Iterator::next`] except that it doesn't return an
     /// `Option`, because the stream doesn't have an ending. It always returns
     /// events or errors.
+    /// An invalid record discards the rest of the buffered batch and returns
+    /// [`Errno::INVAL`].
     ///
     /// If there are no events in the buffer and none ready to be read:
     ///  - If the file descriptor was opened with
@@ -194,28 +196,19 @@ impl<'buf, Fd: AsFd> Reader<'buf, Fd> {
             }
         }
 
-        let ptr = self.buf[self.offset..].as_ptr();
-
-        // SAFETY:
-        // - This data is initialized by the check above.
-        //   - Assumption: the kernel will not give us partial structs.
-        // - Assumption: the kernel uses proper alignment between structs.
-        // - The starting pointer is aligned (performed in `Reader::new`).
-        let event = unsafe { &*ptr.cast::<inotify_event>() };
-
-        self.offset += size_of::<inotify_event>() + usize::try_from(event.len).unwrap();
-
-        Ok(InotifyEvent {
-            wd: event.wd,
-            events: ReadFlags::from_bits_retain(event.mask),
-            cookie: event.cookie,
-            file_name: if event.len > 0 {
-                // SAFETY: The kernel guarantees a NUL-terminated string.
-                Some(unsafe { CStr::from_ptr(event.name.as_ptr().cast()) })
-            } else {
-                None
-            },
-        })
+        let bytes = &self.buf[self.offset..self.initialized];
+        // SAFETY: A successful read initializes this range; no other bytes are used.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
+        let (event, used) = match decode_event(bytes) {
+            Some(parsed) => parsed,
+            None => {
+                self.offset = self.initialized;
+                return Err(Errno::INVAL);
+            }
+        };
+        self.offset += used;
+        Ok(event)
     }
 
     /// Returns true if the internal buffer is empty and will be refilled when
@@ -225,4 +218,36 @@ impl<'buf, Fd: AsFd> Reader<'buf, Fd> {
     pub fn is_buffer_empty(&self) -> bool {
         self.offset >= self.initialized
     }
+}
+
+// Reader accepts any AsFd. Validate each record independently rather than
+// relying on inotify's guarantees about initialized lengths and alignment.
+#[allow(unsafe_code)]
+fn decode_event(bytes: &[u8]) -> Option<(InotifyEvent<'_>, usize)> {
+    let header_len = size_of::<inotify_event>();
+    if bytes.len() < header_len {
+        return None;
+    }
+    let (header, payload) = bytes.split_at(header_len);
+    // SAFETY: The complete header is initialized. The fixed fields contain
+    // only integers, and the flexible array has size zero.
+    let event = unsafe { header.as_ptr().cast::<inotify_event>().read_unaligned() };
+    let len = usize::try_from(event.len).ok()?;
+    let name = payload.get(..len)?;
+    let file_name = if name.is_empty() {
+        None
+    } else {
+        let terminator = name.iter().position(|&byte| byte == 0)?;
+        Some(CStr::from_bytes_with_nul(&name[..=terminator]).ok()?)
+    };
+    let used = header.len() + len;
+    Some((
+        InotifyEvent {
+            wd: event.wd,
+            events: ReadFlags::from_bits_retain(event.mask),
+            cookie: event.cookie,
+            file_name,
+        },
+        used,
+    ))
 }

@@ -5,6 +5,7 @@ use crate::traits::{Lerp, Pixel, Primitive};
 use crate::{GenericImage, GenericImageView, SubImage};
 
 pub use self::sample::FilterType;
+pub(crate) use self::sample::resize_region;
 
 pub use self::sample::FilterType::{CatmullRom, Gaussian, Lanczos3, Nearest, Triangle};
 
@@ -27,6 +28,9 @@ pub use self::colorops::{
 };
 
 mod affine;
+#[cfg(test)]
+#[path = "../../tests/audit_imageops.rs"]
+mod audit_imageops;
 // Public only because of Rust bug:
 // https://github.com/rust-lang/rust/issues/18241
 pub mod colorops;
@@ -37,6 +41,11 @@ mod sample;
 pub use fast_blur::fast_blur;
 pub(crate) use sample::gaussian_blur_dyn_image;
 pub use sample::{blur_advanced, GaussianBlurParameters};
+
+fn is_float_sample<S: Primitive>() -> bool {
+    // Primitive's nominal float color range is 0..=1; integers use their type range.
+    S::DEFAULT_MAX_VALUE == S::one()
+}
 
 /// Return a mutable view into an image
 /// The coordinates set the position of the top left corner of the crop.
@@ -243,7 +252,7 @@ where
     }
 }
 
-/// Tile an image by repeating it multiple times
+/// Tile an image by repeating it multiple times. An empty tile leaves the image unchanged.
 ///
 /// # Examples
 /// ```no_run
@@ -260,14 +269,18 @@ where
     I: GenericImage,
     J: GenericImageView<Pixel = I::Pixel>,
 {
-    for x in (0..bottom.width()).step_by(top.width() as usize) {
-        for y in (0..bottom.height()).step_by(top.height() as usize) {
+    let (tile_width, tile_height) = top.dimensions();
+    if tile_width == 0 || tile_height == 0 {
+        return;
+    }
+    for x in (0..bottom.width()).step_by(tile_width as usize) {
+        for y in (0..bottom.height()).step_by(tile_height as usize) {
             overlay(bottom, top, i64::from(x), i64::from(y));
         }
     }
 }
 
-/// Fill the image with a linear vertical gradient
+/// Fill the image with a linear vertical gradient. A single row receives `start`.
 ///
 /// This function assumes a linear color space.
 ///
@@ -287,20 +300,29 @@ where
     P: Pixel<Subpixel = S> + 'static,
     S: Primitive + Lerp + 'static,
 {
-    for y in 0..img.height() {
-        let pixel = start.map2(stop, |a, b| {
-            let y = <S::Ratio as num_traits::NumCast>::from(y).unwrap();
-            let height = <S::Ratio as num_traits::NumCast>::from(img.height() - 1).unwrap();
-            S::lerp(a, b, y / height)
-        });
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
 
-        for x in 0..img.width() {
+    for y in 0..height {
+        let pixel = if height == 1 {
+            *start
+        } else {
+            start.map2(stop, |a, b| {
+                let y = <S::Ratio as num_traits::NumCast>::from(y).unwrap();
+                let end = <S::Ratio as num_traits::NumCast>::from(height - 1).unwrap();
+                S::lerp(a, b, y / end)
+            })
+        };
+
+        for x in 0..width {
             img.put_pixel(x, y, pixel);
         }
     }
 }
 
-/// Fill the image with a linear horizontal gradient
+/// Fill the image with a linear horizontal gradient. A single column receives `start`.
 ///
 /// This function assumes a linear color space.
 ///
@@ -320,14 +342,23 @@ where
     P: Pixel<Subpixel = S> + 'static,
     S: Primitive + Lerp + 'static,
 {
-    for x in 0..img.width() {
-        let pixel = start.map2(stop, |a, b| {
-            let x = <S::Ratio as num_traits::NumCast>::from(x).unwrap();
-            let width = <S::Ratio as num_traits::NumCast>::from(img.width() - 1).unwrap();
-            S::lerp(a, b, x / width)
-        });
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
 
-        for y in 0..img.height() {
+    for x in 0..width {
+        let pixel = if width == 1 {
+            *start
+        } else {
+            start.map2(stop, |a, b| {
+                let x = <S::Ratio as num_traits::NumCast>::from(x).unwrap();
+                let end = <S::Ratio as num_traits::NumCast>::from(width - 1).unwrap();
+                S::lerp(a, b, x / end)
+            })
+        };
+
+        for y in 0..height {
             img.put_pixel(x, y, pixel);
         }
     }
@@ -545,28 +576,24 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "tiff")]
     fn fast_blur_approximates_gaussian_blur_well() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/images/tiff/testsuite/rgb-3c-16b.tiff"
-        );
-        let image = crate::open(path).unwrap();
-        let image_blurred_gauss = image
-            .blur_advanced(GaussianBlurParameters::new_from_sigma(50.0))
-            .to_rgb8();
-        let image_blurred_gauss_samples = image_blurred_gauss.as_flat_samples();
-        let image_blurred_gauss_bytes = image_blurred_gauss_samples.as_slice();
-        let image_blurred_fast = image.fast_blur(50.0).to_rgb8();
-        let image_blurred_fast_samples = image_blurred_fast.as_flat_samples();
-        let image_blurred_fast_bytes = image_blurred_fast_samples.as_slice();
+        let image = RgbImage::from_fn(97, 101, |x, y| {
+            Rgb([if x < 43 { 0 } else { 255 }, (x + y) as u8, 0])
+        });
+        let reference = blur(&image, 7.0);
+        let fast = fast_blur(&image, 7.0);
 
-        let error = image_blurred_gauss_bytes
-            .iter()
-            .zip(image_blurred_fast_bytes.iter())
-            .map(|(a, b)| (f32::from(*a) - f32::from(*b)) / f32::from(*a))
-            .sum::<f32>()
-            / (image_blurred_gauss_bytes.len() as f32);
-        assert!(error < 0.05);
+        // Absolute errors neither cancel nor depend on the reference sample being nonzero.
+        let mut total_error = [0u32; 3];
+        for (reference, fast) in reference.pixels().zip(fast.pixels()) {
+            for c in 0..3 {
+                let error = reference[c].abs_diff(fast[c]);
+                assert!(error <= 16, "channel {c} absolute error {error}");
+                total_error[c] += u32::from(error);
+            }
+        }
+        for error in total_error {
+            assert!(error <= 3 * image.width() * image.height());
+        }
     }
 }

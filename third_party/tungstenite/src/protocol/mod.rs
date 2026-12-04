@@ -10,7 +10,7 @@ pub use self::{frame::CloseFrame, message::Message};
 use self::{
     frame::{
         coding::{CloseCode, Control as OpCtl, Data as OpData, OpCode},
-        Fragment, Frame, FrameCodec,
+        retry_interrupted, Fragment, Frame, FrameCodec,
     },
     message::{IncompleteMessage, MessageType},
 };
@@ -60,7 +60,8 @@ pub struct WebSocketConfig {
     ///
     /// Note: [`flush`](WebSocket::flush) will always fully write the buffer regardless.
     pub write_buffer_size: usize,
-    /// The max size of the write buffer in bytes. Setting this can provide backpressure
+    /// The max size of the application write buffer in bytes. A bounded queued Pong or Close
+    /// is flushed separately. Setting this can provide backpressure
     /// in the case the write buffer is filling up due to write errors.
     /// The default value is unlimited.
     ///
@@ -86,7 +87,8 @@ pub struct WebSocketConfig {
     /// some popular libraries that are sending unmasked frames, ignoring the RFC.
     /// By default this option is set to `false`, i.e. according to RFC 6455.
     pub accept_unmasked_frames: bool,
-    /// Configuration for optional extensions to the base websocket protocol.
+    /// Construction and negotiation configuration for optional extensions to the base websocket protocol.
+    /// Extensions cannot be changed on an established connection.
     ///
     /// Some extensions may require optional features to be enabled at build
     /// time to be supported.
@@ -188,8 +190,9 @@ impl<Stream> WebSocket<Stream> {
         config: Option<WebSocketConfig>,
         extensions: Extensions,
     ) -> Self {
-        let mut context = WebSocketContext::new(role, config);
-        context.extensions = extensions;
+        let conf = config.unwrap_or_default();
+        let context =
+            WebSocketContext::_new(role, FrameCodec::new(conf.read_buffer_size), conf, extensions);
         WebSocket { socket: stream, context }
     }
 
@@ -207,7 +210,10 @@ impl<Stream> WebSocket<Stream> {
         role: Role,
         config: Option<WebSocketConfig>,
     ) -> Self {
-        Self::from_partially_read_with_extensions(stream, part, role, config, Extensions::default())
+        WebSocket {
+            socket: stream,
+            context: WebSocketContext::from_partially_read(part, role, config),
+        }
     }
 
     pub(crate) fn from_partially_read_with_extensions(
@@ -239,10 +245,12 @@ impl<Stream> WebSocket<Stream> {
         &mut self.socket
     }
 
-    /// Change the configuration.
+    /// Change the configuration without changing negotiated extensions.
+    /// A read-buffer size change applies to future transport reads; pending input is retained.
     ///
     /// # Panics
-    /// Panics if config is invalid e.g. `max_write_buffer_size <= write_buffer_size`.
+    /// Panics if the callback changes extension configuration or produces an invalid config
+    /// (e.g. `max_write_buffer_size <= write_buffer_size`).
     pub fn set_config(&mut self, set_func: impl FnOnce(&mut WebSocketConfig)) {
         self.context.set_config(set_func);
     }
@@ -273,7 +281,8 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     ///
     /// This will also queue responses to ping and close messages. These responses
     /// will be written and flushed on the next call to [`read`](Self::read),
-    /// [`write`](Self::write) or [`flush`](Self::flush).
+    /// [`write`](Self::write) or [`flush`](Self::flush). A blocking transport
+    /// may block while sending those responses.
     ///
     /// # Closing the connection
     /// When the remote endpoint decides to close the connection this will return
@@ -284,6 +293,19 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     /// is returned. Once that happens it is safe to drop the underlying connection.
     pub fn read(&mut self) -> Result<Message> {
         self.context.read(&mut self.socket)
+    }
+
+    /// Read with a cooperative frame budget for asynchronous transport adapters.
+    ///
+    /// `Ok(None)` means the budget expired before a complete message arrived.
+    /// The adapter must yield and schedule another poll. I/O readiness errors
+    /// are reported separately, and any partial message is retained.
+    #[doc(hidden)]
+    pub fn read_with_frame_budget(
+        &mut self,
+        frames: std::num::NonZeroUsize,
+    ) -> Result<Option<Message>> {
+        self.context.read_internal(&mut self.socket, Some(frames.get()))
     }
 
     /// Writes and immediately flushes a message.
@@ -326,7 +348,7 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     ///   error on your part.
     /// - [`Error::Io`] is returned if the underlying connection returns an error
     ///   (consider these fatal except for WouldBlock).
-    /// - [`Error::Capacity`] if your message size is bigger than the configured max message size.
+    /// The configured [`WebSocketConfig::max_message_size`] applies only to incoming messages.
     pub fn write(&mut self, message: Message) -> Result<()> {
         self.context.write(&mut self.socket, message)
     }
@@ -476,15 +498,25 @@ impl WebSocketContext {
         }
     }
 
-    /// Change the configuration.
+    /// Change the configuration without changing negotiated extensions.
+    /// A read-buffer size change applies to future transport reads; pending input is retained.
     ///
     /// # Panics
-    /// Panics if config is invalid e.g. `max_write_buffer_size <= write_buffer_size`.
+    /// Panics if the callback changes extension configuration or produces an invalid config
+    /// (e.g. `max_write_buffer_size <= write_buffer_size`).
     pub fn set_config(&mut self, set_func: impl FnOnce(&mut WebSocketConfig)) {
-        set_func(&mut self.config);
-        self.config.assert_valid();
-        self.frame.set_max_out_buffer_len(self.config.max_write_buffer_size);
-        self.frame.set_out_buffer_write_len(self.config.write_buffer_size);
+        let mut config = self.config;
+        set_func(&mut config);
+        config.assert_valid();
+        #[cfg(feature = "deflate")]
+        assert_eq!(
+            config.extensions.permessage_deflate, self.config.extensions.permessage_deflate,
+            "extensions cannot change on an established WebSocket"
+        );
+        self.frame.set_in_buffer_read_len(config.read_buffer_size);
+        self.frame.set_max_out_buffer_len(config.max_write_buffer_size);
+        self.frame.set_out_buffer_write_len(config.write_buffer_size);
+        self.config = config;
     }
 
     /// Read the configuration.
@@ -509,36 +541,64 @@ impl WebSocketContext {
 
     /// Read a message from the provided stream, if possible.
     ///
-    /// This function sends pong and close responses automatically.
-    /// However, it never blocks on write.
+    /// This function can write and flush automatic pong or close responses.
+    /// A blocking transport may block while sending those responses.
     pub fn read<Stream>(&mut self, stream: &mut Stream) -> Result<Message>
     where
         Stream: Read + Write,
     {
-        // Do not read from already closed connections.
+        self.read_internal(stream, None).map(|message| {
+            message.expect("unlimited read can only return a message or an error")
+        })
+    }
+
+    fn read_internal<Stream: Read + Write>(
+        &mut self,
+        stream: &mut Stream,
+        mut remaining_frames: Option<usize>,
+    ) -> Result<Option<Message>> {
         self.state.check_not_terminated()?;
 
         loop {
-            if self.additional_send.is_some() || self.unflushed_additional {
+            if self.additional_send.is_some()
+                || self.unflushed_additional
+                || (self.role == Role::Server && !self.state.can_read())
+            {
                 // Since we may get ping or close, we need to reply to the messages even during read.
                 match self.flush(stream) {
                     Ok(_) => {}
-                    Err(Error::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    Err(Error::Io(err))
+                        if err.kind() == io::ErrorKind::WouldBlock && self.state.can_read() =>
+                    {
                         // If blocked continue reading, but try again later
                         self.unflushed_additional = true;
                     }
                     Err(err) => return Err(err),
                 }
-            } else if self.role == Role::Server && !self.state.can_read() {
-                self.state = WebSocketState::Terminated;
-                return Err(Error::ConnectionClosed);
             }
 
             // If we get here, either write blocks or we have nothing to write.
             // Thus if read blocks, just let it return WouldBlock.
             if let Some(message) = self.read_message_frame(stream)? {
-                trace!("Received message {message}");
-                return Ok(message);
+                trace!(
+                    "received message: kind={}, payload_len={}",
+                    match &message {
+                        Message::Text(_) => "text",
+                        Message::Binary(_) => "binary",
+                        Message::Ping(_) => "ping",
+                        Message::Pong(_) => "pong",
+                        Message::Close(_) => "close",
+                        Message::Frame(_) => "frame",
+                    },
+                    message.len()
+                );
+                return Ok(Some(message));
+            }
+            if let Some(remaining) = &mut remaining_frames {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -565,9 +625,11 @@ impl WebSocketContext {
             return Err(Error::Protocol(ProtocolError::SendAfterClosing));
         }
 
+        let mut used_compressor = false;
         let mut prepare_data_frame = |data, opdata, fragment| -> Result<Frame, ProtocolError> {
             let is_final = fragment == Fragment::Final;
             if let Some(compressor) = self.extensions.per_message_compressor() {
+                used_compressor = true;
                 let compressed = compressor(&data, fragment)?;
                 return Ok(Frame::compressed_message(compressed, opdata, is_final));
             }
@@ -579,12 +641,33 @@ impl WebSocketContext {
             Message::Binary(data) => prepare_data_frame(data, OpData::Binary, Fragment::Final)?,
             Message::Ping(data) => Frame::ping(data),
             Message::Pong(data) => {
-                self.set_additional(Frame::pong(data));
-                // Note: user pongs can be user flushed so no need to flush here
-                return self._write(stream, None).map(|_| ());
+                let frame = Frame::pong(data);
+                Self::validate_control_frame(&frame)?;
+                self.set_additional(frame);
+                // Try to write this now, but don't eagerly flush a manual Pong.
+                // Keep it pending if the write buffer is full.
+                let pong = self.additional_send.take().expect("queued pong");
+                return match self.buffer_frame(stream, pong) {
+                    Err(Error::WriteBufferFull(message)) => {
+                        let Message::Frame(pong) = *message else { unreachable!() };
+                        self.set_additional(pong);
+                        Ok(())
+                    }
+                    result => result,
+                };
             }
             Message::Close(code) => return self.close(stream, code),
             Message::Frame(frame) => match frame.header().opcode {
+                OpCode::Control(control) => {
+                    Self::validate_control_frame(&frame)?;
+                    if control == OpCtl::Close {
+                        return self.close(stream, frame.into_close()?);
+                    }
+                    frame
+                }
+                OpCode::Data(OpData::Reserved(opcode)) => {
+                    return Err(ProtocolError::UnknownDataFrameType(opcode).into());
+                }
                 OpCode::Data(opcode) if frame.should_encode_extensions() => {
                     let fragment =
                         if frame.header().is_final { Fragment::Final } else { Fragment::More };
@@ -594,8 +677,16 @@ impl WebSocketContext {
             },
         };
 
-        let should_flush = self._write(stream, Some(frame))?;
-        if should_flush {
+        if let Err(err) = self.buffer_frame(stream, frame) {
+            if used_compressor && matches!(err, Error::WriteBufferFull(_)) {
+                // The peer will not see these bytes unless the caller explicitly retries.
+                // Each accepted fragment is byte-aligned by a sync flush, so starting from
+                // an empty compressor history cannot introduce an invalid reference.
+                self.extensions.reset_message_compressor();
+            }
+            return Err(err);
+        }
+        if self.additional_send.is_some() || self.unflushed_additional {
             self.flush(stream)?;
         }
         Ok(())
@@ -610,81 +701,59 @@ impl WebSocketContext {
     where
         Stream: Read + Write,
     {
-        self._write(stream, None)?;
+        self.state.check_not_terminated()?;
+        // Drain older data first. Allow one bounded protocol control frame independently
+        // of the user-data write cap, even when that cap is smaller than a Ping or Close.
         self.frame.write_out_buffer(stream)?;
-        stream.flush()?;
+        if let Some(additional) = self.additional_send.take() {
+            self.unflushed_additional = true;
+            let additional = self.prepare_frame_for_send(additional);
+            self.frame.queue_frame(additional);
+            self.frame.write_out_buffer(stream)?;
+        }
+        retry_interrupted(|| stream.flush())?;
         self.unflushed_additional = false;
+
+        // RFC 6455: the server closes the transport once both close frames are exchanged.
+        if self.role == Role::Server && !self.state.can_read() {
+            self.state = WebSocketState::Terminated;
+            return Err(Error::ConnectionClosed);
+        }
         Ok(())
     }
 
-    /// Writes any data in the out_buffer, `additional_send` and given `data`.
-    ///
-    /// Does **not** flush.
-    ///
-    /// Returns true if the write contents indicate we should flush immediately.
-    fn _write<Stream>(&mut self, stream: &mut Stream, data: Option<Frame>) -> Result<bool>
-    where
-        Stream: Read + Write,
-    {
-        if let Some(data) = data {
-            self.buffer_frame(stream, data)?;
-        }
-
-        // Upon receipt of a Ping frame, an endpoint MUST send a Pong frame in
-        // response, unless it already received a Close frame. It SHOULD
-        // respond with Pong frame as soon as is practical. (RFC 6455)
-        let should_flush = if let Some(msg) = self.additional_send.take() {
-            trace!("Sending pong/close");
-            match self.buffer_frame(stream, msg) {
-                Err(Error::WriteBufferFull(msg)) => {
-                    // if an system message would exceed the buffer put it back in
-                    // `additional_send` for retry. Otherwise returning this error
-                    // may not make sense to the user, e.g. calling `flush`.
-                    if let Message::Frame(msg) = *msg {
-                        self.set_additional(msg);
-                        false
-                    } else {
-                        unreachable!()
-                    }
-                }
-                Err(err) => return Err(err),
-                Ok(_) => true,
-            }
-        } else {
-            self.unflushed_additional
-        };
-
-        // If we're closing and there is nothing to send anymore, we should close the connection.
-        if self.role == Role::Server && !self.state.can_read() {
-            // The underlying TCP connection, in most normal cases, SHOULD be closed
-            // first by the server, so that it holds the TIME_WAIT state and not the
-            // client (as this would prevent it from re-opening the connection for 2
-            // maximum segment lifetimes (2MSL), while there is no corresponding
-            // server impact as a TIME_WAIT connection is immediately reopened upon
-            // a new SYN with a higher seq number). (RFC 6455)
-            self.frame.write_out_buffer(stream)?;
-            self.state = WebSocketState::Terminated;
-            Err(Error::ConnectionClosed)
-        } else {
-            Ok(should_flush)
-        }
-    }
-
-    /// Close the connection.
-    ///
-    /// This function guarantees that the close frame will be queued.
-    /// There is no need to call it again. Calling this function is
-    /// the same as calling `send(Message::Close(..))`.
+    /// Close the connection, retaining the Close frame across transport backpressure.
     pub fn close<Stream>(&mut self, stream: &mut Stream, code: Option<CloseFrame>) -> Result<()>
     where
         Stream: Read + Write,
     {
         if let WebSocketState::Active = self.state {
-            self.state = WebSocketState::ClosedByUs;
+            if code.as_ref().is_some_and(|close| !close.code.is_allowed()) {
+                return Err(ProtocolError::InvalidCloseSequence.into());
+            }
             let frame = Frame::close(code);
-            self._write(stream, Some(frame))?;
+            Self::validate_control_frame(&frame)?;
+            self.set_additional(frame);
+            self.state = WebSocketState::ClosedByUs;
         }
         self.flush(stream)
+    }
+
+    fn validate_control_frame(frame: &Frame) -> Result<()> {
+        let header = frame.header();
+        if !header.is_final {
+            return Err(ProtocolError::FragmentedControlFrame.into());
+        }
+        if frame.payload().len() > 125 {
+            return Err(ProtocolError::ControlFrameTooBig.into());
+        }
+        if header.rsv1 || header.rsv2 || header.rsv3 {
+            return Err(ProtocolError::NonZeroReservedBits.into());
+        }
+        if let OpCode::Control(OpCtl::Reserved(opcode)) = header.opcode {
+            return Err(ProtocolError::UnknownControlFrameType(opcode).into());
+        }
+        Ok(())
     }
 
     /// Try to decode one message frame. May return None.
@@ -694,7 +763,7 @@ impl WebSocketContext {
             .read_frame(
                 stream,
                 self.config.max_frame_size,
-                matches!(self.role, Role::Server),
+                Some(self.role),
                 self.config.accept_unmasked_frames,
             )
             .check_connection_reset(self.state)?
@@ -743,12 +812,13 @@ impl WebSocketContext {
                 let message_max = self.config.max_message_size.unwrap_or(usize::MAX);
 
                 move |bytes, is_final| {
-                    let decompress_limit = message_max.saturating_sub(incomplete_len);
+                    check_max_size(incomplete_len, Some(message_max))?;
+                    let decompress_limit = message_max - incomplete_len;
 
                     f(bytes, is_final, decompress_limit).map_err(|e| match e {
                         DecompressionError::SizeLimitReached => {
                             Error::Capacity(CapacityError::MessageTooLong {
-                                size: incomplete_len.saturating_add(decompress_limit),
+                                size: message_max.saturating_add(1), // First byte over the limit.
                                 max_size: message_max,
                             })
                         }
@@ -762,23 +832,10 @@ impl WebSocketContext {
             (hdr.rsv1, decompressor_with_size_limit)
         };
 
-        if self.role == Role::Client && frame.is_masked() {
-            // A client MUST close a connection if it detects a masked frame. (RFC 6455)
-            return Err(Error::Protocol(ProtocolError::MaskedFrameFromServer));
-        }
-
         match frame.header().opcode {
             OpCode::Control(ctl) => {
                 drop(decompressor);
                 match ctl {
-                    // All control frames MUST have a payload length of 125 bytes or less
-                    // and MUST NOT be fragmented. (RFC 6455)
-                    _ if !frame.header().is_final => {
-                        Err(Error::Protocol(ProtocolError::FragmentedControlFrame))
-                    }
-                    _ if frame.payload().len() > 125 => {
-                        Err(Error::Protocol(ProtocolError::ControlFrameTooBig))
-                    }
                     // Per RFC 7692:
                     //
                     //   An endpoint MUST NOT set the "Per-Message
@@ -807,6 +864,16 @@ impl WebSocketContext {
             OpCode::Data(data) => {
                 let fin = frame.header().is_final;
                 let payload = frame.into_payload();
+
+                match (data, self.incomplete.is_some()) {
+                    (OpData::Continue, false) => {
+                        return Err(ProtocolError::UnexpectedContinueFrame.into())
+                    }
+                    (OpData::Text | OpData::Binary, true) => {
+                        return Err(ProtocolError::ExpectedFragment(data).into())
+                    }
+                    _ => {}
+                }
 
                 let decompressor = match data {
                     OpData::Continue => {
@@ -892,7 +959,10 @@ impl WebSocketContext {
     /// Received a close frame. Tells if we need to return a close frame to the user.
     #[allow(clippy::option_option)]
     fn do_close(&mut self, close: Option<CloseFrame>) -> Option<Option<CloseFrame>> {
-        debug!("Received close frame: {close:?}");
+        debug!(
+            "received close frame: code={:?}",
+            close.as_ref().map(|frame| u16::from(frame.code))
+        );
         match self.state {
             WebSocketState::Active => {
                 self.state = WebSocketState::ClosedByPeer;
@@ -909,7 +979,7 @@ impl WebSocketContext {
                 });
 
                 let reply = Frame::close(close.clone());
-                debug!("Replying to close with {reply:?}");
+                debug!("queueing close reply");
                 self.set_additional(reply);
 
                 Some(close)
@@ -928,10 +998,15 @@ impl WebSocketContext {
     }
 
     /// Write a single frame into the write-buffer.
-    fn buffer_frame<Stream>(&mut self, stream: &mut Stream, mut frame: Frame) -> Result<()>
+    fn buffer_frame<Stream>(&mut self, stream: &mut Stream, frame: Frame) -> Result<()>
     where
         Stream: Read + Write,
     {
+        let frame = self.prepare_frame_for_send(frame);
+        self.frame.buffer_frame(stream, frame).check_connection_reset(self.state)
+    }
+
+    fn prepare_frame_for_send(&self, mut frame: Frame) -> Frame {
         match self.role {
             Role::Server => {}
             Role::Client => {
@@ -947,7 +1022,7 @@ impl WebSocketContext {
             frame.header().is_final,
             frame.payload().len()
         );
-        self.frame.buffer_frame(stream, frame).check_connection_reset(self.state)
+        frame
     }
 
     /// Replace `additional_send` if it is currently a `Pong` message.
@@ -1028,3 +1103,71 @@ impl<T> CheckConnectionReset for Result<T> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[derive(Default)]
+    struct Transport {
+        incoming: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+        flushed: Vec<u8>,
+        block_write_once: bool,
+        block_flush_once: bool,
+    }
+
+    impl Read for Transport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.incoming.read(buf)
+        }
+    }
+
+    impl Write for Transport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.block_write_once) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.written.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if std::mem::take(&mut self.block_flush_once) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.flushed.append(&mut self.written);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn automatic_close_survives_backpressure_and_reaches_the_transport() {
+        // Generate the valid masked client Close through the actual codec.
+        let mut client = WebSocket::from_raw_socket(Transport::default(), Role::Client, None);
+        let close = CloseFrame {
+            code: CloseCode::from(1014),
+            reason: Utf8Bytes::from_static("gateway"),
+        };
+        client.close(Some(close.clone())).unwrap();
+        let mut server = WebSocket::from_raw_socket(
+            Transport {
+                incoming: Cursor::new(client.get_ref().flushed.clone()),
+                block_write_once: true,
+                block_flush_once: true,
+                ..Transport::default()
+            },
+            Role::Server,
+            Some(WebSocketConfig::default().write_buffer_size(0).max_write_buffer_size(1)),
+        );
+        assert_eq!(server.read().unwrap(), Message::Close(Some(close.clone())));
+        for _ in 0..2 {
+            assert!(matches!(server.flush(), Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock));
+            assert!(server.get_ref().flushed.is_empty());
+        }
+        assert!(matches!(server.flush(), Err(Error::ConnectionClosed)));
+        assert!(server.get_ref().written.is_empty());
+        client.get_mut().incoming = Cursor::new(server.get_ref().flushed.clone());
+        assert_eq!(client.read().unwrap(), Message::Close(Some(close)));
+    }
+}

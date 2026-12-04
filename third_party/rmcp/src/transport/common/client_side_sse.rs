@@ -17,6 +17,15 @@ pub type BoxedSseResponse = BoxStream<'static, Result<Sse, SseError>>;
 /// Maximum raw size of one SSE event accepted from a remote server.
 pub(crate) const DEFAULT_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
 
+/// An SSE body error from a local event-size guard. Use this as the body error
+/// (or as the payload of a body `std::io::Error`) in custom adapters to signal
+/// a terminal failure rather than reconnecting.
+#[derive(Debug, Error)]
+#[error("SSE event exceeded the maximum size of {max_size} bytes")]
+pub struct SseEventTooLarge {
+    pub max_size: usize,
+}
+
 #[derive(Debug, Error)]
 enum BoundedSseStreamError {
     #[error(transparent)]
@@ -45,8 +54,10 @@ impl SseEventSizeLimiter {
         }
     }
 
-    fn observe(&mut self, chunk: &[u8]) -> Result<(), ()> {
-        for &byte in chunk {
+    /// On overflow, return the end of the last complete event in this chunk.
+    fn observe(&mut self, chunk: &[u8]) -> Result<(), usize> {
+        let mut completed = 0;
+        for (index, &byte) in chunk.iter().enumerate() {
             if self.previous_was_cr {
                 self.previous_was_cr = false;
                 if byte == b'\n' {
@@ -55,17 +66,19 @@ impl SseEventSizeLimiter {
             }
 
             match byte {
-                b'\r' => {
-                    self.finish_line()?;
-                    self.previous_was_cr = true;
+                b'\r' | b'\n' => {
+                    if self.line_size == 0 {
+                        completed = index + 1;
+                    }
+                    self.finish_line().map_err(|()| completed)?;
+                    self.previous_was_cr = byte == b'\r';
                 }
-                b'\n' => self.finish_line()?,
                 _ => {
                     if self.line_size == 0 {
                         self.line_is_comment = byte == b':';
                     }
                     self.line_size = self.line_size.saturating_add(1);
-                    self.check_limit()?;
+                    self.check_limit().map_err(|()| completed)?;
                 }
             }
         }
@@ -101,6 +114,7 @@ pin_project_lite::pin_project! {
         #[pin]
         inner: S,
         limiter: SseEventSizeLimiter,
+        size_error_pending: bool,
         failed: bool,
     }
 }
@@ -121,17 +135,29 @@ where
             return Poll::Ready(None);
         }
 
+        if *this.size_error_pending {
+            *this.failed = true;
+            return Poll::Ready(Some(Err(BoundedSseStreamError::EventTooLarge {
+                max_size: this.limiter.max_size,
+            })));
+        }
+
         match ready!(this.inner.as_mut().poll_next(cx)) {
-            Some(Ok(chunk)) => {
-                if this.limiter.observe(&chunk).is_err() {
+            Some(Ok(chunk)) => match this.limiter.observe(&chunk) {
+                Ok(()) => Poll::Ready(Some(Ok(chunk))),
+                Err(0) => {
                     *this.failed = true;
                     Poll::Ready(Some(Err(BoundedSseStreamError::EventTooLarge {
                         max_size: this.limiter.max_size,
                     })))
-                } else {
-                    Poll::Ready(Some(Ok(chunk)))
                 }
-            }
+                Err(completed) => {
+                    // Let the parser emit already complete events before
+                    // surfacing the size error, regardless of body chunking.
+                    *this.size_error_pending = true;
+                    Poll::Ready(Some(Ok(chunk.slice(..completed))))
+                }
+            },
             Some(Err(error)) => {
                 *this.failed = true;
                 Poll::Ready(Some(Err(BoundedSseStreamError::Source(Box::new(error)))))
@@ -149,6 +175,7 @@ where
     let stream = BoundedSseByteStream {
         inner: stream,
         limiter: SseEventSizeLimiter::new(max_event_size),
+        size_error_pending: false,
         failed: false,
     };
     SseStream::from_bytes_stream(stream).boxed()
@@ -158,10 +185,15 @@ fn is_event_too_large_error(error: &SseError) -> bool {
     matches!(
         error,
         SseError::Body(error)
-            if matches!(
-                error.downcast_ref::<BoundedSseStreamError>(),
-                Some(BoundedSseStreamError::EventTooLarge { .. })
-            )
+            if error.is::<SseEventTooLarge>()
+                || error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref)
+                    .is_some_and(|inner| inner.is::<SseEventTooLarge>())
+                || matches!(
+                    error.downcast_ref::<BoundedSseStreamError>(),
+                    Some(BoundedSseStreamError::EventTooLarge { .. })
+                )
     )
 }
 
@@ -237,7 +269,7 @@ impl SseRetryPolicy for ExponentialBackoff {
         // the bit width. Saturate the multiplier at `u32::MAX` and use saturating multiplication
         // for the base duration so the delay stays monotonic and panic-free instead of an
         // overflow panic (debug) or a wrapped-to-zero backoff (release).
-        let multiplier = 2u32.saturating_pow(current_times as u32);
+        let multiplier = 2u32.saturating_pow(current_times.min(u32::BITS as usize) as u32);
         let delay = self.base_duration.saturating_mul(multiplier);
         Some(match self.max_delay {
             Some(max_delay) => delay.min(max_delay),
@@ -316,6 +348,9 @@ pin_project_lite::pin_project! {
         reconnect_only_after_event_id: bool,
         last_event_id: Option<String>,
         server_retry_interval: Option<Duration>,
+        // Attempts since the last delivered JSON-RPC message, not just failed
+        // handshakes. A connection that closes immediately is not progress.
+        retry_times: usize,
         connector: R,
         #[pin]
         state: SseAutoReconnectStreamState<R::Future>,
@@ -333,8 +368,25 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            retry_times: 0,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
+        }
+    }
+
+    /// Connect the standalone stream immediately; use the same backoff and
+    /// terminal error policy as a reconnect if the first connection fails.
+    #[cfg(feature = "transport-streamable-http-client")]
+    pub fn connect(mut connector: R, retry_policy: Arc<dyn SseRetryPolicy>) -> Self {
+        let retrying = connector.retry_connection(None);
+        Self {
+            retry_policy,
+            reconnect_only_after_event_id: false,
+            last_event_id: None,
+            server_retry_interval: None,
+            retry_times: 0,
+            connector,
+            state: SseAutoReconnectStreamState::Retrying { retrying },
         }
     }
 
@@ -348,6 +400,7 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: true,
             last_event_id: None,
             server_retry_interval: None,
+            retry_times: 0,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -362,6 +415,7 @@ impl<E: std::error::Error + Send> SseAutoReconnectStream<NeverReconnect<E>> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            retry_times: 0,
             connector: NeverReconnect {
                 error: Some(error_when_reconnect),
             },
@@ -379,14 +433,12 @@ pin_project_lite::pin_project! {
             stream: BoxedSseResponse,
         },
         Retrying {
-            retry_times: usize,
             #[pin]
             retrying: F,
         },
         WaitingNextRetry {
             #[pin]
             sleep: tokio::time::Sleep,
-            retry_times: usize,
         },
         Terminated,
     }
@@ -401,9 +453,20 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        loop {
+        // Skipped frames and immediately ready reconnections must not
+        // monopolize the executor while looking for the next message.
+        const POLL_BUDGET: usize = 64;
+        for _ in 0..POLL_BUDGET {
             let mut this = self.as_mut().project();
-            // let this_state = this.state.as_mut().project()
+            let next_retry_delay = || {
+                this.retry_policy.retry(*this.retry_times).map(|interval| {
+                    match *this.server_retry_interval {
+                        Some(server_interval) if *this.retry_times == 0 => server_interval,
+                        Some(server_interval) => server_interval.max(interval),
+                        None => interval,
+                    }
+                })
+            };
             let state = this.state.as_mut().project();
             let next_state = match state {
                 SseAutoReconnectStreamStateProj::Connected { stream } => {
@@ -414,7 +477,8 @@ where
                                     Some(Duration::from_millis(new_server_retry));
                             }
                             if let Some(ref event_id) = sse.id {
-                                *this.last_event_id = Some(event_id.clone());
+                                *this.last_event_id =
+                                    (!event_id.is_empty()).then(|| event_id.clone());
                             }
                             // Only treat blank/`message` events as JSON-RPC payloads.
                             // Other control frames (endpoint, ping, etc.) are passed to
@@ -441,6 +505,7 @@ where
                                         continue;
                                     }
                                     Ok(message) => {
+                                        *this.retry_times = 0;
                                         return Poll::Ready(Some(Ok(message)));
                                     }
                                 };
@@ -449,107 +514,69 @@ where
                             }
                         }
                         Some(Err(e)) => {
-                            if is_event_too_large_error(&e) {
+                            let can_retry = !is_event_too_large_error(&e)
+                                && (!*this.reconnect_only_after_event_id
+                                    || this.last_event_id.is_some());
+                            let Some(interval) = can_retry.then(next_retry_delay).flatten() else {
                                 this.state.set(SseAutoReconnectStreamState::Terminated);
                                 return Poll::Ready(
                                     this.connector.map_fatal_stream_error(e).map(Err),
                                 );
-                            }
-                            if *this.reconnect_only_after_event_id && this.last_event_id.is_none() {
-                                this.state.set(SseAutoReconnectStreamState::Terminated);
-                                return Poll::Ready(
-                                    this.connector.map_fatal_stream_error(e).map(Err),
-                                );
-                            }
+                            };
                             this.connector
                                 .handle_stream_error(&e, this.last_event_id.as_deref());
-                            let retrying = this
-                                .connector
-                                .retry_connection(this.last_event_id.as_deref());
-                            SseAutoReconnectStreamState::Retrying {
-                                retry_times: 0,
-                                retrying,
+                            SseAutoReconnectStreamState::WaitingNextRetry {
+                                sleep: tokio::time::sleep(interval),
                             }
                         }
                         None => {
                             if *this.reconnect_only_after_event_id && this.last_event_id.is_none() {
                                 tracing::debug!(
-                                    "sse response ended before an event ID was received; cannot resume"
+                                    "sse response ended without an event ID; cannot resume"
                                 );
                                 this.state.set(SseAutoReconnectStreamState::Terminated);
                                 return Poll::Ready(None);
                             }
-                            // Per SEP-1699, a graceful stream close is
-                            // reconnectable.  If the server sent a `retry` field
-                            // we MUST wait that long before reconnecting.
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
-                            if let Some(interval) = interval {
-                                tracing::debug!(
-                                    ?interval,
-                                    "sse stream ended gracefully, reconnecting"
-                                );
-                                SseAutoReconnectStreamState::WaitingNextRetry {
-                                    sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
-                                }
-                            } else {
-                                tracing::debug!("sse stream terminated, no reconnect policy");
+                            // Per SEP-1699, a graceful stream close is reconnectable.
+                            let Some(interval) = next_retry_delay() else {
+                                this.state.set(SseAutoReconnectStreamState::Terminated);
                                 return Poll::Ready(None);
+                            };
+                            tracing::debug!(?interval, "sse stream ended gracefully, reconnecting");
+                            SseAutoReconnectStreamState::WaitingNextRetry {
+                                sleep: tokio::time::sleep(interval),
                             }
                         }
                     }
                 }
-                SseAutoReconnectStreamStateProj::Retrying {
-                    retry_times,
-                    retrying,
-                } => {
-                    let retry_result = ready!(retrying.poll(cx));
-                    match retry_result {
+                SseAutoReconnectStreamStateProj::Retrying { retrying } => {
+                    match ready!(retrying.poll(cx)) {
                         Ok(new_stream) => {
                             SseAutoReconnectStreamState::Connected { stream: new_stream }
                         }
                         Err(e) => {
                             tracing::debug!("retry sse stream error: {e}");
-                            if let ReconnectErrorDisposition::Terminate =
+                            if let ReconnectErrorDisposition::Retry =
                                 this.connector.classify_reconnect_error(&e)
+                                && let Some(interval) = next_retry_delay()
                             {
-                                this.state.set(SseAutoReconnectStreamState::Terminated);
-                                return Poll::Ready(Some(Err(e)));
-                            }
-                            *retry_times += 1;
-                            if let Some(interval) = this.retry_policy.retry(*retry_times) {
-                                let interval = this
-                                    .server_retry_interval
-                                    .map(|server_retry_interval| {
-                                        server_retry_interval.max(interval)
-                                    })
-                                    .unwrap_or(interval);
-                                let sleep = tokio::time::sleep(interval);
                                 SseAutoReconnectStreamState::WaitingNextRetry {
-                                    sleep,
-                                    retry_times: *retry_times,
+                                    sleep: tokio::time::sleep(interval),
                                 }
                             } else {
-                                tracing::error!("sse stream error: {e}, max retry times reached");
                                 this.state.set(SseAutoReconnectStreamState::Terminated);
                                 return Poll::Ready(Some(Err(e)));
                             }
                         }
                     }
                 }
-                SseAutoReconnectStreamStateProj::WaitingNextRetry { sleep, retry_times } => {
+                SseAutoReconnectStreamStateProj::WaitingNextRetry { sleep } => {
                     ready!(sleep.poll(cx));
+                    *this.retry_times = this.retry_times.saturating_add(1);
                     let retrying = this
                         .connector
                         .retry_connection(this.last_event_id.as_deref());
-                    let retry_times = *retry_times;
-                    SseAutoReconnectStreamState::Retrying {
-                        retry_times,
-                        retrying,
-                    }
+                    SseAutoReconnectStreamState::Retrying { retrying }
                 }
                 SseAutoReconnectStreamStateProj::Terminated => {
                     return Poll::Ready(None);
@@ -558,6 +585,8 @@ where
             // update the state
             this.state.set(next_state);
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -624,6 +653,24 @@ mod tests {
             (first.data.as_deref(), second.data.as_deref()),
             (Some("a"), Some("b"))
         );
+    }
+
+    #[tokio::test]
+    async fn valid_prefix_precedes_oversize_error_at_every_split() {
+        let input = Bytes::from_static(b"data: okay\r\n\r\ndata: aaaaaaaaaaaaaaaaaaaa\r\n\r\n");
+        for split in 0..=input.len() {
+            let source = futures::stream::iter([
+                Ok::<_, std::io::Error>(input.slice(..split)),
+                Ok(input.slice(split..)),
+            ]);
+            let mut stream = bounded_sse_stream(source, 16);
+            let event = stream.next().await.unwrap().unwrap();
+            assert_eq!(event.data.as_deref(), Some("okay"), "split={split}");
+            assert!(is_event_too_large_error(
+                &stream.next().await.unwrap().unwrap_err()
+            ));
+            assert!(stream.next().await.is_none());
+        }
     }
 
     #[tokio::test]
@@ -757,6 +804,167 @@ mod tests {
             matches!(result, Some(Err(TestReconnectError::Sse(_))))
                 && attempts.load(Ordering::Relaxed) == 0
         );
+    }
+
+    #[tokio::test]
+    async fn io_wrapped_custom_size_error_is_terminal() {
+        let source = futures::stream::iter([Err::<Bytes, _>(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            SseEventTooLarge { max_size: 8 },
+        ))]);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stream = SseAutoReconnectStream::new(
+            SseStream::from_bytes_stream(source).boxed(),
+            CountingReconnect {
+                attempts: attempts.clone(),
+            },
+            Arc::new(FixedInterval {
+                max_times: Some(1),
+                duration: Duration::ZERO,
+            }),
+        );
+        let mut stream = std::pin::pin!(stream);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(TestReconnectError::Sse(_)))
+        ));
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        assert!(stream.next().await.is_none());
+    }
+
+    fn connection_reset() -> SseError {
+        SseError::Body(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        )))
+    }
+
+    struct ResettingReconnect {
+        attempts: Arc<std::sync::Mutex<Vec<(tokio::time::Instant, Option<String>)>>>,
+    }
+
+    impl SseStreamReconnect for ResettingReconnect {
+        type Error = TestReconnectError;
+        type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+        fn retry_connection(&mut self, last_event_id: Option<&str>) -> Self::Future {
+            self.attempts.lock().unwrap().push((
+                tokio::time::Instant::now(),
+                last_event_id.map(str::to_owned),
+            ));
+            futures::future::ready(Ok(futures::stream::iter([Err(connection_reset())]).boxed()))
+        }
+
+        fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+            Some(TestReconnectError::Sse(error))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_errors_respect_server_delay_and_retry_budget() {
+        for max_times in [0, 2] {
+            let attempts = Default::default();
+            let first = Sse::default().retry(5_000);
+            let stream = SseAutoReconnectStream::new(
+                futures::stream::iter([Ok(first), Err(connection_reset())]).boxed(),
+                ResettingReconnect {
+                    attempts: Arc::clone(&attempts),
+                },
+                Arc::new(FixedInterval {
+                    max_times: Some(max_times),
+                    duration: Duration::from_secs(1),
+                }),
+            );
+            let start = tokio::time::Instant::now();
+            let mut stream = std::pin::pin!(stream);
+            assert!(matches!(
+                stream.next().await,
+                Some(Err(TestReconnectError::Sse(_)))
+            ));
+            assert!(stream.next().await.is_none());
+            let attempts = attempts.lock().unwrap();
+            assert_eq!(attempts.len(), max_times);
+            for (index, (instant, _)) in attempts.iter().enumerate() {
+                assert_eq!(
+                    *instant - start,
+                    Duration::from_secs(5 * (index as u64 + 1))
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_id_resets_resume_cursor() {
+        for initial in [None, Some("previous")] {
+            for resume_only in [false, true] {
+                let attempts = Default::default();
+                let events = initial
+                    .into_iter()
+                    .map(|id| Ok(Sse::default().id(id)))
+                    .chain([Ok(Sse::default().id(""))]);
+                let stream = futures::stream::iter(events).boxed();
+                let connector = ResettingReconnect {
+                    attempts: Arc::clone(&attempts),
+                };
+                let policy = Arc::new(FixedInterval {
+                    max_times: Some(1),
+                    duration: Duration::ZERO,
+                });
+                let stream = if resume_only {
+                    SseAutoReconnectStream::new_after_event_id(stream, connector, policy)
+                } else {
+                    SseAutoReconnectStream::new(stream, connector, policy)
+                };
+                let mut stream = std::pin::pin!(stream);
+                let result = stream.next().await;
+                let attempts = attempts.lock().unwrap();
+                if resume_only {
+                    assert!(result.is_none());
+                    assert!(attempts.is_empty());
+                } else {
+                    assert!(matches!(result, Some(Err(TestReconnectError::Sse(_)))));
+                    assert_eq!(attempts.len(), 1);
+                    assert_eq!(attempts[0].1, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_ready_frames_yield_and_wake() {
+        struct WakeCounter(Arc<AtomicUsize>);
+        impl futures::task::ArcWake for WakeCounter {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_from_stream = Arc::clone(&reads);
+        let source = futures::stream::poll_fn(move |_| {
+            let i = reads_from_stream.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready((i < 128).then(|| Ok(Sse::default().event("ping"))))
+        });
+        let stream = SseAutoReconnectStream::new(
+            source.boxed(),
+            CountingReconnect { attempts },
+            Arc::new(NeverRetry),
+        );
+        let mut stream = std::pin::pin!(stream);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::new(WakeCounter(Arc::clone(&wakes)));
+        let waker = futures::task::waker_ref(&counter);
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+        assert!(reads.load(Ordering::Relaxed) < 128);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            stream.as_mut().poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 
     #[tokio::test]
@@ -900,6 +1108,15 @@ mod tests {
             );
             previous = delay;
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn exponential_backoff_exponent_does_not_wrap() {
+        let policy = ExponentialBackoff::default();
+        let limit = u32::MAX as usize;
+        assert_eq!(policy.retry(limit), policy.retry(limit + 1));
+        assert_eq!(policy.retry(limit), policy.retry(usize::MAX));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Structural negation of a canonical node.
 use std::sync::Arc;
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 
 use serde_json::{Number, Value};
 
@@ -21,9 +21,9 @@ use crate::{
     JsonType, JsonTypeSet,
 };
 
-/// Resolutions one walk may spend before declining: a negation growing past this many inlined
-/// targets costs more to express than the caller can put to use, and the recursion it would take
-/// runs ahead of the stack.
+/// Work spent opening references, including any root-dependent cycle paths in the fallback.
+/// A negation growing past this many steps costs more to express than the caller can use, and
+/// the recursion it would take runs ahead of the stack.
 const RESOLUTION_BUDGET: usize = 1024;
 
 /// Shared regions one choice's negation may produce: their number grows with the square of the
@@ -37,26 +37,89 @@ const OVERLAP_BUDGET: usize = 64;
 /// negation is both exact and smaller.
 pub(crate) const UNION_WIDTH_BUDGET: usize = 16;
 
+/// Padded schema slots an array negation may allocate for all of its positional branches.
+const PREFIX_SLOT_BUDGET: usize = 1024;
+
+struct ResolutionBudget {
+    left: usize,
+    exhausted: bool,
+}
+
+impl ResolutionBudget {
+    fn new(left: usize) -> Self {
+        Self {
+            left,
+            exhausted: false,
+        }
+    }
+
+    fn spend(&mut self) -> bool {
+        if let Some(left) = self.left.checked_sub(1) {
+            self.left = left;
+            true
+        } else {
+            self.exhausted = true;
+            false
+        }
+    }
+}
+
+/// The definition-only cycles and those that close through this walk's particular root.
+type CycleMembers<'a> = (&'a AHashSet<Arc<str>>, &'a AHashSet<Arc<str>>);
+
 /// State of one resolving negation walk.
 struct NegationWalk<'a> {
     definitions: &'a DefinitionMap,
-    /// Targets on a cycle whose every edge is in place.
-    in_place_cycles: AHashSet<Arc<str>>,
+    in_place_cycles: Option<CycleMembers<'a>>,
     /// References being negated on the current path.
     active: Vec<Arc<str>>,
-    /// Resolutions left before the walk declines.
-    budget: usize,
+    /// Shared by every resolving walk, including the whole-target fallback.
+    budget: &'a mut ResolutionBudget,
     inexpressible: Inexpressible,
-    resolution: Resolution<'a>,
+    whole: Option<WholeResolution<'a>>,
 }
 
-/// How the walk opens a reference.
-#[derive(Clone, Copy)]
-enum Resolution<'a> {
-    /// Through the walk's own definitions, one part at a time.
-    Partial,
-    /// Whole or not at all, as a negation written against the target alone would be.
-    Whole(&'a DefinitionMap),
+/// The fallback resolves a target whole, as a negation written against that reference alone
+/// would be. Such a target is independent of the fallback's other references and can be cached.
+struct WholeResolution<'a> {
+    cycles: &'a emptiness::InPlaceCycles,
+    negations: AHashMap<Arc<str>, (Option<Schema>, bool)>,
+}
+
+impl WholeResolution<'_> {
+    fn negate(
+        &mut self,
+        schema: &Schema,
+        uri: &Arc<str>,
+        definitions: &DefinitionMap,
+        budget: &mut ResolutionBudget,
+        ctx: &CanonicalizationContext,
+    ) -> Option<Schema> {
+        if !definitions.contains_key(uri.as_ref()) {
+            return None;
+        }
+        let (negation, inexact) = self.negations.entry(Arc::clone(uri)).or_insert_with(|| {
+            let Some(root_cycles) = self
+                .cycles
+                .root_members_for_reference(uri, || budget.spend())
+            else {
+                return (None, false);
+            };
+            ctx.probe(|| {
+                negate_resolving(
+                    schema,
+                    definitions,
+                    (&self.cycles.definition_members, &root_cycles),
+                    budget,
+                    ctx,
+                )
+            })
+        });
+        if negation.is_some() && *inexact {
+            ctx.record_inexact_intersection();
+        }
+        negation.clone()
+    }
 }
 
 /// What the walk does where the negation has no structural form: either the exact `Not` re-wrap,
@@ -81,43 +144,78 @@ pub(crate) fn negate_in_place(
     definitions: &DefinitionMap,
     ctx: &CanonicalizationContext,
 ) -> Option<Schema> {
-    if let Some(negation) = negate_resolving(schema, definitions, ctx) {
-        return Some(negation);
+    negate_in_place_with_budget(schema, definitions, RESOLUTION_BUDGET, ctx)
+}
+
+fn negate_in_place_with_budget(
+    schema: &Schema,
+    definitions: &DefinitionMap,
+    resolutions: usize,
+    ctx: &CanonicalizationContext,
+) -> Option<Schema> {
+    let cycles = emptiness::InPlaceCycles::new(definitions);
+    let root_cycles = cycles.root_members(schema);
+    let mut budget = ResolutionBudget::new(resolutions);
+    // A discarded walk's approximations do not travel into the next walk or its symbolic result.
+    let (negation, inexact) = ctx.probe(|| {
+        negate_resolving(
+            schema,
+            definitions,
+            (&cycles.definition_members, &root_cycles),
+            &mut budget,
+            ctx,
+        )
+    });
+    if budget.exhausted {
+        return keep_symbolic(schema);
     }
-    let detached = DefinitionMap::new();
+    if negation.is_some() {
+        if inexact {
+            ctx.record_inexact_intersection();
+        }
+        return negation;
+    }
+
     let mut walk = NegationWalk {
-        definitions: &detached,
-        in_place_cycles: AHashSet::new(),
+        definitions,
+        // The fallback traverses the outer node without reading from the definition map. Its
+        // nested whole-target walks check cycles relative to their own roots.
+        in_place_cycles: None,
         active: Vec::new(),
-        budget: RESOLUTION_BUDGET,
+        budget: &mut budget,
         inexpressible: Inexpressible::KeepUnderNot,
-        resolution: Resolution::Whole(definitions),
+        whole: Some(WholeResolution {
+            cycles: &cycles,
+            negations: AHashMap::new(),
+        }),
     };
-    negate_within(schema, &mut walk, ctx)
+    let (negation, inexact) = ctx.probe(|| negate_within(schema, &mut walk, ctx));
+    if budget.exhausted {
+        return keep_symbolic(schema);
+    }
+    if negation.is_some() && inexact {
+        ctx.record_inexact_intersection();
+    }
+    negation
 }
 
 /// The negation of a node with every target it reaches resolved, or `None`.
 fn negate_resolving(
     schema: &Schema,
     definitions: &DefinitionMap,
+    cycles: CycleMembers<'_>,
+    budget: &mut ResolutionBudget,
     ctx: &CanonicalizationContext,
 ) -> Option<Schema> {
     let mut walk = NegationWalk {
         definitions,
-        in_place_cycles: emptiness::in_place_cycle_keys(schema, definitions),
+        in_place_cycles: Some(cycles),
         active: Vec::new(),
-        budget: RESOLUTION_BUDGET,
+        budget,
         inexpressible: Inexpressible::Decline,
-        resolution: Resolution::Partial,
+        whole: None,
     };
-    // `probe` leaves the flag as it found it, so what an abandoned walk approximated does not
-    // travel into the symbolic re-walk.
-    let (negation, inexact) = ctx.probe(|| negate_within(schema, &mut walk, ctx));
-    // This walk produced a result, so what it reached counts again.
-    if negation.is_some() && inexact {
-        ctx.record_inexact_intersection();
-    }
-    negation
+    negate_within(schema, &mut walk, ctx)
 }
 
 /// [`negate_in_place`], for a negation that replaces the document root instead. A negation
@@ -128,13 +226,16 @@ pub(crate) fn negate_with_definitions(
     definitions: &DefinitionMap,
     ctx: &CanonicalizationContext,
 ) -> Option<Schema> {
+    let cycles = emptiness::InPlaceCycles::new(definitions);
+    let root_cycles = cycles.root_members(schema);
+    let mut budget = ResolutionBudget::new(RESOLUTION_BUDGET);
     let mut walk = NegationWalk {
         definitions,
-        in_place_cycles: emptiness::in_place_cycle_keys(schema, definitions),
+        in_place_cycles: Some((&cycles.definition_members, &root_cycles)),
         active: Vec::new(),
-        budget: RESOLUTION_BUDGET,
+        budget: &mut budget,
         inexpressible: Inexpressible::KeepUnderNot,
-        resolution: Resolution::Partial,
+        whole: None,
     };
     let negation = negate_within(schema, &mut walk, ctx)?;
     // Reached through a target as well as written directly: a negation referring to `#/$defs/x`
@@ -145,7 +246,7 @@ pub(crate) fn negate_with_definitions(
     Some(negation)
 }
 
-/// The node's own negation, left symbolic. An `allOf` too wide to express as a union is not a
+/// The node's own negation, left symbolic. An expansion too expensive to construct is not a
 /// gap in what the IR can express, so it holds whether or not the walk resolves references.
 fn keep_symbolic(schema: &Schema) -> Option<Schema> {
     Some(Schema::new(SchemaKind::Not(schema.clone())))
@@ -171,14 +272,17 @@ fn keep_under_not(schema: &Schema, walk: &NegationWalk<'_>) -> Option<Schema> {
 /// Whether the node reads a target that reads itself back on the same instance. What such a target
 /// accepts is the validator's answer, so negating the node's parts does not negate the node.
 fn reads_an_in_place_cycle(schema: &Schema, walk: &NegationWalk<'_>) -> bool {
-    if walk.in_place_cycles.is_empty() {
+    let Some((definition_cycles, root_cycles)) = walk.in_place_cycles else {
+        return false;
+    };
+    if definition_cycles.is_empty() && root_cycles.is_empty() {
         return false;
     }
     let mut found = Vec::new();
     emptiness::collect_classified_references(schema, emptiness::Position::InPlace, &mut found);
     found
         .iter()
-        .any(|(uri, _)| walk.in_place_cycles.contains(*uri))
+        .any(|(uri, _)| definition_cycles.contains(*uri) || root_cycles.contains(*uri))
 }
 
 fn negate_within(
@@ -186,6 +290,9 @@ fn negate_within(
     walk: &mut NegationWalk<'_>,
     ctx: &CanonicalizationContext,
 ) -> Option<Schema> {
+    if walk.budget.exhausted {
+        return None;
+    }
     match schema.kind() {
         SchemaKind::True => Some(Schema::falsy()),
         SchemaKind::False => Some(Schema::truthy()),
@@ -195,7 +302,7 @@ fn negate_within(
         SchemaKind::Number(leaf) => negate_number_leaf(leaf.get(), ctx),
         SchemaKind::Integer(leaf) => negate_integer_leaf(leaf.get(), ctx),
         SchemaKind::String(leaf) => negate_string_leaf(leaf.get(), ctx),
-        SchemaKind::Array(leaf) => negate_array_leaf(leaf.get(), walk, ctx),
+        SchemaKind::Array(leaf) => negate_array_leaf(schema, leaf.get(), walk, ctx),
         SchemaKind::Object(leaf) => negate_object_leaf(leaf.get(), walk, ctx),
         SchemaKind::Not(inner) => {
             // A target whose negation is itself leaves nothing consistent to return.
@@ -293,7 +400,7 @@ fn negate_one_of(
         }
     }
     let depth = walk.active.len();
-    let budget = walk.budget;
+    let budget = walk.budget.left;
     let mut matched_by_none = Schema::truthy();
     for branch in branches {
         matched_by_none =
@@ -310,7 +417,7 @@ fn negate_one_of(
         "a branch negation left the negation path unbalanced"
     );
     debug_assert!(
-        walk.budget <= budget,
+        walk.budget.left <= budget,
         "a branch negation refilled the resolution budget"
     );
     regions.push(matched_by_none);
@@ -327,8 +434,10 @@ fn negate_reference(
     walk: &mut NegationWalk<'_>,
     ctx: &CanonicalizationContext,
 ) -> Option<Schema> {
-    if let Resolution::Whole(definitions) = walk.resolution {
-        return negate_resolving(schema, definitions, ctx).or_else(|| keep_under_not(schema, walk));
+    if let Some(whole) = &mut walk.whole {
+        return whole
+            .negate(schema, uri, walk.definitions, walk.budget, ctx)
+            .or_else(|| keep_under_not(schema, walk));
     }
     if walk.active.iter().any(|name| name == uri) {
         return keep_under_not(schema, walk);
@@ -336,7 +445,9 @@ fn negate_reference(
     let Some(target) = walk.definitions.get(uri.as_ref()) else {
         return keep_under_not(schema, walk);
     };
-    walk.budget = walk.budget.checked_sub(1)?;
+    if !walk.budget.spend() {
+        return None;
+    }
     // Every active entry is a distinct key of the map, so the walk is bounded by its size.
     debug_assert!(
         walk.active.len() < walk.definitions.len(),
@@ -777,6 +888,7 @@ fn negate_string_leaf(leaf: &StringLeaf, ctx: &CanonicalizationContext) -> Optio
 ///                    "allOf": [{"not": {"type": "array", "uniqueItems": true}}]}]
 /// ```
 fn negate_array_leaf(
+    schema: &Schema,
     leaf: &ArrayLeaf,
     walk: &mut NegationWalk<'_>,
     ctx: &CanonicalizationContext,
@@ -785,6 +897,16 @@ fn negate_array_leaf(
     // positions in front of it alone.
     if !leaf.prefix.is_empty() && leaf.items.is_some() {
         return None;
+    }
+    // Position i needs i leading True schemas and the violating item. Refuse the whole
+    // triangular allocation before constructing any branch, including on arithmetic overflow.
+    let width = leaf.prefix.len();
+    if !width
+        .checked_add(1)
+        .and_then(|next| width.checked_mul(next))
+        .is_some_and(|twice_slots| twice_slots / 2 <= PREFIX_SLOT_BUDGET)
+    {
+        return keep_symbolic(schema);
     }
     let windows = length_windows(&leaf.lengths)?;
     let mut branches = vec![type_set_schema(JsonTypeSet::all().remove(JsonType::Array))];
@@ -1199,6 +1321,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tuple_negation_stays_exact_on_both_sides_of_the_slot_budget() {
+        let ctx = context();
+        let definitions = DefinitionMap::new();
+        let item = type_set_schema(JsonTypeSet::from(JsonType::String));
+        // The two triangular slot counts straddle 1024: 990 at 44, 1035 at 45.
+        for (width, symbolic) in [(44, false), (45, true)] {
+            let tuple = algebra::array_leaf(
+                ArrayLeaf {
+                    prefix: vec![item.clone(); width],
+                    ..ArrayLeaf::default()
+                },
+                &ctx,
+            );
+            let negation = negate_in_place(&tuple, &definitions, &ctx).expect("exact negation");
+            assert_eq!(
+                matches!(negation.kind(), SchemaKind::Not(inner) if inner == &tuple),
+                symbolic
+            );
+            let emitted =
+                crate::canonical::emit::to_json_schema(&negation, Draft::Draft202012, &definitions);
+            let validator = crate::validator_for(&emitted).expect("emitted negation validates");
+            assert!(validator.is_valid(&json!(0)));
+            assert!(!validator.is_valid(&json!([])));
+            assert!(!validator.is_valid(&json!(vec!["ok"; width])));
+            let mut violates_last = vec![json!("ok"); width];
+            violates_last[width - 1] = json!(0);
+            assert!(validator.is_valid(&json!(violates_last)));
+        }
+    }
+
+    #[test]
+    fn reference_negation_switches_to_exact_symbolic_at_the_budget() {
+        let ctx = context();
+        let a = Arc::from("#/$defs/a");
+        let b = Arc::from("#/$defs/b");
+        let string = type_set_schema(JsonTypeSet::from(JsonType::String));
+        let definitions = DefinitionMap::from([
+            (Arc::clone(&a), string.clone()),
+            (Arc::clone(&b), string.clone()),
+        ]);
+        let choice = Schema::new(SchemaKind::AnyOf(AtLeastTwo::Two([
+            Schema::new(SchemaKind::Reference(a)),
+            Schema::new(SchemaKind::Reference(b)),
+        ])));
+        let expanded = negate_in_place_with_budget(&choice, &definitions, 2, &ctx);
+        assert_eq!(
+            expanded,
+            negate_in_place(&string, &DefinitionMap::new(), &ctx)
+        );
+        let bounded = negate_in_place_with_budget(&choice, &definitions, 1, &ctx);
+        assert!(matches!(
+            bounded.as_ref().map(Schema::kind),
+            Some(SchemaKind::Not(inner)) if inner == &choice
+        ));
+    }
+
+    #[test]
+    fn fallback_opens_only_whole_targets_with_the_remaining_budget() {
+        let ctx = context();
+        let known = Arc::from("#/$defs/b");
+        let unavailable = Schema::new(SchemaKind::Reference(Arc::from("#/$defs/a")));
+        let definitions = DefinitionMap::from([(Arc::clone(&known), Schema::falsy())]);
+        let choice = Schema::new(SchemaKind::AnyOf(AtLeastTwo::Two([
+            unavailable.clone(),
+            Schema::new(SchemaKind::Reference(known)),
+        ])));
+        assert_eq!(
+            negate_in_place_with_budget(&choice, &definitions, 1, &ctx),
+            keep_symbolic(&unavailable)
+        );
+        assert_eq!(
+            negate_in_place_with_budget(&choice, &definitions, 0, &ctx),
+            keep_symbolic(&choice)
+        );
+    }
+
+    #[test]
+    fn fallback_memoizes_whole_targets_without_refilling_the_budget() {
+        let ctx = context();
+        let a = Arc::from("#/$defs/a");
+        let b = Arc::from("#/$defs/b");
+        let definitions = DefinitionMap::from([
+            (Arc::clone(&a), Schema::truthy()),
+            (Arc::clone(&b), Schema::falsy()),
+        ]);
+        let cycles = emptiness::InPlaceCycles::new(&definitions);
+        let mut whole = WholeResolution {
+            cycles: &cycles,
+            negations: AHashMap::new(),
+        };
+        let mut budget = ResolutionBudget::new(1);
+        let a_ref = Schema::new(SchemaKind::Reference(Arc::clone(&a)));
+        let b_ref = Schema::new(SchemaKind::Reference(Arc::clone(&b)));
+        for _ in 0..2 {
+            assert_eq!(
+                whole.negate(&a_ref, &a, &definitions, &mut budget, &ctx),
+                Some(Schema::falsy())
+            );
+            assert!(!budget.exhausted);
+            assert_eq!(budget.left, 0);
+        }
+        assert!(whole
+            .negate(&b_ref, &b, &definitions, &mut budget, &ctx)
+            .is_none());
+        assert!(budget.exhausted);
     }
 
     #[test]

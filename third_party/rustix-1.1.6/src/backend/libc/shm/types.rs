@@ -4,7 +4,7 @@ use bitflags::bitflags;
 bitflags! {
     /// `O_*` constants for use with [`shm::open`].
     ///
-    /// [`shm::open`]: crate:shm::open
+    /// [`shm::open`]: crate::shm::open
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
     pub struct ShmOFlags: u32 {

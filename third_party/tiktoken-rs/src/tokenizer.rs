@@ -4,6 +4,8 @@
 
 use std::{collections::HashMap, sync::LazyLock};
 
+use crate::model::base_model_name;
+
 /// Enum representing the available tokenizers for different OpenAI models.
 ///
 /// This enum lists the possible tokenizer types that can be used for tokenizing text
@@ -140,10 +142,7 @@ static MODEL_TO_TOKENIZER_MAP: LazyLock<HashMap<&'static str, Tokenizer>> = Lazy
 /// If a tokenizer is found for the given model name, the function returns an `Option` containing the tokenizer
 /// enum variant; otherwise, it returns `None`.
 pub fn get_tokenizer(model_name: &str) -> Option<Tokenizer> {
-    if let Some(rest) = model_name.strip_prefix("ft:") {
-        let base = rest.split(':').next().unwrap_or(rest);
-        return get_tokenizer(base);
-    }
+    let model_name = base_model_name(model_name);
     if let Some(tokenizer) = MODEL_TO_TOKENIZER_MAP.get(model_name) {
         return Some(*tokenizer);
     }

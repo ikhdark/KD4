@@ -7,21 +7,25 @@ use std::{
 };
 
 use headers::{Header, HeaderMapExt};
-use http::{
-    header::HeaderName, HeaderMap, Request as HttpRequest, Response as HttpResponse, StatusCode,
-};
+use http::{header, HeaderMap, Request as HttpRequest, Response as HttpResponse, StatusCode};
 use httparse::Status;
 use log::*;
 
 use super::{
     derive_accept_key,
-    headers::{FromHttparse, MAX_HEADERS},
+    headers::{
+        contains_list_item, invalid_header, singleton, trim_ows, validate_host, websocket_key,
+        FromHttparse, MAX_HEADERS,
+    },
     machine::{HandshakeMachine, StageResult, TryParse},
     HandshakeRole, MidHandshake, ProcessingResult,
 };
 use crate::{
     error::{Error, ProtocolError, Result, SubProtocolError, UrlError},
-    extensions::{headers::SecWebsocketExtensions, Extensions, ExtensionsConfig},
+    extensions::{
+        headers::{is_token, SecWebsocketExtensions},
+        Extensions, ExtensionsConfig,
+    },
     handshake::version_as_str,
     protocol::{Role, WebSocket, WebSocketConfig},
 };
@@ -30,6 +34,7 @@ use crate::{
 pub type Request = HttpRequest<()>;
 
 /// Client response type.
+/// On an HTTP failure, the body is the raw read-ahead tail (not a complete or decoded HTTP body).
 pub type Response = HttpResponse<Option<Vec<u8>>>;
 
 /// Client handshake role.
@@ -42,6 +47,9 @@ pub struct ClientHandshake<S> {
 
 impl<S: Read + Write> ClientHandshake<S> {
     /// Initiate a client handshake.
+    ///
+    /// If the request offers subprotocols, the server must select one.
+    /// Manually supplied extension offers must be supported by the local configuration.
     pub fn start(
         stream: S,
         request: Request,
@@ -62,14 +70,15 @@ impl<S: Read + Write> ClientHandshake<S> {
 
         // Convert and verify the `http::Request` and turn it into the request as per RFC.
         // Also extract the key from it (it must be present in a correct request).
-        let (request, key) = generate_request(request, config.as_ref().map(|w| &w.extensions))?;
+        let (request, key, extension_offers) =
+            build_request(request, config.as_ref().map(|w| &w.extensions))?;
 
         let machine = HandshakeMachine::start_write(stream, request);
 
         let client = {
             let accept_key = derive_accept_key(key.as_ref());
             ClientHandshake {
-                verify_data: VerifyData { accept_key, subprotocols },
+                verify_data: VerifyData { accept_key, subprotocols, extension_offers },
                 config,
                 _marker: PhantomData,
             }
@@ -90,7 +99,7 @@ impl<S: Read + Write> HandshakeRole for ClientHandshake<S> {
     ) -> Result<ProcessingResult<Self::InternalStream, Self::FinalResult>> {
         Ok(match finish {
             StageResult::DoneWriting(stream) => {
-                ProcessingResult::Continue(HandshakeMachine::start_read(stream))
+                ProcessingResult::Continue(HandshakeMachine::start_read_http(stream))
             }
             StageResult::DoneReading { stream, result, tail } => {
                 let (result, extensions) = match self
@@ -121,60 +130,51 @@ impl<S: Read + Write> HandshakeRole for ClientHandshake<S> {
 
 /// Verifies and generates a client WebSocket request from the original request and extracts a WebSocket key from it.
 pub fn generate_request(
-    mut request: Request,
+    request: Request,
     extensions: Option<&ExtensionsConfig>,
 ) -> Result<(Vec<u8>, String)> {
+    extract_subprotocols_from_request(&request)?;
+    let (request, key, _) = build_request(request, extensions)?;
+    Ok((request, key))
+}
+
+fn build_request(
+    mut request: Request,
+    extensions: Option<&ExtensionsConfig>,
+) -> Result<(Vec<u8>, String, Option<SecWebsocketExtensions>)> {
+    let headers = request.headers();
+    validate_host(headers)?;
+    let key = websocket_key(headers)?
+        .ok_or_else(|| invalid_header(header::SEC_WEBSOCKET_KEY))?
+        .to_owned();
+    if !singleton(headers, header::SEC_WEBSOCKET_VERSION)?
+        .is_some_and(|v| trim_ows(v.as_bytes()) == b"13")
+    {
+        return Err(invalid_header(header::SEC_WEBSOCKET_VERSION).into());
+    }
+    if !contains_list_item(headers, header::CONNECTION, "upgrade") {
+        return Err(invalid_header(header::CONNECTION).into());
+    }
+    if !contains_list_item(headers, header::UPGRADE, "websocket") {
+        return Err(invalid_header(header::UPGRADE).into());
+    }
+
     let mut req = Vec::new();
     write!(
         req,
         "GET {path} {version}\r\n",
         path = request.uri().path_and_query().ok_or(Error::Url(UrlError::NoPathOrQuery))?.as_str(),
         version = version_as_str(request.version())?,
-    )
-    .unwrap();
+    )?;
 
-    // Headers that must be present in a correct request.
-    const KEY_HEADERNAME: &str = "Sec-WebSocket-Key";
-    const WEBSOCKET_HEADERS: [&str; 5] =
-        ["Host", "Connection", "Upgrade", "Sec-WebSocket-Version", KEY_HEADERNAME];
-
-    // We must extract a WebSocket key from a properly formed request or fail if it's not present.
-    let key = request
-        .headers()
-        .get(KEY_HEADERNAME)
-        .ok_or_else(|| {
-            Error::Protocol(ProtocolError::InvalidHeader(
-                HeaderName::from_bytes(KEY_HEADERNAME.as_bytes()).unwrap().into(),
-            ))
-        })?
-        .to_str()?
-        .to_owned();
-
-    // We must check that all necessary headers for a valid request are present. Note that we have to
-    // deal with the fact that some apps seem to have a case-sensitive check for headers which is not
-    // correct and should not considered the correct behavior, but it seems like some apps ignore it.
-    // `http` by default writes all headers in lower-case which is fine (and does not violate the RFC)
-    // but some servers seem to be poorely written and ignore RFC.
-    //
-    // See similar problem in `hyper`: https://github.com/hyperium/hyper/issues/1492
     let headers = request.headers_mut();
-    for &header in &WEBSOCKET_HEADERS {
-        let value = headers.remove(header).ok_or_else(|| {
-            Error::Protocol(ProtocolError::InvalidHeader(
-                HeaderName::from_bytes(header.as_bytes()).unwrap().into(),
-            ))
-        })?;
-        write!(
-            req,
-            "{header}: {value}\r\n",
-            header = header,
-            value = value.to_str().map_err(|err| {
-                Error::Utf8(format!("{err} for header name '{header}'"))
-            })?
-        )
-        .unwrap();
+    if let Some(manual) = extension_header(headers)? {
+        extensions
+            .copied()
+            .unwrap_or_default()
+            .validate_offers(&manual)
+            .map_err(ProtocolError::from)?;
     }
-
     if let Some(header) = extensions
         .map(ExtensionsConfig::generate_offers)
         .map(SecWebsocketExtensions::new)
@@ -182,54 +182,54 @@ pub fn generate_request(
     {
         headers.append(SecWebsocketExtensions::name(), header.header_value());
     }
+    let extension_offers = extension_header(headers)?;
 
-    // Now we must ensure that the headers that we've written once are not anymore present in the map.
-    // If they do, then the request is invalid (some headers are duplicated there for some reason).
-    let websocket_headers_contains =
-        |name| WEBSOCKET_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name));
-
-    for (k, v) in headers {
-        let mut name = k.as_str();
-
-        // We have already written the necessary headers once (above) and removed them from the map.
-        // If we encounter them again, then the request is considered invalid and error is returned.
-        if websocket_headers_contains(name) {
-            return Err(Error::Protocol(ProtocolError::InvalidHeader(k.clone().into())));
+    // Keep the established spelling and order of the required fields for peers that
+    // incorrectly depend on header casing. Emit every instance of the list fields.
+    const WEBSOCKET_HEADERS: [&str; 5] =
+        ["Host", "Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key"];
+    for name in WEBSOCKET_HEADERS {
+        for value in headers.get_all(name) {
+            write!(req, "{name}: ")?;
+            req.extend_from_slice(value.as_bytes());
+            req.extend_from_slice(b"\r\n");
         }
-
-        // Relates to the issue of some servers treating headers in a case-sensitive way, please see:
-        // https://github.com/snapview/tungstenite-rs/pull/119 (original fix of the problem)
-        if name == "sec-websocket-protocol" {
-            name = "Sec-WebSocket-Protocol";
-        }
-
-        if name == "origin" {
-            name = "Origin";
-        }
-
-        writeln!(
-            req,
-            "{}: {}\r",
-            name,
-            v.to_str().map_err(|err| {
-                Error::Utf8(format!("{err} for header name '{name}'"))
-            })?
-        )
-        .unwrap();
+        headers.remove(name);
     }
-
-    writeln!(req, "\r").unwrap();
+    for (name, value) in headers {
+        let name = match name.as_str() {
+            "sec-websocket-protocol" => "Sec-WebSocket-Protocol",
+            "origin" => "Origin",
+            other => other,
+        };
+        write!(req, "{name}: ")?;
+        req.extend_from_slice(value.as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
     // Request bytes contain credentials and secret URL parameters. Never format them.
     trace!("Client handshake request serialized: {} bytes", req.len());
-    Ok((req, key))
+    Ok((req, key, extension_offers))
 }
 
 fn extract_subprotocols_from_request(request: &Request) -> Result<Option<Vec<String>>> {
-    if let Some(subprotocols) = request.headers().get("Sec-WebSocket-Protocol") {
-        Ok(Some(subprotocols.to_str()?.split(',').map(|s| s.trim().to_string()).collect()))
-    } else {
-        Ok(None)
+    use std::collections::HashSet;
+
+    let mut protocols = Vec::new();
+    let mut seen = HashSet::new();
+    for value in request.headers().get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        for protocol in value.as_bytes().split(|&b| b == b',').map(trim_ows) {
+            if !is_token(protocol) || !seen.insert(protocol) {
+                return Err(invalid_header(header::SEC_WEBSOCKET_PROTOCOL).into());
+            }
+            protocols.push(std::str::from_utf8(protocol).expect("token is ASCII").to_owned());
+        }
     }
+    Ok((!protocols.is_empty()).then_some(protocols))
+}
+
+fn extension_header(headers: &HeaderMap) -> Result<Option<SecWebsocketExtensions>> {
+    headers.typed_try_get().map_err(|_| invalid_header(header::SEC_WEBSOCKET_EXTENSIONS).into())
 }
 
 /// Information for handshake verification.
@@ -240,6 +240,9 @@ struct VerifyData {
 
     /// Accepted subprotocols
     subprotocols: Option<Vec<String>>,
+
+    /// Extension offers actually emitted on the wire.
+    extension_offers: Option<SecWebsocketExtensions>,
 }
 
 impl VerifyData {
@@ -254,17 +257,17 @@ impl VerifyData {
             return Err(Error::Http(response.into()));
         }
 
+        if response.version() != http::Version::HTTP_11 {
+            return Err(ProtocolError::WrongHttpVersion.into());
+        }
         let headers = response.headers();
 
         // 2. If the response lacks an |Upgrade| header field or the |Upgrade|
         // header field contains a value that is not an ASCII case-
         // insensitive match for the value "websocket", the client MUST
         // _Fail the WebSocket Connection_. (RFC 6455)
-        if !headers
-            .get("Upgrade")
-            .and_then(|h| h.to_str().ok())
-            .map(|h| h.eq_ignore_ascii_case("websocket"))
-            .unwrap_or(false)
+        if !singleton(headers, header::UPGRADE)?
+            .is_some_and(|h| trim_ows(h.as_bytes()).eq_ignore_ascii_case(b"websocket"))
         {
             return Err(Error::Protocol(ProtocolError::MissingUpgradeWebSocketHeader));
         }
@@ -272,19 +275,16 @@ impl VerifyData {
         // |Connection| header field doesn't contain a token that is an
         // ASCII case-insensitive match for the value "Upgrade", the client
         // MUST _Fail the WebSocket Connection_. (RFC 6455)
-        if !headers
-            .get("Connection")
-            .and_then(|h| h.to_str().ok())
-            .map(|h| h.eq_ignore_ascii_case("Upgrade"))
-            .unwrap_or(false)
-        {
+        if !contains_list_item(headers, header::CONNECTION, "upgrade") {
             return Err(Error::Protocol(ProtocolError::MissingConnectionUpgradeHeader));
         }
         // 4.  If the response lacks a |Sec-WebSocket-Accept| header field or
         // the |Sec-WebSocket-Accept| contains a value other than the
         // base64-encoded SHA-1 of ... the client MUST _Fail the WebSocket
         // Connection_. (RFC 6455)
-        if !headers.get("Sec-WebSocket-Accept").map(|h| h == &self.accept_key).unwrap_or(false) {
+        if !singleton(headers, header::SEC_WEBSOCKET_ACCEPT)?
+            .is_some_and(|h| trim_ows(h.as_bytes()) == self.accept_key.as_bytes())
+        {
             return Err(Error::Protocol(ProtocolError::SecWebSocketAcceptKeyMismatch));
         }
         // 5.  If the response includes a |Sec-WebSocket-Extensions| header
@@ -292,16 +292,11 @@ impl VerifyData {
         // that was not present in the client's handshake (the server has
         // indicated an extension not requested by the client), the client
         // MUST _Fail the WebSocket Connection_. (RFC 6455)
-        let extensions_header =
-            headers.typed_try_get::<SecWebsocketExtensions>().map_err(|_| {
-                ProtocolError::InvalidHeader(SecWebsocketExtensions::name().clone().into())
-            })?;
-
-        let extensions = match extensions_header {
+        let extensions = match extension_header(headers)? {
             None => Extensions::default(),
             Some(agreed) => extensions
                 .ok_or(ProtocolError::InvalidHeader(SecWebsocketExtensions::name().clone().into()))?
-                .verify_agreed_on(agreed)
+                .verify_agreed_on(agreed, self.extension_offers.as_ref())
                 .map_err(ProtocolError::from)?,
         };
 
@@ -310,26 +305,19 @@ impl VerifyData {
         // not present in the client's handshake (the server has indicated a
         // subprotocol not requested by the client), the client MUST _Fail
         // the WebSocket Connection_. (RFC 6455)
-        if headers.get("Sec-WebSocket-Protocol").is_none() && self.subprotocols.is_some() {
-            return Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(
-                SubProtocolError::NoSubProtocol,
-            )));
-        }
-
-        if headers.get("Sec-WebSocket-Protocol").is_some() && self.subprotocols.is_none() {
-            return Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(
-                SubProtocolError::ServerSentSubProtocolNoneRequested,
-            )));
-        }
-
-        if let Some(returned_subprotocol) = headers.get("Sec-WebSocket-Protocol") {
-            if let Some(accepted_subprotocols) = &self.subprotocols {
-                if !accepted_subprotocols.contains(&returned_subprotocol.to_str()?.to_string()) {
-                    return Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(
-                        SubProtocolError::InvalidSubProtocol,
-                    )));
-                }
+        let selected = singleton(headers, header::SEC_WEBSOCKET_PROTOCOL)?;
+        let subprotocol_error = match (&self.subprotocols, selected) {
+            (Some(_), None) => Some(SubProtocolError::NoSubProtocol),
+            (None, Some(_)) => Some(SubProtocolError::ServerSentSubProtocolNoneRequested),
+            (Some(offered), Some(selected))
+                if !offered.iter().any(|s| s.as_bytes() == trim_ows(selected.as_bytes())) =>
+            {
+                Some(SubProtocolError::InvalidSubProtocol)
             }
+            _ => None,
+        };
+        if let Some(error) = subprotocol_error {
+            return Err(ProtocolError::SecWebSocketSubProtocolError(error).into());
         }
 
         Ok((response, extensions))
@@ -345,22 +333,23 @@ impl TryParse for Response {
             Status::Complete(size) => Some((size, Response::from_httparse(req)?)),
         })
     }
+
+    fn is_interim_http_response(&self) -> bool {
+        self.status().is_informational() && self.status() != StatusCode::SWITCHING_PROTOCOLS
+    }
 }
 
 impl<'h, 'b: 'h> FromHttparse<httparse::Response<'h, 'b>> for Response {
     fn from_httparse(raw: httparse::Response<'h, 'b>) -> Result<Self> {
-        if raw.version.expect("Bug: no HTTP version") < /*1.*/1 {
-            return Err(Error::Protocol(ProtocolError::WrongHttpVersion));
-        }
-
         let headers = HeaderMap::from_httparse(raw.headers)?;
 
         let mut response = Response::new(None);
         *response.status_mut() = StatusCode::from_u16(raw.code.expect("Bug: no HTTP status code"))?;
         *response.headers_mut() = headers;
-        // TODO: httparse only supports HTTP 0.9/1.0/1.1 but not HTTP 2.0
-        // so the only valid value we could get in the response would be 1.1.
-        *response.version_mut() = http::Version::HTTP_11;
+        *response.version_mut() = match raw.version {
+            Some(1) => http::Version::HTTP_11,
+            _ => http::Version::HTTP_10,
+        };
 
         Ok(response)
     }

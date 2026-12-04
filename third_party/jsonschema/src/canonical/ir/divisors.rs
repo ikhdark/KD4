@@ -1,23 +1,24 @@
 //! The divisors a numeric leaf admits values of.
+use std::sync::OnceLock;
+
 use super::BoundRational;
 
 /// Divisors every admitted value is a multiple of.
 ///
-/// `members` is every divisor the leaf was built from; `folded` is the same set with each pair one
-/// divisor can stand for folded together. Both are kept: folding on the way in would leave a later
-/// intersection a divisor short and make the result depend on the order the sets were taken in, while
-/// folding on the way out would repeat the work at every comparison.
+/// `members` keeps the sorted, deduplicated original divisors, so future intersections always
+/// start with the same arithmetic inputs regardless of grouping. `folded` caches the canonical
+/// view on first use rather than refolding at each step of a growing intersection.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Divisors {
     members: Vec<BoundRational>,
-    folded: Vec<BoundRational>,
+    folded: OnceLock<Vec<BoundRational>>,
 }
 
 // Two sets constrain the same values exactly when they fold alike, and the folded form is what a
 // leaf is emitted and sorted by, so it is what equality and order read.
 impl PartialEq for Divisors {
     fn eq(&self, other: &Self) -> bool {
-        self.folded == other.folded
+        self.as_slice() == other.as_slice()
     }
 }
 
@@ -25,7 +26,7 @@ impl Eq for Divisors {}
 
 impl std::hash::Hash for Divisors {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.folded.hash(state);
+        self.as_slice().hash(state);
     }
 }
 
@@ -37,21 +38,16 @@ impl PartialOrd for Divisors {
 
 impl Ord for Divisors {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.folded.cmp(&other.folded)
+        self.as_slice().cmp(other.as_slice())
     }
 }
 
 impl Divisors {
     pub(crate) fn one(step: BoundRational) -> Self {
-        Self::from_members(vec![step])
-    }
-
-    /// The only way to build a set, so the folded form can never fall behind the members.
-    fn from_members(mut members: Vec<BoundRational>) -> Self {
-        members.sort();
-        members.dedup();
-        let folded = fold(members.clone());
-        Self { members, folded }
+        Self {
+            members: vec![step],
+            folded: OnceLock::new(),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -60,27 +56,43 @@ impl Divisors {
 
     /// The divisors as a leaf is emitted and compared by.
     pub(crate) fn as_slice(&self) -> &[BoundRational] {
-        &self.folded
+        if self.members.len() < 2 {
+            return &self.members;
+        }
+        self.folded.get_or_init(|| fold(self.members.clone()))
     }
 
     /// The divisor standing for the whole set, when one does.
     pub(crate) fn sole(&self) -> Option<&BoundRational> {
-        match self.folded.as_slice() {
+        match self.as_slice() {
             [step] => Some(step),
             _ => None,
         }
     }
 
     /// The divisors admitting exactly the values both sets do.
-    pub(crate) fn intersect(mut self, other: Self) -> Self {
-        self.members.extend(other.members);
-        Self::from_members(self.members)
+    pub(crate) fn intersect(mut self, mut other: Self) -> Self {
+        if self.members.len() < other.members.len() {
+            std::mem::swap(&mut self, &mut other);
+        }
+        for member in other.members {
+            if let Err(index) = self.members.binary_search(&member) {
+                self.members.insert(index, member);
+                // A duplicate does not change the cached view.
+                self.folded.take();
+            }
+        }
+        self
     }
 
     /// The divisors still constraining a whole value; the rest every integer already meets.
     pub(crate) fn over_integers(mut self) -> Self {
+        let old_len = self.members.len();
         self.members.retain(|step| !step.is_vacuous_over_integers());
-        Self::from_members(self.members)
+        if self.members.len() != old_len {
+            self.folded.take();
+        }
+        self
     }
 
     /// Whether the interval holds a value every divisor admits. A folded divisor constrains more
@@ -90,7 +102,7 @@ impl Divisors {
         minimum: Option<&super::BoundNumber>,
         maximum: Option<&super::BoundNumber>,
     ) -> bool {
-        self.folded
+        self.as_slice()
             .iter()
             .all(|step| step.admits_between(minimum, maximum))
     }
@@ -103,9 +115,9 @@ impl Divisors {
     /// Whether every value the `other` divisors admit is also a multiple of all of these. Divisors
     /// taking different arithmetic are left incomparable, since neither stands for the other.
     pub(crate) fn divide_all(&self, other: &Self) -> bool {
-        self.folded.iter().all(|step| {
+        self.as_slice().iter().all(|step| {
             other
-                .folded
+                .as_slice()
                 .iter()
                 .any(|finer| step.shares_arithmetic(finer) && step.divides_divisor(finer))
         })
@@ -198,17 +210,20 @@ impl ExcludedDivisors {
 /// always takes the first foldable pair, so the divisors a leaf was built from decide the result
 /// and the order they arrived in does not.
 fn fold(mut divisors: Vec<BoundRational>) -> Vec<BoundRational> {
+    // Divisors without an exact rational sort first and cannot participate in either arithmetic
+    // rewrite. Keep them for membership/emission, but don't probe pairs involving them.
+    let first_exact = divisors.partition_point(|step| step.exact_value().is_none());
     // Folding drops a divisor and stripping shrinks one, so neither can run forever.
     loop {
-        if let Some((left, right, lcm)) = first_foldable_pair(&divisors) {
-            divisors[left] = lcm;
-            divisors.remove(right);
-        } else if let Some((index, stripped)) = first_strippable(&divisors) {
-            divisors[index] = stripped;
+        if let Some((left, right, lcm)) = first_foldable_pair(&divisors[first_exact..]) {
+            divisors[first_exact + left] = lcm;
+            divisors.remove(first_exact + right);
+        } else if let Some((index, stripped)) = first_strippable(&divisors[first_exact..]) {
+            divisors[first_exact + index] = stripped;
         } else {
             break;
         }
-        divisors.sort();
+        divisors[first_exact..].sort_unstable();
         divisors.dedup();
     }
     // Every multiple of a whole divisor is whole, so "whole" beside one adds nothing.

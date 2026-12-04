@@ -251,8 +251,8 @@ impl IncrementalIgnore {
     ///
     /// This is equivalent to [`IncrementalIgnore::matched`], except that
     /// it returns any errors from newly loaded ignore files. Loading can
-    /// partially succeed, so valid rules are always applied to the returned
-    /// match even when an error is present.
+    /// partially succeed for malformed rules. A custom reader failure instead
+    /// rejects the path for this query and does not cache incomplete rules.
     pub fn matched_with_errors<P: AsRef<Path>>(
         &mut self,
         path: P,
@@ -387,7 +387,13 @@ impl IncrementalIgnore {
             .peekable();
         components.peek()?;
 
-        let mut ignore = self.root_ignore(errs)?;
+        let mut ignore = match self.root_ignore(errs) {
+            Ok(ignore) => ignore?,
+            Err(err) => {
+                errs.push(err);
+                return Some(IncrementalMatch::ignore());
+            }
+        };
         let mut dir = PathBuf::new();
         while let Some(component) = components.next() {
             match component {
@@ -424,7 +430,13 @@ impl IncrementalIgnore {
                 return Some(IncrementalMatch::ignore());
             }
             let (child, err) = ignore.add_child_with_possible_reuse(&path);
-            errs.maybe_push(err);
+            if let Some(err) = err {
+                let fatal = err.is_ignore_reader_failure();
+                errs.push(err);
+                if fatal {
+                    return Some(IncrementalMatch::ignore());
+                }
+            }
             self.dirs.insert(
                 dir.as_os_str().to_owned(),
                 CachedDir::Allowed(child.clone()),
@@ -450,7 +462,7 @@ impl IncrementalIgnore {
         // only check it if we haven't matched anything above. This permits
         // callers to whitelist hidden files or directories.
         if self.options.hidden && mat.is_none() && is_hidden_path(&path) {
-            mat = IncrementalMatch::ignore();
+            mat = IncrementalMatch::from_match(Match::Ignore(()), is_dir);
         }
         mat
     }
@@ -458,24 +470,40 @@ impl IncrementalIgnore {
     fn root_ignore(
         &mut self,
         errs: &mut PartialErrorBuilder,
-    ) -> Option<Ignore> {
+    ) -> Result<Option<Ignore>, Error> {
         let ignore = match self.ignore {
             RootIgnore::Unloaded(ref ignore) => ignore.clone(),
-            RootIgnore::Loaded(ref ignore) => return Some(ignore.clone()),
-            RootIgnore::NotDirectory | RootIgnore::Stdin => return None,
+            RootIgnore::Loaded(ref ignore) => return Ok(Some(ignore.clone())),
+            RootIgnore::NotDirectory | RootIgnore::Stdin => return Ok(None),
         };
+        if let Some(err) = ignore.initialization_error() {
+            return Err(err);
+        }
         if !self.root.is_dir() {
             self.ignore = RootIgnore::NotDirectory;
-            return None;
+            return Ok(None);
         }
 
         let (parents, err) = ignore.add_parents(&self.root);
-        errs.maybe_push(err);
+        check_load_error(err, errs)?;
         let (root, err) = parents.add_child(&self.root);
-        errs.maybe_push(err);
+        check_load_error(err, errs)?;
         self.ignore = RootIgnore::Loaded(root.clone());
-        Some(root)
+        Ok(Some(root))
     }
+}
+
+fn check_load_error(
+    err: Option<Error>,
+    errs: &mut PartialErrorBuilder,
+) -> Result<(), Error> {
+    if let Some(err) = err {
+        if err.is_ignore_reader_failure() {
+            return Err(err);
+        }
+        errs.push(err);
+    }
+    Ok(())
 }
 
 /// The result of an incremental match.
@@ -493,7 +521,9 @@ impl IncrementalIgnore {
 #[derive(Clone, Debug)]
 pub struct IncrementalMatch {
     mat: Match<()>,
-    should_descend: bool,
+    // Independent of the match: a directory can still be blocked by a
+    // depth limit or an ignored ancestor after its own match is inverted.
+    can_descend: bool,
     is_within_depth: bool,
 }
 
@@ -501,7 +531,7 @@ impl IncrementalMatch {
     fn none(is_dir: bool) -> IncrementalMatch {
         IncrementalMatch {
             mat: Match::None,
-            should_descend: is_dir,
+            can_descend: is_dir,
             is_within_depth: true,
         }
     }
@@ -509,18 +539,17 @@ impl IncrementalMatch {
     fn ignore() -> IncrementalMatch {
         IncrementalMatch {
             mat: Match::Ignore(()),
-            should_descend: false,
+            can_descend: false,
             is_within_depth: true,
         }
     }
 
     fn from_match(mat: Match<()>, is_dir: bool) -> IncrementalMatch {
-        let should_descend = is_dir && !mat.is_ignore();
-        IncrementalMatch { mat, should_descend, is_within_depth: true }
+        IncrementalMatch { mat, can_descend: is_dir, is_within_depth: true }
     }
 
     fn no_descent(self) -> IncrementalMatch {
-        IncrementalMatch { should_descend: false, ..self }
+        IncrementalMatch { can_descend: false, ..self }
     }
 
     fn not_within_depth(self) -> IncrementalMatch {
@@ -556,24 +585,23 @@ impl IncrementalMatch {
     /// This is always `false` for a file path that does *not* correspond to a
     /// directory.
     pub fn should_descend(&self) -> bool {
-        self.should_descend
+        self.can_descend && !self.is_ignore()
     }
 
-    /// Returns true only when this result corresponds to an entry that is
-    /// within the depth filter.
+    /// Returns true when the result is within the depth filter.
     ///
-    /// This is `false` when a path corresponds to a directory and is less than
-    /// the minimum depth. In this case, callers should continue looking inside
-    /// that directory.
-    ///
-    /// This is always `true` for a match corresponding to a file path that
-    /// isn't a directory.
+    /// Minimum and maximum depth can exclude both files and directories. A
+    /// directory below the minimum can still have eligible descendants; use
+    /// [`IncrementalMatch::should_descend`] to decide whether to visit them.
+    /// The inert standard-input matcher does not apply depth limits.
     pub fn is_within_depth(&self) -> bool {
         self.is_within_depth
     }
 
     /// Inverts the match so that `Ignore` becomes `Whitelist` and
-    /// `Whitelist` becomes `Ignore`. A non-match remains the same.
+    /// `Whitelist` becomes `Ignore`. A non-match remains the same. Descent
+    /// reflects the inverted result without removing independent restrictions
+    /// such as a maximum depth limit or an ignored ancestor.
     pub fn invert(self) -> IncrementalMatch {
         IncrementalMatch { mat: self.mat.invert(), ..self }
     }
@@ -1135,6 +1163,41 @@ mod tests {
     }
 
     #[test]
+    fn invert_respects_match_and_independent_descent_limits() {
+        let td = tmpdir();
+        mkdirp(td.path().join("blocked/child"));
+        mkdirp(td.path().join("clear/child"));
+        wfile(td.path().join(".ignore"), "!clear/\nblocked/\n!clear/child/\n");
+        let mut b = builder(td.path());
+        b.max_depth(Some(2));
+        let mut matcher = one_matcher(&b);
+        let open = matchedd(&mut matcher, "clear");
+        assert!(open.is_whitelist() && open.should_descend());
+        let inverted = open.invert();
+        assert!(inverted.is_ignore() && !inverted.should_descend());
+        assert!(inverted.invert().should_descend());
+        let edge = matchedd(&mut matcher, "clear/child");
+        assert!(edge.is_whitelist() && !edge.should_descend());
+        assert!(!edge.invert().invert().should_descend());
+        let opened = matchedd(&mut matcher, "blocked").invert();
+        assert!(opened.is_whitelist() && opened.should_descend());
+        let blocked = matchedd(&mut matcher, "blocked/child").invert();
+        assert!(blocked.is_whitelist() && !blocked.should_descend());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hidden_spelling_uses_logical_basename() {
+        let td = tmpdir();
+        mkdirp(td.path().join(".hidden"));
+        let mut matcher = one_matcher(&builder(td.path()));
+        for path in [".hidden", ".hidden/", ".hidden/.", r".hidden\", r".hidden\."] {
+            let result = matcher.matched(path, true);
+            assert!(result.is_ignore() && !result.should_descend(), "{path}");
+        }
+    }
+
+    #[test]
     fn depth_limits() {
         let td = tmpdir();
         mkdirp(td.path().join("a/b/c/d"));
@@ -1146,7 +1209,8 @@ mod tests {
         let dir = matchedd(&mut m, "a");
         assert!(!dir.is_within_depth());
         assert!(dir.should_descend());
-        assert!(matchedf(&mut m, "file").is_ignore());
+        let file = matchedf(&mut m, "file");
+        assert!(file.is_ignore() && !file.is_within_depth());
 
         let dir = matchedd(&mut m, "a/b");
         assert!(dir.is_within_depth());

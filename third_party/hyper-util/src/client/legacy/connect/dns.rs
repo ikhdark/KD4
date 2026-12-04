@@ -30,7 +30,48 @@ use std::{fmt, io, vec};
 use tokio::task::JoinHandle;
 use tower_service::Service;
 
-pub(super) use self::sealed::Resolve;
+#[doc(hidden)]
+pub use self::sealed::Resolve;
+
+/// Internal resolver result: an ordinary complete lookup or address batches
+/// produced as they become available.
+#[doc(hidden)]
+pub enum Resolution<F> {
+    Complete(F),
+    Streaming(AddressBatches),
+}
+
+type BoxError = Box<dyn Error + Send + Sync>;
+type AddressBatch = Box<dyn Iterator<Item = SocketAddr> + Send>;
+type BatchPoll = Poll<Option<Result<AddressBatch, BoxError>>>;
+
+/// An internal, cancellation-by-drop stream of DNS address batches.
+///
+/// A resolution error is terminal. Producers must not report one for an
+/// unavailable family if they obtained usable addresses from another family.
+#[doc(hidden)]
+pub struct AddressBatches {
+    poll: Box<dyn FnMut(&mut task::Context<'_>) -> BatchPoll + Send>,
+}
+
+impl AddressBatches {
+    /// Wrap the owned state machine driving the lookup.
+    pub fn from_poll_fn(
+        poll: impl FnMut(&mut task::Context<'_>) -> BatchPoll + Send + 'static,
+    ) -> Self {
+        Self { poll: Box::new(poll) }
+    }
+
+    /// Poll for the next address batch.
+    pub fn poll_next(&mut self, cx: &mut task::Context<'_>) -> BatchPoll {
+        (self.poll)(cx)
+    }
+
+    /// Wait for the next address batch.
+    pub async fn next(&mut self) -> Option<Result<AddressBatch, BoxError>> {
+        std::future::poll_fn(|cx| self.poll_next(cx)).await
+    }
+}
 
 /// A domain name to resolve into IP addresses.
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -118,7 +159,7 @@ impl Service<Name> for GaiResolver {
         let blocking = tokio::task::spawn_blocking(move || {
             (&*name.host, 0)
                 .to_socket_addrs()
-                .map(|i| SocketAddrs { iter: i })
+                .map(SocketAddrs::Many)
         });
 
         GaiFuture { inner: blocking }
@@ -167,6 +208,10 @@ impl Iterator for GaiAddrs {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
 impl fmt::Debug for GaiAddrs {
@@ -175,69 +220,90 @@ impl fmt::Debug for GaiAddrs {
     }
 }
 
-pub(super) struct SocketAddrs {
-    iter: vec::IntoIter<SocketAddr>,
+pub(super) enum SocketAddrs {
+    Single(Option<SocketAddr>),
+    Many(vec::IntoIter<SocketAddr>),
 }
 
 impl SocketAddrs {
     pub(super) fn new(addrs: Vec<SocketAddr>) -> Self {
-        SocketAddrs {
-            iter: addrs.into_iter(),
+        if addrs.len() <= 1 {
+            Self::Single(addrs.into_iter().next())
+        } else {
+            Self::Many(addrs.into_iter())
         }
     }
 
     pub(super) fn try_parse(host: &str, port: u16) -> Option<SocketAddrs> {
         if let Ok(addr) = host.parse::<Ipv4Addr>() {
             let addr = SocketAddrV4::new(addr, port);
-            return Some(SocketAddrs {
-                iter: vec![SocketAddr::V4(addr)].into_iter(),
-            });
+            return Some(Self::Single(Some(SocketAddr::V4(addr))));
         }
         if let Ok(addr) = host.parse::<Ipv6Addr>() {
             let addr = SocketAddrV6::new(addr, port, 0, 0);
-            return Some(SocketAddrs {
-                iter: vec![SocketAddr::V6(addr)].into_iter(),
-            });
+            return Some(Self::Single(Some(SocketAddr::V6(addr))));
         }
         None
     }
 
-    #[inline]
-    fn filter(self, predicate: impl FnMut(&SocketAddr) -> bool) -> SocketAddrs {
-        SocketAddrs::new(self.iter.filter(predicate).collect())
+    fn as_slice(&self) -> &[SocketAddr] {
+        match self {
+            Self::Single(addr) => addr.as_slice(),
+            Self::Many(addrs) => addrs.as_slice(),
+        }
     }
 
-    pub(super) fn split_by_preference(
+    pub(super) fn filter_by_local_address(
         self,
         local_addr_ipv4: Option<Ipv4Addr>,
         local_addr_ipv6: Option<Ipv6Addr>,
-    ) -> (SocketAddrs, SocketAddrs) {
-        match (local_addr_ipv4, local_addr_ipv6) {
-            (Some(_), None) => (self.filter(SocketAddr::is_ipv4), SocketAddrs::new(vec![])),
-            (None, Some(_)) => (self.filter(SocketAddr::is_ipv6), SocketAddrs::new(vec![])),
-            _ => {
-                let preferring_v6 = self
-                    .iter
-                    .as_slice()
-                    .first()
-                    .map(SocketAddr::is_ipv6)
-                    .unwrap_or(false);
-
-                let (preferred, fallback) = self
-                    .iter
-                    .partition::<Vec<_>, _>(|addr| addr.is_ipv6() == preferring_v6);
-
-                (SocketAddrs::new(preferred), SocketAddrs::new(fallback))
+    ) -> Self {
+        let keep_v6 = match (local_addr_ipv4, local_addr_ipv6) {
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            _ => return self,
+        };
+        match self {
+            Self::Single(addr) => Self::Single(addr.filter(|addr| addr.is_ipv6() == keep_v6)),
+            Self::Many(addrs) => {
+                Self::new(addrs.filter(|addr| addr.is_ipv6() == keep_v6).collect())
             }
         }
     }
 
+    pub(super) fn split_by_preference(self) -> (SocketAddrs, SocketAddrs) {
+        let Self::Many(addrs) = self else {
+            return (self, Self::Single(None));
+        };
+        let Some(first) = addrs.as_slice().first() else {
+            return (Self::Single(None), Self::Single(None));
+        };
+        let preferring_v6 = first.is_ipv6();
+        if addrs.as_slice().iter().all(|addr| addr.is_ipv6() == preferring_v6) {
+            return (Self::Many(addrs), Self::Single(None));
+        }
+
+        // Keep resolver order within each family. Collecting the Vec iterator
+        // can reuse its allocation for preferred addresses.
+        let mut preferred: Vec<_> = addrs.collect();
+        let mut fallback = Vec::new();
+        preferred.retain(|addr| {
+            if addr.is_ipv6() == preferring_v6 {
+                true
+            } else {
+                fallback.push(*addr);
+                false
+            }
+        });
+        (Self::new(preferred), Self::new(fallback))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.iter.as_slice().is_empty()
+        self.as_slice().is_empty()
     }
 
     pub(super) fn len(&self) -> usize {
-        self.iter.as_slice().len()
+        self.as_slice().len()
     }
 }
 
@@ -245,24 +311,71 @@ impl Iterator for SocketAddrs {
     type Item = SocketAddr;
     #[inline]
     fn next(&mut self) -> Option<SocketAddr> {
-        self.iter.next()
+        match self {
+            Self::Single(addr) => addr.take(),
+            Self::Many(addrs) => addrs.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+#[cfg(test)]
+mod address_iteration_tests {
+    use super::*;
+
+    #[test]
+    fn address_sizing_and_family_order_survive_partial_iteration() {
+        let v6a = "[::1]:80".parse().unwrap();
+        let v6b = "[::1]:81".parse().unwrap();
+        let v4a = "127.0.0.1:80".parse().unwrap();
+        let v4b = "127.0.0.1:81".parse().unwrap();
+        let mut addresses = GaiAddrs {
+            inner: SocketAddrs::new(vec![v4a, v6a, v4a, v6b, v4b]),
+        };
+        assert_eq!(addresses.size_hint(), (5, Some(5)));
+        assert_eq!(addresses.next(), Some(v4a));
+        assert_eq!(addresses.size_hint(), (4, Some(4)));
+        let (preferred, fallback) = addresses.inner.split_by_preference();
+        assert_eq!(preferred.collect::<Vec<_>>(), [v6a, v6b]);
+        assert_eq!(fallback.collect::<Vec<_>>(), [v4a, v4b]);
+
+        let literal = SocketAddrs::try_parse("127.0.0.1", 80).unwrap();
+        assert_eq!(literal.size_hint(), (1, Some(1)));
+        let rejected = literal.filter_by_local_address(None, Some(Ipv6Addr::LOCALHOST));
+        assert!(rejected.is_empty());
     }
 }
 
 mod sealed {
     use std::task::{self, Poll};
 
-    use super::{Name, SocketAddr};
+    use super::{Name, Resolution, SocketAddr};
     use tower_service::Service;
 
-    // "Trait alias" for `Service<Name, Response = Addrs>`
+    /// Resolve a connector destination using a complete or streaming DNS lookup.
+    ///
+    /// A `Service<Name>` returning an address iterator supplies a complete lookup.
     pub trait Resolve {
+        /// Addresses from an ordinary complete lookup.
         type Addrs: Iterator<Item = SocketAddr>;
+        /// Error from readiness or a complete lookup.
         type Error: Into<Box<dyn std::error::Error + Send + Sync>>;
+        /// The complete address lookup future.
         type Future: Future<Output = Result<Self::Addrs, Self::Error>>;
 
+        /// Reserve capacity on this resolver for the next lookup.
         fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), Self::Error>>;
+        /// Start a complete lookup after readiness.
         fn resolve(&mut self, name: Name) -> Self::Future;
+
+        /// Start a lookup after readiness, optionally yielding address batches.
+        fn resolve_mode(&mut self, name: Name) -> Resolution<Self::Future> {
+            Resolution::Complete(self.resolve(name))
+        }
     }
 
     impl<S> Resolve for S
@@ -285,12 +398,15 @@ mod sealed {
     }
 }
 
-pub(super) async fn resolve<R>(resolver: &mut R, name: Name) -> Result<R::Addrs, R::Error>
+pub(super) async fn resolve<R>(
+    resolver: &mut R,
+    name: Name,
+) -> Result<Resolution<R::Future>, R::Error>
 where
     R: Resolve,
 {
     std::future::poll_fn(|cx| resolver.poll_ready(cx)).await?;
-    resolver.resolve(name).await
+    Ok(resolver.resolve_mode(name))
 }
 
 

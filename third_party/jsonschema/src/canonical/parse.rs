@@ -1,5 +1,12 @@
 //! Parsing schema documents into structural IR; anything not modeled stays `Raw`.
-use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
+#[cfg(test)]
+#[path = "../../tests/canonical_references_audit.rs"]
+mod references_audit;
+
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+};
 
 use ahash::{AHashMap, AHashSet};
 
@@ -10,6 +17,7 @@ use crate::{
     canonical::{
         algebra,
         context::CanonicalizationContext,
+        emit::pointer_segment,
         emptiness,
         ir::{
             canonicalize_value_set, type_set_schema, typed_group, ArrayLeaf, BoundCardinality,
@@ -17,7 +25,7 @@ use crate::{
             ExcludedDivisors, IntegerLeaf, LengthBounds, NumberLeaf, ObjectLeaf, PropertyMap,
             Schema, SchemaKind, Side, StringFormat, StringLeaf,
         },
-        negate, rename, CanonicalizationError, DefinitionMap, CANONICAL_REFERENCE_PREFIX,
+        negate, CanonicalizationError, DefinitionMap, CANONICAL_REFERENCE_PREFIX,
         ROOT_DEFINITION_KEY,
     },
     JsonType, JsonTypeSet,
@@ -33,21 +41,18 @@ pub(crate) struct ParseOutput {
     pub(crate) has_references: bool,
     /// The choices between pointers left undecided for want of a body still being parsed.
     pub(crate) pending_choices: Vec<Vec<Schema>>,
-    /// The keys naming a body written inside this document rather than a resource retrieved from
-    /// outside it. Only these may be renamed apart when two documents are merged: two documents
-    /// binding one *external* resource to different bodies disagree about the resource itself.
-    pub(crate) local_definitions: BTreeSet<Arc<str>>,
     /// What this parse made of each node it read, for the nodes that can be unsatisfiable.
     pub(crate) parsed_nodes: AHashMap<*const Value, ParsedNode>,
     /// The same for each definition body, kept whether or not the final IR still reads it.
     pub(crate) parsed_definitions: AHashMap<Arc<str>, ParsedBody>,
     /// The sides of the nodes drill may look into, `base` first. Filled only when recording.
     pub(crate) kept_parts: AHashMap<usize, Vec<(PartKind, Schema)>>,
-    /// The target each definition key was generated for. Filled only when recording.
+    /// The target each definition key was generated for, relative to the full source document.
     pub(crate) sources: AHashMap<Arc<str>, usize>,
     /// Nodes whose form holds a reference, with that form: once every body is known they may
     /// still fold to nothing. Filled only when recording.
     pub(crate) unsettled: Vec<(usize, Schema)>,
+    cacheable: AHashMap<usize, Schema>,
 }
 
 impl ParseOutput {
@@ -59,162 +64,40 @@ impl ParseOutput {
     }
 }
 
-/// The definition bodies the reads of one document have parsed, for reuse by its later reads.
-///
-/// A body follows from the document, so selecting a different subschema out of the same document
-/// reaches the same bodies; without this each selection parses every one of them again. Grown out
-/// of the reads a caller asks for, so holding it costs no parse of its own.
-pub(crate) struct Seed {
-    definitions: DefinitionMap,
-    /// Each key mapped to the bodies pointing at it, so a read finds what reaches its own root
-    /// without walking every body.
-    referrers: Referrers,
-    /// Addresses, never read through: a source is only ever compared for identity, and keeping
-    /// them as references would tie the seed to the borrow that produced it.
-    sources: AHashMap<Arc<str>, usize>,
-}
-
-type Referrers = AHashMap<Arc<str>, Vec<Arc<str>>>;
+/// Prepared reads share exact bodies whose parse did not inspect another
+/// resource or rewrite evaluated-location annotations. A hit cannot hide a
+/// dynamically scoped reference or reuse a reference bound to another root.
+/// Look up and grow the cache by source instead of cloning the accumulated map.
+#[derive(Default)]
+pub(crate) struct Seed(Mutex<AHashMap<(Draft, usize), Schema>>);
 
 impl Seed {
-    /// What `seed` becomes once a parse of `root` that reached `definitions` is folded in; `None`
-    /// when that parse reached no body the seed does not already hold.
-    fn grown(
-        seed: Option<&Seed>,
-        root: &Value,
-        parsed_root: &Schema,
-        definitions: &DefinitionMap,
-        sources: AHashMap<Arc<str>, usize>,
-    ) -> Option<Seed> {
-        // Only bodies the seed lacks: the ones it holds point at no `#`.
-        let mut added: DefinitionMap = definitions
-            .iter()
-            .filter(|(key, _)| seed.is_none_or(|seed| !seed.definitions.contains_key(*key)))
-            .map(|(key, body)| (Arc::clone(key), body.clone()))
-            .collect();
-        // `#` names the root of this read, a different subschema in a later one. Pointing it at the
-        // root's own key, with the root kept as that key's body, keeps every body valid in any read.
-        let root_key = sole_key(&sources, root);
-        if let Some(key) = &root_key {
-            let renames = AHashMap::from_iter([(Arc::from(ROOT_DEFINITION_KEY), Arc::clone(key))]);
-            for body in added.values_mut() {
-                *body = rename::rename_references(body, &renames);
-            }
-            if seed.is_none_or(|seed| !seed.definitions.contains_key(key)) {
-                added.insert(
-                    Arc::clone(key),
-                    rename::rename_references(parsed_root, &renames),
-                );
-            }
-        }
-        let mut referrers = Referrers::default();
-        for (key, reached) in emptiness::reference_edges(&Schema::truthy(), &added) {
-            for (target, _) in reached {
-                referrers.entry(target).or_default().push(Arc::clone(&key));
-            }
-        }
-        if root_key.is_none() {
-            let tied = reaching(&referrers, [Arc::from(ROOT_DEFINITION_KEY)].into());
-            added.retain(|key, _| !tied.contains(key));
-            for keys in referrers.values_mut() {
-                keys.retain(|key| !tied.contains(key));
-            }
-        }
-        let Some(seed) = seed else {
-            return Some(Seed {
-                definitions: added,
-                referrers,
-                sources,
-            });
-        };
-        // A seeded parse carries the seed's own keys back out, so equal counts mean nothing new.
-        if sources.len() <= seed.sources.len() && added.is_empty() {
-            return None;
-        }
-        let mut merged = seed.definitions.clone();
-        merged.extend(added);
-        let mut merged_referrers = seed.referrers.clone();
-        for (target, keys) in referrers {
-            merged_referrers.entry(target).or_default().extend(keys);
-        }
-        Some(Seed {
-            definitions: merged,
-            referrers: merged_referrers,
-            sources,
-        })
+    fn get(&self, draft: Draft, source: usize) -> Option<Schema> {
+        self.0.lock().ok()?.get(&(draft, source)).cloned()
     }
 
-    /// The bodies a read starting at `root` can reuse, with what points at `root` pointing at `#`,
-    /// as that read writes it.
-    fn definitions_for(&self, root: &Value) -> DefinitionMap {
-        let address = std::ptr::from_ref(root) as usize;
-        let keys: AHashSet<Arc<str>> = self
-            .sources
-            .iter()
-            .filter(|(_, source)| **source == address)
-            .map(|(key, _)| Arc::clone(key))
-            .collect();
-        if keys.is_empty() {
-            return self.definitions.clone();
+    fn record(&self, draft: Draft, bodies: AHashMap<usize, Schema>) {
+        if bodies.is_empty() {
+            return;
         }
-        if let Some(key) = sole_key(&self.sources, root) {
-            let mut definitions = self.definitions.clone();
-            let renames = AHashMap::from_iter([(Arc::clone(&key), Arc::from(ROOT_DEFINITION_KEY))]);
-            for referrer in self.referrers.get(&key).into_iter().flatten() {
-                if let Some(body) = definitions.get_mut(referrer) {
-                    *body = rename::rename_references(body, &renames);
-                }
-            }
-            return definitions;
+        if let Ok(mut cached) = self.0.lock() {
+            cached.extend(
+                bodies
+                    .into_iter()
+                    .map(|(source, body)| ((draft, source), body)),
+            );
         }
-        // Several keys name `root`, or a dynamic scope specializes one, and only some of them read
-        // as `#`: parse again whatever reaches any.
-        let tied = reaching(&self.referrers, keys);
-        self.definitions
-            .iter()
-            .filter(|(key, _)| !tied.contains(*key))
-            .map(|(key, body)| (Arc::clone(key), body.clone()))
-            .collect()
     }
 }
 
-/// The key a read rooted at `root` writes as `#`: the only one naming it, unspecialized.
-fn sole_key(sources: &AHashMap<Arc<str>, usize>, root: &Value) -> Option<Arc<str>> {
-    let address = std::ptr::from_ref(root) as usize;
-    let mut keys = sources.iter().filter(|(_, source)| **source == address);
-    let (key, _) = keys.next()?;
-    (keys.next().is_none() && !key.contains("|dyn=")).then(|| Arc::clone(key))
-}
-
-/// `targets` plus every key whose body reaches one of them, directly or through other bodies.
-fn reaching(referrers: &Referrers, targets: AHashSet<Arc<str>>) -> AHashSet<Arc<str>> {
-    let mut pending: Vec<Arc<str>> = targets.iter().cloned().collect();
-    let mut tied = targets;
-    while let Some(key) = pending.pop() {
-        for referrer in referrers.get(&key).into_iter().flatten() {
-            if tied.insert(Arc::clone(referrer)) {
-                pending.push(Arc::clone(referrer));
-            }
-        }
-    }
-    tied
-}
-
-/// Parse a document into structural IR when every construct is modeled; `Ok((None, _))` keeps it
-/// `Raw`. Keywords the draft does not define are annotations the validator ignores, so they never
-/// block modeling - except an unknown `$schema`, whose dialect semantics are unknowable.
-///
-/// Reuses the bodies `seed` holds and hands back the seed this parse leaves behind, for the reads
-/// of the same document that follow. The bodies come from a read a caller asked for rather than
-/// from a pass of their own: a read that finished parsed each body it reached exactly, or it would
-/// have declined as a whole. The seed comes back `None` where the parse reached no body it lacks.
+/// Parse a schema in its resolved resource scope. One-shot reads omit the reusable cache.
 pub(crate) fn parse<'a>(
     value: &'a Value,
     ctx: &CanonicalizationContext,
     resolver: &Resolver<'a>,
     seed: Option<&Seed>,
-) -> Result<(Option<ParseOutput>, Option<Seed>), CanonicalizationError> {
-    let (output, sources) = parse_capturing(
+) -> Result<Option<ParseOutput>, CanonicalizationError> {
+    let mut output = parse_inner(
         value,
         ctx,
         resolver,
@@ -223,10 +106,10 @@ pub(crate) fn parse<'a>(
         Recording::Skip,
         seed,
     )?;
-    let grown = output
-        .as_ref()
-        .and_then(|output| Seed::grown(seed, value, &output.root, &output.definitions, sources));
-    Ok((output, grown))
+    if let (Some(seed), Some(parsed)) = (seed, output.as_mut()) {
+        seed.record(ctx.draft(), std::mem::take(&mut parsed.cacheable));
+    }
+    Ok(output)
 }
 
 /// [`parse`] also noting what each document node parsed to, which only
@@ -496,23 +379,6 @@ fn parse_inner<'a>(
     recording: Recording,
     seed: Option<&Seed>,
 ) -> Result<Option<ParseOutput>, CanonicalizationError> {
-    Ok(parse_capturing(value, ctx, resolver, assumptions, pruning, recording, seed)?.0)
-}
-
-/// A parse attempt beside the definition sources it generated.
-type CapturedParse = (Option<ParseOutput>, AHashMap<Arc<str>, usize>);
-
-/// [`parse_inner`], handing back the definition sources so a document parse can seed later ones.
-#[allow(clippy::too_many_arguments)]
-fn parse_capturing<'a>(
-    value: &'a Value,
-    ctx: &CanonicalizationContext,
-    resolver: &Resolver<'a>,
-    assumptions: &Assumptions,
-    pruning: Pruning,
-    recording: Recording,
-    seed: Option<&Seed>,
-) -> Result<CapturedParse, CanonicalizationError> {
     // A body that came out `false` denotes the empty set, so every reference to it folds as well -
     // but `resolve_reference` can only fold a target whose body already finished parsing, which
     // makes that dependent on the order definitions were registered in. Re-parsing with the folded
@@ -533,9 +399,8 @@ fn parse_capturing<'a>(
             tracks = true;
             continue;
         }
-        let sources = attempt.sources;
         let Some(parsed) = attempt.output else {
-            return Ok((None, sources));
+            return Ok(None);
         };
         let mut grew = false;
         for (key, body) in &parsed.definitions {
@@ -558,7 +423,7 @@ fn parse_capturing<'a>(
                 folded.finished = parsed.definitions.clone();
                 continue;
             }
-            return Ok((Some(parsed), sources));
+            return Ok(Some(parsed));
         }
     }
 }
@@ -567,7 +432,6 @@ fn parse_capturing<'a>(
 struct DocumentParse {
     output: Option<ParseOutput>,
     needs_dynamic_scope: bool,
-    sources: AHashMap<Arc<str>, usize>,
 }
 
 fn parse_once<'a>(
@@ -601,7 +465,6 @@ fn parse_once<'a>(
         return Ok(DocumentParse {
             output: None,
             needs_dynamic_scope: state.dynamic_scope.needs_tracking(),
-            sources: state.sources,
         });
     }
     let Some(root) = parsed else {
@@ -609,7 +472,6 @@ fn parse_once<'a>(
         return Ok(DocumentParse {
             output: None,
             needs_dynamic_scope: state.dynamic_scope.needs_tracking(),
-            sources: state.sources,
         });
     };
     state.note_parsed_node(value, Some(&root));
@@ -617,27 +479,31 @@ fn parse_once<'a>(
     if pruning == Pruning::Prune {
         prune_unreachable_definitions(&root, &mut state.definitions);
     }
-    let local_definitions = local_definitions(&state);
-    let sources = if recording == Recording::Record {
-        state.sources.clone()
-    } else {
-        AHashMap::default()
-    };
+    if !state.ambiguous_nodes.is_empty() {
+        state
+            .parsed_nodes
+            .retain(|node, _| !state.ambiguous_nodes.contains(&(*node as usize)));
+        state
+            .kept_parts
+            .retain(|node, _| !state.ambiguous_nodes.contains(node));
+        state
+            .unsettled
+            .retain(|(node, _)| !state.ambiguous_nodes.contains(node));
+    }
     Ok(DocumentParse {
         output: Some(ParseOutput {
             root,
-            local_definitions,
             definitions: state.definitions,
             has_references: state.facts.has_references,
             pending_choices: state.facts.pending_choices,
             parsed_nodes: state.parsed_nodes,
             parsed_definitions: state.parsed_definitions,
             kept_parts: state.kept_parts,
-            sources,
+            sources: state.sources,
             unsettled: state.unsettled,
+            cacheable: state.cacheable,
         }),
         needs_dynamic_scope,
-        sources: state.sources,
     })
 }
 
@@ -654,6 +520,14 @@ struct ParseState<'a, 'b> {
     /// Empty on every parse outside the definition fixpoint.
     assumptions: &'b Assumptions,
     dynamic_scope: DynamicScope,
+    seed: Option<&'b Seed>,
+    cacheable: AHashMap<usize, Schema>,
+    /// A candidate remains cacheable only if no resource-sensitive schema ran below it.
+    context_visits: usize,
+    /// Address-only diagnostics cannot name a single answer for different dynamic paths.
+    active_environment: DynamicEnv,
+    visited_nodes: AHashMap<usize, DynamicEnv>,
+    ambiguous_nodes: AHashSet<usize>,
     /// Entries for [`ParseOutput::parsed_nodes`].
     parsed_nodes: AHashMap<*const Value, ParsedNode>,
     /// Entries for [`ParseOutput::parsed_definitions`].
@@ -719,21 +593,23 @@ impl<'a, 'b> ParseState<'a, 'b> {
         root_base_uri: &str,
         assumptions: &'b Assumptions,
         recording: Recording,
-        seed: Option<&Seed>,
+        seed: Option<&'b Seed>,
     ) -> Self {
-        let (definitions, sources) = match seed {
-            Some(seed) => (seed.definitions_for(root), seed.sources.clone()),
-            None => (DefinitionMap::new(), AHashMap::default()),
-        };
         Self {
             root,
             root_base_uri: Arc::from(root_base_uri),
             facts: DocumentFacts::default(),
-            definitions,
+            definitions: DefinitionMap::new(),
             in_progress: AHashSet::new(),
-            sources,
+            sources: AHashMap::default(),
             assumptions,
             dynamic_scope: DynamicScope::Tracked,
+            seed,
+            cacheable: AHashMap::new(),
+            context_visits: 0,
+            active_environment: empty_environment(),
+            visited_nodes: AHashMap::new(),
+            ambiguous_nodes: AHashSet::new(),
             parsed_nodes: AHashMap::default(),
             parsed_definitions: AHashMap::default(),
             recording,
@@ -761,6 +637,16 @@ impl<'a, 'b> ParseState<'a, 'b> {
     fn note_parsed_node(&mut self, value: &Value, parsed: Option<&Schema>) {
         if self.recording == Recording::Skip {
             return;
+        }
+        let address = std::ptr::from_ref(value) as usize;
+        if self.dynamic_scope.tracked() {
+            let previous = self
+                .visited_nodes
+                .entry(address)
+                .or_insert_with(|| Arc::clone(&self.active_environment));
+            if *previous != self.active_environment {
+                self.ambiguous_nodes.insert(address);
+            }
         }
         let entry = match parsed.map(Schema::kind) {
             Some(SchemaKind::False) => ParsedNode::Unsatisfiable(
@@ -1082,8 +968,17 @@ fn parse_schema_in_scope<'a>(
         Value::Null | Value::Number(_) | Value::String(_) | Value::Array(_) => return Ok(None),
     };
 
+    let unevaluated = has_unevaluated(map, ctx.draft());
+    if state.seed.is_some()
+        && (unevaluated
+            || map
+                .keys()
+                .any(|key| matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef")))
+    {
+        state.context_visits += 1;
+    }
     // Runs before the `$ref` split below, which would hide a `$ref` from the applicator check.
-    if has_unevaluated(map, ctx.draft()) {
+    if unevaluated {
         let Some(degraded) = degrade_unevaluated(map, ctx.draft(), ctx, resolver)? else {
             return Ok(None);
         };
@@ -1493,6 +1388,7 @@ fn parse_schema_in_scope<'a>(
                     ctx.draft(),
                     Draft::Draft201909 | Draft::Draft202012 | Draft::Unknown
                 ) => {}
+            // The owning validator also recognizes these Draft 7 keywords in Draft 6.
             // Together the two decode-then-check the encoded string, which the leaf's independent
             // facets cannot express - each alone checks the string it sits beside directly, so the
             // guard only fires when both keywords share this schema object.
@@ -2443,6 +2339,10 @@ fn applied_conditionals(
         {
             return Ok(None);
         }
+        if alternatives_outgrow_cases(branches.len(), exclusive, 0, 0) {
+            ctx.note_outgrew_cases();
+            return Ok(None);
+        }
         out.push(Conditional::Alternatives {
             exclusive,
             branches: branches.clone(),
@@ -2535,6 +2435,28 @@ fn run_once(
     }))
 }
 
+fn alternatives_outgrow_cases(
+    count: usize,
+    exclusive: bool,
+    subschemas: usize,
+    cases: usize,
+) -> bool {
+    // Each new case has at least one positive subschema or negation per branch.
+    if count > CASE_SUBSCHEMA_BUDGET.saturating_sub(subschemas) {
+        return true;
+    }
+    let branch_cases = if exclusive {
+        Some(count)
+    } else {
+        // Any non-empty set of branches can pass.
+        u32::try_from(count)
+            .ok()
+            .and_then(|bits| 1usize.checked_shl(bits))
+            .map(|sets| sets - 1)
+    };
+    branch_cases.is_none_or(|count| count > CONDITIONAL_CASE_BUDGET.saturating_sub(cases))
+}
+
 /// One finished case in `out` per way `pending` can resolve. `None` past the case budget, or
 /// where a body cannot be read.
 fn expand_cases(
@@ -2547,18 +2469,14 @@ fn expand_cases(
     skipped: &mut Skipped,
     out: &mut Vec<Vec<Value>>,
 ) -> Result<Option<()>, CanonicalizationError> {
+    // Apply the bound to finished cases too, before publishing them in `out`.
+    if case.len() > CASE_SUBSCHEMA_BUDGET || out.len() >= CONDITIONAL_CASE_BUDGET {
+        ctx.note_outgrew_cases();
+        return Ok(None);
+    }
     if pending.is_empty() {
-        if out.len() >= CONDITIONAL_CASE_BUDGET {
-            ctx.note_outgrew_cases();
-            return Ok(None);
-        }
         out.push(case);
         return Ok(Some(()));
-    }
-    // Not a count this document could come under: a body reaching its own conditional spreads
-    // without end, so the node stands as the construct the form does not model.
-    if case.len() > CASE_SUBSCHEMA_BUDGET {
-        return Ok(None);
     }
     match pending.remove(0) {
         Conditional::Dependency { key, consequent } => {
@@ -2591,6 +2509,11 @@ fn expand_cases(
         }
         Conditional::Condition(first) => {
             let Some((key, _)) = discriminator(&first.condition) else {
+                let Some(condition) =
+                    run_once(Some(&first.condition), ctx, resolver, walk, base, skipped)?
+                else {
+                    return Ok(None);
+                };
                 let Some(then) = run_once(first.then.as_ref(), ctx, resolver, walk, base, skipped)?
                 else {
                     return Ok(None);
@@ -2601,8 +2524,8 @@ fn expand_cases(
                     return Ok(None);
                 };
                 let mut passed = case.clone();
-                passed.push(first.condition.clone());
                 let mut nested = Vec::new();
+                condition.add_to(&mut passed, &mut nested);
                 then.add_to(&mut passed, &mut nested);
                 nested.extend(pending.iter().map(Conditional::clone));
                 let Some(()) =
@@ -2719,13 +2642,7 @@ fn expand_cases(
             branches,
         } => {
             let count = branches.len();
-            // Any non-empty set of `anyOf` branches can pass, each one case.
-            if !exclusive
-                && u32::try_from(count)
-                    .ok()
-                    .and_then(|bits| 1usize.checked_shl(bits))
-                    .is_none_or(|sets| sets - 1 > CONDITIONAL_CASE_BUDGET)
-            {
+            if alternatives_outgrow_cases(count, exclusive, case.len(), out.len()) {
                 ctx.note_outgrew_cases();
                 return Ok(None);
             }
@@ -2960,6 +2877,9 @@ struct ReferenceWalk {
     hoisted: bool,
 }
 
+// A flat reference graph can still nest all of these calls on the native stack.
+const REFERENCE_DEPTH_LIMIT: usize = 48;
+
 /// Folds one `unevaluated*` computation may perform before giving up and leaving the document `Raw`.
 const REFERENCE_FOLD_BUDGET: u32 = 10_000;
 
@@ -2999,7 +2919,7 @@ fn fold_reference(
     walk.budget = remaining;
     let location = resolver.resolve_uri(&resolver.base_uri().borrow(), reference)?;
     let key: Arc<str> = Arc::from(location.as_str());
-    if !walk.visited.insert(Arc::clone(&key)) {
+    if walk.visited.len() >= REFERENCE_DEPTH_LIMIT || !walk.visited.insert(Arc::clone(&key)) {
         return Ok(None);
     }
     let result = (|| {
@@ -3217,7 +3137,8 @@ fn item_cover_in_scope(
     if has_unresolved_applicator(map) || (!walk.hoisted && has_conditional(map)) {
         return Ok(None);
     }
-    // `contains` marks the indexes it matches, which no prefix length expresses.
+    // Matching contains items count as evaluated in 2020-12 and in this validator's
+    // legacy 2019-09 policy; no prefix length expresses that cover.
     if map.contains_key("contains") {
         return Ok(None);
     }
@@ -3665,39 +3586,24 @@ fn reference_to_definition<'a>(
 }
 
 fn canonical_reference_uri(reference: &str, location: &str, root_base_uri: &str) -> Arc<str> {
-    for prefix in ["#/$defs/", "#/definitions/"] {
-        let Some(encoded) = reference.strip_prefix(prefix) else {
-            continue;
-        };
-        if encoded.starts_with(CANONICAL_REFERENCE_PREFIX) {
-            if !encoded.contains('%') {
-                let uri = referencing::unescape_segment(encoded);
-                return Arc::from(uri.as_ref());
-            }
-        } else {
-            match encoded.bytes().find(|byte| matches!(byte, b'%' | b'/')) {
-                None if !encoded.is_empty()
-                    && resource_uri(location) == resource_uri(root_base_uri) =>
-                {
-                    return Arc::from(reference);
+    if resource_uri(location) == resource_uri(root_base_uri) {
+        for prefix in ["#/$defs/", "#/definitions/"] {
+            let Some(encoded) = reference.strip_prefix(prefix) else {
+                continue;
+            };
+            if let Ok(decoded) = percent_encoding::percent_decode_str(encoded).decode_utf8() {
+                // A single pointer token has one internal spelling, so equivalent spellings
+                // cannot occupy the same definition property under different internal keys.
+                if !decoded.contains('/') {
+                    let name = referencing::unescape_segment(&decoded);
+                    if name.starts_with(CANONICAL_REFERENCE_PREFIX) {
+                        return Arc::from(name.as_ref());
+                    }
+                    return Arc::from(format!("{prefix}{}", pointer_segment(&name)));
                 }
-                Some(b'%') => {}
-                None | Some(_) => break,
             }
+            break;
         }
-        if let Ok(decoded) = percent_encoding::percent_decode_str(encoded).decode_utf8() {
-            if decoded.starts_with(CANONICAL_REFERENCE_PREFIX) {
-                let uri = referencing::unescape_segment(&decoded);
-                return Arc::from(uri.as_ref());
-            }
-            if !decoded.is_empty()
-                && !decoded.contains('/')
-                && resource_uri(location) == resource_uri(root_base_uri)
-            {
-                return Arc::from(reference);
-            }
-        }
-        break;
     }
     if location.starts_with(CANONICAL_REFERENCE_PREFIX) {
         return Arc::from(location);
@@ -3707,28 +3613,6 @@ fn canonical_reference_uri(reference: &str, location: &str, root_base_uri: &str)
     let uri = format!("{CANONICAL_REFERENCE_PREFIX}{location}");
     let uri = referencing::uri::from_str(&uri).expect("a percent-encoded canonical URI is valid");
     Arc::from(uri.as_str())
-}
-
-/// The keys whose body was written inside the document, found by walking it once and asking which
-/// targets it holds. A nested `$id` puts a body under a generated URI rather than a `#/$defs/` name,
-/// so the name alone cannot tell a private body from a retrieved one.
-fn local_definitions(state: &ParseState<'_, '_>) -> BTreeSet<Arc<str>> {
-    let mut held = AHashSet::new();
-    let mut stack = vec![state.root];
-    while let Some(value) = stack.pop() {
-        held.insert(std::ptr::from_ref(value) as usize);
-        match value {
-            Value::Object(map) => stack.extend(map.values()),
-            Value::Array(items) => stack.extend(items),
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-        }
-    }
-    state
-        .sources
-        .iter()
-        .filter(|(_, target)| held.contains(*target))
-        .map(|(key, _)| Arc::clone(key))
-        .collect()
 }
 
 fn resource_uri(uri: &str) -> &str {
@@ -3760,12 +3644,32 @@ fn ensure_definition<'a>(
     if state.definitions.contains_key(&key) || state.in_progress.contains(&key) {
         return Ok(true);
     }
+    // Cycles stop at the check above; a flat, acyclic graph is still nested on the
+    // native stack while its definitions are parsed. Fall back before descending.
+    if state.in_progress.len() >= REFERENCE_DEPTH_LIMIT {
+        return Ok(false);
+    }
+    let address = std::ptr::from_ref(target) as usize;
+    if let Some(cached) = state.seed.and_then(|seed| seed.get(ctx.draft(), address)) {
+        state.sources.insert(Arc::clone(&key), address);
+        state.definitions.insert(key, cached);
+        return Ok(true);
+    }
     state
         .sources
         .insert(Arc::clone(&key), std::ptr::from_ref(target) as usize);
     state.in_progress.insert(Arc::clone(&key));
     state.keep_next_parts = state.recording == Recording::Record;
+    let context_visits = state.context_visits;
+    let previous_environment = (state.recording == Recording::Record)
+        .then(|| std::mem::replace(&mut state.active_environment, Arc::clone(env)));
     let parsed = parse_schema_in_scope(target, ctx, false, resolver, state);
+    if let Some(previous) = previous_environment {
+        if let Ok(Some(parsed)) = &parsed {
+            state.note_parsed_node(target, Some(parsed));
+        }
+        state.active_environment = previous;
+    }
     // Removed before the `?`, keeping the restore-on-error contract.
     let was_in_progress = state.in_progress.remove(&key);
     debug_assert!(
@@ -3775,7 +3679,9 @@ fn ensure_definition<'a>(
     let Some(parsed) = parsed? else {
         return Ok(false);
     };
-    state.note_parsed_node(target, Some(&parsed));
+    if state.seed.is_some() && context_visits == state.context_visits {
+        state.cacheable.insert(address, parsed.clone());
+    }
     state.note_parsed_definition(&key, &parsed);
     let previous = state.definitions.insert(key, parsed);
     debug_assert!(

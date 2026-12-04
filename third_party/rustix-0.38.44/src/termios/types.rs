@@ -51,16 +51,16 @@ pub struct Termios {
     #[cfg(all(linux_raw, any(target_arch = "powerpc", target_arch = "powerpc64")))]
     pub line_discipline: c::cc_t,
 
-    /// See the `input_speed` and `set_input_seed` functions.
+    /// See the `input_speed` and `set_input_speed` functions.
     ///
-    /// On Linux and BSDs, this is the arbitrary integer speed value. On all
-    /// other platforms, this is the encoded speed value.
+    /// On Linux, BSDs, and QNX, this is a numeric baud rate. On other
+    /// platforms, this is the encoded speed value.
     #[cfg(not(any(solarish, all(libc, target_env = "newlib"), target_os = "aix")))]
     pub(crate) input_speed: c::speed_t,
 
-    /// See the `output_speed` and `set_output_seed` functions.
+    /// See the `output_speed` and `set_output_speed` functions.
     ///
-    /// On Linux and BSDs, this is the integer speed value. On all other
+    /// On Linux, BSDs, and QNX, this is a numeric baud rate. On other
     /// platforms, this is the encoded speed value.
     #[cfg(not(any(solarish, all(libc, target_env = "newlib"), target_os = "aix")))]
     pub(crate) output_speed: c::speed_t,
@@ -88,19 +88,23 @@ impl Termios {
     /// Unlike the `c_ispeed` field in glibc and others, this returns the
     /// integer value of the speed, rather than the `B*` encoded constant
     /// value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the platform supplies an unrecognized encoded baud rate.
     #[doc(alias = "c_ispeed")]
     #[doc(alias = "cfgetispeed")]
     #[doc(alias = "cfgetspeed")]
     #[inline]
     pub fn input_speed(&self) -> u32 {
-        // On Linux and BSDs, `input_speed` is the arbitrary integer speed.
-        #[cfg(any(linux_kernel, bsd))]
+        // On Linux, BSDs, and QNX, this field is a numeric baud rate.
+        #[cfg(any(linux_kernel, bsd, target_os = "nto"))]
         {
             debug_assert!(u32::try_from(self.input_speed).is_ok());
             self.input_speed as u32
         }
 
-        // On illumos, `input_speed` is not present.
+        // Read the encoded speed through libc when the speed field is absent.
         #[cfg(any(solarish, all(libc, target_env = "newlib"), target_os = "aix"))]
         unsafe {
             speed::decode(c::cfgetispeed(crate::utils::as_ptr(self).cast())).unwrap()
@@ -112,7 +116,8 @@ impl Termios {
             bsd,
             solarish,
             all(libc, target_env = "newlib"),
-            target_os = "aix"
+            target_os = "aix",
+            target_os = "nto"
         )))]
         {
             speed::decode(self.input_speed).unwrap()
@@ -124,16 +129,20 @@ impl Termios {
     /// Unlike the `c_ospeed` field in glibc and others, this returns the
     /// arbitrary integer value of the speed, rather than the `B*` encoded
     /// constant value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the platform supplies an unrecognized encoded baud rate.
     #[inline]
     pub fn output_speed(&self) -> u32 {
-        // On Linux and BSDs, `output_speed` is the arbitrary integer speed.
-        #[cfg(any(linux_kernel, bsd))]
+        // On Linux, BSDs, and QNX, this field is a numeric baud rate.
+        #[cfg(any(linux_kernel, bsd, target_os = "nto"))]
         {
             debug_assert!(u32::try_from(self.output_speed).is_ok());
             self.output_speed as u32
         }
 
-        // On illumos, `output_speed` is not present.
+        // Read the encoded speed through libc when the speed field is absent.
         #[cfg(any(solarish, all(libc, target_env = "newlib"), target_os = "aix"))]
         unsafe {
             speed::decode(c::cfgetospeed(crate::utils::as_ptr(self).cast())).unwrap()
@@ -145,7 +154,8 @@ impl Termios {
             bsd,
             solarish,
             all(libc, target_env = "newlib"),
-            target_os = "aix"
+            target_os = "aix",
+            target_os = "nto"
         )))]
         {
             speed::decode(self.output_speed).unwrap()
@@ -159,6 +169,10 @@ impl Termios {
     /// encoded constant value. Not all implementations support all integer
     /// values; use the constants in the [`speed`] module for likely-supported
     /// speeds.
+    ///
+    /// This updates the attributes only. Apply them with
+    /// [`tcsetattr`](crate::termios::tcsetattr) to
+    /// request the new speeds from the device.
     #[cfg(not(target_os = "nto"))]
     #[doc(alias = "cfsetspeed")]
     #[doc(alias = "CBAUD")]
@@ -175,7 +189,11 @@ impl Termios {
     /// Unlike the `c_ispeed` field in glibc and others, this takes the
     /// arbitrary integer value of the speed, rather than the `B*` encoded
     /// constant value. Not all implementations support all integer values; use
-    /// the constants in the [`speed`] module for known-supported speeds.
+    /// the constants in the [`speed`] module for commonly supported speeds.
+    ///
+    /// This updates the attributes only. Apply them with
+    /// [`tcsetattr`](crate::termios::tcsetattr) to
+    /// request the new speed from the device.
     ///
     /// On some platforms, changing the input speed changes the output speed
     /// to the same speed.
@@ -193,7 +211,11 @@ impl Termios {
     /// Unlike the `c_ospeed` field in glibc and others, this takes the
     /// arbitrary integer value of the speed, rather than the `B*` encoded
     /// constant value. Not all implementations support all integer values; use
-    /// the constants in the [`speed`] module for known-supported speeds.
+    /// the constants in the [`speed`] module for commonly supported speeds.
+    ///
+    /// This updates the attributes only. Apply them with
+    /// [`tcsetattr`](crate::termios::tcsetattr) to
+    /// request the new speed from the device.
     ///
     /// On some platforms, changing the output speed changes the input speed
     /// to the same speed.
@@ -653,7 +675,7 @@ bitflags! {
 /// because they help identify speeds which are likely to be supported, on
 /// platforms which don't support arbitrary speeds.
 pub mod speed {
-    #[cfg(not(bsd))]
+    #[cfg(not(any(bsd, target_os = "nto")))]
     use crate::backend::c;
 
     /// `B0`
@@ -820,6 +842,7 @@ pub mod speed {
     /// to `TCGETS2`/`TCSETS2` to support them.
     #[cfg(not(any(
         bsd,
+        target_os = "nto",
         all(linux_kernel, any(target_arch = "powerpc", target_arch = "powerpc64"))
     )))]
     pub(crate) const fn decode(encoded_speed: c::speed_t) -> Option<u32> {
@@ -840,6 +863,49 @@ pub mod speed {
             c::B9600 => Some(9600),
             c::B19200 => Some(19200),
             c::B38400 => Some(38400),
+            #[cfg(target_os = "hurd")]
+            c::B7200 => Some(7_200),
+            #[cfg(target_os = "hurd")]
+            c::B14400 => Some(14_400),
+            #[cfg(target_os = "hurd")]
+            c::B28800 => Some(28_800),
+            #[cfg(target_os = "haiku")]
+            c::B31250 => Some(31_250),
+            #[cfg(any(
+                solarish,
+                target_os = "hurd",
+                target_os = "nto",
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                )
+            ))]
+            c::B76800 => Some(76_800),
+            #[cfg(any(
+                solarish,
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                )
+            ))]
+            c::B153600 => Some(153_600),
+            #[cfg(any(
+                solarish,
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                )
+            ))]
+            c::B307200 => Some(307_200),
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "sparc", target_arch = "sparc64")
+            ))]
+            c::B614400 => Some(614_400),
             #[cfg(not(target_os = "aix"))]
             c::B57600 => Some(57600),
             #[cfg(not(target_os = "aix"))]
@@ -958,7 +1024,7 @@ pub mod speed {
 
     /// Translate from an arbitrary `u32` arbitrary integer speed value to a
     /// `c::speed_t` code.
-    #[cfg(not(bsd))]
+    #[cfg(not(any(bsd, target_os = "nto")))]
     pub(crate) const fn encode(speed: u32) -> Option<c::speed_t> {
         match speed {
             0 => Some(c::B0),
@@ -977,6 +1043,49 @@ pub mod speed {
             9600 => Some(c::B9600),
             19200 => Some(c::B19200),
             38400 => Some(c::B38400),
+            #[cfg(target_os = "hurd")]
+            7_200 => Some(c::B7200),
+            #[cfg(target_os = "hurd")]
+            14_400 => Some(c::B14400),
+            #[cfg(target_os = "hurd")]
+            28_800 => Some(c::B28800),
+            #[cfg(target_os = "haiku")]
+            31_250 => Some(c::B31250),
+            #[cfg(any(
+                solarish,
+                target_os = "hurd",
+                target_os = "nto",
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                )
+            ))]
+            76_800 => Some(c::B76800),
+            #[cfg(any(
+                solarish,
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                )
+            ))]
+            153_600 => Some(c::B153600),
+            #[cfg(any(
+                solarish,
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                )
+            ))]
+            307_200 => Some(c::B307200),
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "sparc", target_arch = "sparc64")
+            ))]
+            614_400 => Some(c::B614400),
             #[cfg(not(target_os = "aix"))]
             57600 => Some(c::B57600),
             #[cfg(not(target_os = "aix"))]
@@ -1209,29 +1318,39 @@ impl core::fmt::Debug for SpecialCodeIndex {
             Self::VKILL => write!(f, "VKILL"),
             #[cfg(not(any(
                 solarish,
+                target_os = "aix",
+                target_os = "haiku",
                 all(linux_kernel, any(target_arch = "sparc", target_arch = "sparc64"))
             )))]
             Self::VEOF => write!(f, "VEOF"),
             #[cfg(not(any(
                 solarish,
+                target_os = "aix",
+                target_os = "haiku",
                 all(linux_kernel, any(target_arch = "sparc", target_arch = "sparc64"))
             )))]
             Self::VTIME => write!(f, "VTIME"),
             #[cfg(not(any(
                 solarish,
+                target_os = "aix",
+                target_os = "haiku",
                 all(linux_kernel, any(target_arch = "sparc", target_arch = "sparc64"))
             )))]
             Self::VMIN => write!(f, "VMIN"),
 
-            // On Solarish platforms, and Linux on SPARC, `VMIN` and `VTIME`
-            // have the same value as `VEOF` and `VEOL`.
+            // On Solarish platforms, Linux on SPARC, AIX, and Haiku, `VMIN`
+            // and `VTIME` have the same value as `VEOF` and `VEOL`.
             #[cfg(any(
                 solarish,
+                target_os = "aix",
+                target_os = "haiku",
                 all(linux_kernel, any(target_arch = "sparc", target_arch = "sparc64"))
             ))]
             Self::VMIN => write!(f, "VMIN/VEOF"),
             #[cfg(any(
                 solarish,
+                target_os = "aix",
+                target_os = "haiku",
                 all(linux_kernel, any(target_arch = "sparc", target_arch = "sparc64"))
             ))]
             Self::VTIME => write!(f, "VTIME/VEOL"),
@@ -1250,6 +1369,8 @@ impl core::fmt::Debug for SpecialCodeIndex {
             Self::VSUSP => write!(f, "VSUSP"),
             #[cfg(not(any(
                 solarish,
+                target_os = "aix",
+                target_os = "haiku",
                 all(linux_kernel, any(target_arch = "sparc", target_arch = "sparc64"))
             )))]
             Self::VEOL => write!(f, "VEOL"),
@@ -1442,6 +1563,8 @@ fn termios_layouts() {
         #[cfg(not(any(
             linux_kernel,
             solarish,
+            all(libc, target_env = "newlib"),
+            target_os = "aix",
             target_os = "emscripten",
             target_os = "fuchsia"
         )))]
@@ -1486,7 +1609,7 @@ fn termios_bsd() {
 }
 
 #[test]
-#[cfg(not(bsd))]
+#[cfg(not(any(bsd, target_os = "nto")))]
 fn termios_speed_encoding() {
     assert_eq!(speed::encode(0), Some(c::B0));
     assert_eq!(speed::encode(50), Some(c::B50));
@@ -1495,6 +1618,74 @@ fn termios_speed_encoding() {
     assert_eq!(speed::encode(1), None);
     assert_eq!(speed::encode(!0), None);
 
+    #[cfg(target_os = "hurd")]
+    {
+        assert_eq!(speed::encode(7_200), Some(c::B7200));
+        assert_eq!(speed::decode(c::B7200), Some(7_200));
+    }
+    #[cfg(target_os = "hurd")]
+    {
+        assert_eq!(speed::encode(14_400), Some(c::B14400));
+        assert_eq!(speed::decode(c::B14400), Some(14_400));
+    }
+    #[cfg(target_os = "hurd")]
+    {
+        assert_eq!(speed::encode(28_800), Some(c::B28800));
+        assert_eq!(speed::decode(c::B28800), Some(28_800));
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        assert_eq!(speed::encode(31_250), Some(c::B31250));
+        assert_eq!(speed::decode(c::B31250), Some(31_250));
+    }
+    #[cfg(any(
+        solarish,
+        target_os = "hurd",
+        target_os = "nto",
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "sparc", target_arch = "sparc64")
+        )
+    ))]
+    {
+        assert_eq!(speed::encode(76_800), Some(c::B76800));
+        assert_eq!(speed::decode(c::B76800), Some(76_800));
+    }
+    #[cfg(any(
+        solarish,
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "sparc", target_arch = "sparc64")
+        )
+    ))]
+    {
+        assert_eq!(speed::encode(153_600), Some(c::B153600));
+        assert_eq!(speed::decode(c::B153600), Some(153_600));
+    }
+    #[cfg(any(
+        solarish,
+        all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "sparc", target_arch = "sparc64")
+        )
+    ))]
+    {
+        assert_eq!(speed::encode(307_200), Some(c::B307200));
+        assert_eq!(speed::decode(c::B307200), Some(307_200));
+    }
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        assert_eq!(speed::encode(614_400), Some(c::B614400));
+        assert_eq!(speed::decode(c::B614400), Some(614_400));
+    }
+
     #[cfg(not(linux_kernel))]
     {
         assert_eq!(speed::decode(c::B0), Some(0));
@@ -1502,6 +1693,26 @@ fn termios_speed_encoding() {
         assert_eq!(speed::decode(c::B19200), Some(19200));
         assert_eq!(speed::decode(c::B38400), Some(38400));
     }
+}
+
+#[cfg(target_os = "nto")]
+#[test]
+fn qnx_numeric_speeds() {
+    // SAFETY: On QNX, Termios consists of integer flags, byte control
+    // codes, padding, and integer speeds, all of which accept zero.
+    let mut termios: Termios = unsafe { core::mem::zeroed() };
+    assert_eq!(termios.input_speed(), 0);
+    assert_eq!(termios.output_speed(), 0);
+    for baud in [9_600, 250_000, u32::MAX] {
+        termios.set_input_speed(baud).unwrap();
+        termios.set_output_speed(baud).unwrap();
+        assert_eq!(termios.input_speed(), baud);
+        assert_eq!(termios.output_speed(), baud);
+        #[cfg(feature = "alloc")]
+        assert!(alloc::format!("{termios:?}").contains(&alloc::format!("input_speed: {baud}")));
+    }
+    termios.set_output_speed(0).unwrap();
+    assert_eq!(termios.output_speed(), 0);
 }
 
 #[cfg(linux_kernel)]

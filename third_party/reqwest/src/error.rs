@@ -16,7 +16,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// Note: Errors may include the full URL used to make the `Request`. If the URL
 /// contains sensitive information (e.g. an API key as a query parameter), be
-/// sure to remove it ([`without_url`](Error::without_url))
+/// use [`without_url`](Error::without_url) to remove the URL stored by reqwest.
+/// Source errors from other libraries may still contain sensitive information.
 pub struct Error {
     inner: Box<Inner>,
 }
@@ -92,10 +93,23 @@ impl Error {
         self
     }
 
-    /// Strip the related url from this error (if, for example, it contains
-    /// sensitive information)
+    /// Strip the related URL from this error and any directly nested reqwest errors.
+    ///
+    /// This does not sanitize messages or sources from other error types.
     pub fn without_url(mut self) -> Self {
-        self.inner.url = None;
+        let mut current = &mut self;
+        loop {
+            current.inner.url = None;
+            match current
+                .inner
+                .source
+                .as_mut()
+                .and_then(|source| source.downcast_mut::<Self>())
+            {
+                Some(source) => current = source,
+                None => break,
+            }
+        }
         self
     }
 
@@ -128,11 +142,6 @@ impl Error {
         while let Some(err) = source {
             if err.is::<TimedOut>() {
                 return true;
-            }
-            if let Some(err) = err.downcast_ref::<Error>() {
-                if err.is_timeout() {
-                    return true;
-                }
             }
             #[cfg(not(all(
                 target_arch = "wasm32",
@@ -394,6 +403,10 @@ pub(crate) fn url_bad_scheme(url: Url) -> Error {
     Error::new(Kind::Builder, Some(BadScheme)).with_url(url)
 }
 
+pub(crate) fn redirect_bad_scheme(url: Url) -> Error {
+    redirect(Error::new(Kind::Builder, Some(BadScheme)), url)
+}
+
 pub(crate) fn url_invalid_uri(url: Url) -> Error {
     Error::new(Kind::Builder, Some("Parsed Url is not a valid Uri")).with_url(url)
 }
@@ -460,6 +473,66 @@ impl fmt::Display for DnsError {
 impl StdError for DnsError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         Some(&*self.inner as _)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Debug)]
+    struct Counted(Arc<AtomicUsize>);
+
+    impl fmt::Display for Counted {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("counted source")
+        }
+    }
+
+    impl StdError for Counted {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[test]
+    fn audit_timeout_visits_nested_source_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut negative = request(Counted(calls.clone()));
+        let mut marker = Error::request_timeout();
+        let mut io_error = request(io::Error::from(io::ErrorKind::TimedOut));
+        for _ in 0..12 {
+            negative = request(negative);
+            marker = request(marker);
+            io_error = request(io_error);
+        }
+        assert!(!negative.is_timeout());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(marker.is_timeout());
+        assert!(io_error.is_timeout());
+    }
+
+    #[test]
+    fn audit_without_url_clears_nested_reqwest_context() {
+        let url: Url = "http://example.test/path?private=sample".parse().unwrap();
+        let redirect = redirect(url_bad_scheme(url.clone()), url.clone()).without_url();
+        assert!(redirect.is_redirect());
+        assert!(redirect.url().is_none());
+        let inner = redirect.source().unwrap().downcast_ref::<Error>().unwrap();
+        assert!(inner.is_builder());
+        assert!(inner.url().is_none());
+        assert!(!format!("{redirect:?}").contains("private=sample"));
+
+        let scheme = redirect_bad_scheme(url.clone());
+        assert!(scheme.is_redirect());
+        assert_eq!(scheme.url(), Some(&url));
+        assert!(!format!("{:?}", scheme.source()).contains("private=sample"));
+        assert!(!format!("{:?}", scheme.without_url()).contains("private=sample"));
     }
 }
 

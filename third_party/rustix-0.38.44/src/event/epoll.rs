@@ -3,24 +3,28 @@
 //! # Examples
 //!
 //! ```no_run
-//! # #[cfg(feature = "net")]
+//! # #[cfg(all(feature = "net", feature = "alloc"))]
 //! # fn main() -> std::io::Result<()> {
 //! use rustix::event::epoll;
-//! use rustix::fd::AsFd;
-//! use rustix::io::{ioctl_fionbio, read, write};
+//! use rustix::io::Errno;
 //! use rustix::net::{
-//!     accept, bind_v4, listen, socket, AddressFamily, Ipv4Addr, SocketAddrV4, SocketType,
+//!     accept_with, bind_v4, listen, send, socket_with, AddressFamily, Ipv4Addr,
+//!     SendFlags, SocketAddrV4, SocketFlags, SocketType,
 //! };
 //! use std::collections::HashMap;
-//! use std::os::unix::io::AsRawFd;
 //!
 //! // Create a socket and listen on it.
-//! let listen_sock = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+//! let listen_sock = socket_with(
+//!     AddressFamily::INET,
+//!     SocketType::STREAM,
+//!     SocketFlags::NONBLOCK,
+//!     None,
+//! )?;
 //! bind_v4(&listen_sock, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
 //! listen(&listen_sock, 1)?;
 //!
-//! // Create an epoll object. Using `Owning` here means the epoll object will
-//! // take ownership of the file descriptors registered with it.
+//! // Registering a descriptor does not transfer ownership. Keep the listener
+//! // here and hold accepted sockets in a map until their sends finish.
 //! let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
 //!
 //! // Register the socket with the epoll object.
@@ -42,30 +46,48 @@
 //!     for event in &event_list {
 //!         let target = event.data;
 //!         if target.u64() == 1 {
-//!             // Accept a new connection, set it to non-blocking, and
-//!             // register to be notified when it's ready to write to.
-//!             let conn_sock = accept(&listen_sock)?;
-//!             ioctl_fionbio(&conn_sock, true)?;
-//!             epoll::add(
-//!                 &epoll,
-//!                 &conn_sock,
-//!                 next_id,
-//!                 epoll::EventFlags::OUT | epoll::EventFlags::ET,
-//!             )?;
-//!
-//!             // Keep track of the socket.
-//!             sockets.insert(next_id, conn_sock);
+//!             // Readiness may have disappeared by the time we accept.
+//!             let conn_sock = match accept_with(&listen_sock, SocketFlags::NONBLOCK) {
+//!                 Ok(socket) => socket,
+//!                 Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => continue,
+//!                 Err(Errno::INTR | Errno::CONNABORTED) => continue,
+//!                 #[cfg(any(target_os = "linux", target_os = "android"))]
+//!                 Err(Errno::NETDOWN | Errno::PROTO | Errno::NOPROTOOPT | Errno::HOSTDOWN
+//!                     | Errno::NONET | Errno::HOSTUNREACH | Errno::OPNOTSUPP
+//!                     | Errno::NETUNREACH) => continue,
+//!                 Err(err) => return Err(err.into()),
+//!             };
+//!             // Use level-triggered readiness so a partial send can resume.
+//!             epoll::add(&epoll, &conn_sock, next_id, epoll::EventFlags::OUT)?;
+//!             sockets.insert(next_id, (conn_sock, 0));
 //!             next_id = epoll::EventData::new_u64(next_id.u64() + 1);
-//!         } else {
-//!             // Write a message to the stream and then unregister it.
-//!             let target = sockets.remove(&target).unwrap();
-//!             write(&target, b"hello\n")?;
-//!             let _ = epoll::delete(&epoll, &target)?;
+//!         } else if let Some((socket, sent)) = sockets.get_mut(&target) {
+//!             let greeting = b"hello\n";
+//!             #[cfg(not(target_os = "redox"))]
+//!             let flags = SendFlags::NOSIGNAL;
+//!             #[cfg(target_os = "redox")]
+//!             let flags = SendFlags::empty();
+//!             let done = loop {
+//!                 match send(&*socket, &greeting[*sent..], flags) {
+//!                     Ok(0) => break true,
+//!                     Ok(n) => {
+//!                         *sent += n;
+//!                         break *sent == greeting.len();
+//!                     }
+//!                     Err(Errno::INTR) => continue,
+//!                     Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => break false,
+//!                     Err(_) => break true, // close this connection, not the listener
+//!                 }
+//!             };
+//!             if done {
+//!                 epoll::delete(&epoll, &*socket)?;
+//!                 sockets.remove(&target);
+//!             }
 //!         }
 //!     }
 //! }
 //! # }
-//! # #[cfg(not(feature = "net"))]
+//! # #[cfg(not(all(feature = "net", feature = "alloc")))]
 //! # fn main() {}
 //! ```
 
@@ -190,8 +212,8 @@ pub fn delete(epoll: impl AsFd, source: impl AsFd) -> io::Result<()> {
 /// `epoll_wait(self, events, timeout)`—Waits for registered events of
 /// interest.
 ///
-/// For each event of interest, an element is written to `events`. On
-/// success, this returns the number of written elements.
+/// On success, `event_list` contains the events of interest and its length
+/// gives the number written.
 ///
 /// # References
 ///  - [Linux]
@@ -427,13 +449,13 @@ impl EventVec {
     /// Returns the number of `epoll::Event`s logically contained in this
     /// `epoll::EventVec`.
     #[inline]
-    pub fn len(&mut self) -> usize {
+    pub fn len(&self) -> usize {
         self.events.len()
     }
 
     /// Tests whether this `epoll::EventVec` is logically empty.
     #[inline]
-    pub fn is_empty(&mut self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
 }

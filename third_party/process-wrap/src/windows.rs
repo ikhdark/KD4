@@ -1,41 +1,30 @@
 //! Windows API support functions.
 
+mod initial_thread;
+pub(crate) use initial_thread::resume_initial_thread;
+
 use std::{
 	io::{Error, Result},
 	os::windows::io::{
 		AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle as OwnedJobHandle,
 	},
 	sync::Arc,
-	time::{Duration, Instant},
+	time::Duration,
 };
 
 #[cfg(feature = "tracing")]
 use tracing::{debug, instrument};
-use windows::{
-	Win32::{
-		Foundation::{
-			CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+use windows::Win32::{
+	Foundation::{CloseHandle, HANDLE},
+	System::{
+		JobObjects::{
+			AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+			JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+			JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+			QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 		},
-		System::{
-			Diagnostics::ToolHelp::{
-				CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
-				Thread32Next,
-			},
-			IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED},
-			JobObjects::{
-				AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-				JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-				JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
-				JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-				QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-			},
-			Threading::{
-				CREATE_SUSPENDED, GetProcessId, INFINITE, OpenThread, PROCESS_CREATION_FLAGS,
-				ResumeThread, THREAD_SUSPEND_RESUME,
-			},
-		},
+		Threading::{CREATE_SUSPENDED, PROCESS_CREATION_FLAGS},
 	},
-	core::HRESULT,
 };
 
 #[derive(Debug)]
@@ -97,13 +86,16 @@ mod creation_flag_tests {
 /// threads, so the job can be terminated without the child: for example while another thread waits
 /// on it.
 ///
-/// The job is closed once the child and every handle to it have been dropped. With `KillOnDrop`,
-/// that's when the processes still in it are killed, so holding a handle keeps them
-/// running after the child is dropped. A child unwrapped with `into_inner()` leaves the job open.
+/// A clone keeps the job handle open and defers the job's kill-on-last-close behavior. It does not
+/// prevent explicit termination or termination by another drop guard. For example, std's outer
+/// `KillOnDrop` explicitly terminates the job and Tokio's native kill-on-drop can kill the leader
+/// even while a clone is held.
 ///
 /// [`AsHandle`] borrows the job's handle, to use it with other job object APIs.
 #[derive(Clone, Debug)]
-pub struct JobObjectHandle(Arc<OwnedJobHandle>);
+pub struct JobObjectHandle {
+	handle: Arc<OwnedJobHandle>,
+}
 
 impl JobObjectHandle {
 	/// Terminate every process in the job, without waiting for them to exit.
@@ -112,7 +104,7 @@ impl JobObjectHandle {
 	/// exits with `exit_code`. See [TerminateJobObject](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-terminatejobobject).
 	#[cfg_attr(feature = "tracing", instrument(level = "debug"))]
 	pub fn terminate(&self, exit_code: u32) -> Result<()> {
-		unsafe { TerminateJobObject(HANDLE(self.0.as_raw_handle()), exit_code) }
+		unsafe { TerminateJobObject(HANDLE(self.handle.as_raw_handle()), exit_code) }
 			.map_err(Error::other)
 	}
 
@@ -121,7 +113,7 @@ impl JobObjectHandle {
 		let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
 		unsafe {
 			QueryInformationJobObject(
-				Some(HANDLE(self.0.as_raw_handle())),
+				Some(HANDLE(self.handle.as_raw_handle())),
 				JobObjectBasicAccountingInformation,
 				(&mut info) as *mut _ as _,
 				std::mem::size_of_val(&info)
@@ -137,106 +129,19 @@ impl JobObjectHandle {
 
 impl AsHandle for JobObjectHandle {
 	fn as_handle(&self) -> BorrowedHandle<'_> {
-		self.0.as_handle()
+		self.handle.as_handle()
 	}
 }
 
-/// The completion port a job posts its notifications to.
-///
-/// Clones share the port, which is closed when the last one is dropped, so a thread blocked on it
-/// can't outlive it.
-#[derive(Clone, Debug)]
-pub(crate) struct CompletionPort(Arc<OwnedJobHandle>);
-
-impl CompletionPort {
-	/// Block until a notification arrives or `timeout` elapses, then discard every queued one.
-	///
-	/// Notifications are only a cue to look at the job again: they aren't guaranteed to be
-	/// delivered, and the job's process count is what says whether it's done. Draining them all
-	/// keeps the queue from growing while nothing waits on it.
-	pub(crate) fn wait(&self, timeout: Duration) -> Result<()> {
-		let mut timeout = timeout;
-		loop {
-			if !self.dequeue(timeout)? {
-				return Ok(());
-			}
-			timeout = Duration::ZERO;
-		}
-	}
-
-	/// Take one notification off the port, returning false if `timeout` elapsed first.
-	fn dequeue(&self, timeout: Duration) -> Result<bool> {
-		let mut code: u32 = 0;
-		let mut key: usize = 0;
-		let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
-
-		// Round up, so a short timeout still blocks, and stay below INFINITE.
-		let millis = timeout
-			.as_nanos()
-			.div_ceil(1_000_000)
-			.min(u128::from(INFINITE - 1)) as u32;
-
-		match unsafe {
-			GetQueuedCompletionStatus(
-				HANDLE(self.0.as_raw_handle()),
-				&mut code,
-				&mut key,
-				&mut overlapped,
-				millis,
-			)
-		} {
-			Ok(()) => Ok(true),
-			Err(error) if error.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) => Ok(false),
-			Err(error) => Err(Error::other(error)),
-		}
-	}
-}
-
-/// A JobObject and its associated completion port.
-///
-/// The completion port is closed when the last clone of it is dropped; the job is closed when the
-/// last `JobObjectHandle` to it is.
-#[derive(Debug)]
-pub(crate) struct JobPort {
-	pub job: JobObjectHandle,
-	pub completion_port: CompletionPort,
-}
-
-/// Create a JobObject and an associated completion port.
-///
-/// If `kill_on_drop` is true, we opt into the `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` flag, which
-/// essentially implements the "reap children" feature of Unix systems directly in Win32.
+/// Create a JobObject and assign the child process.
 #[cfg_attr(feature = "tracing", instrument(level = "debug"))]
-pub(crate) fn make_job_object(process_handle: HANDLE, kill_on_drop: bool) -> Result<JobPort> {
+pub(crate) fn make_job_object(
+	process_handle: HANDLE,
+	kill_on_drop: bool,
+) -> Result<JobObjectHandle> {
 	let job = OwnedHandle(unsafe { CreateJobObjectW(None, None) }.map_err(Error::other)?);
 	#[cfg(feature = "tracing")]
 	debug!(?job, "done CreateJobObjectW");
-
-	let completion_port =
-		OwnedHandle(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }?);
-	#[cfg(feature = "tracing")]
-	debug!(?completion_port, "done CreateIoCompletionPort");
-
-	let associate_completion = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-		CompletionKey: job.0.0 as _,
-		CompletionPort: completion_port.0,
-	};
-
-	unsafe {
-		SetInformationJobObject(
-			job.0,
-			JobObjectAssociateCompletionPortInformation,
-			(&associate_completion) as *const _ as _,
-			std::mem::size_of_val(&associate_completion)
-				.try_into()
-				.expect("cannot safely cast to DWORD"),
-		)
-	}?;
-	#[cfg(feature = "tracing")]
-	debug!(
-		?associate_completion,
-		"done SetInformationJobObject(completion)"
-	);
 
 	if kill_on_drop {
 		let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -260,99 +165,406 @@ pub(crate) fn make_job_object(process_handle: HANDLE, kill_on_drop: bool) -> Res
 	#[cfg(feature = "tracing")]
 	debug!(?job, ?process_handle, "done AssignProcessToJobObject");
 
-	Ok(JobPort {
-		job: JobObjectHandle(Arc::new(unsafe {
-			OwnedJobHandle::from_raw_handle(job.into_raw().0)
-		})),
-		completion_port: CompletionPort(Arc::new(unsafe {
-			OwnedJobHandle::from_raw_handle(completion_port.into_raw().0)
-		})),
+	Ok(JobObjectHandle {
+		handle: Arc::new(unsafe { OwnedJobHandle::from_raw_handle(job.into_raw().0) }),
 	})
 }
 
-/// Resume all threads in the process (ie resume the process).
-///
-/// This is a pretty terrible hack, but it's either this or we
-/// re-implement all of Rust's std::process just to get access!
-#[cfg_attr(feature = "tracing", instrument(level = "debug"))]
-pub(crate) fn resume_threads(child_process: HANDLE) -> Result<()> {
-	#[inline]
-	unsafe fn inner(pid: u32, tool_handle: HANDLE) -> Result<()> {
-		let mut entry = THREADENTRY32 {
-			dwSize: std::mem::size_of::<THREADENTRY32>()
-				.try_into()
-				.expect("THREADENTRY32 is guaranteed to fit in a DWORD"),
-			..Default::default()
-		};
-		unsafe { Thread32First(tool_handle, &mut entry) }.map_err(Error::other)?;
-
-		let mut resumed = false;
-		loop {
-			if entry.th32OwnerProcessID == pid {
-				let thread_handle = OwnedHandle(unsafe {
-					OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)
-				}?);
-				let previous_count = unsafe { ResumeThread(thread_handle.0) };
-				if previous_count == u32::MAX {
-					return Err(Error::last_os_error());
-				}
-				// Only a count of one means this undid the last suspension and the thread now runs.
-				if previous_count == 1 {
-					resumed = true;
-				}
-			}
-
-			match unsafe { Thread32Next(tool_handle, &mut entry) } {
-				Ok(()) => {}
-				Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => {
-					break;
-				}
-				Err(error) => return Err(Error::other(error)),
-			}
-		}
-
-		if resumed {
-			Ok(())
-		} else {
-			Err(Error::other(
-				"no suspended thread belonging to the child was resumed",
-			))
-		}
-	}
-
-	let child_id = unsafe { GetProcessId(child_process) };
-	if child_id == 0 {
-		return Err(Error::last_os_error());
-	}
-
-	let tool_handle = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }?);
-	unsafe { inner(child_id, tool_handle.0) }
-}
-
-/// How long to block on the completion port before looking at the job again.
-///
-/// Notifications aren't guaranteed to be delivered, so a wait can't block on the port alone.
+/// Poll the authoritative process count instead of installing an unattended completion port.
+/// Notifications can be lost, and a busy job could otherwise accumulate them even with no waiter.
 pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Wait for every process in the job to exit, for up to `timeout`, or forever if it's `None`.
-///
-/// Returns whether the job is empty.
+#[cfg(feature = "std")]
 #[cfg_attr(feature = "tracing", instrument(level = "debug"))]
-pub(crate) fn wait_on_job(
-	job: &JobObjectHandle,
-	completion_port: &CompletionPort,
-	timeout: Option<Duration>,
-) -> Result<bool> {
-	let deadline = timeout.map(|timeout| Instant::now() + timeout);
-	loop {
-		if job.is_empty()? {
-			return Ok(true);
+pub(crate) fn wait_on_job(job: &JobObjectHandle) -> Result<()> {
+	while !job.is_empty()? {
+		std::thread::sleep(RECHECK_INTERVAL);
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod job_tests {
+	use std::{process::Command, thread};
+
+	use windows::Win32::{
+		Foundation::WAIT_OBJECT_0,
+		System::Threading::{
+			GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE, ResumeThread, WaitForSingleObject,
+		},
+	};
+
+	use super::*;
+
+	// Use the real test executable as a short-lived Windows child and descendant. Keep the
+	// descendant self-terminating even if a regression strands it.
+	#[test]
+	fn subprocess() {
+		match std::env::var("PROCESS_WRAP_JOB_TEST_CHILD").as_deref() {
+			Ok("leader") => {
+				drop(command("hold").spawn().unwrap());
+				std::process::exit(23);
+			}
+			Ok("hold") => {
+				thread::sleep(Duration::from_secs(2));
+				std::process::exit(29);
+			}
+			Ok("exit") => std::process::exit(23),
+			_ => {}
+		}
+	}
+
+	fn command(mode: &str) -> Command {
+		let mut command = Command::new(std::env::current_exe().unwrap());
+		command
+			.args(["--exact", "windows::job_tests::subprocess"])
+			.env("PROCESS_WRAP_JOB_TEST_CHILD", mode);
+		command
+	}
+
+	#[cfg(feature = "tokio1")]
+	pub(crate) fn tokio_command(mode: &str) -> tokio::process::Command {
+		command(mode).into()
+	}
+
+	#[cfg(feature = "std")]
+	#[test]
+	fn std_job_releases_handle_on_unwrap_without_kill_on_drop() {
+		use std::any::Any;
+
+		use crate::std::{CommandWrap, JobObject, JobObjectChild};
+
+		let mut command = CommandWrap::from(command("exit"));
+		let child = command.wrap(JobObject).spawn().unwrap();
+		let weak = Arc::downgrade(
+			&(child.as_ref() as &dyn Any)
+				.downcast_ref::<JobObjectChild>()
+				.unwrap()
+				.job_handle()
+				.handle,
+		);
+		let mut child = child.into_inner();
+		assert!(weak.upgrade().is_none());
+		assert_eq!(child.wait().unwrap().code(), Some(23));
+	}
+
+	#[cfg(all(feature = "std", feature = "kill-on-drop"))]
+	#[test]
+	fn std_kill_on_drop_delegates_handle_and_terminates_job_despite_clone() {
+		use std::any::Any;
+
+		use crate::std::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+
+		let mut command = CommandWrap::from(command("hold"));
+		let child = command.wrap(JobObject).wrap(KillOnDrop).spawn().unwrap();
+		let process_id =
+			unsafe { GetProcessId(HANDLE(child.process_handle().unwrap().as_raw_handle())) };
+		assert_eq!(process_id, child.id());
+		let inner = (child.inner() as &dyn Any)
+			.downcast_ref::<JobObjectChild>()
+			.unwrap();
+		let job = inner.job_handle().clone();
+		let process =
+			OwnedHandle(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process_id) }.unwrap());
+		drop(child);
+		assert_eq!(wait_result(process.0), WAIT_OBJECT_0);
+		assert!(job.is_empty().unwrap());
+	}
+
+	#[cfg(all(feature = "std", feature = "kill-on-drop"))]
+	#[test]
+	fn std_live_legacy_unwrap_releases_job_owner() {
+		use std::any::Any;
+
+		use crate::std::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+
+		let mut command = CommandWrap::from(command("hold"));
+		let child = command.wrap(KillOnDrop).wrap(JobObject).spawn().unwrap();
+		let job = (child.as_ref() as &dyn Any)
+			.downcast_ref::<JobObjectChild>()
+			.unwrap()
+			.job_handle();
+		assert!(!job.is_empty().unwrap());
+		let weak = Arc::downgrade(&job.handle);
+
+		let mut inner = child.into_inner();
+		assert!(
+			weak.upgrade().is_none(),
+			"legacy unwrap retained the job owner"
+		);
+		let process = HANDLE(inner.process_handle().unwrap().as_raw_handle());
+		assert_eq!(wait_result(process), WAIT_OBJECT_0);
+		assert_ne!(inner.wait().unwrap().code(), Some(29));
+	}
+
+	#[cfg(all(feature = "std", feature = "kill-on-drop"))]
+	#[test]
+	fn std_live_job_transfers_owner_and_finished_job_releases_it() {
+		use std::any::Any;
+
+		use crate::std::{ChildWrapper, CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+
+		let mut command = CommandWrap::from(command("hold"));
+		let child = command.wrap(KillOnDrop).wrap(JobObject).spawn().unwrap();
+		let child = (child as Box<dyn Any>)
+			.downcast::<JobObjectChild>()
+			.unwrap();
+		let (mut inner, job) = child.into_inner_with_job();
+		assert!(inner.try_wait().unwrap().is_none());
+		assert!(!job.is_empty().unwrap());
+		drop(job);
+		assert_ne!(inner.wait().unwrap().code(), Some(29));
+
+		let mut command = CommandWrap::from(self::command("exit"));
+		let mut child = command.wrap(KillOnDrop).wrap(JobObject).spawn().unwrap();
+		assert_eq!(child.wait().unwrap().code(), Some(23));
+		let child = (child as Box<dyn Any>)
+			.downcast::<JobObjectChild>()
+			.unwrap();
+		let weak = Arc::downgrade(&child.job_handle().handle);
+		let mut inner = child.into_inner();
+		assert!(weak.upgrade().is_none());
+		assert_eq!(inner.wait().unwrap().code(), Some(23));
+	}
+
+	#[cfg(all(feature = "std", feature = "creation-flags"))]
+	#[test]
+	fn std_job_honors_explicit_suspension_in_both_wrapper_orders() {
+		use crate::std::{CommandWrap, CreationFlags, JobObject};
+		use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+		for job_first in [false, true] {
+			let mut command = CommandWrap::from(command("exit"));
+			let flags = CreationFlags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0);
+			if job_first {
+				command.wrap(JobObject).wrap(flags);
+			} else {
+				command.wrap(flags).wrap(JobObject);
+			}
+			let mut child = command.spawn().unwrap();
+			assert_eq!(
+				unsafe {
+					WaitForSingleObject(HANDLE(child.process_handle().unwrap().as_raw_handle()), 35)
+				},
+				windows::Win32::Foundation::WAIT_TIMEOUT
+			);
+			child.start_kill().unwrap();
+			assert_ne!(child.wait().unwrap().code(), Some(23));
+		}
+	}
+
+	#[cfg(feature = "std")]
+	#[test]
+	fn std_job_setup_failure_terminates_a_child_that_was_not_suspended() {
+		use std::os::windows::process::CommandExt;
+
+		use crate::std::{CommandWrap, JobObject};
+
+		let mut command = CommandWrap::from(command("hold"));
+		let mut process = None;
+		let error = command
+			.wrap(JobObject)
+			.spawn_with(|command| {
+				// Custom spawner violates temporary suspension; JobObject must unwind the spawn.
+				let child = command.creation_flags(0).spawn()?;
+				process = Some(OwnedHandle(unsafe {
+					OpenProcess(PROCESS_SYNCHRONIZE, false, child.id())
+				}?));
+				Ok(child)
+			})
+			.unwrap_err();
+		assert!(
+			error.to_string().contains("not suspended")
+				|| error.kind() == std::io::ErrorKind::Unsupported,
+			"{error}"
+		);
+		assert_eq!(wait_result(process.unwrap().0), WAIT_OBJECT_0);
+	}
+
+	#[cfg(all(feature = "tokio1", feature = "kill-on-drop"))]
+	#[test]
+	fn tokio_live_legacy_unwrap_releases_job_owner() {
+		use std::any::Any;
+
+		use crate::tokio::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+
+		tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap()
+			.block_on(async {
+				let mut command = CommandWrap::from(tokio_command("hold"));
+				let child = command.wrap(KillOnDrop).wrap(JobObject).spawn().unwrap();
+				let job = (child.as_ref() as &dyn Any)
+					.downcast_ref::<JobObjectChild>()
+					.unwrap()
+					.job_handle();
+				assert!(!job.is_empty().unwrap());
+				let weak = Arc::downgrade(&job.handle);
+
+				let mut inner = child.into_inner();
+				assert!(
+					weak.upgrade().is_none(),
+					"legacy unwrap retained the job owner"
+				);
+				let process = HANDLE(inner.process_handle().unwrap().as_raw_handle());
+				assert_eq!(wait_result(process), WAIT_OBJECT_0);
+				assert_ne!(inner.wait().await.unwrap().code(), Some(29));
+			});
+	}
+
+	#[cfg(all(feature = "tokio1", feature = "kill-on-drop"))]
+	#[test]
+	fn tokio_live_job_transfers_owner() {
+		use std::any::Any;
+
+		use crate::tokio::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+
+		tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap()
+			.block_on(async {
+				let mut command = CommandWrap::from(tokio_command("hold"));
+				let child = command.wrap(KillOnDrop).wrap(JobObject).spawn().unwrap();
+				let child = (child as Box<dyn Any>)
+					.downcast::<JobObjectChild>()
+					.unwrap();
+				let weak = Arc::downgrade(&child.job_handle().handle);
+
+				let (mut inner, job) = child.into_inner_with_job();
+				assert!(inner.try_wait().unwrap().is_none());
+				assert!(!job.is_empty().unwrap());
+				drop(job);
+				assert!(weak.upgrade().is_none());
+				let process = HANDLE(inner.process_handle().unwrap().as_raw_handle());
+				assert_eq!(wait_result(process), WAIT_OBJECT_0);
+				assert_ne!(inner.wait().await.unwrap().code(), Some(29));
+			});
+	}
+
+	#[cfg(all(feature = "tokio1", feature = "kill-on-drop"))]
+	#[test]
+	fn tokio_native_kill_on_drop_terminates_leader_despite_job_clone() {
+		use std::any::Any;
+
+		use crate::tokio::{CommandWrap, JobObject, JobObjectChild, KillOnDrop};
+
+		tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap()
+			.block_on(async {
+				let mut command = CommandWrap::from(tokio_command("hold"));
+				let child = command.wrap(JobObject).wrap(KillOnDrop).spawn().unwrap();
+				let process = OwnedHandle(
+					unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child.id().unwrap()) }
+						.unwrap(),
+				);
+				let job = (child.as_ref() as &dyn Any)
+					.downcast_ref::<JobObjectChild>()
+					.unwrap()
+					.job_handle()
+					.clone();
+				drop(child);
+				assert_eq!(wait_result(process.0), WAIT_OBJECT_0);
+				assert!(job.is_empty().unwrap());
+			});
+	}
+
+	#[test]
+	fn automatic_resume_releases_only_one_initial_suspension() {
+		use std::os::windows::ffi::OsStrExt;
+
+		use windows::{
+			Win32::System::Threading::{
+				CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW, SuspendThread, TerminateProcess,
+			},
+			core::{PCWSTR, PWSTR},
+		};
+
+		struct TestProcess(OwnedHandle);
+		impl Drop for TestProcess {
+			fn drop(&mut self) {
+				let _ = unsafe { TerminateProcess(self.0.0, 1) };
+			}
 		}
 
-		let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-		completion_port.wait(left.map_or(RECHECK_INTERVAL, |left| left.min(RECHECK_INTERVAL)))?;
-		if left.is_some_and(|left| left.is_zero()) {
-			return job.is_empty();
+		let executable = std::env::current_exe().unwrap();
+		let executable: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
+		let mut command_line: Vec<u16> = "process-wrap-test --list"
+			.encode_utf16()
+			.chain([0])
+			.collect();
+		let startup = STARTUPINFOW {
+			cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+			..Default::default()
+		};
+		let mut info = PROCESS_INFORMATION::default();
+		unsafe {
+			CreateProcessW(
+				PCWSTR(executable.as_ptr()),
+				Some(PWSTR(command_line.as_mut_ptr())),
+				None,
+				None,
+				false,
+				CREATE_SUSPENDED,
+				None,
+				PCWSTR::null(),
+				&startup,
+				&mut info,
+			)
 		}
+		.unwrap();
+		let _process = TestProcess(OwnedHandle(info.hProcess));
+		let _thread = OwnedHandle(info.hThread);
+		assert_eq!(unsafe { SuspendThread(info.hThread) }, 1);
+		resume_initial_thread(info.hProcess).unwrap();
+		assert_eq!(unsafe { ResumeThread(info.hThread) }, 1);
+		assert_eq!(wait_result(info.hProcess), WAIT_OBJECT_0);
+	}
+
+	#[cfg(all(feature = "std", feature = "kill-on-drop"))]
+	#[test]
+	fn std_kill_on_drop_forwards_a_terminal_custom_process_handle() {
+		use std::{
+			io,
+			process::{Child, ExitStatus},
+		};
+
+		use crate::std::{ChildWrapper, CommandWrap, KillOnDrop};
+
+		#[derive(Debug)]
+		struct Terminal(Child);
+		impl ChildWrapper for Terminal {
+			fn inner(&self) -> &dyn ChildWrapper {
+				self
+			}
+			fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+				self
+			}
+			fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+				self
+			}
+			fn process_handle(&self) -> Option<BorrowedHandle<'_>> {
+				self.0.process_handle()
+			}
+			fn start_kill(&mut self) -> io::Result<()> {
+				self.0.kill()
+			}
+			fn wait(&mut self) -> io::Result<ExitStatus> {
+				self.0.wait()
+			}
+		}
+
+		let mut command = CommandWrap::from(command("exit"));
+		let mut child = command
+			.wrap(KillOnDrop)
+			.spawn_with_child(|command| Ok(Box::new(Terminal(command.spawn()?))))
+			.unwrap();
+		assert!(child.try_inner_child().is_none());
+		assert!(child.process_handle().is_some());
+		assert_eq!(child.wait().unwrap().code(), Some(23));
+	}
+
+	fn wait_result(process: HANDLE) -> windows::Win32::Foundation::WAIT_EVENT {
+		unsafe { WaitForSingleObject(process, 1_000) }
 	}
 }

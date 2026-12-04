@@ -120,7 +120,9 @@ where
     /// is currently entered.
     ///
     /// Compared to [`Context::current_span`] and [`Context::lookup_current`],
-    /// this respects overrides provided by the [`Event`].
+    /// this respects overrides provided by the [`Event`]. An explicit parent
+    /// that is missing or disabled for this layer returns `None`; it is not
+    /// replaced by an ancestor or by the current span.
     ///
     /// Compared to [`Event::parent`], this automatically falls back to the contextual
     /// span, if required.
@@ -175,7 +177,6 @@ where
         } else if event.is_contextual() {
             self.lookup_current()
         } else {
-            // TODO(eliza): this should handle parent IDs
             event.parent().and_then(|id| self.span(id))
         }
     }
@@ -340,9 +341,9 @@ where
         Some(self.span(id)?.scope())
     }
 
-    /// Returns an iterator over the [stored data] for all the spans in the
-    /// current context, starting with the parent span of the specified event,
-    /// and ending with the root of the trace tree and ending with the current span.
+    /// Returns an iterator over the [stored data] from the parent span of the
+    /// specified event to its root. Returns `None` if [`Context::event_span`]
+    /// cannot resolve the event's parent.
     ///
     /// <pre class="ignore" style="white-space:normal;font:inherit;">
     /// <strong>Note</strong>: Compared to <a href="#method.scope"><code>scope</code></a> this

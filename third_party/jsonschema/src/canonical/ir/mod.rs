@@ -13,6 +13,8 @@ use crate::{
 };
 
 mod array_leaves;
+#[cfg(test)]
+mod audit_tests;
 mod bound_cardinality;
 mod bound_integer;
 mod bound_number;
@@ -99,7 +101,12 @@ impl PartialOrd for StringFormat {
 
 impl Ord for StringFormat {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
+        self.as_str().cmp(other.as_str()).then_with(|| match (self, other) {
+            (Self::Builtin(left), Self::Builtin(right)) => left.cmp(right),
+            (Self::Builtin(_), Self::Unknown(_)) => Ordering::Less,
+            (Self::Unknown(_), Self::Builtin(_)) => Ordering::Greater,
+            (Self::Unknown(_), Self::Unknown(_)) => Ordering::Equal,
+        })
     }
 }
 
@@ -693,7 +700,8 @@ impl<T> IntoIterator for AtLeastTwo<T> {
     }
 }
 
-/// A facet set admitting at least one value; the only way to build one is [`NonEmpty::new`].
+/// A facet set with no contradiction detected by [`MaybeEmpty::is_empty`]. This is not proof
+/// of satisfiability; consumers that need it must check separately.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct NonEmpty<T>(T);
 
@@ -873,29 +881,100 @@ pub(crate) fn tighter<T>(
     }
 }
 
-/// Drop every leaf whose values another already admits, where `subsumes(outer, inner)` says the
-/// values of `inner` all lie in `outer`. A leaf already dropped neither drops nor saves another.
-pub(crate) fn drop_subsumed<T>(leaves: &mut Vec<T>, subsumes: impl Fn(&T, &T) -> bool) {
+/// Drop each leaf another active leaf admits. An inexpensive window key may reject impossible
+/// covers; the full predicate still decides equal endpoints, facets and arithmetic.
+fn drop_subsumed<T, K: Ord>(
+    leaves: &mut Vec<T>,
+    key: impl Fn(&T) -> Option<(Option<K>, Option<K>)>,
+    subsumes: impl Fn(usize, &T, usize, &T) -> bool,
+) {
     if leaves.len() < 2 {
         return;
     }
+    let windows: Option<Vec<_>> = leaves.iter().map(key).collect();
+    let index = windows.as_ref().map(|windows| CoverIndex::new(windows));
     let mut keep = vec![true; leaves.len()];
-    for (index, leaf) in leaves.iter().enumerate() {
-        for (other_index, other) in leaves.iter().enumerate() {
-            if index == other_index || !keep[other_index] || !keep[index] {
-                continue;
-            }
-            if subsumes(other, leaf) {
-                keep[index] = false;
-            }
+    for (inner, leaf) in leaves.iter().enumerate() {
+        let covered_by = |outer| {
+            outer != inner && keep[outer] && subsumes(outer, &leaves[outer], inner, leaf)
+        };
+        let covered = match &index {
+            Some(index) => index.any_covering(inner, covered_by),
+            None => (0..leaves.len()).any(covered_by),
+        };
+        if covered {
+            keep[inner] = false;
         }
     }
-    let mut index = 0;
-    leaves.retain(|_| {
-        let keeps = keep[index];
-        index += 1;
-        keeps
-    });
+    let mut keep = keep.into_iter();
+    leaves.retain(|_| keep.next().expect("one decision per leaf"));
+}
+
+/// An index ordered by minimum with the widest maximum of each subtree. A query descends only
+/// where a window could reach both ends of the target. Windows stay in their original order for
+/// deciding which leaf to drop; the index merely finds a covering witness.
+struct CoverIndex<'a, K> {
+    windows: &'a [(Option<K>, Option<K>)],
+    by_minimum: Vec<usize>,
+    max_end: Vec<usize>,
+    base: usize,
+}
+
+impl<'a, K: Ord> CoverIndex<'a, K> {
+    fn new(windows: &'a [(Option<K>, Option<K>)]) -> Self {
+        let mut by_minimum: Vec<_> = (0..windows.len()).collect();
+        by_minimum.sort_unstable_by(|left, right| windows[*left].0.cmp(&windows[*right].0));
+        let base = windows.len().next_power_of_two();
+        let mut max_end = vec![by_minimum[windows.len() - 1]; base * 2];
+        max_end[base..base + windows.len()].copy_from_slice(&by_minimum);
+        for node in (1..base).rev() {
+            let (left, right) = (max_end[node * 2], max_end[node * 2 + 1]);
+            max_end[node] = if end_cmp(&windows[left].1, &windows[right].1).is_lt() {
+                right
+            } else {
+                left
+            };
+        }
+        Self { windows, by_minimum, max_end, base }
+    }
+
+    fn any_covering(&self, target: usize, mut matches: impl FnMut(usize) -> bool) -> bool {
+        self.find(1, 0, self.base, &self.windows[target], &mut matches)
+    }
+
+    fn find(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        target: &(Option<K>, Option<K>),
+        matches: &mut impl FnMut(usize) -> bool,
+    ) -> bool {
+        let Some(&first) = self.by_minimum.get(lo) else {
+            return false;
+        };
+        if self.windows[first].0 > target.0
+            || end_cmp(&self.windows[self.max_end[node]].1, &target.1).is_lt()
+        {
+            return false;
+        }
+        if hi - lo == 1 {
+            return matches(first);
+        }
+        let mid = lo + (hi - lo) / 2;
+        self.find(node * 2, lo, mid, target, matches)
+            || self.find(node * 2 + 1, mid, hi, target, matches)
+    }
+}
+
+/// Unlike a missing minimum, a missing maximum sorts beyond every finite endpoint.
+fn end_cmp<K: Ord>(left: &Option<K>, right: &Option<K>) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => left.cmp(right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 pub(crate) type LengthBounds = Bounds<BoundCardinality>;

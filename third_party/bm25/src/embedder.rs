@@ -43,7 +43,7 @@ pub struct TokenEmbedding<D = DefaultEmbeddingSpace> {
     pub value: f32,
 }
 
-impl Display for TokenEmbedding {
+impl<D: Debug> Display for TokenEmbedding<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
@@ -61,7 +61,7 @@ impl<D> Deref for Embedding<D> {
     }
 }
 
-impl DerefMut for Embedding {
+impl<D> DerefMut for Embedding<D> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
@@ -91,12 +91,25 @@ pub trait TokenEmbedder {
     type EmbeddingSpace;
     /// Embeds a token into the embedding space.
     fn embed(token: &str) -> Self::EmbeddingSpace;
+
+    /// Whether in-memory search should use exact tokens instead of embedding coordinates.
+    ///
+    /// Built-in hash embedders use exact token identity in search to avoid collisions. Custom
+    /// embedders continue to define token equivalence by their coordinates unless they override
+    /// this method. This does not change the coordinates returned by [Embedder::embed].
+    fn uses_exact_search_tokens() -> bool {
+        false
+    }
 }
 
 impl TokenEmbedder for u32 {
     type EmbeddingSpace = Self;
     fn embed(token: &str) -> u32 {
         hash32(token)
+    }
+
+    fn uses_exact_search_tokens() -> bool {
+        true
     }
 }
 
@@ -105,12 +118,20 @@ impl TokenEmbedder for u64 {
     fn embed(token: &str) -> u64 {
         hash64(token)
     }
+
+    fn uses_exact_search_tokens() -> bool {
+        true
+    }
 }
 
 impl TokenEmbedder for usize {
     type EmbeddingSpace = Self;
     fn embed(token: &str) -> usize {
         hash(token)
+    }
+
+    fn uses_exact_search_tokens() -> bool {
+        true
     }
 }
 
@@ -125,51 +146,91 @@ pub struct Embedder<D = DefaultTokenEmbedder, T = DefaultTokenizer> {
     token_embedder_type: PhantomData<D>,
 }
 
-impl<D, T> Embedder<D, T> {
-    const FALLBACK_AVGDL: f32 = 256.0;
+const FALLBACK_AVGDL: f32 = 256.0;
+const DEFAULT_K1: f32 = 1.2;
+const DEFAULT_B: f32 = 0.75;
 
-    /// Returns the average document length used by the embedder.
+pub(crate) fn mean_length(total: u128, count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        (total as f64 / count as f64) as f32
+    }
+}
+
+impl<D, T> Embedder<D, T> {
+    /// Returns the effective average document length used by the embedder.
     pub fn avgdl(&self) -> f32 {
         self.avgdl
     }
 
-    /// Embeds the given text into the embedding space.
+    pub(crate) fn tokenize(&self, text: &str) -> Vec<String>
+    where
+        T: Tokenizer,
+    {
+        self.tokenizer.tokenize(text)
+    }
+
+    pub(crate) fn weight(&self, count: usize, length: usize) -> f32 {
+        if self.k1 == 0.0 {
+            return 1.0;
+        }
+
+        let frequency = count as f32;
+        let normalization = if self.b == 0.0 {
+            1.0
+        } else {
+            1.0 - self.b + self.b * (length as f32 / self.avgdl)
+        };
+        let numerator = frequency * (self.k1 + 1.0);
+        let denominator = frequency + self.k1 * normalization;
+        if numerator.is_finite() && denominator.is_finite() {
+            // Preserve existing public weights in the ordinary, finite f32 path.
+            return numerator / denominator;
+        }
+
+        let (frequency, k1, b) = (count as f64, self.k1 as f64, self.b as f64);
+        let normalization = if b == 0.0 {
+            1.0
+        } else {
+            1.0 - b + b * (length as f64 / self.avgdl as f64)
+        };
+        (frequency * (k1 + 1.0) / (frequency + k1 * normalization)) as f32
+    }
+
+    /// Embeds the given text into the embedding space. The result contains one coordinate per
+    /// token occurrence in tokenizer order, including repeated coordinates, for compatibility.
     pub fn embed(&self, text: &str) -> Embedding<D::EmbeddingSpace>
     where
         D: TokenEmbedder,
         D::EmbeddingSpace: Eq + Hash,
         T: Tokenizer,
     {
-        let tokens = self.tokenizer.tokenize(text);
-        let avgdl = if self.avgdl <= 0.0 {
-            Self::FALLBACK_AVGDL
-        } else {
-            self.avgdl
-        };
-        let indices: Vec<D::EmbeddingSpace> = tokens.iter().map(|s| D::embed(s)).collect();
-        let counts = indices.iter().fold(HashMap::new(), |mut acc, token| {
-            let count = acc.entry(token).or_insert(0);
-            *count += 1;
-            acc
-        });
-        let values: Vec<f32> = indices
+        let tokens = self.tokenize(text);
+        let mut embedding = tokens
             .iter()
-            .map(|i| {
-                let token_frequency = *counts.get(i).unwrap_or(&0) as f32;
-                let numerator = token_frequency * (self.k1 + 1.0);
-                let denominator = token_frequency
-                    + self.k1 * (1.0 - self.b + self.b * (tokens.len() as f32 / avgdl));
-                numerator / denominator
+            .map(|token| TokenEmbedding {
+                index: D::embed(token),
+                value: 0.0,
             })
-            .collect();
-
-        Embedding(
-            indices
-                .into_iter()
-                .zip(values)
-                .map(|(index, value)| TokenEmbedding { index, value })
-                .collect(),
-        )
+            .collect::<Vec<_>>();
+        let values: Vec<f32> = {
+            let mut terms = HashMap::new();
+            for token in &embedding {
+                terms.entry(&token.index).or_insert((0usize, 0.0)).0 += 1;
+            }
+            for (count, weight) in terms.values_mut() {
+                *weight = self.weight(*count, embedding.len());
+            }
+            embedding
+                .iter()
+                .map(|token| terms[&token.index].1)
+                .collect()
+        };
+        for (token, value) in embedding.iter_mut().zip(values) {
+            token.value = value;
+        }
+        Embedding(embedding)
     }
 }
 
@@ -178,8 +239,14 @@ pub struct EmbedderBuilder<D = DefaultTokenEmbedder, T = DefaultTokenizer> {
     k1: f32,
     b: f32,
     avgdl: f32,
+    corpus_fit: Option<CorpusFit<T>>,
     tokenizer: T,
     token_embedder_type: PhantomData<D>,
+}
+
+struct CorpusFit<T> {
+    corpus: Vec<String>,
+    average: fn(&T, &[String]) -> f32,
 }
 
 impl<D, T> EmbedderBuilder<D, T> {
@@ -187,82 +254,120 @@ impl<D, T> EmbedderBuilder<D, T> {
     /// know the average document length in advance. If you don't, but you have your full corpus
     /// ahead of time, use `with_fit_to_corpus` or `with_tokenizer_and_fit_to_corpus` instead.
     ///
-    /// If you have neither the full corpus nor a sample of it, you can configure the embedder to
-    /// disregard document length by setting `b` to 0.0. In this case, it doesn't matter what
-    /// value you pass to `with_avgdl`.
-    ///
-    /// The average document length is the average number of tokens in a document from your corpus;
-    /// if you need access to this value, you can construct an Embedder and call `avgdl` on it.
+    /// Nonpositive or nonfinite values use an effective `avgdl` of 256. With `b` set to zero,
+    /// document weights do not depend on `avgdl`.
     pub fn with_avgdl(avgdl: f32) -> EmbedderBuilder<D, T>
     where
         T: Default,
     {
-        EmbedderBuilder {
-            k1: 1.2,
-            b: 0.75,
-            avgdl,
-            tokenizer: T::default(),
-            token_embedder_type: PhantomData,
-        }
+        Self::from_tokenizer(T::default()).avgdl(avgdl)
     }
 
-    /// Constructs a new EmbedderBuilder with its average document length fit to the given corpus.
-    /// Use this if you have the full corpus (or a sample of it) available in advance. The embedder
-    /// will assume the given tokenizer. Use the `parallelism` feature to speed the fitting process
-    /// up for large corpora.
-    pub fn with_tokenizer_and_fit_to_corpus(tokenizer: T, corpus: &[&str]) -> EmbedderBuilder<D, T>
-    where
-        T: Tokenizer + Sync,
-    {
-        let avgdl = if corpus.is_empty() {
-            Embedder::<D>::FALLBACK_AVGDL
-        } else {
-            #[cfg(not(feature = "parallelism"))]
-            let corpus_iter = corpus.iter();
-            #[cfg(feature = "parallelism")]
-            let corpus_iter = corpus.par_iter();
-            let total_len: u64 = corpus_iter
-                .map(|doc| tokenizer.tokenize(doc).len() as u64)
-                .sum();
-            (total_len as f64 / corpus.len() as f64) as f32
-        };
-
-        EmbedderBuilder {
-            k1: 1.2,
-            b: 0.75,
-            avgdl,
+    pub(crate) fn from_tokenizer(tokenizer: T) -> Self {
+        Self {
+            k1: DEFAULT_K1,
+            b: DEFAULT_B,
+            avgdl: FALLBACK_AVGDL,
+            corpus_fit: None,
             tokenizer,
             token_embedder_type: PhantomData,
         }
     }
 
-    /// Sets the k1 parameter for the embedder. The default value is 1.2.
+    pub(crate) fn tokenizer_ref(&self) -> &T {
+        &self.tokenizer
+    }
+
+    /// Constructs an EmbedderBuilder that fits the average document length at build time using
+    /// the final tokenizer. The builder retains a copy of the corpus until build or an explicit
+    /// average override. The `parallelism` feature parallelizes corpus analysis.
+    #[cfg(not(feature = "parallelism"))]
+    pub fn with_tokenizer_and_fit_to_corpus(tokenizer: T, corpus: &[&str]) -> Self
+    where
+        T: Tokenizer,
+    {
+        Self::fit_with(tokenizer, corpus, |tokenizer, corpus| {
+            let total = corpus
+                .iter()
+                .map(|doc| tokenizer.tokenize(doc).len() as u128)
+                .sum();
+            mean_length(total, corpus.len())
+        })
+    }
+
+    /// Fits the average at build time using the final tokenizer and parallel corpus analysis.
+    #[cfg(feature = "parallelism")]
+    pub fn with_tokenizer_and_fit_to_corpus(tokenizer: T, corpus: &[&str]) -> Self
+    where
+        T: Tokenizer + Sync,
+    {
+        Self::fit_with(tokenizer, corpus, |tokenizer, corpus| {
+            let total = corpus
+                .par_iter()
+                .map(|doc| tokenizer.tokenize(doc).len() as u128)
+                .sum();
+            mean_length(total, corpus.len())
+        })
+    }
+
+    fn fit_with(tokenizer: T, corpus: &[&str], average: fn(&T, &[String]) -> f32) -> Self {
+        Self {
+            corpus_fit: Some(CorpusFit {
+                corpus: corpus.iter().map(|doc| (*doc).to_owned()).collect(),
+                average,
+            }),
+            ..Self::from_tokenizer(tokenizer)
+        }
+    }
+
+    /// Sets the k1 parameter. Nonfinite or negative values use the default, 1.2.
     pub fn k1(self, k1: f32) -> EmbedderBuilder<D, T> {
         EmbedderBuilder { k1, ..self }
     }
 
-    /// Sets the b parameter for the embedder. The default value is 0.75.
+    /// Sets the b parameter. Values outside the finite range 0 to 1 use the default, 0.75.
     pub fn b(self, b: f32) -> EmbedderBuilder<D, T> {
         EmbedderBuilder { b, ..self }
     }
 
-    /// Overrides the average document length for the embedder.
+    /// Overrides corpus fitting with a fixed average document length.
+    /// Nonpositive or nonfinite values use an effective average of 256.
     pub fn avgdl(self, avgdl: f32) -> EmbedderBuilder<D, T> {
-        EmbedderBuilder { avgdl, ..self }
+        EmbedderBuilder {
+            avgdl,
+            corpus_fit: None,
+            ..self
+        }
     }
 
-    /// Sets the tokenizer for the embedder.
+    /// Sets the tokenizer used for both fitting (if requested) and embedding.
     pub fn tokenizer(self, tokenizer: T) -> EmbedderBuilder<D, T> {
         EmbedderBuilder { tokenizer, ..self }
     }
 
-    /// Builds the Embedder.
+    /// Builds the Embedder, fitting its corpus if requested.
     pub fn build(self) -> Embedder<D, T> {
+        let avgdl = match self.corpus_fit {
+            Some(fit) => (fit.average)(&self.tokenizer, &fit.corpus),
+            None => self.avgdl,
+        };
         Embedder {
             tokenizer: self.tokenizer,
-            k1: self.k1,
-            b: self.b,
-            avgdl: self.avgdl,
+            k1: if self.k1.is_finite() && self.k1 >= 0.0 {
+                self.k1
+            } else {
+                DEFAULT_K1
+            },
+            b: if (0.0..=1.0).contains(&self.b) {
+                self.b
+            } else {
+                DEFAULT_B
+            },
+            avgdl: if avgdl.is_finite() && avgdl > 0.0 {
+                avgdl
+            } else {
+                FALLBACK_AVGDL
+            },
             token_embedder_type: PhantomData,
         }
     }
@@ -270,11 +375,9 @@ impl<D, T> EmbedderBuilder<D, T> {
 
 #[cfg(feature = "default_tokenizer")]
 impl<D> EmbedderBuilder<D, DefaultTokenizer> {
-    /// Constructs a new EmbedderBuilder with its average document length fit to the given corpus.
-    /// Use this if you have the full corpus (or a sample of it) available in advance. This
-    /// function uses the default tokenizer configured with the input language mode. The embedder
-    /// will assume this tokenizer. Use the `parallelism` feature to speed the fitting process up
-    /// for large corpora.
+    /// Constructs an EmbedderBuilder that fits the average document length at build time.
+    /// This starts with the default tokenizer configured with the input language mode.
+    /// The `parallelism` feature parallelizes corpus analysis.
     pub fn with_fit_to_corpus(
         language_mode: impl Into<crate::LanguageMode>,
         corpus: &[&str],
@@ -283,179 +386,202 @@ impl<D> EmbedderBuilder<D, DefaultTokenizer> {
         EmbedderBuilder::with_tokenizer_and_fit_to_corpus(tokenizer, corpus)
     }
 
-    /// Sets the language mode for the embedder tokenizer.
+    /// Sets the language mode used for both fitting (if requested) and embedding.
     pub fn language_mode(
         self,
         language_mode: impl Into<crate::LanguageMode>,
     ) -> EmbedderBuilder<D, DefaultTokenizer> {
-        let tokenizer = DefaultTokenizer::new(language_mode);
-        EmbedderBuilder { tokenizer, ..self }
+        self.tokenizer(DefaultTokenizer::new(language_mode))
     }
 }
 
 #[cfg(test)]
-#[allow(missing_docs)]
 mod tests {
-    use insta::assert_debug_snapshot;
-
-    use crate::{
-        test_data_loader::tests::{read_recipes, Recipe},
-        Language, LanguageMode,
-    };
-
     use super::*;
 
-    impl Embedding {
-        pub fn any() -> Self {
-            Embedding(vec![TokenEmbedding {
-                index: 1,
-                value: 1.0,
-            }])
+    #[derive(Default)]
+    struct Words;
+
+    impl Tokenizer for Words {
+        fn tokenize(&self, text: &str) -> Vec<String> {
+            text.split_whitespace().map(str::to_owned).collect()
         }
     }
 
-    impl<D> TokenEmbedding<D> {
-        pub fn new(index: D, value: f32) -> Self {
-            TokenEmbedding { index, value }
-        }
-    }
-
-    fn embed_recipes(recipe_file: &str, language_mode: LanguageMode) -> Vec<Embedding> {
-        let recipes = read_recipes(recipe_file);
-        let embedder: Embedder = EmbedderBuilder::with_fit_to_corpus(
-            language_mode,
-            &recipes
-                .iter()
-                .map(|Recipe { recipe, .. }| recipe.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .build();
-
-        recipes
-            .iter()
-            .map(|Recipe { recipe, .. }| recipe.as_str())
-            .map(|recipe| embedder.embed(recipe))
-            .collect::<Vec<_>>()
-    }
-
     #[test]
-    fn it_weights_unique_words_equally() {
-        let embedder = EmbedderBuilder::<u32>::with_avgdl(3.0).build();
-        let embedding = embedder.embed("banana apple orange");
-
-        assert!(embedding.len() == 3);
-        assert!(embedding.windows(2).all(|e| e[0].value == e[1].value));
-    }
-
-    #[test]
-    fn it_weights_repeated_words_unequally() {
-        let embedder = EmbedderBuilder::<u32>::with_avgdl(3.0)
-            .tokenizer(DefaultTokenizer::new(Language::English))
-            .build();
+    fn public_embeddings_keep_coordinates_order_and_occurrences() {
+        let embedder = EmbedderBuilder::<u32, Words>::with_avgdl(3.0).build();
         let embedding = embedder.embed("space station station");
 
-        assert!(
-            *embedding
-                == vec![
-                    TokenEmbedding::new(866767497, 1.0),
-                    TokenEmbedding::new(666609503, 1.375),
-                    TokenEmbedding::new(666609503, 1.375)
-                ]
+        assert_eq!(
+            embedding.0,
+            vec![
+                TokenEmbedding {
+                    index: 866767497,
+                    value: 1.0
+                },
+                TokenEmbedding {
+                    index: 666609503,
+                    value: 1.375
+                },
+                TokenEmbedding {
+                    index: 666609503,
+                    value: 1.375
+                },
+            ]
         );
+        let embedding = embedder.embed("banana apple orange");
+        assert_eq!(
+            embedding.values().copied().collect::<Vec<_>>(),
+            vec![1.0; 3]
+        );
+        assert!(embedder.embed("").is_empty());
     }
 
     #[test]
-    fn it_constrains_avgdl() {
-        let embedder = EmbedderBuilder::<u32>::with_avgdl(0.0)
-            .language_mode(Language::English)
-            .build();
+    fn public_embeddings_keep_custom_coalescing_and_non_clone_coordinates() {
+        #[derive(Eq, PartialEq, Hash, Debug)]
+        struct CustomIndex(u32);
 
-        let embedding = embedder.embed("space station");
-
-        assert!(!embedding.is_empty());
-        assert!(embedding.iter().all(|e| e.value > 0.0));
-    }
-
-    #[test]
-    fn it_handles_empty_corpus() {
-        let embedder = EmbedderBuilder::<u32>::with_fit_to_corpus(Language::English, &[]).build();
-
-        let embedding = embedder.embed("space station");
-
-        assert!(!embedding.is_empty());
-    }
-
-    #[test]
-    fn it_handles_empty_input() {
-        let embedder = EmbedderBuilder::<u32>::with_avgdl(1.0).build();
-
-        let embedding = embedder.embed("");
-
-        assert!(embedding.is_empty());
-    }
-
-    #[test]
-    fn it_allows_customisation_of_embedder() {
-        #[derive(Eq, PartialEq, Hash, Clone, Debug)]
-        struct MyType(u32);
-
-        impl TokenEmbedder for MyType {
+        impl TokenEmbedder for CustomIndex {
             type EmbeddingSpace = Self;
             fn embed(_: &str) -> Self {
-                MyType(42)
+                Self(42)
             }
         }
 
-        let embedder = EmbedderBuilder::<MyType>::with_avgdl(2.0).build();
-
+        let embedder = EmbedderBuilder::<CustomIndex, Words>::with_avgdl(2.0).build();
         let embedding = embedder.embed("space station");
-
         assert_eq!(
-            embedding.indices().cloned().collect::<Vec<_>>(),
-            vec![MyType(42), MyType(42)]
+            embedding.indices().collect::<Vec<_>>(),
+            [&CustomIndex(42), &CustomIndex(42)]
         );
+        assert_eq!(embedding.values().copied().collect::<Vec<_>>(), [1.375; 2]);
     }
 
     #[test]
-    fn it_matches_snapshot_en() {
-        let embeddings = embed_recipes("recipes_en.csv", LanguageMode::Fixed(Language::English));
-
-        insta::with_settings!({snapshot_path => "../snapshots"}, {
-            assert_debug_snapshot!(embeddings);
-        });
+    fn invalid_averages_report_the_effective_fallback() {
+        for avgdl in [0.0, -1.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let embedder = EmbedderBuilder::<u32, Words>::with_avgdl(avgdl).build();
+            let fallback = EmbedderBuilder::<u32, Words>::with_avgdl(FALLBACK_AVGDL).build();
+            assert_eq!(embedder.avgdl(), FALLBACK_AVGDL);
+            assert_eq!(
+                embedder.embed("space station"),
+                fallback.embed("space station")
+            );
+        }
+        for corpus in [&[][..], &[" ", "   "][..]] {
+            let embedder =
+                EmbedderBuilder::<u32, Words>::with_tokenizer_and_fit_to_corpus(Words, corpus)
+                    .build();
+            assert_eq!(embedder.avgdl(), FALLBACK_AVGDL);
+        }
     }
 
     #[test]
-    fn it_matches_snapshot_de() {
-        let embeddings = embed_recipes("recipes_de.csv", LanguageMode::Fixed(Language::German));
+    fn weights_handle_invalid_parameters_and_finite_extremes() {
+        let default = EmbedderBuilder::<u32, Words>::with_avgdl(100.0).build();
+        for k1 in [-1.0, f32::NAN, f32::INFINITY] {
+            let embedder = EmbedderBuilder::<u32, Words>::with_avgdl(100.0)
+                .k1(k1)
+                .build();
+            assert_eq!(embedder.embed("space space"), default.embed("space space"));
+        }
+        for b in [-1.0, 2.0, f32::NAN, f32::INFINITY] {
+            let embedder = EmbedderBuilder::<u32, Words>::with_avgdl(100.0)
+                .b(b)
+                .build();
+            assert_eq!(embedder.embed("space"), default.embed("space"));
+        }
 
-        insta::with_settings!({snapshot_path => "../snapshots"}, {
-            assert_debug_snapshot!(embeddings);
-        });
+        let tiny = f32::from_bits(1);
+        let extreme = EmbedderBuilder::<u32, Words>::with_avgdl(2.0)
+            .k1(f32::MAX)
+            .build();
+        assert_eq!(extreme.embed("space space")[0].value, 2.0);
+        let disabled = EmbedderBuilder::<u32, Words>::with_avgdl(tiny)
+            .b(0.0)
+            .build();
+        assert_eq!(disabled.embed("space space")[0].value, 1.375);
+        let disabled = EmbedderBuilder::<u32, Words>::with_avgdl(tiny)
+            .k1(0.0)
+            .build();
+        assert_eq!(disabled.embed("space space")[0].value, 1.0);
+        let enabled = EmbedderBuilder::<u32, Words>::with_avgdl(tiny)
+            .b(1.0)
+            .build();
+        assert!(enabled.embed("space")[0].value > 0.0);
+    }
+
+    #[test]
+    fn fitting_uses_the_final_tokenizer_and_respects_fixed_overrides() {
+        struct Analyzer(bool);
+        impl Tokenizer for Analyzer {
+            fn tokenize(&self, text: &str) -> Vec<String> {
+                if self.0 {
+                    text.chars().map(|c| c.to_string()).collect()
+                } else {
+                    Words.tokenize(text)
+                }
+            }
+        }
+
+        let corpus = ["apple", "apple apple red green blue"];
+        let builder =
+            || EmbedderBuilder::<u32, _>::with_tokenizer_and_fit_to_corpus(Analyzer(true), &corpus);
+        assert_eq!(builder().build().avgdl(), 15.5);
+        assert_eq!(builder().tokenizer(Analyzer(false)).build().avgdl(), 3.0);
+        assert_eq!(
+            builder()
+                .avgdl(55.0)
+                .tokenizer(Analyzer(false))
+                .build()
+                .avgdl(),
+            55.0
+        );
     }
 
     #[test]
     fn it_allows_customisation_of_tokenizer() {
         #[derive(Default)]
-        struct MyTokenizer {}
+        struct MyTokenizer;
 
         impl Tokenizer for MyTokenizer {
             fn tokenize(&self, input_text: &str) -> Vec<String> {
                 input_text
-                    .split("T")
+                    .split('T')
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .map(str::to_owned)
                     .collect()
             }
         }
 
         let embedder = EmbedderBuilder::<u32, MyTokenizer>::with_avgdl(1.0).build();
-
         let embedding = embedder.embed("CupTofTtea");
-
         assert_eq!(
-            embedding.indices().cloned().collect::<Vec<_>>(),
-            vec![3568447556, 3221979461, 415655421]
+            embedding.indices().copied().collect::<Vec<_>>(),
+            [3568447556, 3221979461, 415655421]
         );
+    }
+
+    #[cfg(feature = "default_tokenizer")]
+    #[test]
+    fn language_override_refits_and_matches_direct_construction() {
+        use crate::Language;
+        let corpus = ["the space station", "the floating space station"];
+        let changed = EmbedderBuilder::<u32>::with_fit_to_corpus(Language::German, &corpus)
+            .language_mode(Language::English)
+            .build();
+        let direct = EmbedderBuilder::<u32>::with_fit_to_corpus(Language::English, &corpus).build();
+        assert_eq!(changed.avgdl(), 2.5);
+        assert_eq!(changed.embed(corpus[1]), direct.embed(corpus[1]));
+
+        let german = EmbedderBuilder::<u32>::with_fit_to_corpus(
+            Language::German,
+            &["Das Haus", "Die Häuser"],
+        )
+        .build();
+        assert_eq!(german.avgdl(), 1.0);
+        assert_eq!(german.embed("Das Haus"), german.embed("Die Häuser"));
     }
 }

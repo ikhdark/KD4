@@ -8,9 +8,11 @@ pub struct Settings {
     flags: SettingsFlags,
     // Fields
     header_table_size: Option<u32>,
+    min_header_table_size: Option<u32>,
     enable_push: Option<u32>,
     max_concurrent_streams: Option<u32>,
     initial_window_size: Option<u32>,
+    initial_window_bounds: Option<(u32, u32)>,
     max_frame_size: Option<u32>,
     max_header_list_size: Option<u32>,
     enable_connect_protocol: Option<u32>,
@@ -71,7 +73,12 @@ impl Settings {
     }
 
     pub fn set_initial_window_size(&mut self, size: Option<u32>) {
+        if let Some(val) = size {
+            assert!(!self.is_ack());
+            assert!(val as usize <= MAX_INITIAL_WINDOW_SIZE);
+        }
         self.initial_window_size = size;
+        self.initial_window_bounds = None;
     }
 
     pub fn max_concurrent_streams(&self) -> Option<u32> {
@@ -79,6 +86,7 @@ impl Settings {
     }
 
     pub fn set_max_concurrent_streams(&mut self, max: Option<u32>) {
+        assert!(!self.is_ack() || max.is_none());
         self.max_concurrent_streams = max;
     }
 
@@ -88,6 +96,7 @@ impl Settings {
 
     pub fn set_max_frame_size(&mut self, size: Option<u32>) {
         if let Some(val) = size {
+            assert!(!self.is_ack());
             assert!(DEFAULT_MAX_FRAME_SIZE <= val && val <= MAX_MAX_FRAME_SIZE);
         }
         self.max_frame_size = size;
@@ -98,6 +107,7 @@ impl Settings {
     }
 
     pub fn set_max_header_list_size(&mut self, size: Option<u32>) {
+        assert!(!self.is_ack() || size.is_none());
         self.max_header_list_size = size;
     }
 
@@ -106,6 +116,7 @@ impl Settings {
     }
 
     pub fn set_enable_push(&mut self, enable: bool) {
+        assert!(!self.is_ack());
         self.enable_push = Some(enable as u32);
     }
 
@@ -114,6 +125,10 @@ impl Settings {
     }
 
     pub fn set_enable_connect_protocol(&mut self, val: Option<u32>) {
+        if let Some(val) = val {
+            assert!(!self.is_ack());
+            assert!(val <= 1);
+        }
         self.enable_connect_protocol = val;
     }
 
@@ -122,7 +137,19 @@ impl Settings {
     }
 
     pub fn set_header_table_size(&mut self, size: Option<u32>) {
+        assert!(!self.is_ack() || size.is_none());
         self.header_table_size = size;
+        self.min_header_table_size = None;
+    }
+
+    /// An intermediate minimum smaller than the final header table limit.
+    pub(crate) fn min_header_table_size(&self) -> Option<u32> {
+        self.min_header_table_size
+    }
+
+    /// The extreme window sizes in a frame containing distinct values.
+    pub(crate) fn initial_window_bounds(&self) -> Option<(u32, u32)> {
+        self.initial_window_bounds
     }
 
     pub fn load(head: Head, payload: &[u8]) -> Result<Settings, Error> {
@@ -159,6 +186,10 @@ impl Settings {
         for raw in payload.chunks(6) {
             match Setting::load(raw) {
                 Some(HeaderTableSize(val)) => {
+                    settings.min_header_table_size = settings
+                        .min_header_table_size
+                        .or(settings.header_table_size)
+                        .filter(|&min| min < val);
                     settings.header_table_size = Some(val);
                 }
                 Some(EnablePush(val)) => match val {
@@ -176,6 +207,15 @@ impl Settings {
                     if val as usize > MAX_INITIAL_WINDOW_SIZE {
                         return Err(Error::InvalidSettingValue);
                     } else {
+                        if let Some(previous) = settings.initial_window_size {
+                            let (min, max) = settings
+                                .initial_window_bounds
+                                .unwrap_or((previous, previous));
+                            let bounds = (min.min(val), max.max(val));
+                            if bounds.0 != bounds.1 {
+                                settings.initial_window_bounds = Some(bounds);
+                            }
+                        }
                         settings.initial_window_size = Some(val);
                     }
                 }
@@ -230,6 +270,9 @@ impl Settings {
         use self::Setting::*;
 
         if let Some(v) = self.header_table_size {
+            if let Some(min) = self.min_header_table_size {
+                f(HeaderTableSize(min));
+            }
             f(HeaderTableSize(v));
         }
 
@@ -242,6 +285,14 @@ impl Settings {
         }
 
         if let Some(v) = self.initial_window_size {
+            if let Some((min, max)) = self.initial_window_bounds {
+                if min != v {
+                    f(InitialWindowSize(min));
+                }
+                if max != v {
+                    f(InitialWindowSize(max));
+                }
+            }
             f(InitialWindowSize(v));
         }
 
@@ -385,5 +436,44 @@ impl fmt::Debug for SettingsFlags {
         util::debug_flags(f, self.0)
             .flag_if(self.is_ack(), "ACK")
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_settings_preserve_transient_bounds_and_final_values() {
+        let mut payload = BytesMut::new();
+        for setting in [
+            Setting::HeaderTableSize(96),
+            Setting::HeaderTableSize(64),
+            Setting::HeaderTableSize(128),
+            Setting::InitialWindowSize(80),
+            Setting::InitialWindowSize(100),
+            Setting::InitialWindowSize(90),
+        ] {
+            setting.encode(&mut payload);
+        }
+        let head = Head::new(Kind::Settings, 0, StreamId::ZERO);
+        let settings = Settings::load(head, &payload).unwrap();
+        assert_eq!(settings.header_table_size(), Some(128));
+        assert_eq!(settings.min_header_table_size(), Some(64));
+        assert_eq!(settings.initial_window_size(), Some(90));
+        assert_eq!(settings.initial_window_bounds(), Some((80, 100)));
+
+        let mut wire = BytesMut::new();
+        settings.encode(&mut wire);
+        assert_eq!(
+            Settings::load(Head::parse(&wire), &wire[crate::frame::HEADER_LEN..]).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn ack_cannot_acquire_settings_payload() {
+        Settings::ack().set_header_table_size(Some(10));
     }
 }

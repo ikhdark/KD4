@@ -13,7 +13,7 @@ use tracing::{Instrument, Level};
 
 use super::{IntoTransport, Transport};
 use crate::{
-    model::{CancelledNotification, JsonRpcMessage, RequestId},
+    model::{JsonRpcMessage, RequestId},
     service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
 };
 
@@ -269,8 +269,9 @@ impl<W: Worker> WorkerTransport<W> {
         &self,
         notification: &<W::Role as ServiceRole>::Not,
     ) -> Option<Arc<RequestCancellationRegistration>> {
-        let cancelled: CancelledNotification = notification.clone().try_into().ok()?;
-        let id = cancelled.params.request_id.as_ref()?;
+        let id = W::Role::cancelled_params(notification)?
+            .request_id
+            .as_ref()?;
         let target = {
             let pending = self
                 .request_cancellations
@@ -301,6 +302,19 @@ pub struct WorkerContext<W: Worker> {
 }
 
 impl<W: Worker> WorkerContext<W> {
+    #[cfg(all(test, feature = "transport-streamable-http-client"))]
+    pub(super) fn with_test_handler(
+        to_handler_tx: tokio::sync::mpsc::Sender<RxJsonRpcMessage<W::Role>>,
+    ) -> Self {
+        Self {
+            to_handler_tx,
+            from_handler_rx: tokio::sync::mpsc::channel(1).1,
+            control_from_handler_rx: tokio::sync::mpsc::channel(1).1,
+            cancellation_token: CancellationToken::new(),
+            control_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
     /// Return the local generation that newly created sends will capture.
     ///
     /// Workers may use this value to check messages from an earlier connection
@@ -400,12 +414,16 @@ impl<W: Worker> Transport<W::Role> for WorkerTransport<W> {
         self.rx.recv().await
     }
     async fn close(&mut self) -> Result<(), Self::Error> {
-        if let Some(handle) = self.join_handle.take() {
-            self.ct.cancel();
-            let _quit_reason = handle.await.map_err(W::err_join)?;
-            Ok(())
-        } else {
-            Ok(())
+        let Some(handle) = self.join_handle.as_mut() else {
+            return Ok(());
+        };
+        self.ct.cancel();
+        let result = handle.await;
+        self.join_handle.take();
+        match result {
+            Err(error) | Ok(Err(WorkerQuitReason::Join(error))) => Err(W::err_join(error)),
+            Ok(Err(WorkerQuitReason::Fatal { error, .. })) => Err(error),
+            Ok(_) => Ok(()),
         }
     }
 }
@@ -515,6 +533,43 @@ mod tests {
             assert!(queued.is_none_or(|request| request.responder.is_closed()));
             assert!(transport.request_cancellations.lock().unwrap().is_empty());
         }
+        transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_worker_close_still_returns_fatal_result() {
+        struct FatalWorker(CancellationToken);
+        impl Worker for FatalWorker {
+            type Error = io::Error;
+            type Role = RoleClient;
+            fn err_closed() -> Self::Error {
+                io::Error::other("closed")
+            }
+            fn err_join(error: tokio::task::JoinError) -> Self::Error {
+                io::Error::other(error)
+            }
+            async fn run(
+                self,
+                context: WorkerContext<Self>,
+            ) -> Result<(), WorkerQuitReason<Self::Error>> {
+                context.cancellation_token.cancelled().await;
+                self.0.cancelled().await;
+                Err(WorkerQuitReason::fatal(
+                    io::Error::other("fixture fatal"),
+                    "fixture",
+                ))
+            }
+        }
+        let finish = CancellationToken::new();
+        let mut transport = WorkerTransport::spawn(FatalWorker(finish.clone()));
+        let mut interrupted = Box::pin(transport.close());
+        assert!(futures::poll!(interrupted.as_mut()).is_pending());
+        drop(interrupted);
+        finish.cancel();
+        assert_eq!(
+            transport.close().await.unwrap_err().to_string(),
+            "fixture fatal"
+        );
         transport.close().await.unwrap();
     }
 

@@ -169,7 +169,7 @@ pub(crate) fn fdct(samples: &[u8; 64], coeffs: &mut [i32; 64]) {
 
         let mut z1 = (t12 + t13) * FIX_1_175875602;
         // Add fudge factor here for final descale
-        z1 += 1 << (CONST_BITS - PASS1_BITS - 1) as usize;
+        z1 += 1 << (CONST_BITS + PASS1_BITS - 1) as usize;
 
         let mut t12 = t12 * (-FIX_0_390180644);
         let mut t13 = t13 * (-FIX_1_961570560);
@@ -193,4 +193,14 @@ pub(crate) fn fdct(samples: &[u8; 64], coeffs: &mut [i32; 64]) {
         coeffs[x + 8 * 5] = t2 >> (CONST_BITS + PASS1_BITS) as usize;
         coeffs[x + 8 * 7] = t3 >> (CONST_BITS + PASS1_BITS) as usize;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fdct_rounds_odd_column_terms_with_the_second_pass_scale() {
+    let mut samples = [0; 64];
+    samples[63] = 255;
+    let mut coefficients = [0; 64];
+    fdct(&samples, &mut coefficients);
+    assert_eq!(coefficients[11], 416);
 }

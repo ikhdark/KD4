@@ -39,7 +39,9 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
     }
 
     /// Same as `encode`, but allow a palette to be passed in. The `palette` is ignored for color
-    /// types other than Luma/Luma-with-alpha.
+    /// types other than Luma/Luma-with-alpha. For these two types a custom palette must contain
+    /// 1 to 256 RGB entries, and every luma byte must be a valid index into it. Alpha bytes
+    /// are ignored.
     ///
     /// # Panics
     ///
@@ -53,16 +55,10 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
         color_type: ExtendedColorType,
         palette: Option<&[[u8; 3]]>,
     ) -> ImageResult<()> {
-        if palette.is_some()
-            && color_type != ExtendedColorType::L8
-            && color_type != ExtendedColorType::La8
-        {
-            return Err(ImageError::Parameter(ParameterError::from_kind(
-                ParameterErrorKind::Generic(
-                    "Palette given which must only be used with L8 or La8 color types".to_string(),
-                ),
-            )));
-        }
+        let palette = match color_type {
+            ExtendedColorType::L8 | ExtendedColorType::La8 => palette,
+            _ => None,
+        };
 
         let expected_buffer_len = color_type.buffer_size(width, height);
         assert_eq!(
@@ -72,68 +68,45 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
             image.len(),
         );
 
-        let bmp_header_size = BITMAPFILEHEADER_SIZE;
-
         let (dib_header_size, written_pixel_size, palette_color_count) =
             written_pixel_info(color_type, palette)?;
+        let layout = BmpLayout::new(
+            width,
+            height,
+            dib_header_size,
+            written_pixel_size,
+            palette_color_count,
+        )?;
+        let input_pixel_size = if color_type == ExtendedColorType::La8 {
+            2
+        } else {
+            written_pixel_size as usize
+        };
+        let input_stride = input_row_stride(width, input_pixel_size)?;
 
-        let (padded_row, image_size) = width
-            .checked_mul(written_pixel_size)
-            // each row must be padded to a multiple of 4 bytes
-            .and_then(|v| v.checked_next_multiple_of(4))
-            .and_then(|v| {
-                let image_bytes = v.checked_mul(height)?;
-                Some((v, image_bytes))
-            })
-            .ok_or_else(|| {
-                ImageError::Parameter(ParameterError::from_kind(
-                    ParameterErrorKind::DimensionMismatch,
-                ))
-            })?;
-
-        let row_padding = padded_row - width * written_pixel_size;
-
-        // all palette colors are BGRA
-        let palette_size = palette_color_count.checked_mul(4).ok_or_else(|| {
-            ImageError::Encoding(EncodingError::new(
-                ImageFormatHint::Exact(ImageFormat::Bmp),
-                "calculated palette size larger than 2^32",
-            ))
-        })?;
-
-        let file_size = bmp_header_size
-            .checked_add(dib_header_size)
-            .and_then(|v| v.checked_add(palette_size))
-            .and_then(|v| v.checked_add(image_size))
-            .ok_or_else(|| {
-                ImageError::Encoding(EncodingError::new(
-                    ImageFormatHint::Exact(ImageFormat::Bmp),
-                    "calculated BMP header size larger than 2^32",
-                ))
-            })?;
-
-        let image_data_offset = bmp_header_size
-            .checked_add(dib_header_size)
-            .and_then(|v| v.checked_add(palette_size))
-            .ok_or_else(|| {
-                ImageError::Encoding(EncodingError::new(
-                    ImageFormatHint::Exact(ImageFormat::Bmp),
-                    "calculated BMP size larger than 2^32",
-                ))
-            })?;
+        if let Some(palette) = palette {
+            if image
+                .iter()
+                .step_by(input_pixel_size)
+                .any(|&index| usize::from(index) >= palette.len())
+            {
+                return Err(palette_error("Pixel index is outside the BMP palette"));
+            }
+        }
 
         // write BMP header
         self.writer.write_u8(b'B')?;
         self.writer.write_u8(b'M')?;
-        self.writer.write_u32::<LittleEndian>(file_size)?; // file size
+        self.writer.write_u32::<LittleEndian>(layout.file_size)?; // file size
         self.writer.write_u16::<LittleEndian>(0)?; // reserved 1
         self.writer.write_u16::<LittleEndian>(0)?; // reserved 2
-        self.writer.write_u32::<LittleEndian>(image_data_offset)?; // image data offset
+        self.writer
+            .write_u32::<LittleEndian>(layout.image_data_offset)?; // image data offset
 
         // write DIB header
         self.writer.write_u32::<LittleEndian>(dib_header_size)?;
-        self.writer.write_i32::<LittleEndian>(width as i32)?;
-        self.writer.write_i32::<LittleEndian>(height as i32)?;
+        self.writer.write_i32::<LittleEndian>(layout.width)?;
+        self.writer.write_i32::<LittleEndian>(layout.height)?;
         self.writer.write_u16::<LittleEndian>(1)?; // color planes
         self.writer
             .write_u16::<LittleEndian>((written_pixel_size * 8) as u16)?; // bits per pixel
@@ -143,7 +116,7 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
         } else {
             self.writer.write_u32::<LittleEndian>(0)?; // compression method - no compression
         }
-        self.writer.write_u32::<LittleEndian>(image_size)?;
+        self.writer.write_u32::<LittleEndian>(layout.image_size)?;
         self.writer.write_i32::<LittleEndian>(0)?; // horizontal ppm
         self.writer.write_i32::<LittleEndian>(0)?; // vertical ppm
         self.writer.write_u32::<LittleEndian>(palette_color_count)?;
@@ -162,50 +135,48 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
             }
         }
 
-        // write image data
+        let rows = image.chunks_exact(input_stride).rev();
         match color_type {
-            ExtendedColorType::Rgb8 => self.encode_rgb(image, width, height, row_padding, 3)?,
-            ExtendedColorType::Rgba8 => self.encode_rgba(image, width, height, row_padding, 4)?,
+            ExtendedColorType::Rgb8 => {
+                self.encode_pixels::<3, 3>(rows, layout.row_padding, |p| [p[2], p[1], p[0]])?;
+            }
+            ExtendedColorType::Rgba8 => {
+                self.encode_pixels::<4, 4>(rows, layout.row_padding, |p| [p[2], p[1], p[0], p[3]])?;
+            }
             ExtendedColorType::L8 => {
-                self.encode_gray(image, width, height, row_padding, 1, palette)?;
+                self.write_palette(palette)?;
+                for row in rows {
+                    self.writer.write_all(row)?;
+                    self.write_row_pad(layout.row_padding)?;
+                }
             }
             ExtendedColorType::La8 => {
-                self.encode_gray(image, width, height, row_padding, 2, palette)?;
+                self.write_palette(palette)?;
+                self.encode_pixels::<2, 1>(rows, layout.row_padding, |p| [p[0]])?;
             }
-            _ => {
-                return Err(ImageError::Unsupported(
-                    UnsupportedError::from_format_and_kind(
-                        ImageFormat::Bmp.into(),
-                        UnsupportedErrorKind::Color(color_type),
-                    ),
-                ));
-            }
+            _ => unreachable!("unsupported color type checked before writing"),
         }
 
         Ok(())
     }
 
-    fn encode_rgb(
+    fn encode_pixels<'b, const INPUT: usize, const OUTPUT: usize>(
         &mut self,
-        image: &[u8],
-        width: u32,
-        height: u32,
+        rows: impl Iterator<Item = &'b [u8]>,
         row_padding: u32,
-        bytes_per_pixel: u32,
+        swizzle: impl Fn(&[u8]) -> [u8; OUTPUT],
     ) -> io::Result<()> {
-        let width = width as usize;
-        let height = height as usize;
-        let x_stride = bytes_per_pixel as usize;
-        let y_stride = width * x_stride;
-        for row in (0..height).rev() {
-            // from the bottom up
-            let row_start = row * y_stride;
-            for px in image[row_start..][..y_stride].chunks_exact(x_stride) {
-                let r = px[0];
-                let g = px[1];
-                let b = px[2];
-                // written as BGR
-                self.writer.write_all(&[b, g, r])?;
+        // Batch writes without allocating a whole converted row for very wide images.
+        const PIXELS_PER_BATCH: usize = 1024;
+        let mut scratch = [0u8; PIXELS_PER_BATCH * 4];
+
+        for row in rows {
+            for batch in row.chunks(PIXELS_PER_BATCH * INPUT) {
+                let dest = &mut scratch[..(batch.len() / INPUT) * OUTPUT];
+                for (src, out) in batch.chunks_exact(INPUT).zip(dest.chunks_exact_mut(OUTPUT)) {
+                    out.copy_from_slice(&swizzle(src));
+                }
+                self.writer.write_all(dest)?;
             }
             self.write_row_pad(row_padding)?;
         }
@@ -213,44 +184,7 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
         Ok(())
     }
 
-    fn encode_rgba(
-        &mut self,
-        image: &[u8],
-        width: u32,
-        height: u32,
-        row_padding: u32,
-        bytes_per_pixel: u32,
-    ) -> io::Result<()> {
-        let width = width as usize;
-        let height = height as usize;
-        let x_stride = bytes_per_pixel as usize;
-        let y_stride = width * x_stride;
-        for row in (0..height).rev() {
-            // from the bottom up
-            let row_start = row * y_stride;
-            for px in image[row_start..][..y_stride].chunks_exact(x_stride) {
-                let r = px[0];
-                let g = px[1];
-                let b = px[2];
-                let a = px[3];
-                // written as BGRA
-                self.writer.write_all(&[b, g, r, a])?;
-            }
-            self.write_row_pad(row_padding)?;
-        }
-
-        Ok(())
-    }
-
-    fn encode_gray(
-        &mut self,
-        image: &[u8],
-        width: u32,
-        height: u32,
-        row_padding: u32,
-        bytes_per_pixel: u32,
-        palette: Option<&[[u8; 3]]>,
-    ) -> io::Result<()> {
+    fn write_palette(&mut self, palette: Option<&[[u8; 3]]>) -> io::Result<()> {
         // write grayscale palette
         if let Some(palette) = palette {
             for item in palette {
@@ -264,38 +198,11 @@ impl<'a, W: Write + 'a> BmpEncoder<'a, W> {
             }
         }
 
-        // write image data
-        let x_stride = bytes_per_pixel;
-        let y_stride = width * x_stride;
-        for row in (0..height).rev() {
-            // from the bottom up
-            let row_start = row * y_stride;
-
-            // color value is equal to the palette index
-            if x_stride == 1 {
-                // improve performance by writing the whole row at once
-                self.writer
-                    .write_all(&image[row_start as usize..][..y_stride as usize])?;
-            } else {
-                for col in 0..width {
-                    let pixel_start = (row_start + (col * x_stride)) as usize;
-                    self.writer.write_u8(image[pixel_start])?;
-                    // alpha is never written as it's not widely supported
-                }
-            }
-
-            self.write_row_pad(row_padding)?;
-        }
-
         Ok(())
     }
 
     fn write_row_pad(&mut self, row_pad_size: u32) -> io::Result<()> {
-        for _ in 0..row_pad_size {
-            self.writer.write_u8(0)?;
-        }
-
-        Ok(())
+        self.writer.write_all(&[0; 3][..row_pad_size as usize])
     }
 }
 
@@ -320,48 +227,104 @@ impl<W: Write> ImageEncoder for BmpEncoder<'_, W> {
     }
 }
 
-/// Returns a tuple representing: (dib header size, written pixel size, palette color count).
+fn dimension_mismatch() -> ImageError {
+    ImageError::Parameter(ParameterError::from_kind(
+        ParameterErrorKind::DimensionMismatch,
+    ))
+}
+
+fn palette_error(message: &str) -> ImageError {
+    ImageError::Parameter(ParameterError::from_kind(ParameterErrorKind::Generic(
+        message.into(),
+    )))
+}
+
+fn input_row_stride(width: u32, pixel_size: usize) -> ImageResult<usize> {
+    (width as usize)
+        .checked_mul(pixel_size)
+        .ok_or_else(dimension_mismatch)
+}
+
+struct BmpLayout {
+    width: i32,
+    height: i32,
+    row_padding: u32,
+    image_size: u32,
+    image_data_offset: u32,
+    file_size: u32,
+}
+
+impl BmpLayout {
+    fn new(
+        width: u32,
+        height: u32,
+        dib_header_size: u32,
+        written_pixel_size: u32,
+        palette_color_count: u32,
+    ) -> ImageResult<Self> {
+        let signed_width = i32::try_from(width).map_err(|_| dimension_mismatch())?;
+        let signed_height = i32::try_from(height).map_err(|_| dimension_mismatch())?;
+        if signed_width == 0 || signed_height == 0 {
+            return Err(dimension_mismatch());
+        }
+
+        let row_bytes = width
+            .checked_mul(written_pixel_size)
+            .ok_or_else(dimension_mismatch)?;
+        let padded_row = row_bytes
+            .checked_next_multiple_of(4)
+            .ok_or_else(dimension_mismatch)?;
+        let image_size = padded_row
+            .checked_mul(height)
+            .ok_or_else(dimension_mismatch)?;
+        // Only supported DIB headers and a palette of at most 256 BGRA entries reach here.
+        let image_data_offset = BITMAPFILEHEADER_SIZE + dib_header_size + palette_color_count * 4;
+        let file_size = image_data_offset.checked_add(image_size).ok_or_else(|| {
+            ImageError::Encoding(EncodingError::new(
+                ImageFormatHint::Exact(ImageFormat::Bmp),
+                "calculated BMP file size exceeds the format limit",
+            ))
+        })?;
+
+        Ok(Self {
+            width: signed_width,
+            height: signed_height,
+            row_padding: padded_row - row_bytes,
+            image_size,
+            image_data_offset,
+            file_size,
+        })
+    }
+}
+
+/// Returns a tuple representing: (DIB header size, written pixel size, palette color count).
 fn written_pixel_info(
     c: ExtendedColorType,
     palette: Option<&[[u8; 3]]>,
-) -> Result<(u32, u32, u32), ImageError> {
-    let (header, color_bytes, palette_count) = match c {
-        ExtendedColorType::Rgb8 => (BITMAPINFOHEADER_SIZE, 3, Some(0)),
-        ExtendedColorType::Rgba8 => (BITMAPV4HEADER_SIZE, 4, Some(0)),
-        ExtendedColorType::L8 => (
-            BITMAPINFOHEADER_SIZE,
-            1,
-            u32::try_from(palette.map(|p| p.len()).unwrap_or(256)).ok(),
-        ),
-        ExtendedColorType::La8 => (
-            BITMAPINFOHEADER_SIZE,
-            1,
-            u32::try_from(palette.map(|p| p.len()).unwrap_or(256)).ok(),
-        ),
-        _ => {
-            return Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormat::Bmp.into(),
-                    UnsupportedErrorKind::Color(c),
-                ),
-            ));
+) -> ImageResult<(u32, u32, u32)> {
+    match c {
+        ExtendedColorType::Rgb8 => Ok((BITMAPINFOHEADER_SIZE, 3, 0)),
+        ExtendedColorType::Rgba8 => Ok((BITMAPV4HEADER_SIZE, 4, 0)),
+        ExtendedColorType::L8 | ExtendedColorType::La8 => {
+            let count = palette.map_or(256, <[_]>::len);
+            if !(1..=256).contains(&count) {
+                return Err(palette_error("BMP palette must contain 1 to 256 entries"));
+            }
+            Ok((BITMAPINFOHEADER_SIZE, 1, count as u32))
         }
-    };
-
-    let palette_count = palette_count.ok_or_else(|| {
-        ImageError::Encoding(EncodingError::new(
-            ImageFormatHint::Exact(ImageFormat::Bmp),
-            "calculated palette size larger than 2^32",
-        ))
-    })?;
-
-    Ok((header, color_bytes, palette_count))
+        _ => Err(ImageError::Unsupported(
+            UnsupportedError::from_format_and_kind(
+                ImageFormat::Bmp.into(),
+                UnsupportedErrorKind::Color(c),
+            ),
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::BmpDecoder;
-    use super::BmpEncoder;
+    use super::{input_row_stride, BmpEncoder, BmpLayout, BITMAPINFOHEADER_SIZE};
 
     use crate::ExtendedColorType;
     use crate::ImageDecoder as _;
@@ -394,13 +357,147 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn huge_files_return_error() {
-        let mut encoded_data = Vec::new();
-        let image = vec![0u8; 3 * 40_000 * 40_000]; // 40_000x40_000 pixels, 3 bytes per pixel, allocated on the heap
-        let mut encoder = BmpEncoder::new(&mut encoded_data);
-        let result = encoder.encode(&image, 40_000, 40_000, ExtendedColorType::Rgb8);
-        assert!(result.is_err());
+        // Test both the pixel-array and the complete-file size limits without allocating pixels.
+        assert!(BmpLayout::new(40_000, 40_000, BITMAPINFOHEADER_SIZE, 3, 0).is_err());
+        assert!(BmpLayout::new(1, u32::MAX / 4, BITMAPINFOHEADER_SIZE, 3, 0).is_err());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn la8_input_can_exceed_u32_when_output_fits() {
+        let layout = BmpLayout::new(65_536, 32_769, BITMAPINFOHEADER_SIZE, 1, 256).unwrap();
+        let stride = input_row_stride(65_536, 2).unwrap();
+        let last_input_row = (layout.height as usize - 1) * stride;
+        assert_eq!(last_input_row, 1usize << 32);
+        assert_eq!(layout.file_size, 2_147_550_262);
+    }
+
+    #[test]
+    fn invalid_dimensions() {
+        let mut encoded = Vec::new();
+        for (width, height) in [(0, 1), (1, 0), (1 << 31, 0)] {
+            assert!(BmpEncoder::new(&mut encoded)
+                .encode(&[], width, height, ExtendedColorType::L8)
+                .is_err());
+            assert!(encoded.is_empty());
+        }
+        assert!(BmpLayout::new(1 << 31, 1, BITMAPINFOHEADER_SIZE, 1, 256).is_err());
+    }
+
+    #[test]
+    fn custom_palette_is_validated_before_writing() {
+        let mut encoded = Vec::new();
+        for c in [ExtendedColorType::L8, ExtendedColorType::La8] {
+            let image = if c == ExtendedColorType::La8 {
+                &[1, 255][..]
+            } else {
+                &[1]
+            };
+            for palette in [&[][..], &[[7, 8, 9]][..], &[[0; 3]; 257][..]] {
+                assert!(BmpEncoder::new(&mut encoded)
+                    .encode_with_palette(image, 1, 1, c, Some(palette))
+                    .is_err());
+                assert!(encoded.is_empty());
+            }
+        }
+
+        for (luma, palette) in [(0, vec![[7, 8, 9]]), (255, vec![[7, 8, 9]; 256])] {
+            encoded.clear();
+            BmpEncoder::new(&mut encoded)
+                .encode_with_palette(&[luma, 255], 1, 1, ExtendedColorType::La8, Some(&palette))
+                .unwrap();
+            let decoder = BmpDecoder::new(Cursor::new(&encoded)).unwrap();
+            let mut output = [0; 3];
+            decoder.read_image(&mut output).unwrap();
+            assert_eq!(output, [7, 8, 9]);
+        }
+    }
+
+    #[test]
+    fn irrelevant_palette_is_ignored() {
+        for (pixels, c) in [
+            (&[1, 2, 3][..], ExtendedColorType::Rgb8),
+            (&[1, 2, 3, 4][..], ExtendedColorType::Rgba8),
+        ] {
+            let mut with_palette = Vec::new();
+            let mut without_palette = Vec::new();
+            BmpEncoder::new(&mut with_palette)
+                .encode_with_palette(pixels, 1, 1, c, Some(&[]))
+                .unwrap();
+            BmpEncoder::new(&mut without_palette)
+                .encode(pixels, 1, 1, c)
+                .unwrap();
+            assert_eq!(with_palette, without_palette);
+        }
+    }
+
+    #[test]
+    fn pixel_writes_are_batched_without_changing_the_bmp() {
+        use std::io::{self, Write};
+
+        #[derive(Default)]
+        struct Counter {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+
+        impl Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (c, input_size, output_size) in [
+            (ExtendedColorType::Rgb8, 3, 3),
+            (ExtendedColorType::Rgba8, 4, 4),
+            (ExtendedColorType::La8, 2, 1),
+        ] {
+            let (width, height) = (1921, 1080);
+            let pixels: Vec<_> = (0..width * height * input_size)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            let mut writer = Counter::default();
+            BmpEncoder::new(&mut writer)
+                .encode(&pixels, width, height, c)
+                .unwrap();
+            // The baseline issues one successful write per pixel for this full-write sink.
+            let baseline_pixel_writes = (width * height) as usize;
+            assert!(writer.calls <= (3 * height + 300) as usize);
+            assert!(writer.calls * 500 < baseline_pixel_writes);
+
+            let offset = u32::from_le_bytes(writer.bytes[10..14].try_into().unwrap()) as usize;
+            let row_size = (width * output_size) as usize;
+            let padded = row_size.next_multiple_of(4);
+            let source = pixels.chunks_exact((width * input_size) as usize).rev();
+            for (out, input) in writer.bytes[offset..].chunks_exact(padded).zip(source) {
+                assert!(out[row_size..].iter().all(|&b| b == 0));
+                for (out, input) in out[..row_size]
+                    .chunks_exact(output_size as usize)
+                    .zip(input.chunks_exact(input_size as usize))
+                {
+                    if c == ExtendedColorType::La8 {
+                        assert_eq!(out, &input[..1]);
+                    } else {
+                        assert_eq!(
+                            out,
+                            &[input[2], input[1], input[0], *input.last().unwrap()]
+                                [..output_size as usize]
+                        );
+                    }
+                }
+            }
+            assert_eq!(writer.bytes.len(), offset + height as usize * padded);
+            eprintln!(
+                "{c:?}: {} total writes vs {} baseline pixel writes",
+                writer.calls, baseline_pixel_writes
+            );
+        }
     }
 
     #[test]

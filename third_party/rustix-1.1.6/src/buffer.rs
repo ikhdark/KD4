@@ -264,11 +264,9 @@ pub struct SpareCapacity<'a, T>(&'a mut Vec<T>);
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub fn spare_capacity<'a, T>(v: &'a mut Vec<T>) -> SpareCapacity<'a, T> {
-    debug_assert_ne!(
-        v.capacity(),
-        0,
-        "`extend` uses spare capacity, and never allocates new memory, so the `Vec` passed to it \
-         should have some spare capacity."
+    debug_assert!(
+        v.len() < v.capacity(),
+        "`spare_capacity` never allocates, so the `Vec` must have spare capacity."
     );
 
     SpareCapacity(v)
@@ -276,9 +274,8 @@ pub fn spare_capacity<'a, T>(v: &'a mut Vec<T>) -> SpareCapacity<'a, T> {
 
 #[cfg(feature = "alloc")]
 impl<'a, T> private::Sealed<T> for SpareCapacity<'a, T> {
-    /// The mutated `Vec` reflects the number of bytes read. We also return
-    /// this number, and a value of 0 indicates the end of the stream has
-    /// been reached.
+    /// The mutated `Vec` reflects the number of elements initialized, which
+    /// is also returned. A zero count alone does not always indicate EOF.
     type Output = usize;
 
     #[inline]
@@ -326,6 +323,32 @@ mod private {
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn spare_capacity_requires_available_elements() {
+        let mut reserved = Vec::<u8>::with_capacity(8);
+        assert!(spare_capacity(&mut reserved).0.is_empty());
+
+        reserved.push(1);
+        assert_eq!(spare_capacity(&mut reserved).0.as_slice(), &[1]);
+    }
+
+    #[cfg(all(feature = "alloc", debug_assertions))]
+    #[test]
+    #[should_panic(expected = "must have spare capacity")]
+    fn spare_capacity_rejects_full_vector() {
+        let mut full = Vec::with_capacity(8);
+        full.resize(full.capacity(), 0_u8);
+        let _ = spare_capacity(&mut full);
+    }
+
+    #[cfg(all(feature = "alloc", debug_assertions))]
+    #[test]
+    #[should_panic(expected = "must have spare capacity")]
+    fn spare_capacity_rejects_unallocated_vector() {
+        let _ = spare_capacity(&mut Vec::<u8>::new());
+    }
 
     #[cfg(not(windows))]
     #[test]

@@ -49,7 +49,7 @@ impl<'q, DB: Database, O> QueryScalar<'q, DB, O, <DB as Database>::Arguments> {
     /// Bind a value for use with this SQL query.
     ///
     /// See [`Query::bind`](crate::query::Query::bind).
-    pub fn bind<T: 'q + Encode<'q, DB> + Type<DB>>(mut self, value: T) -> Self {
+    pub fn bind<'t, T: Encode<'t, DB> + Type<DB>>(mut self, value: T) -> Self {
         self.inner = self.inner.bind(value);
         self
     }
@@ -94,7 +94,7 @@ where
         A: 'e,
         O: 'e,
     {
-        self.inner.fetch(executor).map_ok(|it| it.0).boxed()
+        self.inner.fetch_inner(executor).map_ok(|it| it.0).boxed()
     }
 
     /// Execute multiple queries and return the generated results as a stream
@@ -112,9 +112,8 @@ where
         A: 'e,
         O: 'e,
     {
-        #[allow(deprecated)]
         self.inner
-            .fetch_many(executor)
+            .fetch_many_inner(executor)
             .map_ok(|v| v.map_right(|it| it.0))
             .boxed()
     }

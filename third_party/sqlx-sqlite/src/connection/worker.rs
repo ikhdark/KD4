@@ -226,17 +226,15 @@ impl ConnectionWorker {
                             // we're already in a transaction (we need to
                             // issue a `SAVEPOINT` instead)
                             Some(_) if depth > 0 => {
-                                if tx
-                                    .blocking_send(Err(Error::InvalidSavePointStatement))
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                                // No scope was started; an abandoned reply is harmless.
+                                let _ = tx.blocking_send(Err(Error::InvalidSavePointStatement));
                                 continue;
                             }
                             Some(statement) => statement,
                             None => begin_ansi_transaction_sql(depth),
                         };
+                        let was_in_transaction =
+                            is_custom_statement && conn.handle.in_transaction();
                         let res = conn.handle.exec(statement.as_str()).and_then(|res| {
                             if is_custom_statement && !conn.handle.in_transaction() {
                                 return Err(Error::BeginFailed);
@@ -248,15 +246,25 @@ impl ConnectionWorker {
                         });
                         let res_ok = res.is_ok();
 
+                        // A custom script can start a transaction and then fail. Clean it up
+                        // before returning the error, but do not touch a pre-existing transaction.
+                        if !res_ok
+                            && is_custom_statement
+                            && !was_in_transaction
+                            && conn.handle.in_transaction()
+                        {
+                            if let Err(error) = rollback_scope(&mut conn, 1) {
+                                tracing::error!(%error, "failed to rollback unsuccessful custom BEGIN");
+                                break;
+                            }
+                        }
+
                         if tx.blocking_send(res).is_err() && res_ok {
                             // The BEGIN was processed but not acknowledged. This means no
                             // `Transaction` was created and so there is no way to commit /
                             // rollback this transaction. We need to roll it back
                             // immediately otherwise it would remain started forever.
-                            if let Err(error) = conn
-                                .handle
-                                .exec(rollback_ansi_transaction_sql(depth + 1).as_str())
-                                .map(|_| {
+                            if let Err(error) = rollback_scope(&mut conn, depth + 1).map(|_| {
                                     shared.transaction_depth.fetch_sub(1, Ordering::Release);
                                 })
                             {
@@ -312,9 +320,7 @@ impl ConnectionWorker {
                                     shared.transaction_depth.store(0, Ordering::Release);
                                     Ok(())
                                 } else {
-                                    let res = conn.handle
-                                        .exec(rollback_ansi_transaction_sql(depth).as_str())
-                                        .map(|_| {
+                                    let res = rollback_scope(&mut conn, depth).map(|_| {
                                             shared.transaction_depth.fetch_sub(1, Ordering::Release);
                                         });
 
@@ -339,6 +345,11 @@ impl ConnectionWorker {
                                 // rollback.
                                 ignore_next_start_rollback = true;
                             }
+                        } else if let Err(error) = res {
+                            // Drop cannot return an error to its caller. Do not leave a connection
+                            // usable with a failed rollback and an ambiguous current scope.
+                            tracing::error!(%error, "failed to rollback dropped transaction");
+                            break;
                         }
                     }
                     #[cfg(feature = "deserialize")]
@@ -567,6 +578,20 @@ fn prepare(conn: &mut ConnectionState, query: SqlStr) -> Result<SqliteStatement,
 
 fn update_cached_statements_size(conn: &ConnectionState, size: &AtomicUsize) {
     size.store(conn.statements.len(), Ordering::Release);
+}
+
+fn rollback_scope(conn: &mut ConnectionState, depth: usize) -> Result<(), Error> {
+    if depth == 1 {
+        conn.handle.exec(rollback_ansi_transaction_sql(depth).as_str())
+    } else {
+        // SQLite keeps the target savepoint after ROLLBACK TO. Release it before
+        // decrementing the logical depth, or each nested rollback leaves it behind.
+        let savepoint = depth - 1;
+        conn.handle.exec(format!(
+            "ROLLBACK TO SAVEPOINT _sqlx_savepoint_{savepoint}; \
+             RELEASE SAVEPOINT _sqlx_savepoint_{savepoint}"
+        ))
+    }
 }
 
 // A oneshot channel where send completes only after the receiver receives the value.

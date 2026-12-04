@@ -5,7 +5,7 @@ use crate::canonical::ir::{
 
 /// Integer leaves merged per divisor and free of subsumed intervals. Inserts are batched; the form
 /// is restored before any read, so the order in which leaves arrive cannot change the result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct IntegerLeaves {
     leaves: Vec<IntegerLeaf>,
     canonical: bool,
@@ -37,13 +37,14 @@ impl IntegerLeaves {
         //         {"type": "integer", "multipleOf": 2},
         //         {"type": "integer", "multipleOf": 4}
         //       ]  =>  {"type": "integer", "multipleOf": 2}
-        drop_subsumed(&mut self.leaves, |outer, inner| {
-            outer.bounds.covers(&inner.bounds)
-                && outer.multiple_of.divide_all(&inner.multiple_of)
-                && outer
-                    .not_multiple_of
-                    .bars_no_more_than(&inner.not_multiple_of)
-        });
+        drop_subsumed(
+            &mut self.leaves,
+            |leaf| Some((leaf.bounds.minimum.clone(), leaf.bounds.maximum.clone())),
+            |_, outer, _, inner| {
+                outer.multiple_of.divide_all(&inner.multiple_of)
+                    && outer.not_multiple_of.bars_no_more_than(&inner.not_multiple_of)
+            },
+        );
         self.canonical = true;
         // `is_empty` reads the batch without canonicalizing, which relies on this.
         debug_assert_eq!(

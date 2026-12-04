@@ -3,7 +3,7 @@ use crate::canonical::ir::{drop_subsumed, BoundNumber, Divisors, NumberLeaf, Rou
 /// Number leaves kept sorted, pairwise unmergeable, and free of leaves another already admits.
 /// Inserts are batched; the form is restored before any read, so the order in which leaves arrive
 /// cannot change the result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct NumberLeaves {
     leaves: Vec<NumberLeaf>,
     canonical: bool,
@@ -35,7 +35,7 @@ impl NumberLeaves {
         //         {"type": "number", "multipleOf": 0.5},
         //         {"type": "number", "multipleOf": 1.5}
         //       ]  =>  {"type": "number", "multipleOf": 0.5}
-        drop_subsumed(&mut self.leaves, |outer, inner| {
+        drop_subsumed(&mut self.leaves, number_window_key, |_, outer, _, inner| {
             covers(outer, inner)
                 && outer.multiple_of.divide_all(&inner.multiple_of)
                 && outer
@@ -141,6 +141,26 @@ fn merge(mut leaves: Vec<NumberLeaf>) -> Vec<NumberLeaf> {
         }
     }
     merged
+}
+
+/// Index only by strict differences between comparable numeric limits. Rounding can place
+/// different limits at the same key (kept for the full predicate), never reverse their order.
+fn number_window_key(leaf: &NumberLeaf) -> Option<(Option<u64>, Option<u64>)> {
+    fn key(bound: Option<&BoundNumber>) -> Option<Option<u64>> {
+        let Some(bound) = bound else { return Some(None) };
+        let limit = bound.to_number();
+        // The arbitrary-precision runtime can conservatively decline to order a decimal.
+        // Signed/unsigned machine integers are always compared exactly in this build.
+        #[cfg(feature = "arbitrary-precision")]
+        if limit.as_i64().is_none() && limit.as_u64().is_none() {
+            return None;
+        }
+        let value = limit.as_f64().filter(|value| value.is_finite())?;
+        let bits = if value == 0.0 { 0 } else { value.to_bits() };
+        const SIGN: u64 = 1 << 63;
+        Some(Some(if bits & SIGN == 0 { bits ^ SIGN } else { !bits }))
+    }
+    Some((key(leaf.minimum.as_ref())?, key(leaf.maximum.as_ref())?))
 }
 
 /// Whether `outer` admits every real value `inner` does, divisors aside.

@@ -17,7 +17,7 @@ version = "0.12.1"
 authors = ["Roger Zurawicki <roger@zura.wiki>"]
 build = false
 include = [
-    "assets/**/*",
+    "assets/*.tiktoken",
     "src/**/*",
     "README.md",
 ]

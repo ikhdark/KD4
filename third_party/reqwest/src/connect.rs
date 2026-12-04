@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
 use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
-use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
+use tower::{util::BoxCloneSyncService, ServiceBuilder, ServiceExt};
 use tower_service::Service;
 
 use std::future::Future;
@@ -37,9 +37,10 @@ pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnect
 pub(crate) enum Connector {
     // base service, with or without an embedded timeout
     Simple(ConnectorService),
-    // at least one custom layer along with maybe an outer timeout layer
-    // from `builder.connect_timeout()`
-    WithLayers(BoxCloneSyncService<Unnameable, Conn, BoxError>),
+    WithLayers {
+        service: BoxedConnectorService,
+        timeout: Option<Duration>,
+    },
 }
 
 impl Service<Uri> for Connector {
@@ -50,14 +51,22 @@ impl Service<Uri> for Connector {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         match self {
             Connector::Simple(service) => service.poll_ready(cx),
-            Connector::WithLayers(service) => service.poll_ready(cx),
+            Connector::WithLayers { timeout: Some(_), .. } => Poll::Ready(Ok(())),
+            Connector::WithLayers { service, timeout: None } => service.poll_ready(cx),
         }
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
         match self {
             Connector::Simple(service) => service.call(dst),
-            Connector::WithLayers(service) => service.call(Unnameable(dst)),
+            Connector::WithLayers { service, timeout: Some(timeout) } => {
+                // Oneshot polls and calls the same service instance under one timer.
+                Box::pin(with_timeout(
+                    service.clone().oneshot(Unnameable(dst)),
+                    Some(*timeout),
+                ))
+            }
+            Connector::WithLayers { service, timeout: None } => service.call(Unnameable(dst)),
         }
     }
 }
@@ -138,32 +147,9 @@ where {
             service = ServiceBuilder::new().layer(layer).service(service);
         }
 
-        // now we handle the concrete stuff - any `connect_timeout`,
-        // plus a final map_err layer we can use to cast default tower layer
-        // errors to internal errors
-        match self.timeout {
-            Some(timeout) => {
-                let service = ServiceBuilder::new()
-                    .layer(TimeoutLayer::new(timeout))
-                    .service(service);
-                let service = ServiceBuilder::new()
-                    .map_err(|error: BoxError| cast_to_internal_error(error))
-                    .service(service);
-                let service = BoxCloneSyncService::new(service);
-
-                Connector::WithLayers(service)
-            }
-            None => {
-                // no timeout, but still map err
-                // no named timeout layer but we still map errors since
-                // we might have user-provided timeout layer
-                let service = ServiceBuilder::new().service(service);
-                let service = ServiceBuilder::new()
-                    .map_err(|error: BoxError| cast_to_internal_error(error))
-                    .service(service);
-                let service = BoxCloneSyncService::new(service);
-                Connector::WithLayers(service)
-            }
+        Connector::WithLayers {
+            service: BoxCloneSyncService::new(service.map_err(cast_to_internal_error)),
+            timeout: self.timeout,
         }
     }
 
@@ -226,6 +212,7 @@ where {
     pub(crate) fn new_native_tls<T>(
         http: HttpConnector,
         tls: TlsConnectorBuilder,
+        #[cfg(feature = "__native-tls-alpn")] origin_alpn: &[&str],
         proxies: Arc<Vec<ProxyMatcher>>,
         user_agent: Option<HeaderValue>,
         local_addr: T,
@@ -248,10 +235,31 @@ where {
     where
         T: Into<Option<IpAddr>>,
     {
+        // Build the proxy connector before enabling origin ALPN. HTTP CONNECT
+        // here is HTTP/1.1 even when the origin itself uses HTTP/2.
+        #[cfg(feature = "__native-tls-alpn")]
+        let mut tls = tls;
+        let tls_proxy = {
+            #[cfg(feature = "__native-tls-alpn")]
+            {
+                let proxy = if !proxies.is_empty() && origin_alpn.contains(&"h2") {
+                    Some(tls.build().map_err(crate::error::builder)?)
+                } else {
+                    None
+                };
+                if !origin_alpn.is_empty() {
+                    tls.request_alpns(origin_alpn);
+                }
+                proxy
+            }
+            #[cfg(not(feature = "__native-tls-alpn"))]
+            None
+        };
         let tls = tls.build().map_err(crate::error::builder)?;
         Ok(Self::from_built_native_tls(
             http,
             tls,
+            tls_proxy,
             proxies,
             user_agent,
             local_addr,
@@ -277,6 +285,7 @@ where {
     pub(crate) fn from_built_native_tls<T>(
         mut http: HttpConnector,
         tls: TlsConnector,
+        tls_proxy: Option<TlsConnector>,
         proxies: Arc<Vec<ProxyMatcher>>,
         user_agent: Option<HeaderValue>,
         local_addr: T,
@@ -319,7 +328,7 @@ where {
         http.enforce_http(false);
 
         ConnectorBuilder {
-            inner: Inner::NativeTls(http, tls),
+            inner: Inner::NativeTls(http, tls, tls_proxy),
             proxies,
             verbose: verbose::OFF,
             nodelay,
@@ -421,7 +430,7 @@ where {
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, _tls) => http.set_keepalive(dur),
+            Inner::NativeTls(http, ..) => http.set_keepalive(dur),
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, .. } => http.set_keepalive(dur),
             #[cfg(not(feature = "__tls"))]
@@ -432,7 +441,7 @@ where {
     pub(crate) fn set_keepalive_interval(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, _tls) => http.set_keepalive_interval(dur),
+            Inner::NativeTls(http, ..) => http.set_keepalive_interval(dur),
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, .. } => http.set_keepalive_interval(dur),
             #[cfg(not(feature = "__tls"))]
@@ -443,7 +452,7 @@ where {
     pub(crate) fn set_keepalive_retries(&mut self, retries: Option<u32>) {
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, _tls) => http.set_keepalive_retries(retries),
+            Inner::NativeTls(http, ..) => http.set_keepalive_retries(retries),
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, .. } => http.set_keepalive_retries(retries),
             #[cfg(not(feature = "__tls"))]
@@ -460,7 +469,7 @@ where {
     pub(crate) fn set_tcp_user_timeout(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, _tls) => http.set_tcp_user_timeout(dur),
+            Inner::NativeTls(http, ..) => http.set_tcp_user_timeout(dur),
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, .. } => http.set_tcp_user_timeout(dur),
             #[cfg(not(feature = "__tls"))]
@@ -485,10 +494,7 @@ pub(crate) struct ConnectorService {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
     verbose: verbose::Wrapper,
-    /// When there is a single timeout layer and no other layers,
-    /// we embed it directly inside our base Service::call().
-    /// This lets us avoid an extra `Box::pin` indirection layer
-    /// since `tokio::time::Timeout` is `Unpin`
+    /// Time the concrete connection before its single erasure when there are no custom layers.
     simple_timeout: Option<Duration>,
     #[cfg(feature = "__tls")]
     nodelay: bool,
@@ -510,7 +516,7 @@ enum Inner {
     #[cfg(not(feature = "__tls"))]
     Http(HttpConnector),
     #[cfg(feature = "__native-tls")]
-    NativeTls(HttpConnector, TlsConnector),
+    NativeTls(HttpConnector, TlsConnector, Option<TlsConnector>),
     #[cfg(any(feature = "__rustls"))]
     RustlsTls {
         http: HttpConnector,
@@ -524,13 +530,49 @@ impl Inner {
     fn get_http_connector(&mut self) -> &mut crate::connect::HttpConnector {
         match self {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, _) => http,
+            Inner::NativeTls(http, ..) => http,
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, .. } => http,
             #[cfg(not(feature = "__tls"))]
             Inner::Http(http) => http,
         }
     }
+}
+
+#[cfg(feature = "__rustls")]
+fn rustls_server_name(dst: &Uri) -> Result<rustls_pki_types::ServerName<'static>, BoxError> {
+    let host = dst.host().ok_or("no host in url")?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let name = rustls_pki_types::ServerName::try_from(host).map_err(|_| "Invalid Server Name")?;
+    Ok(name.to_owned())
+}
+
+#[cfg(feature = "__tls")]
+fn proxy_tunnel<C>(
+    proxy: Uri,
+    inner: C,
+    auth: Option<HeaderValue>,
+    custom_headers: Option<&http::HeaderMap>,
+    user_agent: Option<HeaderValue>,
+) -> hyper_util::client::legacy::connect::proxy::Tunnel<C> {
+    use http::header::USER_AGENT;
+
+    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy, inner);
+    if let Some(auth) = auth {
+        tunnel = tunnel.with_auth(auth);
+    }
+    let mut headers = custom_headers.cloned().unwrap_or_default();
+    // Preserve a proxy-specific User-Agent (including multiple values).
+    if let (Some(ua), false) = (user_agent, headers.contains_key(USER_AGENT)) {
+        headers.insert(USER_AGENT, ua);
+    }
+    if !headers.is_empty() {
+        tunnel = tunnel.with_headers(headers);
+    }
+    tunnel
 }
 
 impl ConnectorService {
@@ -544,9 +586,10 @@ impl ConnectorService {
             }
         };
 
+        #[cfg(feature = "__tls")]
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, tls) => {
+            Inner::NativeTls(http, tls, _) => {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     let host = dst.host().ok_or("no host in url")?.to_string();
                     let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
@@ -565,17 +608,13 @@ impl ConnectorService {
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, tls, .. } => {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
-                    use std::convert::TryFrom;
                     use tokio_rustls::TlsConnector as RustlsConnector;
 
                     let tls = tls.clone();
-                    let host = dst.host().ok_or("no host in url")?.to_string();
+                    let server_name = rustls_server_name(&dst)?;
                     let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
                     let conn = TokioIo::new(conn);
                     let conn = TokioIo::new(conn);
-                    let server_name =
-                        rustls_pki_types::ServerName::try_from(host.as_str().to_owned())
-                            .map_err(|_| "Invalid Server Name")?;
                     let observation = hyper_util::kd4_timing::Span::start("tls_handshake");
                     let result = RustlsConnector::from(tls)
                         .connect(server_name, conn)
@@ -586,18 +625,9 @@ impl ConnectorService {
                     return Ok(Conn {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: io }),
                         is_proxy: false,
-                        tls_info: false,
+                        tls_info: self.tls_info,
                     });
                 }
-            }
-            #[cfg(not(feature = "__tls"))]
-            Inner::Http(http) => {
-                let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
-                return Ok(Conn {
-                    inner: self.verbose.wrap(TokioIo::new(conn)),
-                    is_proxy: false,
-                    tls_info: false,
-                });
             }
         }
 
@@ -625,7 +655,7 @@ impl ConnectorService {
                 })
             }
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, tls) => {
+            Inner::NativeTls(http, tls, _) => {
                 let mut http = http.clone();
 
                 // Disable Nagle's algorithm for TLS handshake
@@ -742,7 +772,7 @@ impl ConnectorService {
                 })
             }
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(_, tls) => {
+            Inner::NativeTls(_, tls, _) => {
                 let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                 let mut http = hyper_tls::HttpsConnector::from((svc, tls_connector));
                 let io = http.call(dst).await?;
@@ -803,27 +833,35 @@ impl ConnectorService {
 
         match &self.inner {
             #[cfg(feature = "__native-tls")]
-            Inner::NativeTls(http, tls) => {
+            Inner::NativeTls(http, tls, tls_proxy) => {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     log::trace!("tunneling HTTPS over proxy");
-                    let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
-                    let inner =
-                        hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()));
-                    // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
-                    if let Some(auth) = auth {
-                        tunnel = tunnel.with_auth(auth);
-                    }
-                    if let Some(ua) = self.user_agent {
-                        let mut headers = http::HeaderMap::new();
-                        headers.insert(http::header::USER_AGENT, ua);
-                        tunnel = tunnel.with_headers(headers);
-                    }
-                    // Note that custom headers may override the user agent header.
-                    if let Some(custom_headers) = misc {
-                        tunnel = tunnel.with_headers(custom_headers.clone());
-                    }
+                    let outer_tls = tls_proxy.as_ref().unwrap_or(tls);
+                    let inner = hyper_tls::HttpsConnector::from((
+                        http.clone(),
+                        tokio_native_tls::TlsConnector::from(outer_tls.clone()),
+                    ));
+                    // A preconfigured connector cannot have its ALPN rewritten.
+                    // Do not send an HTTP/1.1 request over a different protocol.
+                    #[cfg(feature = "__native-tls-alpn")]
+                    let inner = {
+                        let mut inner = inner;
+                        tower::service_fn(move |proxy_dst: Uri| {
+                            let connecting = inner.call(proxy_dst);
+                            async move {
+                                let io = connecting.await?;
+                                if let hyper_tls::MaybeHttpsStream::Https(stream) = &io {
+                                    if let Some(alpn) = stream.inner().get_ref().negotiated_alpn()? {
+                                        if alpn != b"http/1.1" {
+                                            return Err("HTTPS proxy did not negotiate HTTP/1.1".into());
+                                        }
+                                    }
+                                }
+                                Ok::<_, BoxError>(io)
+                            }
+                        })
+                    };
+                    let mut tunnel = proxy_tunnel(proxy_dst, inner, auth, misc, self.user_agent);
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
                     let tunneled = tunnel.call(dst.clone()).await?;
@@ -836,7 +874,7 @@ impl ConnectorService {
                             inner: TokioIo::new(io),
                         }),
                         is_proxy: false,
-                        tls_info: false,
+                        tls_info: self.tls_info,
                     });
                 }
             }
@@ -847,33 +885,16 @@ impl ConnectorService {
                 tls_proxy,
             } => {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
-                    use rustls_pki_types::ServerName;
-                    use std::convert::TryFrom;
                     use tokio_rustls::TlsConnector as RustlsConnector;
 
+                    let server_name = rustls_server_name(&dst)?;
                     log::trace!("tunneling HTTPS over proxy");
                     let http = http.clone();
                     let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()));
-                    // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
-                    if let Some(auth) = auth {
-                        tunnel = tunnel.with_auth(auth);
-                    }
-                    if let Some(custom_headers) = misc {
-                        tunnel = tunnel.with_headers(custom_headers.clone());
-                    }
-                    if let Some(ua) = self.user_agent {
-                        let mut headers = http::HeaderMap::new();
-                        headers.insert(http::header::USER_AGENT, ua);
-                        tunnel = tunnel.with_headers(headers);
-                    }
+                    let mut tunnel = proxy_tunnel(proxy_dst, inner, auth, misc, self.user_agent);
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
-                    let tunneled = tunnel.call(dst.clone()).await?;
-                    let host = dst.host().ok_or("no host in url")?.to_string();
-                    let server_name = ServerName::try_from(host.as_str().to_owned())
-                        .map_err(|_| "Invalid Server Name")?;
+                    let tunneled = tunnel.call(dst).await?;
                     let observation = hyper_util::kd4_timing::Span::start("tls_handshake");
                     let result = RustlsConnector::from(tls.clone())
                         .connect(server_name, TokioIo::new(tunneled))
@@ -886,7 +907,7 @@ impl ConnectorService {
                             inner: TokioIo::new(io),
                         }),
                         is_proxy: false,
-                        tls_info: false,
+                        tls_info: self.tls_info,
                     });
                 }
             }
@@ -933,38 +954,35 @@ impl Service<Uri> for ConnectorService {
 
     fn call(&mut self, dst: Uri) -> Self::Future {
         let context = hyper_util::kd4_timing::connection();
-        let future = self.call_observed(dst);
+        let future = with_timeout(self.clone().connect(dst), self.simple_timeout);
         Box::pin(hyper_util::kd4_timing::scope(context, future))
     }
 }
 
 impl ConnectorService {
-    fn call_observed(&mut self, dst: Uri) -> Connecting {
+    async fn connect(self, dst: Uri) -> Result<Conn, BoxError> {
         log::debug!("starting new connection '{:?}'", dst.host());
-        let timeout = self.simple_timeout;
 
-        // Local transports (UDS, Windows Named Pipes) skip proxies
+        // Validate the origin before selecting a transport. A proxy or local
+        // transport may not validate the scheme of the address it connects to.
+        #[cfg(not(feature = "__tls"))]
+        if dst.scheme() != Some(&http::uri::Scheme::HTTP) {
+            return Err("URL scheme is not supported without TLS".into());
+        }
+
+        // Local transports (UDS, Windows Named Pipes) skip proxies.
         #[cfg(any(unix, target_os = "windows"))]
         if self.should_use_local_transport() {
-            return Box::pin(with_timeout(
-                self.clone().connect_local_transport(dst),
-                timeout,
-            ));
+            return self.connect_local_transport(dst).await;
         }
 
         for prox in self.proxies.iter() {
-            if let Some(intercepted) = prox.intercept(&dst) {
-                return Box::pin(with_timeout(
-                    self.clone().connect_via_proxy(dst, intercepted),
-                    timeout,
-                ));
+            if let Some(intercepted) = prox.intercept(&dst)? {
+                return self.connect_via_proxy(dst, intercepted).await;
             }
         }
 
-        Box::pin(with_timeout(
-            self.clone().connect_with_maybe_proxy(dst, false),
-            timeout,
-        ))
+        self.connect_with_maybe_proxy(dst, false).await
     }
 }
 
@@ -1008,7 +1026,7 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
 #[cfg(feature = "__native-tls")]
 impl TlsInfoFactory
     for tokio_native_tls::TlsStream<
-        TokioIo<hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>>,
+        TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1056,7 +1074,7 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
 #[cfg(feature = "__rustls")]
 impl TlsInfoFactory
     for tokio_rustls::client::TlsStream<
-        TokioIo<hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>>,
+        TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1116,7 +1134,7 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
 #[cfg(unix)]
 impl TlsInfoFactory
     for tokio_native_tls::TlsStream<
-        TokioIo<hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>,
+        TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1167,7 +1185,7 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
 #[cfg(unix)]
 impl TlsInfoFactory
     for tokio_rustls::client::TlsStream<
-        TokioIo<hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>,
+        TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1232,9 +1250,7 @@ impl TlsInfoFactory
 #[cfg(target_os = "windows")]
 impl TlsInfoFactory
     for tokio_native_tls::TlsStream<
-        TokioIo<
-            hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>>,
-        >,
+        TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>>>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1291,11 +1307,9 @@ impl TlsInfoFactory
 #[cfg(target_os = "windows")]
 impl TlsInfoFactory
     for tokio_rustls::client::TlsStream<
-        TokioIo<
-            hyper_rustls::MaybeHttpsStream<
+        TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<hyper_rustls::MaybeHttpsStream<
                 TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>,
-            >,
-        >,
+            >>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1557,7 +1571,7 @@ mod native_tls_conn {
         }
     }
 
-    impl Connection for NativeTlsConn<TokioIo<MaybeHttpsStream<TokioIo<TcpStream>>>> {
+    impl Connection for NativeTlsConn<TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<MaybeHttpsStream<TokioIo<TcpStream>>>>> {
         fn connected(&self) -> Connected {
             let connected = self
                 .inner
@@ -1592,7 +1606,7 @@ mod native_tls_conn {
     }
 
     #[cfg(unix)]
-    impl Connection for NativeTlsConn<TokioIo<MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>> {
+    impl Connection for NativeTlsConn<TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>>> {
         fn connected(&self) -> Connected {
             let connected = Connected::new();
             #[cfg(feature = "__native-tls-alpn")]
@@ -1624,7 +1638,7 @@ mod native_tls_conn {
     #[cfg(target_os = "windows")]
     impl Connection
         for NativeTlsConn<
-            TokioIo<MaybeHttpsStream<TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>>>,
+            TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<MaybeHttpsStream<TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>>>>,
         >
     {
         fn connected(&self) -> Connected {
@@ -1738,7 +1752,7 @@ mod rustls_tls_conn {
             }
         }
     }
-    impl Connection for RustlsTlsConn<TokioIo<MaybeHttpsStream<TokioIo<TcpStream>>>> {
+    impl Connection for RustlsTlsConn<TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<MaybeHttpsStream<TokioIo<TcpStream>>>>> {
         fn connected(&self) -> Connected {
             if self.inner.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
                 self.inner
@@ -1772,7 +1786,7 @@ mod rustls_tls_conn {
     }
 
     #[cfg(unix)]
-    impl Connection for RustlsTlsConn<TokioIo<MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>> {
+    impl Connection for RustlsTlsConn<TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<MaybeHttpsStream<TokioIo<tokio::net::UnixStream>>>>> {
         fn connected(&self) -> Connected {
             if self.inner.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
                 self.inner
@@ -1810,7 +1824,7 @@ mod rustls_tls_conn {
     #[cfg(target_os = "windows")]
     impl Connection
         for RustlsTlsConn<
-            TokioIo<MaybeHttpsStream<TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>>>,
+            TokioIo<hyper_util::client::legacy::connect::proxy::TunnelIo<MaybeHttpsStream<TokioIo<tokio::net::windows::named_pipe::NamedPipeClient>>>>,
         >
     {
         fn connected(&self) -> Connected {
@@ -1894,7 +1908,7 @@ mod socks {
 
     use http::uri::Scheme;
     use http::Uri;
-    use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5};
+    use hyper_util::client::legacy::connect::proxy::{SocksError, SocksV4, SocksV5};
     use tokio::net::TcpStream;
 
     use super::BoxError;
@@ -1919,66 +1933,76 @@ mod socks {
         resolver: &crate::dns::DynResolver,
         http_connector: &mut crate::connect::HttpConnector,
     ) -> Result<TcpStream, SocksProxyError> {
-        let https = dst.scheme() == Some(&Scheme::HTTPS);
         let original_host = dst.host().ok_or(SocksProxyError::SocksNoHostInUrl)?;
-        let mut host = original_host.to_owned();
-        let port = match dst.port() {
-            Some(p) => p.as_u16(),
-            None if https => 443u16,
-            _ => 80u16,
+        let scheme = dst.scheme().unwrap_or(&Scheme::HTTP).clone();
+        let port = dst
+            .port_u16()
+            .unwrap_or(if scheme == Scheme::HTTPS { 443 } else { 80 });
+        let v4 = matches!(proxy.uri().scheme_str(), Some("socks4" | "socks4a"));
+
+        // The SOCKS exchange uses raw TCP. Keep the transport HTTP-only even
+        // when the URI used to select the SOCKS protocol has another scheme.
+        let proxy_host = proxy.uri().host().ok_or(SocksProxyError::SocksNoHostInUrl)?;
+        let proxy_port = proxy.uri().port_u16().unwrap_or(1080);
+        let proxy_uri = format!("http://{proxy_host}:{proxy_port}")
+            .parse::<Uri>()
+            .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+
+        let mut local_addrs = match dns_mode {
+            DnsResolve::Local => Some(
+                resolver
+                    .http_resolve(&dst)
+                    .await
+                    .map_err(SocksProxyError::SocksLocalResolve)?,
+            ),
+            DnsResolve::Proxy => None,
         };
 
-        if let DnsResolve::Local = dns_mode {
-            let maybe_new_target = resolver
-                .http_resolve(&dst)
-                .await
-                .map_err(SocksProxyError::SocksLocalResolve)?
-                .next();
-            if let Some(new_target) = maybe_new_target {
-                log::trace!("socks local dns resolved {new_target:?}");
-                // If the resolved IP is IPv6, wrap it in brackets for URI formatting
-                let ip = new_target.ip();
-                if ip.is_ipv6() {
-                    host = format!("[{}]", ip);
-                } else {
-                    host = ip.to_string();
-                }
-            }
-        }
-
-        let proxy_uri = proxy.uri().clone();
-        // Build a Uri for the destination
-        let dst_uri = format!(
-            "{}://{}:{}",
-            if https { "https" } else { "http" },
-            host,
-            port
-        )
-        .parse::<Uri>()
-        .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
-
-        // TODO: can `Scheme::from_static()` be const fn, compare with a SOCKS5 constant?
-        match proxy.uri().scheme_str() {
-            Some("socks4") | Some("socks4a") => {
-                let mut svc = SocksV4::new(proxy_uri, http_connector);
-                let stream = Service::call(&mut svc, dst_uri)
-                    .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
-                Ok(stream.into_inner())
-            }
-            Some("socks5") | Some("socks5h") => {
-                let mut svc = if let Some((username, password)) = proxy.raw_auth() {
-                    SocksV5::new(proxy_uri, http_connector)
-                        .with_auth(username.to_string(), password.to_string())
-                } else {
-                    SocksV5::new(proxy_uri, http_connector)
+        let mut last_target_failure = None;
+        let mut batch: crate::dns::Addrs = Box::new(std::iter::empty());
+        loop {
+            let target = if let Some(batches) = &mut local_addrs {
+                let addr = loop {
+                    if let Some(addr) = batch.find(|addr| !v4 || addr.is_ipv4()) {
+                        break addr;
+                    }
+                    let Some(next) = batches.next().await else {
+                        return Err(last_target_failure.unwrap_or_else(|| {
+                            SocksProxyError::SocksLocalResolve(
+                                "no usable SOCKS destination addresses".into(),
+                            )
+                        }));
+                    };
+                    batch = next.map_err(SocksProxyError::SocksLocalResolve)?;
                 };
-                let stream = Service::call(&mut svc, dst_uri)
-                    .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
-                Ok(stream.into_inner())
+                log::trace!("socks local dns resolved {addr:?}");
+                format!("{scheme}://{addr}")
+            } else {
+                format!("{scheme}://{original_host}:{port}")
+            };
+            let dst_uri = target
+                .parse::<Uri>()
+                .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+
+            let result = if v4 {
+                let mut svc = SocksV4::new(proxy_uri.clone(), &mut *http_connector);
+                Service::call(&mut svc, dst_uri).await
+            } else {
+                let mut svc = SocksV5::new(proxy_uri.clone(), &mut *http_connector);
+                if let Some((username, password)) = proxy.raw_auth() {
+                    svc = svc.with_auth(username.to_string(), password.to_string());
+                }
+                Service::call(&mut svc, dst_uri).await
+            };
+            match result {
+                Ok(stream) => return Ok(stream.into_inner()),
+                Err(error) if local_addrs.is_some() && SocksError::is_target_failure(&error) => {
+                    // A new tunnel is needed per attempt, but DNS and all
+                    // attempts remain within the outer connection deadline.
+                    last_target_failure = Some(SocksProxyError::SocksConnect(error.into()));
+                }
+                Err(error) => return Err(SocksProxyError::SocksConnect(error.into())),
             }
-            _ => unreachable!(),
         }
     }
 
@@ -2049,24 +2073,12 @@ mod verbose {
             cx: &mut Context,
             mut buf: ReadBufCursor<'_>,
         ) -> Poll<std::io::Result<()>> {
-            // TODO: This _does_ forget the `init` len, so it could result in
-            // re-initializing twice. Needs upstream support, perhaps.
-            // SAFETY: Passing to a ReadBuf will never de-initialize any bytes.
-            let mut vbuf = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
-            match Pin::new(&mut self.inner).poll_read(cx, vbuf.unfilled()) {
-                Poll::Ready(Ok(())) => {
-                    log::trace!("{:08x} read: {:?}", self.id, Escape::new(vbuf.filled()));
-                    let len = vbuf.filled().len();
-                    // SAFETY: The two cursors were for the same buffer. What was
-                    // filled in one is safe in the other.
-                    unsafe {
-                        buf.advance(len);
-                    }
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
+            let filled = buf.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(cx, buf.reborrow());
+            if let Poll::Ready(Ok(())) = result {
+                log::trace!("{:08x} read: {:?}", self.id, Escape::new(&buf.filled()[filled..]));
             }
+            result
         }
     }
 
@@ -2129,6 +2141,65 @@ mod verbose {
         fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
             self.inner.tls_info()
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn audit_verbose_read_preserves_initialized_bytes_across_pending() {
+        use hyper::rt::ReadBuf;
+        use std::{mem::MaybeUninit, task::Waker};
+
+        struct Reader(bool);
+
+        impl Read for Reader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                mut cursor: ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                let unfilled = cursor.initialize_unfilled_to(1);
+                if !self.0 {
+                    self.0 = true;
+                    unfilled[0] = b'X';
+                    Poll::Pending
+                } else {
+                    assert_eq!(unfilled, b"X", "initialized data was zeroed again");
+                    cursor.put_slice(b"yz");
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+
+        impl Write for Reader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                unreachable!()
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                unreachable!()
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                unreachable!()
+            }
+        }
+
+        let mut reader = Verbose { id: 42, inner: Reader(false) };
+        let mut storage = [MaybeUninit::uninit(); 8];
+        let mut buf = ReadBuf::uninit(&mut storage);
+        let mut cx = Context::from_waker(Waker::noop());
+        buf.unfilled().put_slice(b"pre");
+        assert!(Pin::new(&mut reader).poll_read(&mut cx, buf.unfilled()).is_pending());
+        assert_eq!(buf.filled(), b"pre");
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut cx, buf.unfilled()),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(buf.filled(), b"preyz");
     }
 
     struct Vectored<'a, 'b> {

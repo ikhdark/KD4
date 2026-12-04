@@ -119,7 +119,7 @@ impl<'de> Visitor<'de> for Projection {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Projected, A::Error> {
         if !matches!(self, Self::Root | Self::Timing) {
-            // Only the first key can be serde_json's synthetic number token.
+            // Only the first key can carry serde_json's tagged number.
             match map.next_key_seed(FieldSelector {
                 projection: self,
                 first_key: true,
@@ -240,7 +240,7 @@ impl<'de> DeserializeSeed<'de> for FieldSelector {
     type Value = Field;
 
     fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Field, D::Error> {
-        decoder.deserialize_str(self)
+        decoder.deserialize_any(self)
     }
 }
 
@@ -252,11 +252,6 @@ impl<'de> Visitor<'de> for FieldSelector {
     }
 
     fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Field, E> {
-        // The arbitrary_precision number token takes the same path as a first
-        // object key of this spelling; keep Value-compatible handling.
-        if self.first_key && key == "$serde_json::private::Number" {
-            return Ok(Field::NumberToken);
-        }
         Ok(match (self.projection, key) {
             (Projection::Root, "type") => Field::EventType,
             (Projection::Root, "timing_metrics") => Field::Timing,
@@ -266,6 +261,34 @@ impl<'de> Visitor<'de> for FieldSelector {
                 .map_or(Field::Ignored, |(field, _)| Field::TimingMetric(field)),
             _ => Field::Ignored,
         })
+    }
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        decoder: D,
+    ) -> Result<Field, D::Error> {
+        struct NumberKey;
+        impl<'de> Visitor<'de> for NumberKey {
+            type Value = Field;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a tagged JSON number key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Field, E> {
+                if key == "$serde_json::private::Number" {
+                    Ok(Field::NumberToken)
+                } else {
+                    Err(E::invalid_value(serde::de::Unexpected::Str(key), &self))
+                }
+            }
+        }
+        // The wrapper, not the spelling of an ordinary key, signals a number.
+        if self.first_key {
+            decoder.deserialize_str(NumberKey)
+        } else {
+            Err(serde::de::Error::custom("number tag after an object key"))
+        }
     }
 }
 
@@ -310,8 +333,6 @@ impl<'de> Visitor<'de> for NumberToken {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Projected, E> {
-        // A real object can mimic the private token, so validate its string
-        // value even when the projection won't retain the number.
         let number = value.parse::<serde_json::Number>().map_err(E::custom)?;
         Ok(if matches!(self.0, Projection::Number) {
             Projected::Number(number)
@@ -329,5 +350,28 @@ impl<'de> Visitor<'de> for NumberToken {
         } else {
             Ok(Projected::Ignored)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_distinguishes_number_tags_from_object_keys() {
+        let field = super::super::session_telemetry::RESPONSES_API_TIMING_METRICS[0].0;
+        let text = format!(
+            r#"{{"$serde_json::private::Number":{{}},"type":"response.completed","timing_metrics":{{"{field}":9007199254740993.25,"ignored":1e1000}}}}"#
+        );
+        let frame = parse(&text).unwrap();
+        assert_eq!(frame.kind.tag(), "response.completed");
+        let timing = frame.timing.unwrap();
+        assert_eq!(timing[field].as_number().unwrap().as_str(), "9007199254740993.25");
+        assert!(!timing.contains_key("ignored"));
+
+        let text = format!(
+            r#"{{"type":"response.completed","timing_metrics":{{"{field}":{{"$serde_json::private::Number":"1.25"}}}}}}"#
+        );
+        assert_eq!(parse(&text).unwrap().timing.unwrap()[field], Value::Null);
     }
 }

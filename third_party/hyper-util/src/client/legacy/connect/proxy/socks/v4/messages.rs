@@ -38,6 +38,13 @@ pub enum Status {
 }
 
 impl Request<'_> {
+    pub fn len(&self) -> usize {
+        match self.0 {
+            Address::Socket(_) => 9,
+            Address::Domain(domain, _) => 10 + domain.len(),
+        }
+    }
+
     pub fn write_to_buf<B: BufMut>(&self, mut buf: B) -> Result<usize, SerializeError> {
         match self.0 {
             Address::Socket(socket) => {
@@ -91,13 +98,7 @@ impl TryFrom<&mut &[u8]> for Response {
         }
 
         let status = buf.get_u8().try_into()?;
-        let _addr = {
-            let port = buf.get_u16();
-            let mut ip = [0; 4];
-            buf.copy_to_slice(&mut ip);
-
-            SocketAddrV4::new(ip.into(), port)
-        };
+        buf.advance(6); // Address and port are unused for CONNECT.
 
         Ok(Self(status))
     }

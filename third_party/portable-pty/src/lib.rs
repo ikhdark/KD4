@@ -45,7 +45,7 @@ use libc;
 use serde_derive::*;
 use std::io::Result as IoResult;
 #[cfg(windows)]
-use std::os::windows::prelude::{AsRawHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 
 pub mod cmdbuilder;
 pub use cmdbuilder::CommandBuilder;
@@ -97,8 +97,13 @@ pub trait MasterPty: Downcast + Send {
     fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error>;
     /// Obtain a writable handle; writing to it will send data to the
     /// slave end.
-    /// Dropping the writer will send EOF to the slave end.
-    /// It is invalid to take the writer more than once.
+    ///
+    /// Dropping the writer releases its handle. Whether this delivers EOF
+    /// depends on the backend. A Unix PTY has no pipe-like write-half close
+    /// while other master handles remain open, and a serial writer cannot
+    /// signal EOF to the remote peer by closing its local handle.
+    ///
+    /// It is invalid to take the writer more than once successfully.
     fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, Error>;
 
     /// If applicable to the type of the tty, return the local process id
@@ -154,6 +159,10 @@ pub trait ChildKiller: std::fmt::Debug + Downcast + Send {
     /// Clone an object that can be split out from the Child in order
     /// to send it signals independently from a thread that may be
     /// blocked in `.wait`.
+    ///
+    /// On Unix use [`unix::UnixChild`] (returned by the native PTY backend)
+    /// for detachable termination; a killer cloned from a plain
+    /// `std::process::Child` returns `Unsupported` when asked to kill.
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync>;
 }
 impl_downcast!(ChildKiller);
@@ -212,18 +221,7 @@ impl From<std::process::ExitStatus> for ExitStatus {
             use std::os::unix::process::ExitStatusExt;
 
             if let Some(signal) = status.signal() {
-                let signame = unsafe { libc::strsignal(signal) };
-                let signal = if signame.is_null() {
-                    format!("Signal {}", signal)
-                } else {
-                    let signame = unsafe { std::ffi::CStr::from_ptr(signame) };
-                    signame.to_string_lossy().to_string()
-                };
-
-                return ExitStatus {
-                    code: status.code().map(|c| c as u32).unwrap_or(1),
-                    signal: Some(signal),
-                };
+                return ExitStatus::with_signal(&unix_signal_description(signal));
             }
         }
 
@@ -235,6 +233,45 @@ impl From<std::process::ExitStatus> for ExitStatus {
 
         ExitStatus { code, signal: None }
     }
+}
+
+#[cfg(unix)]
+fn unix_signal_description(signal: libc::c_int) -> String {
+    // Use stable, owned text instead of borrowing libc's possibly shared,
+    // mutable strsignal buffer. Unknown and platform-specific signals still
+    // carry their number.
+    match signal {
+        libc::SIGHUP => "Hangup",
+        libc::SIGINT => "Interrupt",
+        libc::SIGQUIT => "Quit",
+        libc::SIGILL => "Illegal instruction",
+        libc::SIGTRAP => "Trace/breakpoint trap",
+        libc::SIGABRT => "Aborted",
+        libc::SIGBUS => "Bus error",
+        libc::SIGFPE => "Floating point exception",
+        libc::SIGKILL => "Killed",
+        libc::SIGUSR1 => "User defined signal 1",
+        libc::SIGSEGV => "Segmentation fault",
+        libc::SIGUSR2 => "User defined signal 2",
+        libc::SIGPIPE => "Broken pipe",
+        libc::SIGALRM => "Alarm clock",
+        libc::SIGTERM => "Terminated",
+        libc::SIGCHLD => "Child exited",
+        libc::SIGCONT => "Continued",
+        libc::SIGSTOP => "Stopped (signal)",
+        libc::SIGTSTP => "Stopped",
+        libc::SIGTTIN => "Stopped (tty input)",
+        libc::SIGTTOU => "Stopped (tty output)",
+        libc::SIGURG => "Urgent I/O condition",
+        libc::SIGXCPU => "CPU time limit exceeded",
+        libc::SIGXFSZ => "File size limit exceeded",
+        libc::SIGVTALRM => "Virtual timer expired",
+        libc::SIGPROF => "Profiling timer expired",
+        libc::SIGWINCH => "Window changed",
+        libc::SIGSYS => "Bad system call",
+        _ => return format!("Signal {signal}"),
+    }
+    .to_owned()
 }
 
 impl std::fmt::Display for ExitStatus {
@@ -290,50 +327,93 @@ impl Child for std::process::Child {
     }
 }
 
-#[derive(Debug)]
+#[cfg(windows)]
+#[derive(Clone, Debug)]
 struct ProcessSignaller {
-    pid: Option<u32>,
-
-    #[cfg(windows)]
-    handle: Option<filedescriptor::OwnedHandle>,
+    handle: std::sync::Arc<IoResult<OwnedHandle>>,
 }
 
 #[cfg(windows)]
 impl ChildKiller for ProcessSignaller {
     fn kill(&mut self) -> IoResult<()> {
-        if let Some(handle) = &self.handle {
-            unsafe {
-                if winapi::um::processthreadsapi::TerminateProcess(handle.as_raw_handle() as _, 127)
-                    == 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
+        let handle = self.handle.as_ref().as_ref().map_err(|error| {
+            error.raw_os_error().map_or_else(
+                || std::io::Error::new(error.kind(), error.to_string()),
+                std::io::Error::from_raw_os_error,
+            )
+        })?;
+        let killed = unsafe {
+            winapi::um::processthreadsapi::TerminateProcess(handle.as_raw_handle().cast(), 127)
+        };
+        if killed == 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
+
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(Self {
-            pid: self.pid,
-            handle: self.handle.as_ref().and_then(|h| h.try_clone().ok()),
-        })
+        Box::new(self.clone())
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn failed_std_child_killer_preserves_the_duplication_error() {
+    let error = winapi::shared::winerror::ERROR_ACCESS_DENIED as i32;
+    let mut signaller = ProcessSignaller {
+        handle: std::sync::Arc::new(Err(std::io::Error::from_raw_os_error(error))),
+    };
+    assert_eq!(signaller.kill().unwrap_err().raw_os_error(), Some(error));
+    assert_eq!(
+        signaller.clone_killer().kill().unwrap_err().raw_os_error(),
+        Some(error),
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cloned_std_child_killer_retains_its_owned_handle() {
+    const CHILD_FLAG: &str = "PORTABLE_PTY_STD_CHILD_KILLER_TEST_CHILD";
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return;
+    }
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "cloned_std_child_killer_retains_its_owned_handle"])
+        .env(CHILD_FLAG, "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let killer = ChildKiller::clone_killer(&child);
+    let mut clone = killer.clone_killer();
+    drop(killer);
+
+    let result = clone.kill();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let exit = child.wait().unwrap();
+    result.unwrap();
+    assert_eq!(exit.code(), Some(127));
+}
+
 #[cfg(unix)]
-impl ChildKiller for ProcessSignaller {
+#[derive(Debug)]
+struct UnavailableStdChildKiller;
+
+#[cfg(unix)]
+impl ChildKiller for UnavailableStdChildKiller {
     fn kill(&mut self) -> IoResult<()> {
-        if let Some(pid) = self.pid {
-            let result = unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-            if result != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "wrap the std child in portable_pty::unix::UnixChild for detached termination",
+        ))
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(Self { pid: self.pid })
+        Box::new(Self)
     }
 }
 
@@ -341,59 +421,27 @@ impl ChildKiller for std::process::Child {
     fn kill(&mut self) -> IoResult<()> {
         #[cfg(unix)]
         {
-            // On unix, we send the SIGHUP signal instead of trying to kill
-            // the process. The default behavior of a process receiving this
-            // signal is to be killed unless it configured a signal handler.
-            let result = unsafe { libc::kill(self.id() as i32, libc::SIGHUP) };
-            if result != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            // We successfully delivered SIGHUP, but the semantics of Child::kill
-            // are that on success the process is dead or shortly about to
-            // terminate.  Since SIGUP doesn't guarantee termination, we
-            // give the process a bit of a grace period to shutdown or do whatever
-            // it is doing in its signal handler befre we proceed with the
-            // full on kill.
-            for attempt in 0..5 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-
-                if let Ok(Some(_)) = self.try_wait() {
-                    // It completed, so report success!
-                    return Ok(());
-                }
-            }
-
-            // it's still alive after a grace period, so proceed with a kill
+            unix::terminate_std_child(self)
         }
 
-        std::process::Child::kill(self)
+        #[cfg(not(unix))]
+        {
+            std::process::Child::kill(self)
+        }
     }
 
     #[cfg(windows)]
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        struct RawDup(RawHandle);
-        impl AsRawHandle for RawDup {
-            fn as_raw_handle(&self) -> RawHandle {
-                self.0
-            }
-        }
-
         Box::new(ProcessSignaller {
-            pid: self.process_id(),
-            handle: Child::as_raw_handle(self)
-                .as_ref()
-                .and_then(|h| filedescriptor::OwnedHandle::dup(&RawDup(*h)).ok()),
+            handle: std::sync::Arc::new(self.as_handle().try_clone_to_owned()),
         })
     }
 
     #[cfg(unix)]
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(ProcessSignaller {
-            pid: self.process_id(),
-        })
+        // A standalone std::process::Child doesn't share its reap state with
+        // this trait adapter. Don't return a killer that might target a reused PID.
+        Box::new(UnavailableStdChildKiller)
     }
 }
 

@@ -27,6 +27,10 @@ crate::generic_wrap::Wrap!(Command, Child, ChildWrapper, |child| child);
 /// Each non-terminal wrapper must use them to expose its direct lower layer. A terminal non-native
 /// child returns itself from all three methods. Wrapper chains must otherwise be acyclic and
 /// terminate in either a native [`Child`] or a self-returning non-native child.
+/// A terminal non-native child must override the forwarding methods (`id`, the three I/O
+/// accessors, `start_kill`, `try_wait`, `wait`, and on Unix `signal`). Return an appropriate
+/// empty value or error for unsupported operations. On a self-returning child, the forwarding
+/// defaults would call themselves.
 ///
 /// The `try_inner_child`, `try_inner_child_mut`, and `try_into_inner_child` convenience methods on
 /// the trait object traverse these layers when access to a native [`Child`] is required.
@@ -177,8 +181,8 @@ pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 	///
 	/// Note that this method reads the child's stdout and stderr to completion into memory.
 	///
-	/// On Unix, this reads from stdout and stderr simultaneously. On other platforms, it reads from
-	/// stdout first, then stderr (pull requests welcome to improve this).
+	/// This drains stdout and stderr concurrently if both are captured. If capture fails,
+	/// it returns the I/O error. On Windows it also attempts to kill and wait for the child.
 	///
 	/// By default this is a reimplementation of the std method, so that it can use the wrapper's
 	/// `wait()` method instead of the underlying `Child`'s `wait()`.
@@ -189,20 +193,32 @@ pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 		drop(self.stdin().take());
 
 		let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-		match (self.stdout().take(), self.stderr().take()) {
-			(None, None) => {}
-			(Some(mut out), None) => {
-				let res = out.read_to_end(&mut stdout);
-				res.unwrap();
-			}
-			(None, Some(mut err)) => {
-				let res = err.read_to_end(&mut stderr);
-				res.unwrap();
-			}
+		#[cfg(not(unix))]
+		let mut cleanup_attempted = false;
+		let result = match (self.stdout().take(), self.stderr().take()) {
+			(None, None) => Ok(()),
+			(Some(mut out), None) => out.read_to_end(&mut stdout).map(drop),
+			(None, Some(mut err)) => err.read_to_end(&mut stderr).map(drop),
 			(Some(out), Some(err)) => {
-				let res = read2(out, &mut stdout, err, &mut stderr);
-				res.unwrap();
+				#[cfg(unix)]
+				{
+					read2(out, &mut stdout, err, &mut stderr)
+				}
+				#[cfg(not(unix))]
+				{
+					read2(out, &mut stdout, err, &mut stderr, || {
+						cleanup_attempted = true;
+						let _ = self.kill();
+					})
+				}
 			}
+		};
+		if let Err(error) = result {
+			#[cfg(not(unix))]
+			if !cleanup_attempted {
+				let _ = self.kill();
+			}
+			return Err(error);
 		}
 
 		let status = self.wait()?;
@@ -398,13 +414,17 @@ fn read2(
 	];
 
 	loop {
-		poll(&mut fds, PollTimeout::NONE)?;
+		match poll(&mut fds, PollTimeout::NONE) {
+			Ok(_) => {}
+			Err(nix::errno::Errno::EINTR) => continue,
+			Err(error) => return Err(error.into()),
+		}
 
-		if fds[0].revents().is_some() && read(&mut out_r, out_v)? {
+		if fds[0].revents().is_some_and(|events| !events.is_empty()) && read(&mut out_r, out_v)? {
 			set_nonblocking(err_bfd, false)?;
 			return err_r.read_to_end(err_v).map(drop);
 		}
-		if fds[1].revents().is_some() && read(&mut err_r, err_v)? {
+		if fds[1].revents().is_some_and(|events| !events.is_empty()) && read(&mut err_r, err_v)? {
 			set_nonblocking(out_bfd, false)?;
 			return out_r.read_to_end(out_v).map(drop);
 		}
@@ -448,21 +468,83 @@ fn read2(
 	}
 }
 
-// if you're reading this code and despairing, we'd love
-// your contribution of a proper read2 for your platform!
 #[cfg(not(unix))]
 fn read2(
-	mut out_r: ChildStdout,
+	out_r: impl Read + Send,
 	out_v: &mut Vec<u8>,
-	mut err_r: ChildStderr,
+	err_r: impl Read + Send,
 	err_v: &mut Vec<u8>,
+	on_error: impl FnOnce(),
 ) -> Result<()> {
-	out_r.read_to_end(out_v)?;
-	err_r.read_to_end(err_v)?;
-	Ok(())
+	use std::{io::Error, sync::mpsc, thread};
+
+	fn drain(mut pipe: impl Read, buffer: &mut Vec<u8>, send: mpsc::Sender<Result<()>>) {
+		let result = pipe.read_to_end(buffer).map(drop);
+		drop(pipe);
+		let _ = send.send(result);
+	}
+
+	thread::scope(|scope| {
+		let (send, recv) = mpsc::channel();
+		let other_send = send.clone();
+		let result = (|| {
+			thread::Builder::new().spawn_scoped(scope, move || drain(out_r, out_v, send))?;
+			thread::Builder::new().spawn_scoped(scope, move || drain(err_r, err_v, other_send))?;
+			for _ in 0..2 {
+				recv.recv().map_err(Error::other)??;
+			}
+			Ok(())
+		})();
+		if result.is_err() {
+			// Stop the child before joining the other reader, which may still be
+			// blocked waiting for the child to close its pipe.
+			on_error();
+		}
+		result
+	})
 }
 
 const _: () = {
 	const fn assert_sync<T: ?Sized + Sync>() {}
 	assert_sync::<dyn ChildWrapper>();
 };
+
+#[cfg(all(test, windows))]
+mod capture_tests {
+	use super::read2;
+	use std::{
+		io::{self, Read},
+		sync::mpsc,
+		time::Duration,
+	};
+
+	#[test]
+	fn capture_error_is_returned_and_cleanup_unblocks_the_other_pipe() {
+		struct Failed;
+		impl Read for Failed {
+			fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+				Err(io::Error::other("injected read failure"))
+			}
+		}
+
+		struct Pending(mpsc::Receiver<()>);
+		impl Read for Pending {
+			fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+				self.0.recv_timeout(Duration::from_secs(2)).unwrap();
+				Ok(0)
+			}
+		}
+
+		for error_first in [true, false] {
+			let (cleanup, pending) = mpsc::channel();
+			let on_error = || cleanup.send(()).unwrap();
+			let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+			let result = if error_first {
+				read2(Failed, &mut stdout, Pending(pending), &mut stderr, on_error)
+			} else {
+				read2(Pending(pending), &mut stdout, Failed, &mut stderr, on_error)
+			};
+			assert_eq!(result.unwrap_err().to_string(), "injected read failure");
+		}
+	}
+}

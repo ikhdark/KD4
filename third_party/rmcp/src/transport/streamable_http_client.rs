@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+pub use super::common::client_side_sse::SseEventTooLarge;
 use futures::{
     Stream, StreamExt,
     future::BoxFuture,
@@ -24,9 +25,9 @@ use super::common::client_side_sse::{
 use crate::{
     RoleClient,
     model::{
-        ClientJsonRpcMessage, ClientNotification, ClientRequest, ErrorData, GetExtensions, GetMeta,
-        InitializedNotification, JsonObject, ProtocolVersion, RequestId, ServerJsonRpcMessage,
-        ServerResult,
+        ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, ErrorData,
+        GetExtensions, GetMeta, InitializedNotification, JsonObject, ProtocolVersion, RequestId,
+        ServerJsonRpcMessage, ServerResult,
     },
     service::InboundStreamOrigin,
     transport::{
@@ -39,43 +40,86 @@ use crate::{
 };
 
 type BoxedSseStream = BoxStream<'static, Result<Sse, SseError>>;
+type QueuedSseMessage = (ServerJsonRpcMessage, Option<ProtocolVersion>);
 type SseTaskResult<E> = (Option<RequestId>, Result<(), StreamableHttpError<E>>);
 const SESSION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_ACTIVE_RESPONSE_STREAMS: usize = 256;
+const MAX_TRACKED_SESSION_CALLBACKS: usize = 1024;
 
 fn build_request_headers(
     base: &HashMap<HeaderName, HeaderValue>,
     message: &ClientJsonRpcMessage,
-    tool_cache: &HashMap<String, Arc<JsonObject>>,
+    tool_cache: &ToolHeaderCache,
     version: &ProtocolVersion,
-) -> HashMap<HeaderName, HeaderValue> {
-    use serde_json::Value;
-
+) -> Result<HashMap<HeaderName, HeaderValue>, String> {
     let mut headers = base.clone();
-    if *version >= ProtocolVersion::STANDARD_HEADERS
-        && let Ok(value) = serde_json::to_value(message)
-    {
-        let schema = value
-            .get("method")
-            .and_then(Value::as_str)
-            .filter(|method| *method == "tools/call")
-            .and_then(|_| value.get("params"))
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            .and_then(|name| tool_cache.get(name))
-            .map(Arc::as_ref);
-        for (name, val) in mcp_headers::standard_request_headers(&value, schema) {
-            headers.insert(name, val);
-        }
+    if *version < ProtocolVersion::STANDARD_HEADERS {
+        return Ok(headers);
     }
-    headers
+    let (method, name, arguments) = match message {
+        ClientJsonRpcMessage::Request(request) => {
+            use ClientRequest::*;
+            #[allow(deprecated)]
+            let name = match &request.request {
+                CallToolRequest(r) => Some(r.params.name.as_ref()),
+                GetPromptRequest(r) => Some(r.params.name.as_str()),
+                ReadResourceRequest(r) => Some(r.params.uri.as_str()),
+                SubscribeRequest(r) => Some(r.params.uri.as_str()),
+                UnsubscribeRequest(r) => Some(r.params.uri.as_str()),
+                GetTaskRequest(r) => Some(r.params.task_id.as_str()),
+                UpdateTaskRequest(r) => Some(r.params.task_id.as_str()),
+                CancelTaskRequest(r) => Some(r.params.task_id.as_str()),
+                CustomRequest(r) => mcp_headers::extract_name(&r.method, r.params.as_ref()),
+                _ => None,
+            };
+            let arguments = match &request.request {
+                CallToolRequest(r) => r.params.arguments.as_ref(),
+                CustomRequest(r) if r.method == "tools/call" => r
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("arguments"))
+                    .and_then(serde_json::Value::as_object),
+                _ => None,
+            };
+            (request.request.method(), name, arguments)
+        }
+        ClientJsonRpcMessage::Notification(notification) => {
+            use ClientNotification::*;
+            let (method, name, arguments) = match &notification.notification {
+                CancelledNotification(n) => (n.method.as_str(), None, None),
+                ProgressNotification(n) => (n.method.as_str(), None, None),
+                InitializedNotification(n) => (n.method.as_str(), None, None),
+                RootsListChangedNotification(n) => (n.method.as_str(), None, None),
+                CustomNotification(n) => (
+                    n.method.as_str(),
+                    mcp_headers::extract_name(&n.method, n.params.as_ref()),
+                    n.params
+                        .as_ref()
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(serde_json::Value::as_object),
+                ),
+            };
+            (method, name, arguments)
+        }
+        _ => return Ok(headers),
+    };
+    let schema = (method == "tools/call")
+        .then_some(name)
+        .flatten()
+        .and_then(|name| tool_cache.get(name))
+        .map(Arc::as_ref);
+    headers.extend(mcp_headers::standard_headers(
+        method, name, arguments, schema,
+    )?);
+    Ok(headers)
 }
 
 fn request_version_headers(
     base: &HashMap<HeaderName, HeaderValue>,
     message: &ClientJsonRpcMessage,
     fallback: &ProtocolVersion,
-    tool_cache: &HashMap<String, Arc<JsonObject>>,
-) -> (ProtocolVersion, HashMap<HeaderName, HeaderValue>) {
+    tool_cache: &ToolHeaderCache,
+) -> Result<(ProtocolVersion, HashMap<HeaderName, HeaderValue>), String> {
     let version = match message {
         ClientJsonRpcMessage::Request(request) => request
             .request
@@ -84,34 +128,120 @@ fn request_version_headers(
             .unwrap_or_else(|| fallback.clone()),
         _ => fallback.clone(),
     };
-    let mut headers = build_request_headers(base, message, tool_cache, &version);
+    let mut headers = build_request_headers(base, message, tool_cache, &version)?;
     if let Ok(value) = HeaderValue::from_str(version.as_str()) {
         headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
     }
-    (version, headers)
+    Ok((version, headers))
 }
 
-fn cache_tools_from_response(
-    cache: &mut HashMap<String, Arc<JsonObject>>,
-    message: &mut ServerJsonRpcMessage,
-    protocol_version: &ProtocolVersion,
-) {
-    if protocol_version < &ProtocolVersion::STANDARD_HEADERS {
-        return;
+#[derive(Default)]
+struct ToolHeaderCache {
+    complete: HashMap<String, Arc<JsonObject>>,
+    current_pages: HashMap<String, Arc<JsonObject>>,
+    in_flight: HashMap<RequestId, (u64, Option<String>)>,
+    issued_generation: u64,
+    active_generation: u64,
+    next_cursor: Option<String>,
+}
+
+impl ToolHeaderCache {
+    fn get(&self, name: &str) -> Option<&Arc<JsonObject>> {
+        self.current_pages
+            .get(name)
+            .or_else(|| self.complete.get(name))
     }
-    if let ServerJsonRpcMessage::Response(response) = message
-        && let ServerResult::ListToolsResult(list) = &mut response.result
-    {
+
+    fn track(&mut self, message: &ClientJsonRpcMessage, version: &ProtocolVersion) {
+        if version < &ProtocolVersion::STANDARD_HEADERS {
+            return;
+        }
+        if let ClientJsonRpcMessage::Request(request) = message
+            && let ClientRequest::ListToolsRequest(list) = &request.request
+        {
+            let cursor = list
+                .params
+                .as_ref()
+                .and_then(|params| params.cursor.clone());
+            self.track_page(request.id.clone(), cursor);
+        }
+    }
+
+    fn track_page(&mut self, id: RequestId, cursor: Option<String>) {
+        let generation = if cursor.is_none() {
+            self.issued_generation += 1;
+            self.issued_generation
+        } else {
+            self.active_generation
+        };
+        self.in_flight.insert(id, (generation, cursor));
+    }
+
+    fn handle(&mut self, message: &mut ServerJsonRpcMessage, version: &ProtocolVersion) {
+        use crate::model::ServerNotification::ToolListChangedNotification;
+        if let ServerJsonRpcMessage::Notification(notification) = message
+            && matches!(&notification.notification, ToolListChangedNotification(_))
+        {
+            *self = Self::default();
+            return;
+        }
+        if version < &ProtocolVersion::STANDARD_HEADERS {
+            return;
+        }
+        let ServerJsonRpcMessage::Response(response) = message else {
+            if let ServerJsonRpcMessage::Error(error) = message
+                && let Some(id) = &error.id
+            {
+                self.remove_page(id);
+            }
+            return;
+        };
+        let page = self.remove_page(&response.id);
+        let ServerResult::ListToolsResult(list) = &mut response.result else {
+            return;
+        };
+        let update = match &page {
+            Some((generation, None)) if *generation > self.active_generation => {
+                self.active_generation = *generation;
+                self.current_pages.clear();
+                true
+            }
+            Some((generation, Some(cursor))) => {
+                *generation == self.active_generation && self.next_cursor.as_ref() == Some(cursor)
+            }
+            _ => false,
+        };
         list.tools.retain(|tool| {
-                let Err(reason) =
-                    mcp_headers::validate_param_header_annotations(&tool.input_schema)
-                else {
-                    cache.insert(tool.name.to_string(), tool.input_schema.clone());
-                    return true;
-                };
+            let validity = mcp_headers::validate_param_header_annotations(&tool.input_schema);
+            if update {
+                // A redefinition supersedes the old schema even if the new
+                // schema is rejected or has no annotated arguments.
+                self.complete.remove(tool.name.as_ref());
+                self.current_pages.remove(tool.name.as_ref());
+                if validity.is_ok() && mcp_headers::has_param_header_annotations(&tool.input_schema) {
+                    self.current_pages.insert(tool.name.to_string(), tool.input_schema.clone());
+                }
+            }
+            if let Err(reason) = validity {
                 tracing::warn!(tool = %tool.name, "rejecting invalid x-mcp-header annotations: {reason}");
                 false
-            });
+            } else {
+                true
+            }
+        });
+        if update {
+            self.next_cursor.clone_from(&list.next_cursor);
+            if self.next_cursor.is_none() {
+                self.complete = std::mem::take(&mut self.current_pages);
+            }
+        }
+    }
+
+    fn remove_page(&mut self, id: &RequestId) -> Option<(u64, Option<String>)> {
+        self.in_flight.remove(id).or_else(|| {
+            let id = RequestId::Number(id.numeric_string_value()?);
+            self.in_flight.remove(&id)
+        })
     }
 }
 
@@ -199,6 +329,19 @@ pub struct HttpStatusError {
 }
 
 impl HttpStatusError {
+    /// Classify a retry-relevant HTTP failure without reading its body.
+    pub(super) fn from_headers(status: StatusCode, headers: &http::HeaderMap) -> Option<Self> {
+        if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+            return None;
+        }
+        let retry_after = headers
+            .get(http::header::RETRY_AFTER)
+            .filter(|value| value.as_bytes().len() <= MAX_RETRY_AFTER_BYTES)
+            .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+            .map(str::to_owned);
+        Some(Self::new(status.as_u16(), retry_after))
+    }
+
     /// Create HTTP failure metadata for a custom transport backend.
     ///
     /// `retry_after` is retained without parsing if it is at most 128 bytes;
@@ -221,6 +364,8 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     Io(#[from] std::io::Error),
     #[error("Client error: {0}")]
     Client(E),
+    #[error("Invalid mirrored request header: {0}")]
+    InvalidRequestHeader(String),
     /// HTTP failure metadata from a transport backend.
     #[error(transparent)]
     HttpStatus(#[from] HttpStatusError),
@@ -252,10 +397,16 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     AuthRequired(#[source] AuthRequiredError),
     #[error("Insufficient scope")]
     InsufficientScope(#[source] InsufficientScopeError),
+    /// HTTP 403 with a challenge other than Bearer `insufficient_scope`.
+    #[error("Access denied (HTTP 403)")]
+    AccessDenied { www_authenticate_header: String },
     #[error("Header name '{0}' is reserved and conflicts with default headers")]
     ReservedHeaderConflict(String),
     #[error("Session expired (HTTP 404)")]
     SessionExpired,
+    /// A replacement session cannot safely accept outstanding old-session replies.
+    #[error("Session expired with outstanding server requests; reconnect required")]
+    SessionReconnectRequired,
     /// Session recovery timed out. The server may have processed an interrupted POST.
     #[error("Session recovery timed out; the server may have processed the POST")]
     SessionRecoveryTimeout,
@@ -267,6 +418,250 @@ pub enum StreamableHttpError<E: std::error::Error + Send + Sync + 'static> {
     ControlRequestTimeout,
 }
 
+/// Classify a challenge before discarding response headers or reading a body.
+pub(super) fn classify_http_challenge<E>(
+    status: StatusCode,
+    headers: &http::HeaderMap,
+) -> Option<StreamableHttpError<E>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return None;
+    }
+    let mut present = false;
+    let values: Vec<_> = headers
+        .get_all(http::header::WWW_AUTHENTICATE)
+        .iter()
+        .inspect(|_| present = true)
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    if values.is_empty() {
+        return present.then_some(StreamableHttpError::UnexpectedServerResponse(
+            Cow::Borrowed("invalid www-authenticate header value"),
+        ));
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Some(StreamableHttpError::AuthRequired(AuthRequiredError::new(
+            values.join(", "),
+        )));
+    }
+    for value in &values {
+        if let Some(challenge) = parse_bearer_insufficient_scope(value) {
+            return Some(StreamableHttpError::InsufficientScope(
+                InsufficientScopeError::new((*value).to_owned(), challenge.required_scope),
+            ));
+        }
+    }
+    Some(StreamableHttpError::AccessDenied {
+        www_authenticate_header: values.join(", "),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BearerInsufficientScope {
+    required_scope: Option<String>,
+}
+
+type AuthParameter<'a> = (&'a str, Option<String>);
+type ChallengeStart<'a> = (&'a str, Option<AuthParameter<'a>>);
+
+#[derive(Default)]
+enum Parameter {
+    #[default]
+    Missing,
+    Value(String),
+    Invalid,
+}
+
+#[derive(Default)]
+struct BearerChallenge {
+    error: Parameter,
+    scope: Parameter,
+}
+
+impl BearerChallenge {
+    fn add_parameter(&mut self, name: &str, value: Option<String>) {
+        let parameter = if name.eq_ignore_ascii_case("error") {
+            &mut self.error
+        } else if name.eq_ignore_ascii_case("scope") {
+            &mut self.scope
+        } else {
+            return;
+        };
+
+        *parameter = match (&*parameter, value) {
+            (Parameter::Missing, Some(value)) => Parameter::Value(value),
+            (Parameter::Missing, None) | (Parameter::Value(_), _) | (Parameter::Invalid, _) => {
+                Parameter::Invalid
+            }
+        };
+    }
+
+    fn into_insufficient_scope(self) -> Option<BearerInsufficientScope> {
+        match self.error {
+            Parameter::Value(error) if error == "insufficient_scope" => {
+                Some(BearerInsufficientScope {
+                    required_scope: match self.scope {
+                        Parameter::Value(scope) if valid_scope(&scope) => Some(scope),
+                        Parameter::Missing | Parameter::Value(_) | Parameter::Invalid => None,
+                    },
+                })
+            }
+            Parameter::Missing | Parameter::Value(_) | Parameter::Invalid => None,
+        }
+    }
+}
+
+/// Parses a Bearer `WWW-Authenticate` challenge with an `insufficient_scope`
+/// error and extracts its optional required scope.
+///
+/// RFC 9110 section 11.2 defines challenge parameters as `auth-param` values
+/// whose values are either `token` or `quoted-string`. Quoted strings use HTTP
+/// syntax rather than JSON: section 5.6.4 requires recipients to replace each
+/// `quoted-pair` with its escaped octet.
+///
+/// RFC 6750 section 3 permits `scope` in the Bearer challenge at most once.
+/// After HTTP quoted-string processing, each scope token can contain `%x21`,
+/// `%x23-5B`, or `%x5D-7E`, with `%x20` separating multiple tokens. Therefore
+/// returned scopes cannot contain `"` or `\`, even when those characters occur
+/// in the header encoding.
+fn parse_bearer_insufficient_scope(header: &str) -> Option<BearerInsufficientScope> {
+    let segments = split_unquoted_segments(header)?;
+    let mut bearer_challenge: Option<BearerChallenge> = None;
+
+    for segment in segments {
+        if segment.trim().is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = parse_auth_param(segment) {
+            if let Some(challenge) = bearer_challenge.as_mut() {
+                challenge.add_parameter(name, value);
+            }
+            continue;
+        }
+
+        if let Some(challenge) = bearer_challenge
+            .take()
+            .and_then(BearerChallenge::into_insufficient_scope)
+        {
+            return Some(challenge);
+        }
+
+        let (scheme, parameter) = parse_challenge_start(segment)?;
+        if scheme.eq_ignore_ascii_case("Bearer") {
+            let mut challenge = BearerChallenge::default();
+            if let Some((name, value)) = parameter {
+                challenge.add_parameter(name, value);
+            }
+            bearer_challenge = Some(challenge);
+        }
+    }
+
+    bearer_challenge.and_then(BearerChallenge::into_insufficient_scope)
+}
+
+fn parse_challenge_start(segment: &str) -> Option<ChallengeStart<'_>> {
+    let segment = segment.trim();
+    let parameter_start = segment.find(char::is_whitespace);
+    let (scheme, parameter) = match parameter_start {
+        Some(parameter_start) => (
+            &segment[..parameter_start],
+            parse_auth_param(&segment[parameter_start..]),
+        ),
+        None => (segment, None),
+    };
+
+    is_http_token(scheme).then_some((scheme, parameter))
+}
+
+fn parse_auth_param(segment: &str) -> Option<AuthParameter<'_>> {
+    let (name, value) = segment.trim().split_once('=')?;
+    let name = name.trim();
+    is_http_token(name).then_some((name, parse_auth_param_value(value.trim())))
+}
+
+fn parse_auth_param_value(value: &str) -> Option<String> {
+    if let Some(quoted_value) = value.strip_prefix('"') {
+        let quoted_value = quoted_value.strip_suffix('"')?;
+        let mut decoded = String::with_capacity(quoted_value.len());
+        let mut characters = quoted_value.chars();
+        while let Some(character) = characters.next() {
+            if character == '\\' {
+                decoded.push(characters.next()?);
+            } else {
+                decoded.push(character);
+            }
+        }
+        Some(decoded)
+    } else {
+        is_http_token(value).then(|| value.to_string())
+    }
+}
+
+fn split_unquoted_segments(header: &str) -> Option<Vec<&str>> {
+    let mut segments = Vec::new();
+    let mut segment_start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (position, character) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' | ';' if !in_quotes => {
+                segments.push(&header[segment_start..position]);
+                segment_start = position + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    if in_quotes || escaped {
+        None
+    } else {
+        segments.push(&header[segment_start..]);
+        Some(segments)
+    }
+}
+
+fn valid_scope(scope: &str) -> bool {
+    scope.split(' ').all(|token| {
+        !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+    })
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 /// Bytes of an unusable JSON body kept in
 /// [`StreamableHttpError::UnexpectedServerResponse`].
 pub(crate) const JSON_RPC_BODY_PREVIEW_LEN: usize = 256;
@@ -276,7 +671,10 @@ pub(crate) fn json_rpc_body_preview(body: &[u8]) -> Cow<'static, str> {
     if body.is_empty() {
         return Cow::Borrowed("<empty>");
     }
-    let lossy = String::from_utf8_lossy(body);
+    // Inspect up to three extra bytes to finish a UTF-8 code point crossing
+    // the preview boundary. This preserves the old lossy output at that boundary.
+    let prefix = &body[..body.len().min(JSON_RPC_BODY_PREVIEW_LEN + 3)];
+    let lossy = String::from_utf8_lossy(prefix);
     if lossy.len() <= JSON_RPC_BODY_PREVIEW_LEN {
         return Cow::Owned(lossy.into_owned());
     }
@@ -426,6 +824,22 @@ pub(super) fn legacy_discover_response(
     status: StatusCode,
     body: &str,
 ) -> Option<StreamableHttpPostResponse> {
+    let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+        Ok(ServerJsonRpcMessage::Error(error)) => Some(error.error),
+        _ => None,
+    };
+    legacy_discover_response_from_parts(message, session_was_attached, status, error.as_ref(), body)
+}
+
+/// Keep protocol errors and display-only prefixes separate. A truncated or
+/// transcoded diagnostic is not a complete JSON-RPC message.
+pub(super) fn legacy_discover_response_from_parts(
+    message: &ClientJsonRpcMessage,
+    session_was_attached: bool,
+    status: StatusCode,
+    error: Option<&ErrorData>,
+    body: &str,
+) -> Option<StreamableHttpPostResponse> {
     if session_was_attached
         || !status.is_client_error()
         || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -440,13 +854,12 @@ pub(super) fn legacy_discover_response(
         return None;
     }
 
-    let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
-        Ok(ServerJsonRpcMessage::Error(error)) => error.error,
-        _ => ErrorData::invalid_request(
+    let error = error.cloned().unwrap_or_else(|| {
+        ErrorData::invalid_request(
             format!("server/discover rejected with HTTP {status}: {body}"),
             None,
-        ),
-    };
+        )
+    });
     Some(StreamableHttpPostResponse::Json(
         ServerJsonRpcMessage::error(error, Some(request.id.clone())),
         None,
@@ -676,6 +1089,8 @@ impl<C: StreamableHttpClient> SseStreamReconnect for StreamableHttpClientReconne
             StreamableHttpError::ServerDoesNotSupportSse
             | StreamableHttpError::AuthRequired(_)
             | StreamableHttpError::InsufficientScope(_)
+            | StreamableHttpError::AccessDenied { .. }
+            | StreamableHttpError::UnexpectedContentType(_)
             | StreamableHttpError::SessionExpired => ReconnectErrorDisposition::Terminate,
             _ => ReconnectErrorDisposition::Retry,
         }
@@ -699,12 +1114,75 @@ fn stream_recovery_allowed(last_attempt: Option<tokio::time::Instant>, timeout: 
 }
 
 /// Info retained for cleaning up the session when the worker exits.
+#[derive(Clone)]
 struct SessionCleanupInfo<C> {
     client: C,
     uri: Arc<str>,
     session_id: Arc<str>,
     auth_header: Option<String>,
     protocol_headers: HashMap<HeaderName, HeaderValue>,
+}
+
+impl<C: StreamableHttpClient> SessionCleanupInfo<C> {
+    fn new(
+        client: C,
+        config: &StreamableHttpClientTransportConfig,
+        session_id: Arc<str>,
+        protocol_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Self {
+        Self {
+            client,
+            uri: config.uri.clone(),
+            session_id,
+            auth_header: config.auth_header.clone(),
+            protocol_headers,
+        }
+    }
+
+    async fn delete(cleanup: Option<Self>) {
+        // Cleanup session before returning (ensures close() waits for session deletion)
+        // Use a timeout to prevent indefinite hangs if the server is unresponsive
+        if let Some(cleanup) = cleanup {
+            let cleanup_session_id = cleanup.session_id.clone();
+            match tokio::time::timeout(
+                SESSION_CLEANUP_TIMEOUT,
+                cleanup.client.delete_session(
+                    cleanup.uri,
+                    cleanup.session_id,
+                    cleanup.auth_header,
+                    cleanup.protocol_headers,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    tracing::info!(
+                        session_id = cleanup_session_id.as_ref(),
+                        "delete session success"
+                    )
+                }
+                Ok(Err(StreamableHttpError::ServerDoesNotSupportDeleteSession)) => {
+                    tracing::info!(
+                        session_id = cleanup_session_id.as_ref(),
+                        "server doesn't support delete session"
+                    )
+                }
+                Ok(Err(e)) => {
+                    tracing::error!(
+                        session_id = cleanup_session_id.as_ref(),
+                        "fail to delete session: {e}"
+                    );
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        session_id = cleanup_session_id.as_ref(),
+                        "session cleanup timed out after {:?}",
+                        SESSION_CLEANUP_TIMEOUT
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -714,12 +1192,69 @@ pub struct StreamableHttpClientWorker<C: StreamableHttpClient> {
     pub config: StreamableHttpClientTransportConfig,
 }
 
+type PostResponder<C> = tokio::sync::oneshot::Sender<
+    Result<(), StreamableHttpError<<C as StreamableHttpClient>::Error>>,
+>;
+
+enum PostReply<C: StreamableHttpClient> {
+    Replayable(WorkerSendRequest<StreamableHttpClientWorker<C>>),
+    Direct(PostResponder<C>),
+}
+
+impl<C: StreamableHttpClient> PostReply<C> {
+    fn responder_mut(&mut self) -> &mut PostResponder<C> {
+        match self {
+            Self::Replayable(request) => &mut request.responder,
+            Self::Direct(responder) => responder,
+        }
+    }
+
+    fn into_responder(self) -> PostResponder<C> {
+        match self {
+            Self::Replayable(request) => request.responder,
+            Self::Direct(responder) => responder,
+        }
+    }
+}
+
 struct PostResult<C: StreamableHttpClient> {
-    send_request: WorkerSendRequest<StreamableHttpClientWorker<C>>,
+    reply: PostReply<C>,
+    callback_reply_id: Option<RequestId>,
+    request_id: Option<RequestId>,
+    is_control: bool,
+    is_initialized_notification: bool,
+    request_cancellation: Option<Arc<RequestCancellationRegistration>>,
     // None means the send future was dropped, or the request or transport was cancelled.
     response: Option<Result<StreamableHttpPostResponse, StreamableHttpError<C::Error>>>,
     // The protocol version used to send this POST.
     version: ProtocolVersion,
+}
+
+/// Keep recovery from switching an application with unresolved old-session
+/// callbacks to a replacement on which those replies have no provenance.
+#[derive(Default)]
+struct SessionCallbacks {
+    pending: HashSet<RequestId>,
+    untracked_callback: bool,
+}
+
+impl SessionCallbacks {
+    fn observe(&mut self, message: &ServerJsonRpcMessage) {
+        if let ServerJsonRpcMessage::Request(request) = message {
+            if self.pending.len() < MAX_TRACKED_SESSION_CALLBACKS {
+                if !self.pending.insert(request.id.clone()) {
+                    // Distinct handlers cannot be disambiguated for a duplicate ID.
+                    self.untracked_callback = true;
+                }
+            } else {
+                self.untracked_callback = true;
+            }
+        }
+    }
+
+    fn recovery_safe(&self) -> bool {
+        !self.untracked_callback && self.pending.is_empty()
+    }
 }
 
 struct PostSession {
@@ -748,6 +1283,11 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
 }
 
 impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
+    fn is_initialize(message: &ClientJsonRpcMessage) -> bool {
+        matches!(message, ClientJsonRpcMessage::Request(request)
+            if matches!(&request.request, ClientRequest::InitializeRequest(_)))
+    }
+
     // Run initialization and protocol-version changes without other ordinary POSTs.
     fn is_ordering_barrier(
         message: &ClientJsonRpcMessage,
@@ -775,23 +1315,47 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     fn post_request(
         client: C,
         config: &StreamableHttpClientTransportConfig,
-        mut send_request: WorkerSendRequest<Self>,
+        send_request: WorkerSendRequest<Self>,
         session: PostSession,
         transport_cancellation: CancellationToken,
+        may_replay: bool,
     ) -> BoxFuture<'static, PostResult<C>> {
         let uri = config.uri.clone();
         let auth_header = config.auth_header.clone();
         let response_limits = config.response_limits();
         let control_request_timeout = config.control_request_timeout;
         let is_control = Self::is_control_message(&send_request.message);
+        let callback_reply_id = match &send_request.message {
+            ClientJsonRpcMessage::Response(response) => Some(response.id.clone()),
+            ClientJsonRpcMessage::Error(error) => error.id.clone(),
+            _ => None,
+        };
+        let request_id = Self::client_request_id(&send_request.message);
+        let is_initialized_notification = matches!(
+            &send_request.message,
+            ClientJsonRpcMessage::Notification(notification)
+                if matches!(&notification.notification, ClientNotification::InitializedNotification(_))
+        );
+        let request_cancellation = send_request.cancellation_registration();
         let cancellation = send_request
             .cancellation_token()
             .unwrap_or_else(|| transport_cancellation.child_token());
         Box::pin(async move {
+            let (message, mut reply) = if may_replay {
+                (
+                    send_request.message.clone(),
+                    PostReply::Replayable(send_request),
+                )
+            } else {
+                (
+                    send_request.message,
+                    PostReply::Direct(send_request.responder),
+                )
+            };
             let response = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => None,
-                _ = send_request.responder.closed() => None,
+                _ = reply.responder_mut().closed() => None,
                 _ = session.cancellation.cancelled() => {
                     Some(Err(StreamableHttpError::SessionRecoveryTimeout))
                 },
@@ -800,7 +1364,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                 },
                 response = client.post_message_with_response_limits(
                     uri,
-                    send_request.message.clone(),
+                    message,
                     session.id,
                     auth_header,
                     session.headers,
@@ -808,7 +1372,12 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                 ) => Some(response),
             };
             PostResult {
-                send_request,
+                reply,
+                callback_reply_id,
+                request_id,
+                is_control,
+                is_initialized_notification,
+                request_cancellation,
                 response,
                 version: session.version,
             }
@@ -834,6 +1403,13 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         }
     }
 
+    fn response_id_matches(expected: &RequestId, actual: &RequestId) -> bool {
+        expected == actual
+            || actual
+                .numeric_string_value()
+                .is_some_and(|id| *expected == RequestId::Number(id))
+    }
+
     fn server_response_id(message: &ServerJsonRpcMessage) -> Option<&RequestId> {
         match message {
             ServerJsonRpcMessage::Response(response) => Some(&response.id),
@@ -854,22 +1430,51 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         pending_stream_response_ids.take(&id)
     }
 
-    async fn drain_queued_stream_messages(
-        sse_worker_rx: &mut tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
+    async fn deliver_sse_message(
+        (mut message, version): QueuedSseMessage,
         context: &mut super::worker::WorkerContext<Self>,
         pending_stream_response_ids: &mut HashSet<RequestId>,
+        request_stream_cancellations: &mut HashMap<RequestId, Arc<RequestCancellationRegistration>>,
+        callbacks: &mut SessionCallbacks,
+        tool_header_cache: &mut ToolHeaderCache,
+        negotiated_version: &ProtocolVersion,
     ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
-        loop {
-            match sse_worker_rx.try_recv() {
-                Ok(message) => {
-                    let _ =
-                        Self::clear_stream_response_pending(pending_stream_response_ids, &message);
-                    context.send_to_handler(message).await?;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
-            }
+        if let Some(id) = Self::clear_stream_response_pending(pending_stream_response_ids, &message)
+        {
+            drop(request_stream_cancellations.remove(&id));
         }
+        tool_header_cache.handle(&mut message, version.as_ref().unwrap_or(negotiated_version));
+        callbacks.observe(&message);
+        context.send_to_handler(message).await
+    }
+
+    async fn drain_queued_stream_messages(
+        sse_worker_rx: &mut tokio::sync::mpsc::Receiver<QueuedSseMessage>,
+        context: &mut super::worker::WorkerContext<Self>,
+        pending_stream_response_ids: &mut HashSet<RequestId>,
+        request_stream_cancellations: &mut HashMap<RequestId, Arc<RequestCancellationRegistration>>,
+        callbacks: &mut SessionCallbacks,
+        tool_header_cache: &mut ToolHeaderCache,
+        negotiated_version: &ProtocolVersion,
+    ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
+        // The completed producer's final message was enqueued before it joined.
+        // Later refills are outside this snapshot; they cannot delay completion.
+        for _ in 0..sse_worker_rx.len() {
+            let Ok(message) = sse_worker_rx.try_recv() else {
+                break;
+            };
+            Self::deliver_sse_message(
+                message,
+                context,
+                pending_stream_response_ids,
+                request_stream_cancellations,
+                callbacks,
+                tool_header_cache,
+                negotiated_version,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn fail_pending_stream_responses(
@@ -977,7 +1582,22 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
         retry_config: Arc<dyn SseRetryPolicy>,
+        uses_modern_http: bool,
     ) -> BoxStream<'static, Result<ServerJsonRpcMessage, StreamableHttpError<C::Error>>> {
+        if uses_modern_http {
+            return stream
+                .filter_map(|event| async move {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(error) => return Some(Err(StreamableHttpError::Sse(error))),
+                    };
+                    if !matches!(event.event.as_deref(), None | Some("") | Some("message")) {
+                        return None;
+                    }
+                    serde_json::from_str(event.data.as_deref()?).ok().map(Ok)
+                })
+                .boxed();
+        }
         Self::reconnecting_sse_to_jsonrpc(
             stream,
             client,
@@ -996,11 +1616,12 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             'static,
             Result<ServerJsonRpcMessage, StreamableHttpError<C::Error>>,
         >,
-        sse_worker_tx: tokio::sync::mpsc::Sender<ServerJsonRpcMessage>,
+        sse_worker_tx: tokio::sync::mpsc::Sender<QueuedSseMessage>,
         origin: InboundStreamOrigin,
         request_ct: CancellationToken,
         stream_ct: CancellationToken,
         uses_modern_http: bool,
+        version: ProtocolVersion,
     ) -> Result<(), StreamableHttpError<C::Error>> {
         tokio::select! {
             biased;
@@ -1011,7 +1632,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                 Ok(())
             }
             result = Self::execute_sse_stream(
-                sse_stream.as_mut(), sse_worker_tx, origin, true, stream_ct.clone(),
+                sse_stream.as_mut(), sse_worker_tx, origin, true, stream_ct.clone(), Some(version),
             ) => result,
         }
     }
@@ -1019,10 +1640,11 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
     async fn execute_sse_stream(
         sse_stream: impl Stream<Item = Result<ServerJsonRpcMessage, StreamableHttpError<C::Error>>>
         + Send,
-        sse_worker_tx: tokio::sync::mpsc::Sender<ServerJsonRpcMessage>,
+        sse_worker_tx: tokio::sync::mpsc::Sender<QueuedSseMessage>,
         origin: InboundStreamOrigin,
         close_on_response: bool,
         ct: CancellationToken,
+        version: Option<ProtocolVersion>,
     ) -> Result<(), StreamableHttpError<C::Error>> {
         let mut sse_stream = std::pin::pin!(sse_stream);
         loop {
@@ -1043,23 +1665,27 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
             if let ServerJsonRpcMessage::Request(request) = &mut message {
                 request.request.extensions_mut().insert(origin.clone());
             }
-            let is_response = matches!(
-                message,
-                ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
-            );
-            let yield_result = sse_worker_tx.send(message).await;
+            let is_final_response = close_on_response
+                && match (&origin, Self::server_response_id(&message)) {
+                    (InboundStreamOrigin::OutboundRequest(expected), Some(actual)) => {
+                        Self::response_id_matches(expected, actual)
+                    }
+                    _ => matches!(
+                        message,
+                        ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
+                    ),
+                };
+            let yield_result = tokio::select! {
+                biased;
+                _ = ct.cancelled() => break,
+                result = sse_worker_tx.send((message, version.clone())) => result,
+            };
             if yield_result.is_err() {
                 tracing::trace!("streamable http transport worker dropped, exiting");
                 break;
             }
-            if close_on_response && is_response {
-                tracing::debug!("got response, draining sse stream for connection reuse");
-                // Consume the remaining stream so the HTTP/1.1 connection
-                // returns to the pool cleanly.
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(50), async {
-                    while sse_stream.next().await.is_some() {}
-                })
-                .await;
+            if is_final_response {
+                // Polling this stream after completion can resume a finished RPC.
                 break;
             }
         }
@@ -1072,80 +1698,154 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         session_id: Arc<str>,
         config: &StreamableHttpClientTransportConfig,
         protocol_headers: HashMap<HeaderName, HeaderValue>,
-        sse_worker_tx: tokio::sync::mpsc::Sender<ServerJsonRpcMessage>,
+        sse_worker_tx: tokio::sync::mpsc::Sender<QueuedSseMessage>,
         transport_task_ct: CancellationToken,
     ) {
         let uri = config.uri.clone();
         let auth_header = config.auth_header.clone();
         let retry_config = config.retry_config.clone();
-        let reconnect_uri = config.uri.clone();
-        let reconnect_auth_header = config.auth_header.clone();
         let max_sse_event_size = config.max_sse_event_size;
 
         streams.spawn(async move {
-            let result = match client
-                .get_stream_with_max_sse_event_size(
+            let sse_stream = SseAutoReconnectStream::connect(
+                StreamableHttpClientReconnect {
+                    client,
+                    session_id: Some(session_id),
                     uri,
-                    Some(session_id.clone()),
-                    None,
                     auth_header,
-                    protocol_headers.clone(),
+                    custom_headers: protocol_headers,
                     max_sse_event_size,
-                )
-                .await
-            {
-                Ok(stream) => {
-                    let sse_stream = SseAutoReconnectStream::new(
-                        stream,
-                        StreamableHttpClientReconnect {
-                            client,
-                            session_id: Some(session_id),
-                            uri: reconnect_uri,
-                            auth_header: reconnect_auth_header,
-                            custom_headers: protocol_headers,
-                            max_sse_event_size,
-                        },
-                        retry_config,
-                    );
-                    Self::execute_sse_stream(
-                        sse_stream,
-                        sse_worker_tx,
-                        InboundStreamOrigin::Unassociated,
-                        false,
-                        transport_task_ct.child_token(),
-                    )
-                    .await
-                }
-                Err(StreamableHttpError::ServerDoesNotSupportSse) => {
-                    tracing::debug!("server doesn't support sse, skip common stream");
-                    Ok(())
-                }
-                Err(error) => {
-                    tracing::error!("fail to get common stream: {error}");
-                    Err(error)
-                }
+                },
+                retry_config,
+            );
+            let result = Self::execute_sse_stream(
+                sse_stream,
+                sse_worker_tx,
+                InboundStreamOrigin::Unassociated,
+                false,
+                transport_task_ct.child_token(),
+                None,
+            )
+            .await;
+            let result = match result {
+                Err(StreamableHttpError::ServerDoesNotSupportSse) => Ok(()),
+                result => result,
             };
             (None, result)
         });
     }
 
-    /// Performs a transparent re-initialization handshake after a session-expired 404.
-    ///
-    /// Takes an owned clone of the client (avoiding `&self` across `.await` so the
-    /// future remains `Send` without requiring `C: Sync`).  POSTs the saved
-    /// initialize request without a session ID, extracts the new session ID and
-    /// protocol version, sends `notifications/initialized`, and returns the new
-    /// `(session_id, protocol_headers)` pair.  The init result message is **not**
-    /// forwarded to the handler because the handler already processed the original
-    /// initialization. If the server answers the initialize with a JSON-RPC error,
-    /// returns an error without sending `notifications/initialized`.
+    /// Read replies during bootstrap without losing provisional session
+    /// ownership. Legacy POST streams may close and resume before replying.
+    async fn read_startup_response(
+        client: C,
+        config: &StreamableHttpClientTransportConfig,
+        response: StreamableHttpPostResponse,
+        legacy: bool,
+        headers: HashMap<HeaderName, HeaderValue>,
+        context: &mut super::worker::WorkerContext<Self>,
+        cleanup: &mut Option<SessionCleanupInfo<C>>,
+    ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError<C::Error>> {
+        let session_id = match &response {
+            StreamableHttpPostResponse::Json(_, id) | StreamableHttpPostResponse::Sse(_, id) => id,
+            StreamableHttpPostResponse::Accepted => &None,
+        };
+        if legacy {
+            if let Some(id) = session_id {
+                *cleanup = Some(SessionCleanupInfo::new(
+                    client.clone(),
+                    config,
+                    Arc::from(id.as_str()),
+                    headers.clone(),
+                ));
+            }
+        }
+        let StreamableHttpPostResponse::Sse(stream, session_id) = response else {
+            return response.expect_initialized().await;
+        };
+        let session = legacy
+            .then(|| session_id.as_deref().map(Arc::<str>::from))
+            .flatten();
+        let mut messages = Self::response_sse_to_jsonrpc(
+            stream,
+            session.clone(),
+            client.clone(),
+            config.uri.clone(),
+            config.auth_header.clone(),
+            headers.clone(),
+            config.max_sse_event_size,
+            config.retry_config.clone(),
+            !legacy,
+        );
+        while let Some(message) = messages.next().await {
+            let message = message?;
+            match message {
+                ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_) => {
+                    return Ok((message, session_id));
+                }
+                ServerJsonRpcMessage::Request(request)
+                    if legacy
+                        && matches!(
+                            request.request,
+                            crate::model::ServerRequest::PingRequest(_)
+                        ) =>
+                {
+                    let response = ClientJsonRpcMessage::response(
+                        crate::model::ClientResult::empty(()),
+                        request.id,
+                    );
+                    tokio::time::timeout(
+                        config.control_request_timeout,
+                        client.post_message_with_response_limits(
+                            config.uri.clone(),
+                            response,
+                            session.clone(),
+                            config.auth_header.clone(),
+                            headers.clone(),
+                            config.response_limits(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| StreamableHttpError::ControlRequestTimeout)??
+                    .expect_accepted_or_json()?;
+                }
+                ServerJsonRpcMessage::Notification(ref notification)
+                    if legacy
+                        && matches!(
+                            notification.notification,
+                            crate::model::ServerNotification::LoggingMessageNotification(_)
+                        ) =>
+                {
+                    context
+                        .send_to_handler(message)
+                        .await
+                        .map_err(|_| StreamableHttpError::TransportChannelClosed)?;
+                }
+                _ => debug!("ignoring unsupported pre-initialization SSE message"),
+            }
+        }
+        Err(StreamableHttpError::UnexpectedEndOfStream)
+    }
+
+    fn initialized_info(message: &ServerJsonRpcMessage) -> Option<&crate::model::InitializeResult> {
+        match message {
+            ServerJsonRpcMessage::Response(response) => match &response.result {
+                ServerResult::InitializeResult(info) => Some(info),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Reinitialize an expired session. The replacement is provisional until
+    /// its response has been validated and notifications/initialized succeeds.
     async fn perform_reinitialization(
         client: C,
         saved_init_request: ClientJsonRpcMessage,
-        uri: Arc<str>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        response_limits: StreamableHttpResponseLimits,
+        config: &StreamableHttpClientTransportConfig,
+        context: &mut super::worker::WorkerContext<Self>,
+        cleanup: &mut Option<SessionCleanupInfo<C>>,
+        original_peer: &crate::model::InitializeResult,
     ) -> Result<
         (
             Option<Arc<str>>,
@@ -1154,26 +1854,73 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         ),
         StreamableHttpError<C::Error>,
     > {
-        let (init_msg, new_session_id_str) = client
+        let id = Self::client_request_id(&saved_init_request)
+            .expect("session recovery requires an initialize request");
+        let response = client
             .post_message_with_response_limits(
-                uri.clone(),
+                config.uri.clone(),
                 saved_init_request,
                 None,
-                auth_header.clone(),
-                custom_headers.clone(),
-                response_limits,
+                config.auth_header.clone(),
+                config.custom_headers.clone(),
+                config.response_limits(),
             )
-            .await?
-            .expect_initialized::<C::Error>()
             .await?;
-        if let ServerJsonRpcMessage::Error(error) = init_msg {
-            return Err(StreamableHttpError::ReinitializationFailed(error.error));
+        let (init_msg, new_session_id) = Self::read_startup_response(
+            client.clone(),
+            config,
+            response,
+            true,
+            config.custom_headers.clone(),
+            context,
+            cleanup,
+        )
+        .await?;
+        if let ServerJsonRpcMessage::Error(error) = &init_msg
+            && error
+                .id
+                .as_ref()
+                .is_none_or(|actual| Self::response_id_matches(&id, actual))
+        {
+            return Err(StreamableHttpError::ReinitializationFailed(
+                error.error.clone(),
+            ));
+        }
+        let ServerJsonRpcMessage::Response(response) = &init_msg else {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "expected correlated recovery initialize result".into(),
+            ));
+        };
+        let ServerResult::InitializeResult(info) = &response.result else {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "expected correlated recovery initialize result".into(),
+            ));
+        };
+        if !Self::response_id_matches(&id, &response.id) {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "expected correlated recovery initialize result".into(),
+            ));
+        }
+        if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "server selected an unsupported protocol version during recovery".into(),
+            ));
         }
 
-        let new_session_id: Option<Arc<str>> = new_session_id_str.map(|s| Arc::from(s.as_str()));
-
+        let new_session_id = new_session_id.map(Arc::from);
         let (negotiated_version, new_protocol_headers) =
-            negotiate_version_headers(&init_msg, custom_headers);
+            negotiate_version_headers(&init_msg, config.custom_headers.clone());
+        if let Some(cleanup) = cleanup.as_mut() {
+            cleanup.protocol_headers = new_protocol_headers.clone();
+        }
+        if new_session_id.is_none() && !config.allow_stateless {
+            return Err(StreamableHttpError::MissingSessionIdInResponse);
+        }
+        if info != original_peer {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                "server metadata changed during recovery; reconnect required".into(),
+            ));
+        }
 
         let initialized_notification = ClientJsonRpcMessage::notification(
             ClientNotification::InitializedNotification(InitializedNotification {
@@ -1185,17 +1932,18 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         let initialized_headers = build_request_headers(
             &new_protocol_headers,
             &initialized_notification,
-            &HashMap::new(),
+            &ToolHeaderCache::default(),
             &negotiated_version,
-        );
+        )
+        .map_err(StreamableHttpError::InvalidRequestHeader)?;
         client
             .post_message_with_response_limits(
-                uri,
+                config.uri.clone(),
                 initialized_notification,
                 new_session_id.clone(),
-                auth_header,
+                config.auth_header.clone(),
                 initialized_headers,
-                response_limits,
+                config.response_limits(),
             )
             .await?
             .expect_accepted_or_json::<C::Error>()?;
@@ -1234,122 +1982,151 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
     }
     async fn run(
         self,
-        mut context: super::worker::WorkerContext<Self>,
+        context: super::worker::WorkerContext<Self>,
     ) -> Result<(), WorkerQuitReason<Self::Error>> {
+        let cancellation = context.cancellation_token.clone();
+        let mut cleanup = None;
+        let mut replacement_cleanup = None;
+        let mut streams = tokio::task::JoinSet::new();
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(WorkerQuitReason::Cancelled),
+            result = self.run_http(context, &mut cleanup, &mut replacement_cleanup, &mut streams) => result,
+        };
+        // run_http owns all requests and streams. Its future has finished or
+        // been dropped before any DELETE; cleanup is deliberately not cancelled.
+        cancellation.cancel();
+        streams.shutdown().await;
+        tokio::join!(
+            SessionCleanupInfo::delete(cleanup),
+            SessionCleanupInfo::delete(replacement_cleanup),
+        );
+        result
+    }
+}
+
+impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
+    async fn run_http(
+        self,
+        mut context: super::worker::WorkerContext<Self>,
+        session_cleanup_info: &mut Option<SessionCleanupInfo<C>>,
+        replacement_cleanup: &mut Option<SessionCleanupInfo<C>>,
+        streams: &mut tokio::task::JoinSet<SseTaskResult<C::Error>>,
+    ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
         let channel_buffer_capacity = self.config.channel_buffer_capacity;
         let (sse_worker_tx, mut sse_worker_rx) =
-            tokio::sync::mpsc::channel::<ServerJsonRpcMessage>(channel_buffer_capacity);
+            tokio::sync::mpsc::channel::<QueuedSseMessage>(channel_buffer_capacity);
         let config = self.config.clone();
         let transport_task_ct = context.cancellation_token.clone();
         let _drop_guard = transport_task_ct.clone().drop_guard();
-        let WorkerSendRequest {
-            responder,
-            message: startup_request,
-            ..
-        } = context.recv_from_handler().await?;
-        let is_legacy_startup = matches!(
-            &startup_request,
-            ClientJsonRpcMessage::Request(request)
-                if matches!(&request.request, ClientRequest::InitializeRequest(_))
-        );
-        let mut saved_init_request = is_legacy_startup.then(|| startup_request.clone());
-        let empty_tool_cache = HashMap::new();
-        let (bootstrap_version, bootstrap_headers) = if is_legacy_startup {
-            (ProtocolVersion::default(), config.custom_headers.clone())
-        } else {
-            request_version_headers(
-                &config.custom_headers,
-                &startup_request,
-                &ProtocolVersion::default(),
-                &empty_tool_cache,
-            )
-        };
-        let (message, session_id) = match self
-            .client
-            .post_message_with_response_limits(
-                config.uri.clone(),
-                startup_request,
-                None,
-                config.auth_header.clone(),
-                bootstrap_headers.clone(),
-                config.response_limits(),
+        let startup_request = context.recv_from_handler().await?;
+        let is_legacy_startup = Self::is_initialize(&startup_request.message);
+        let mut saved_init_request = None;
+        let mut original_peer = None;
+        let mut session_id = None;
+        let mut negotiated_version = ProtocolVersion::default();
+        let mut protocol_headers = config.custom_headers.clone();
+        let mut uses_modern_http = !is_legacy_startup;
+        let mut tool_header_cache = ToolHeaderCache::default();
+        let mut first_inline_request = None;
+        if is_legacy_startup {
+            saved_init_request = Some(startup_request.message.clone());
+            let WorkerSendRequest {
+                message,
+                mut responder,
+                ..
+            } = startup_request;
+            let response = tokio::select! {
+                biased;
+                _ = responder.closed() => return Err(WorkerQuitReason::Cancelled),
+                response = self.client.post_message_with_response_limits(
+                    config.uri.clone(),
+                    message,
+                    None,
+                    config.auth_header.clone(),
+                    protocol_headers.clone(),
+                    config.response_limits(),
+                ) => response,
+            };
+            let response = match response {
+                Ok(response) => {
+                    let _ = responder.send(Ok(()));
+                    response
+                }
+                Err(error) => {
+                    let _ = responder.send(Err(error));
+                    return Err(WorkerQuitReason::fatal(
+                        StreamableHttpError::TransportChannelClosed,
+                        "send initialize request",
+                    ));
+                }
+            };
+            let (message, id) = Self::read_startup_response(
+                self.client.clone(),
+                &config,
+                response,
+                true,
+                protocol_headers.clone(),
+                &mut context,
+                session_cleanup_info,
             )
             .await
-        {
-            Ok(res) => {
-                let _ = responder.send(Ok(()));
-                res.expect_initialized::<C::Error>().await.map_err(
-                    WorkerQuitReason::fatal_context("process initialize response"),
-                )?
-            }
-            Err(err) => {
-                let msg = format!("{:?}", err);
-                let _ = responder.send(Err(err));
+            .map_err(WorkerQuitReason::fatal_context(
+                "process initialize response",
+            ))?;
+            session_id = id.map(Arc::<str>::from);
+            if session_id.is_none() && !config.allow_stateless {
                 return Err(WorkerQuitReason::fatal(
-                    StreamableHttpError::TransportChannelClosed,
-                    msg,
-                ));
-            }
-        };
-        let mut uses_modern_http = !is_legacy_startup;
-        let mut session_id: Option<Arc<str>> = if uses_modern_http {
-            None
-        } else if let Some(session_id) = session_id {
-            Some(session_id.into())
-        } else {
-            if !self.config.allow_stateless {
-                return Err(WorkerQuitReason::fatal(
-                    StreamableHttpError::<C::Error>::MissingSessionIdInResponse,
+                    StreamableHttpError::MissingSessionIdInResponse,
                     "process initialize response",
                 ));
             }
-            None
-        };
-        let (mut negotiated_version, mut protocol_headers) = if is_legacy_startup {
-            negotiate_version_headers(&message, config.custom_headers.clone())
-        } else {
-            (bootstrap_version, bootstrap_headers)
-        };
-        // SEP-2243: tool input schemas (name -> schema) cached from tools/list responses,
-        // used to promote annotated tools/call arguments to Mcp-Param-* headers.
-        let mut tool_header_cache: HashMap<String, Arc<JsonObject>> = HashMap::new();
-
-        // Store session info for cleanup when run() exits (not spawned, so cleanup completes before close() returns)
-        let mut session_cleanup_info = session_id.as_ref().map(|sid| SessionCleanupInfo {
-            client: self.client.clone(),
-            uri: config.uri.clone(),
-            session_id: sid.clone(),
-            auth_header: config.auth_header.clone(),
-            protocol_headers: protocol_headers.clone(),
-        });
-
-        context.send_to_handler(message).await?;
-        if is_legacy_startup {
-            let initialized_notification = context.recv_from_handler().await?;
+            (negotiated_version, protocol_headers) =
+                negotiate_version_headers(&message, config.custom_headers.clone());
+            original_peer = Self::initialized_info(&message).cloned();
+            if let Some(cleanup) = session_cleanup_info.as_mut() {
+                cleanup.protocol_headers = protocol_headers.clone();
+            }
+            context.send_to_handler(message).await?;
+            let mut initialized_notification = context.recv_from_handler().await?;
             let initialized_headers = build_request_headers(
                 &protocol_headers,
                 &initialized_notification.message,
                 &tool_header_cache,
                 &negotiated_version,
-            );
-            self.client
-                .post_message_with_response_limits(
+            )
+            .map_err(|error| {
+                WorkerQuitReason::fatal(
+                    StreamableHttpError::InvalidRequestHeader(error),
+                    "build initialized notification headers",
+                )
+            })?;
+            let response = tokio::select! {
+                biased;
+                _ = initialized_notification.responder.closed() => {
+                    return Err(WorkerQuitReason::Cancelled);
+                }
+                response = self.client.post_message_with_response_limits(
                     config.uri.clone(),
                     initialized_notification.message,
                     session_id.clone(),
                     config.auth_header.clone(),
                     initialized_headers,
                     config.response_limits(),
-                )
-                .await
-                .map_err(WorkerQuitReason::fatal_context(
+                ) => response.and_then(StreamableHttpPostResponse::expect_accepted_or_json),
+            };
+            let failed = response.is_err();
+            let _ = initialized_notification.responder.send(response);
+            if failed {
+                return Err(WorkerQuitReason::fatal(
+                    StreamableHttpError::TransportChannelClosed,
                     "send initialized notification",
-                ))?
-                .expect_accepted_or_json::<C::Error>()
-                .map_err(WorkerQuitReason::fatal_context(
-                    "process initialized notification response",
-                ))?;
-            let _ = initialized_notification.responder.send(Ok(()));
+                ));
+            }
+        } else {
+            // Inline startup is an ordinary POST. A timed-out discover send
+            // must leave the same transport available for legacy fallback.
+            first_inline_request = Some(startup_request);
         }
         #[expect(
             clippy::large_enum_variant,
@@ -1361,20 +2138,20 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             StartPost(WorkerSendRequest<StreamableHttpClientWorker<C>>),
             PostResult(PostResult<C>),
             RecoveryTimeout,
-            ServerMessage(ServerJsonRpcMessage),
+            ServerMessage(QueuedSseMessage),
             StreamResult {
                 request_id: Option<RequestId>,
                 result: Result<(), StreamableHttpError<C::Error>>,
             },
         }
-        let mut streams = tokio::task::JoinSet::new();
         let mut pending_stream_response_ids = HashSet::new();
+        let mut callbacks = SessionCallbacks::default();
         let mut request_stream_cancellations =
             HashMap::<RequestId, Arc<RequestCancellationRegistration>>::new();
         let mut posts = FuturesUnordered::<BoxFuture<'static, PostResult<C>>>::new();
         let mut control_posts = FuturesUnordered::<BoxFuture<'static, PostResult<C>>>::new();
         let mut session_cancellation = CancellationToken::new();
-        let mut pending_message: Option<WorkerSendRequest<Self>> = None;
+        let mut pending_message = first_inline_request;
         let mut recovery_posts = VecDeque::<WorkerSendRequest<Self>>::new();
         let mut recovery_deadline: Option<tokio::time::Instant> = None;
         let mut retrying_recovery = false;
@@ -1383,10 +2160,11 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         let mut last_stream_recovery: Option<tokio::time::Instant> = None;
         let mut barrier_in_flight = false;
         let max_concurrent_requests = config.max_concurrent_requests.max(1);
+        let max_active_streams = config.max_active_response_streams.max(1);
         let mut awaiting_fallback_initialized = false;
         if let Some(session_id) = &session_id {
             Self::spawn_common_stream(
-                &mut streams,
+                streams,
                 self.client.clone(),
                 session_id.clone(),
                 &config,
@@ -1397,7 +2175,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
         }
         // Each POST uses the session and headers chosen when it starts.
         // Only this loop updates the current session and protocol version.
-        let loop_result: Result<(), WorkerQuitReason<Self::Error>> = 'main_loop: loop {
+        let loop_result: Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> = 'main_loop: loop {
             if retrying_recovery && recovery_posts.is_empty() && posts.is_empty() {
                 retrying_recovery = false;
             }
@@ -1411,22 +2189,23 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 session_cancellation.cancel();
                 recovery_deadline = None;
                 recovery_requested = false;
-                let recovery = tokio::select! {
-                    _ = transport_task_ct.cancelled() => {
-                        break 'main_loop Err(WorkerQuitReason::Cancelled);
-                    }
-                    result = tokio::time::timeout(
-                        config.session_recovery_timeout,
-                        Self::perform_reinitialization(
-                            self.client.clone(),
-                            saved_init_request.clone().expect("session recovery requires an initialize request"),
-                            config.uri.clone(),
-                            config.auth_header.clone(),
-                            config.custom_headers.clone(),
-                            config.response_limits(),
-                        ),
-                    ) => result.unwrap_or(Err(StreamableHttpError::SessionRecoveryTimeout)),
-                };
+                let recovery = tokio::time::timeout(
+                    config.session_recovery_timeout,
+                    Self::perform_reinitialization(
+                        self.client.clone(),
+                        saved_init_request
+                            .clone()
+                            .expect("session recovery requires an initialize request"),
+                        &config,
+                        &mut context,
+                        replacement_cleanup,
+                        original_peer
+                            .as_ref()
+                            .expect("recovery requires completed initialization"),
+                    ),
+                )
+                .await
+                .unwrap_or(Err(StreamableHttpError::SessionRecoveryTimeout));
                 match recovery {
                     Ok((new_session_id, new_version, new_headers)) => {
                         streams.abort_all();
@@ -1436,30 +2215,50 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut request_stream_cancellations,
+                            &mut callbacks,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
+                        if !callbacks.recovery_safe() {
+                            Self::fail_recovery_posts(
+                                &mut recovery_posts,
+                                &mut pending_stream_response_ids,
+                                StreamableHttpError::SessionReconnectRequired,
+                            );
+                            return Err(WorkerQuitReason::fatal(
+                                StreamableHttpError::SessionReconnectRequired,
+                                "refusing to route pending callbacks to a replacement session",
+                            ));
+                        }
                         Self::fail_pending_responses_except_retries(
                             &mut context,
                             &mut pending_stream_response_ids,
                             &recovery_posts,
                         )
                         .await?;
+                        tool_header_cache = ToolHeaderCache::default();
                         session_id = new_session_id;
                         negotiated_version = new_version;
                         protocol_headers = new_headers;
-                        session_cleanup_info = session_id.as_ref().map(|sid| SessionCleanupInfo {
-                            client: self.client.clone(),
-                            uri: config.uri.clone(),
-                            session_id: sid.clone(),
-                            auth_header: config.auth_header.clone(),
-                            protocol_headers: protocol_headers.clone(),
-                        });
+                        *session_cleanup_info = replacement_cleanup.take();
                         // Do not send controls queued during recovery to the new session.
                         context.advance_control_generation();
                         session_cancellation = CancellationToken::new();
+                        let mut reset = crate::model::CustomNotification::new(
+                            "notifications/rmcp/session_reset",
+                            None,
+                        );
+                        reset.extensions.insert(StreamableHttpSessionReset);
+                        context
+                            .send_to_handler(ServerJsonRpcMessage::notification(
+                                crate::model::ServerNotification::CustomNotification(reset),
+                            ))
+                            .await?;
                         if let Some(session_id) = &session_id {
                             Self::spawn_common_stream(
-                                &mut streams,
+                                streams,
                                 self.client.clone(),
                                 session_id.clone(),
                                 &config,
@@ -1472,6 +2271,12 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "session recovery failed");
+                        // Keep the cleanup record owned by run until DELETE settles,
+                        // including if shutdown cancels this branch.
+                        if let Some(cleanup) = replacement_cleanup.clone() {
+                            SessionCleanupInfo::delete(Some(cleanup)).await;
+                            *replacement_cleanup = None;
+                        }
                         session_cancellation = CancellationToken::new();
                         Self::fail_recovery_posts(
                             &mut recovery_posts,
@@ -1483,7 +2288,12 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 continue;
             }
 
-            let has_post_capacity = posts.len() < max_concurrent_requests;
+            // Reserve a stream slot before starting each ordinary POST, since
+            // the HTTP response type is not known until the headers arrive.
+            // Allow one additional standalone legacy listener.
+            let stream_limit = max_active_streams.saturating_add(usize::from(session_id.is_some()));
+            let has_post_capacity = posts.len() < max_concurrent_requests
+                && streams.len().saturating_add(posts.len()) < stream_limit;
             // A GET-triggered recovery has no queued POSTs, but new ordinary
             // POSTs must still wait for it; otherwise they are sent on the
             // known-expired session and can be canceled at the recovery deadline.
@@ -1491,7 +2301,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 || (recovery_posts.is_empty() && !recovery_requested))
                 && !barrier_in_flight
                 && has_post_capacity;
-            let may_receive = may_start && pending_message.is_none() && !retrying_recovery;
+            let may_receive = pending_message.is_none() && !retrying_recovery;
             let queued = if retrying_recovery {
                 recovery_posts.front_mut()
             } else {
@@ -1505,7 +2315,11 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 let ordering_satisfied =
                     !Self::is_ordering_barrier(&request.message, &negotiated_version)
                         || (posts.is_empty() && control_posts.is_empty());
-                retry_completed || (may_start && ordering_satisfied)
+                let fallback = saved_init_request.is_none()
+                    && Self::is_initialize(&request.message)
+                    && posts.is_empty()
+                    && control_posts.is_empty();
+                retry_completed || fallback || (may_start && ordering_satisfied)
             });
             let event = tokio::select! {
                 _ = async {
@@ -1597,17 +2411,26 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     if let Some(request_id) = cancellation_request_id {
                         drop(request_stream_cancellations.remove(request_id));
                         pending_stream_response_ids.remove(request_id);
+                        tool_header_cache.remove_page(request_id);
                         if uses_modern_http {
                             let _ = send_request.responder.send(Ok(()));
                             continue;
                         }
                     }
-                    let (version, headers) = request_version_headers(
+                    let (version, headers) = match request_version_headers(
                         &protocol_headers,
                         &send_request.message,
                         &negotiated_version,
                         &tool_header_cache,
-                    );
+                    ) {
+                        Ok(headers) => headers,
+                        Err(error) => {
+                            let _ = send_request
+                                .responder
+                                .send(Err(StreamableHttpError::InvalidRequestHeader(error)));
+                            continue;
+                        }
+                    };
                     control_posts.push(Self::post_request(
                         self.client.clone(),
                         &config,
@@ -1619,6 +2442,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             cancellation: session_cancellation.clone(),
                         },
                         transport_task_ct.clone(),
+                        false,
                     ));
                 }
                 Event::RecoveryTimeout => {
@@ -1644,42 +2468,33 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         continue;
                     }
                     let message = &send_request.message;
-                    let is_fallback_initialize = saved_init_request.is_none()
-                        && matches!(
-                            message,
-                            ClientJsonRpcMessage::Request(request)
-                                if matches!(
-                                    &request.request,
-                                    ClientRequest::InitializeRequest(_)
-                                )
-                        );
-                    if is_fallback_initialize {
-                        saved_init_request = Some(message.clone());
+                    if saved_init_request.is_none() && Self::is_initialize(message) {
+                        let init_request = message.clone();
                         let WorkerSendRequest {
-                            message, responder, ..
+                            message,
+                            mut responder,
+                            ..
                         } = send_request;
-                        // Servers do not assign sessions to `server/discover`, so a
-                        // fallback initialize starts from a clean slate: no session
-                        // ID, no cleanup state, and no streams to tear down.
-                        debug_assert!(
-                            session_id.is_none()
-                                && session_cleanup_info.is_none()
-                                && streams.is_empty(),
-                            "discover bootstrap must not create session state"
-                        );
-                        uses_modern_http = false;
-
-                        let response = self
-                            .client
-                            .post_message_with_response_limits(
+                        // Cleanly abandon any timed-out inline discovery SSE.
+                        // Its late frames cannot become part of the legacy handshake.
+                        streams.shutdown().await;
+                        request_stream_cancellations.clear();
+                        pending_stream_response_ids.clear();
+                        callbacks = SessionCallbacks::default();
+                        tool_header_cache = ToolHeaderCache::default();
+                        while sse_worker_rx.try_recv().is_ok() {}
+                        let response = tokio::select! {
+                            biased;
+                            _ = responder.closed() => continue,
+                            response = self.client.post_message_with_response_limits(
                                 config.uri.clone(),
                                 message,
                                 None,
                                 config.auth_header.clone(),
                                 config.custom_headers.clone(),
                                 config.response_limits(),
-                            )
-                            .await;
+                            ) => response,
+                        };
                         let response = match response {
                             Ok(response) => {
                                 let _ = responder.send(Ok(()));
@@ -1690,12 +2505,21 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 continue;
                             }
                         };
-                        let (initialize_response, new_session_id) = response
-                            .expect_initialized::<C::Error>()
-                            .await
-                            .map_err(WorkerQuitReason::fatal_context(
-                                "process fallback initialize response",
-                            ))?;
+                        uses_modern_http = false;
+                        saved_init_request = Some(init_request);
+                        let (initialize_response, new_session_id) = Self::read_startup_response(
+                            self.client.clone(),
+                            &config,
+                            response,
+                            true,
+                            config.custom_headers.clone(),
+                            &mut context,
+                            session_cleanup_info,
+                        )
+                        .await
+                        .map_err(WorkerQuitReason::fatal_context(
+                            "process fallback initialize response",
+                        ))?;
                         session_id = new_session_id.map(Arc::from);
                         if session_id.is_none() && !config.allow_stateless {
                             return Err(WorkerQuitReason::fatal(
@@ -1707,14 +2531,10 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &initialize_response,
                             config.custom_headers.clone(),
                         );
-                        session_cleanup_info =
-                            session_id.as_ref().map(|session_id| SessionCleanupInfo {
-                                client: self.client.clone(),
-                                uri: config.uri.clone(),
-                                session_id: session_id.clone(),
-                                auth_header: config.auth_header.clone(),
-                                protocol_headers: protocol_headers.clone(),
-                            });
+                        original_peer = Self::initialized_info(&initialize_response).cloned();
+                        if let Some(cleanup) = session_cleanup_info.as_mut() {
+                            cleanup.protocol_headers = protocol_headers.clone();
+                        }
                         context.send_to_handler(initialize_response).await?;
                         awaiting_fallback_initialized = true;
                         continue;
@@ -1728,22 +2548,31 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         }
                         _ => None,
                     };
-                    let (request_version, request_headers) = request_version_headers(
+                    let (request_version, request_headers) = match request_version_headers(
                         &protocol_headers,
                         message,
                         &negotiated_version,
                         &tool_header_cache,
-                    );
+                    ) {
+                        Ok(headers) => headers,
+                        Err(error) => {
+                            let _ = send_request
+                                .responder
+                                .send(Err(StreamableHttpError::InvalidRequestHeader(error)));
+                            continue;
+                        }
+                    };
                     if inline_version.is_some() {
                         negotiated_version = request_version.clone();
                         if let Ok(value) = HeaderValue::from_str(request_version.as_str()) {
                             protocol_headers
                                 .insert(HeaderName::from_static("mcp-protocol-version"), value);
                         }
-                        if let Some(cleanup) = &mut session_cleanup_info {
+                        if let Some(cleanup) = session_cleanup_info.as_mut() {
                             cleanup.protocol_headers = protocol_headers.clone();
                         }
                     }
+                    tool_header_cache.track(message, &request_version);
                     barrier_in_flight = barrier;
                     // The common stream can return a response before this POST finishes.
                     if let Some(request_id) = request_id {
@@ -1760,82 +2589,105 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             cancellation: session_cancellation.clone(),
                         },
                         transport_task_ct.clone(),
+                        !retrying_recovery
+                            && config.reinit_on_expired_session
+                            && saved_init_request.is_some()
+                            && original_peer.is_some(),
                     ));
                 }
                 Event::PostResult(PostResult {
-                    send_request,
+                    reply,
+                    callback_reply_id,
+                    request_id,
+                    is_control,
+                    is_initialized_notification,
+                    request_cancellation,
                     response,
                     version,
                 }) => {
-                    let is_control = Self::is_control_message(&send_request.message);
                     if !is_control {
                         // An ordering barrier runs without other ordinary POSTs.
                         barrier_in_flight = false;
                     }
-                    let request_id = Self::client_request_id(&send_request.message);
                     if request_id
                         .as_ref()
                         .is_some_and(|id| !pending_stream_response_ids.contains(id))
                     {
                         // A stream response or cancellation already completed this request.
-                        let _ = send_request.responder.send(Ok(()));
+                        let _ = reply.into_responder().send(Ok(()));
                         continue;
                     }
                     let will_retry =
                         matches!(&response, Some(Err(StreamableHttpError::SessionExpired)))
-                            && !is_control
-                            && !retrying_recovery
-                            && config.reinit_on_expired_session
-                            && saved_init_request.is_some();
-                    let awaits_stream_response = matches!(
-                        &response,
-                        Some(Ok(StreamableHttpPostResponse::Accepted
-                            | StreamableHttpPostResponse::Sse(..)))
-                    );
+                            && matches!(&reply, PostReply::Replayable(_));
+                    let awaits_stream_response =
+                        matches!(&response, Some(Ok(StreamableHttpPostResponse::Sse(..))))
+                            || (session_id.is_some()
+                                && matches!(
+                                    &response,
+                                    Some(Ok(StreamableHttpPostResponse::Accepted))
+                                ));
                     if !will_retry
                         && !awaits_stream_response
                         && let Some(id) = &request_id
                     {
                         pending_stream_response_ids.remove(id);
                     }
+                    if !will_retry
+                        && !awaits_stream_response
+                        && !matches!(&response, Some(Ok(StreamableHttpPostResponse::Json(..))))
+                        && let Some(id) = &request_id
+                    {
+                        tool_header_cache.remove_page(id);
+                    }
                     let Some(response) = response else {
-                        let _ = send_request.responder.send(Ok(()));
+                        let _ = reply.into_responder().send(Ok(()));
                         continue;
                     };
-                    if will_retry {
-                        if recovery_posts.is_empty() {
-                            recovery_deadline =
-                                Some(tokio::time::Instant::now() + config.session_recovery_timeout);
-                        }
-                        recovery_posts.push_back(send_request);
-                        continue;
+                    if let Some(id) = callback_reply_id
+                        && matches!(
+                            &response,
+                            Ok(StreamableHttpPostResponse::Accepted
+                                | StreamableHttpPostResponse::Json(..))
+                        )
+                    {
+                        callbacks.pending.remove(&id);
                     }
-                    let request_cancellation = send_request.cancellation_registration();
-                    let WorkerSendRequest {
-                        message, responder, ..
-                    } = send_request;
-                    let is_initialized_notification = matches!(
-                        &message,
-                        ClientJsonRpcMessage::Notification(notification)
-                            if matches!(
-                                &notification.notification,
-                                ClientNotification::InitializedNotification(_)
-                            )
-                    );
+                    let responder = match reply {
+                        PostReply::Replayable(request) if will_retry => {
+                            if recovery_posts.is_empty() {
+                                recovery_deadline = Some(
+                                    tokio::time::Instant::now() + config.session_recovery_timeout,
+                                );
+                            }
+                            recovery_posts.push_back(request);
+                            continue;
+                        }
+                        reply => reply.into_responder(),
+                    };
                     let send_result = match response {
                         Err(e) => Err(e),
+                        Ok(StreamableHttpPostResponse::Accepted) if request_id.is_some() => {
+                            Err(StreamableHttpError::UnexpectedServerResponse(
+                                Cow::Borrowed("request POST acknowledged without a JSON-RPC reply"),
+                            ))
+                        }
                         Ok(StreamableHttpPostResponse::Accepted) => {
                             tracing::trace!("client message accepted");
                             Ok(())
                         }
                         Ok(StreamableHttpPostResponse::Json(mut message, ..)) => {
-                            cache_tools_from_response(
-                                &mut tool_header_cache,
-                                &mut message,
-                                &version,
-                            );
+                            tool_header_cache.handle(&mut message, &version);
+                            callbacks.observe(&message);
                             context.send_to_handler(message).await?;
                             Ok(())
+                        }
+                        Ok(StreamableHttpPostResponse::Sse(..)) if is_control => {
+                            // Control sends use a reserved POST slot and do not
+                            // initiate request-scoped SSE response streams.
+                            Err(StreamableHttpError::UnexpectedServerResponse(
+                                "unexpected SSE response to a control POST".into(),
+                            ))
                         }
                         Ok(StreamableHttpPostResponse::Sse(stream, ..)) => {
                             let stream_request_id = request_id;
@@ -1848,6 +2700,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 protocol_headers.clone(),
                                 config.max_sse_event_size,
                                 self.config.retry_config.clone(),
+                                uses_modern_http,
                             );
                             let request_ct = request_cancellation
                                 .as_ref()
@@ -1881,6 +2734,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                     request_ct,
                                     stream_ct,
                                     uses_modern_http,
+                                    version,
                                 )
                                 .await;
                                 (stream_request_id, result)
@@ -1889,13 +2743,19 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             Ok(())
                         }
                     };
-                    if send_result.is_ok()
-                        && awaiting_fallback_initialized
-                        && is_initialized_notification
-                    {
+                    let initialized = awaiting_fallback_initialized && is_initialized_notification;
+                    let initialized_failed = initialized && send_result.is_err();
+                    let _ = responder.send(send_result);
+                    if initialized_failed {
+                        return Err(WorkerQuitReason::fatal(
+                            StreamableHttpError::TransportChannelClosed,
+                            "send fallback initialized notification",
+                        ));
+                    }
+                    if initialized {
                         if let Some(session_id) = &session_id {
                             Self::spawn_common_stream(
-                                &mut streams,
+                                streams,
                                 self.client.clone(),
                                 session_id.clone(),
                                 &config,
@@ -1906,25 +2766,18 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         }
                         awaiting_fallback_initialized = false;
                     }
-                    let _ = responder.send(send_result);
                 }
-                Event::ServerMessage(mut json_rpc_message) => {
-                    // Match against all pending requests, not just open response streams.
-                    if let Some(request_id) = Self::clear_stream_response_pending(
+                Event::ServerMessage(message) => {
+                    Self::deliver_sse_message(
+                        message,
+                        &mut context,
                         &mut pending_stream_response_ids,
-                        &json_rpc_message,
-                    ) {
-                        drop(request_stream_cancellations.remove(&request_id));
-                    }
-                    cache_tools_from_response(
+                        &mut request_stream_cancellations,
+                        &mut callbacks,
                         &mut tool_header_cache,
-                        &mut json_rpc_message,
                         &negotiated_version,
-                    );
-                    // send the message to the handler
-                    if let Err(e) = context.send_to_handler(json_rpc_message).await {
-                        break 'main_loop Err(e);
-                    }
+                    )
+                    .await?;
                 }
                 Event::StreamResult { request_id, result } => {
                     let session_expired =
@@ -1934,11 +2787,16 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut request_stream_cancellations,
+                            &mut callbacks,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         let cancelled = request_stream_cancellations
                             .remove(&request_id)
                             .is_some_and(|registration| registration.token().is_cancelled());
+                        tool_header_cache.remove_page(&request_id);
                         if pending_stream_response_ids.remove(&request_id) && !cancelled {
                             // The interrupted POST already ran and its response
                             // stream is gone, so replaying it is unsafe; fail the
@@ -1961,6 +2819,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     if session_expired
                         && config.reinit_on_expired_session
                         && saved_init_request.is_some()
+                        && original_peer.is_some()
                         && stream_recovery_allowed(
                             last_stream_recovery,
                             config.session_recovery_timeout,
@@ -1983,60 +2842,20 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             }
         };
 
-        // Stop outstanding http requests before deleting their session.
-        transport_task_ct.cancel();
-        drop(posts);
-        drop(control_posts);
-        drop(pending_message);
-        drop(recovery_posts);
-        streams.abort_all();
-
-        // Cleanup session before returning (ensures close() waits for session deletion)
-        // Use a timeout to prevent indefinite hangs if the server is unresponsive
-        if let Some(cleanup) = session_cleanup_info {
-            let cleanup_session_id = cleanup.session_id.clone();
-            match tokio::time::timeout(
-                SESSION_CLEANUP_TIMEOUT,
-                cleanup.client.delete_session(
-                    cleanup.uri,
-                    cleanup.session_id,
-                    cleanup.auth_header,
-                    cleanup.protocol_headers,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    tracing::info!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "delete session success"
-                    )
-                }
-                Ok(Err(StreamableHttpError::ServerDoesNotSupportDeleteSession)) => {
-                    tracing::info!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "server doesn't support delete session"
-                    )
-                }
-                Ok(Err(e)) => {
-                    tracing::error!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "fail to delete session: {e}"
-                    );
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        session_id = cleanup_session_id.as_ref(),
-                        "session cleanup timed out after {:?}",
-                        SESSION_CLEANUP_TIMEOUT
-                    );
-                }
-            }
-        }
-
         loop_result
     }
 }
+
+/// Local marker on the `notifications/rmcp/session_reset` custom notification.
+////
+/// The HTTP worker emits this after replacing an expired legacy session with
+/// an equivalent one, before replaying requests. Legacy session-local state
+/// (for example, resource subscriptions and logging levels) must be restored
+/// by the application. In a client handler's `on_custom_notification`, check
+/// `NotificationContext::extensions` for this marker, not just the method:
+/// the remote server cannot set local extensions.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamableHttpSessionReset;
 
 /// A client-agnostic HTTP transport for RMCP that supports streaming responses.
 ///
@@ -2228,6 +3047,10 @@ pub struct StreamableHttpClientTransportConfig {
     /// Zero is treated as one. Cancellation and replies use a separate queue
     /// with one extra POST slot and use [`Self::control_request_timeout`].
     pub max_concurrent_requests: usize,
+    /// Maximum number of request-scoped SSE streams and ordinary POSTs
+    /// combined. Control POSTs and the standalone session listener do not
+    /// consume this quota. Defaults to 256; a value of zero acts as one.
+    pub max_active_response_streams: usize,
     /// Maximum time a cancellation or reply POST can run after it starts (default: five seconds).
     /// Time spent waiting in the control queue does not count toward this timeout.
     pub control_request_timeout: Duration,
@@ -2404,6 +3227,7 @@ impl Default for StreamableHttpClientTransportConfig {
             retry_config: Arc::new(ExponentialBackoff::default()),
             channel_buffer_capacity: 16,
             max_concurrent_requests: 16,
+            max_active_response_streams: DEFAULT_MAX_ACTIVE_RESPONSE_STREAMS,
             control_request_timeout: Duration::from_secs(5),
             session_recovery_timeout: Duration::from_secs(5),
             allow_stateless: true,
@@ -2431,6 +3255,1061 @@ mod tests {
         },
         service::InboundStreamOrigin,
     };
+
+    #[tokio::test]
+    async fn shared_sse_drain_returns_despite_repeated_refills() {
+        let (to_handler, mut handler_rx) = tokio::sync::mpsc::channel(1);
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel(2);
+        let response = |id| (legacy_init_response(NumberOrString::Number(id)), None);
+        let mut context = super::super::worker::WorkerContext::with_test_handler(to_handler);
+        let mut pending = HashSet::new();
+        let mut cancellations = HashMap::new();
+        let mut callbacks = SessionCallbacks::default();
+        let mut cache = ToolHeaderCache::default();
+        let version = ProtocolVersion::V_2025_11_25;
+        let response_id = |message| match message {
+            ServerJsonRpcMessage::Response(response) => response.id,
+            _ => panic!("expected SSE response"),
+        };
+
+        for index in 0..32 {
+            let id = index * 2;
+            pending.extend([NumberOrString::Number(id), NumberOrString::Number(id + 1)]);
+            sse_tx.try_send(response(id)).unwrap();
+            sse_tx.try_send(response(id + 1)).unwrap();
+            {
+                let mut drain = std::pin::pin!(
+                    StreamableHttpClientWorker::<StartupClient>::drain_queued_stream_messages(
+                        &mut sse_rx,
+                        &mut context,
+                        &mut pending,
+                        &mut cancellations,
+                        &mut callbacks,
+                        &mut cache,
+                        &version,
+                    )
+                );
+                assert!(futures::poll!(&mut drain).is_pending());
+                // The worker is blocked on the handler queue. Replace the two
+                // dequeued messages before allowing the original drain to resume.
+                sse_tx.try_send(response(1000 + id)).unwrap();
+                sse_tx.try_send(response(1001 + id)).unwrap();
+                assert_eq!(response_id(handler_rx.try_recv().unwrap()), NumberOrString::Number(id));
+                assert!(futures::poll!(&mut drain).is_ready());
+                assert_eq!(response_id(handler_rx.try_recv().unwrap()), NumberOrString::Number(id + 1));
+            }
+            // Each snapshot leaves the exact two refills for later worker turns.
+            assert_eq!(response_id(sse_rx.try_recv().unwrap().0), NumberOrString::Number(1000 + id));
+            assert_eq!(response_id(sse_rx.try_recv().unwrap().0), NumberOrString::Number(1001 + id));
+            assert!(pending.is_empty());
+        }
+    }
+
+    fn legacy_initialize() -> ClientJsonRpcMessage {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "fixture", "version": "1" }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum StartupBehavior {
+        StallPost,
+        StallSse,
+        FailInitialized,
+        PollWithPing,
+        RetryInitialGet,
+        StallDiscoveryPost,
+        StallDiscoverySse,
+    }
+
+    #[derive(Clone)]
+    struct StartupClient {
+        behavior: StartupBehavior,
+        started: Arc<tokio::sync::Notify>,
+        delete_ids: Arc<Mutex<Vec<String>>>,
+        resumed_cursors: Arc<Mutex<Vec<String>>>,
+        ping_ids: Arc<Mutex<Vec<RequestId>>>,
+        initial_gets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StartupClient {
+        fn new(behavior: StartupBehavior) -> Self {
+            Self {
+                behavior,
+                started: Arc::default(),
+                delete_ids: Arc::default(),
+                resumed_cursors: Arc::default(),
+                ping_ids: Arc::default(),
+                initial_gets: Arc::default(),
+            }
+        }
+    }
+
+    fn legacy_init_response(id: RequestId) -> ServerJsonRpcMessage {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "serverInfo": { "name": "fixture", "version": "1" }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn fixture_event(message: ServerJsonRpcMessage, id: Option<&str>) -> Sse {
+        Sse {
+            event: None,
+            data: Some(serde_json::to_string(&message).unwrap()),
+            id: id.map(str::to_owned),
+            retry: None,
+        }
+    }
+
+    impl StreamableHttpClient for StartupClient {
+        type Error = std::io::Error;
+
+        async fn post_message(
+            &self,
+            _uri: Arc<str>,
+            message: ClientJsonRpcMessage,
+            session: Option<Arc<str>>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+            match message {
+                ClientJsonRpcMessage::Request(request) => {
+                    assert!(session.is_none());
+                    self.started.notify_one();
+                    if matches!(&request.request, ClientRequest::DiscoverRequest(_)) {
+                        return match self.behavior {
+                            StartupBehavior::StallDiscoveryPost => futures::future::pending().await,
+                            StartupBehavior::StallDiscoverySse => {
+                                Ok(StreamableHttpPostResponse::Sse(
+                                    futures::stream::pending().boxed(),
+                                    None,
+                                ))
+                            }
+                            _ => panic!("unexpected discovery request"),
+                        };
+                    }
+                    let id = request.id;
+                    match self.behavior {
+                        StartupBehavior::StallPost => futures::future::pending().await,
+                        StartupBehavior::StallSse => Ok(StreamableHttpPostResponse::Sse(
+                            futures::stream::pending().boxed(),
+                            Some("allocated".into()),
+                        )),
+                        StartupBehavior::FailInitialized
+                        | StartupBehavior::RetryInitialGet
+                        | StartupBehavior::StallDiscoveryPost
+                        | StartupBehavior::StallDiscoverySse => {
+                            Ok(StreamableHttpPostResponse::Json(
+                                legacy_init_response(id),
+                                Some("allocated".into()),
+                            ))
+                        }
+                        StartupBehavior::PollWithPing => Ok(StreamableHttpPostResponse::Sse(
+                            futures::stream::iter([Ok(Sse {
+                                event: None,
+                                data: None,
+                                id: Some("cursor".into()),
+                                retry: Some(0),
+                            })])
+                            .boxed(),
+                            Some("allocated".into()),
+                        )),
+                    }
+                }
+                ClientJsonRpcMessage::Response(response) => {
+                    assert_eq!(session.as_deref(), Some("allocated"));
+                    self.ping_ids.lock().unwrap().push(response.id);
+                    Ok(StreamableHttpPostResponse::Accepted)
+                }
+                ClientJsonRpcMessage::Notification(_) => {
+                    assert_eq!(session.as_deref(), Some("allocated"));
+                    if matches!(self.behavior, StartupBehavior::FailInitialized) {
+                        return Err(StreamableHttpError::UnexpectedEndOfStream);
+                    }
+                    Ok(StreamableHttpPostResponse::Accepted)
+                }
+                _ => panic!("unexpected startup message"),
+            }
+        }
+
+        async fn delete_session(
+            &self,
+            _uri: Arc<str>,
+            id: Arc<str>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<(), StreamableHttpError<Self::Error>> {
+            self.delete_ids.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+
+        async fn get_stream(
+            &self,
+            _uri: Arc<str>,
+            session: Option<Arc<str>>,
+            cursor: Option<String>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<BoxedSseStream, StreamableHttpError<Self::Error>> {
+            assert_eq!(session.as_deref(), Some("allocated"));
+            let Some(cursor) = cursor else {
+                if !matches!(self.behavior, StartupBehavior::RetryInitialGet) {
+                    return Err(StreamableHttpError::ServerDoesNotSupportSse);
+                }
+                if self
+                    .initial_gets
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    == 0
+                {
+                    return Err(std::io::Error::other("temporary GET failure").into());
+                }
+                return Ok(futures::stream::iter([Ok(Sse {
+                    event: None,
+                    id: None,
+                    retry: None,
+                    data: Some(
+                        r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#.into(),
+                    ),
+                })])
+                .chain(futures::stream::pending())
+                .boxed());
+            };
+            self.resumed_cursors.lock().unwrap().push(cursor);
+            let ping = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 9, "method": "ping"
+            }))
+            .unwrap();
+            let client = self.clone();
+            let events = futures::stream::once(async move { Ok(fixture_event(ping, None)) }).chain(
+                futures::stream::once(async move {
+                    assert_eq!(*client.ping_ids.lock().unwrap(), [RequestId::Number(9)]);
+                    Ok(fixture_event(
+                        legacy_init_response(RequestId::Number(1)),
+                        None,
+                    ))
+                }),
+            );
+            Ok(events.boxed())
+        }
+    }
+
+    async fn fixture_deadline<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(3), future)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn close_interrupts_first_message_post_and_sse_with_provisional_cleanup() {
+        use crate::transport::Transport;
+        for behavior in [
+            None,
+            Some(StartupBehavior::StallPost),
+            Some(StartupBehavior::StallSse),
+        ] {
+            let client = StartupClient::new(behavior.unwrap_or(StartupBehavior::StallPost));
+            let mut transport = StreamableHttpClientTransport::with_client(
+                client.clone(),
+                StreamableHttpClientTransportConfig::default(),
+            );
+            let mut send_task = None;
+            match behavior {
+                Some(StartupBehavior::StallPost) => {
+                    send_task = Some(tokio::spawn(transport.send(legacy_initialize())));
+                    fixture_deadline(client.started.notified()).await;
+                }
+                Some(StartupBehavior::StallSse) => {
+                    fixture_deadline(transport.send(legacy_initialize()))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            fixture_deadline(transport.close()).await.unwrap();
+            if let Some(task) = send_task {
+                let _ = task.await;
+            }
+            let deletes = client.delete_ids.lock().unwrap();
+            if matches!(behavior, Some(StartupBehavior::StallSse)) {
+                assert_eq!(*deletes, ["allocated"]);
+            } else {
+                assert!(deletes.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_discovery_post_or_sse_still_allows_legacy_fallback() {
+        use crate::transport::Transport;
+
+        for behavior in [
+            StartupBehavior::StallDiscoveryPost,
+            StartupBehavior::StallDiscoverySse,
+        ] {
+            let client = StartupClient::new(behavior);
+            let config = StreamableHttpClientTransportConfig {
+                max_active_response_streams: 1,
+                ..Default::default()
+            };
+            let mut transport = StreamableHttpClientTransport::with_client(client.clone(), config);
+            let discover = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 99, "method": "server/discover", "params": {}
+            }))
+            .unwrap();
+            let mut send = Box::pin(transport.send(discover));
+            if matches!(behavior, StartupBehavior::StallDiscoveryPost) {
+                tokio::select! {
+                    result = &mut send => panic!("discovery POST should remain pending: {result:?}"),
+                    _ = fixture_deadline(client.started.notified()) => {}
+                }
+                drop(send);
+            } else {
+                fixture_deadline(send).await.unwrap();
+            }
+            fixture_deadline(transport.send(legacy_initialize()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                fixture_deadline(transport.receive()).await,
+                Some(ServerJsonRpcMessage::Response(_))
+            ));
+            let initialized = ClientJsonRpcMessage::notification(
+                ClientNotification::InitializedNotification(InitializedNotification::default()),
+            );
+            fixture_deadline(transport.send(initialized)).await.unwrap();
+            fixture_deadline(transport.close()).await.unwrap();
+            assert_eq!(*client.delete_ids.lock().unwrap(), ["allocated"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_initialized_post_still_deletes_the_session() {
+        use crate::transport::Transport;
+        let client = StartupClient::new(StartupBehavior::FailInitialized);
+        let mut transport = StreamableHttpClientTransport::with_client(
+            client.clone(),
+            StreamableHttpClientTransportConfig::default(),
+        );
+        fixture_deadline(transport.send(legacy_initialize()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture_deadline(transport.receive()).await,
+            Some(ServerJsonRpcMessage::Response(_))
+        ));
+        let notification = ClientJsonRpcMessage::notification(
+            ClientNotification::InitializedNotification(InitializedNotification::default()),
+        );
+        assert!(
+            fixture_deadline(transport.send(notification))
+                .await
+                .is_err()
+        );
+        let _ = fixture_deadline(transport.close()).await;
+        assert_eq!(*client.delete_ids.lock().unwrap(), ["allocated"]);
+    }
+
+    #[tokio::test]
+    async fn legacy_initialization_resumes_and_answers_ping_before_reading_result() {
+        use crate::transport::Transport;
+        let client = StartupClient::new(StartupBehavior::PollWithPing);
+        let mut transport = StreamableHttpClientTransport::with_client(
+            client.clone(),
+            StreamableHttpClientTransportConfig::default(),
+        );
+        fixture_deadline(transport.send(legacy_initialize()))
+            .await
+            .unwrap();
+        let message = fixture_deadline(transport.receive()).await.unwrap();
+        assert!(matches!(message, ServerJsonRpcMessage::Response(_)));
+        let initialized = ClientJsonRpcMessage::notification(
+            ClientNotification::InitializedNotification(InitializedNotification::default()),
+        );
+        fixture_deadline(transport.send(initialized)).await.unwrap();
+        fixture_deadline(transport.close()).await.unwrap();
+        assert_eq!(*client.resumed_cursors.lock().unwrap(), ["cursor"]);
+        assert_eq!(*client.ping_ids.lock().unwrap(), [RequestId::Number(9)]);
+    }
+
+    #[derive(Clone)]
+    struct InlineCatalogClient {
+        observed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StreamableHttpClient for InlineCatalogClient {
+        type Error = std::io::Error;
+
+        async fn post_message(
+            &self,
+            _uri: Arc<str>,
+            message: ClientJsonRpcMessage,
+            session: Option<Arc<str>>,
+            _auth: Option<String>,
+            headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+            assert!(session.is_none());
+            let ClientJsonRpcMessage::Request(request) = message else {
+                panic!("unexpected inline message");
+            };
+            match request.request {
+                ClientRequest::ListToolsRequest(_) => {
+                    let valid = tool(
+                        "valid",
+                        json!({ "type": "string", "x-mcp-header": "Value" }),
+                    );
+                    let invalid = tool("invalid", json!({ "type": "string", "x-mcp-header": "" }));
+                    let response = ServerJsonRpcMessage::response(
+                        ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![
+                            valid, invalid,
+                        ])),
+                        request.id,
+                    );
+                    let stream =
+                        futures::stream::iter([Ok(fixture_event(response, Some("final")))]).boxed();
+                    Ok(StreamableHttpPostResponse::Sse(stream, None))
+                }
+                ClientRequest::CallToolRequest(call) => {
+                    assert_eq!(
+                        call.params.arguments.unwrap().get("value"),
+                        Some(&json!("body-and-header"))
+                    );
+                    let header = headers
+                        .get(&HeaderName::from_static("mcp-param-value"))
+                        .unwrap_or_else(|| panic!("annotated value not routed: {headers:?}"));
+                    self.observed
+                        .lock()
+                        .unwrap()
+                        .push(header.to_str().unwrap().to_owned());
+                    Ok(StreamableHttpPostResponse::Json(
+                        ServerJsonRpcMessage::response(ServerResult::empty(()), request.id),
+                        None,
+                    ))
+                }
+                _ => panic!("unexpected method"),
+            }
+        }
+
+        async fn delete_session(
+            &self,
+            _uri: Arc<str>,
+            _id: Arc<str>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<(), StreamableHttpError<Self::Error>> {
+            panic!("modern protocol has no session")
+        }
+
+        async fn get_stream(
+            &self,
+            _uri: Arc<str>,
+            _session: Option<Arc<str>>,
+            _cursor: Option<String>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<BoxedSseStream, StreamableHttpError<Self::Error>> {
+            panic!("modern protocol does not have an SSE GET path")
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_final_sse_result_filters_invalid_tools_and_caches_valid_headers() {
+        use crate::transport::Transport;
+        let client = InlineCatalogClient {
+            observed: Arc::default(),
+        };
+        let mut transport = StreamableHttpClientTransport::with_client(
+            client.clone(),
+            StreamableHttpClientTransportConfig::default(),
+        );
+        let list = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        }))
+        .unwrap();
+        fixture_deadline(transport.send(list)).await.unwrap();
+        let Some(ServerJsonRpcMessage::Response(response)) =
+            fixture_deadline(transport.receive()).await
+        else {
+            panic!("expected the list-tools response");
+        };
+        let ServerResult::ListToolsResult(result) = response.result else {
+            panic!("expected list-tools result");
+        };
+        assert_eq!(
+            result
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["valid"]
+        );
+        let call = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "valid", "arguments": {"value": "body-and-header"}}
+        }))
+        .unwrap();
+        fixture_deadline(transport.send(call)).await.unwrap();
+        assert!(matches!(
+            fixture_deadline(transport.receive()).await,
+            Some(ServerJsonRpcMessage::Response(_))
+        ));
+        assert_eq!(*client.observed.lock().unwrap(), ["body-and-header"]);
+        fixture_deadline(transport.close()).await.unwrap();
+    }
+
+    #[derive(Clone)]
+    struct StreamBudgetClient {
+        opened: Arc<Mutex<Vec<RequestId>>>,
+        replies:
+            Arc<Mutex<HashMap<RequestId, tokio::sync::oneshot::Receiver<ServerJsonRpcMessage>>>>,
+        control_posts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StreamableHttpClient for StreamBudgetClient {
+        type Error = std::io::Error;
+
+        async fn post_message(
+            &self,
+            _uri: Arc<str>,
+            message: ClientJsonRpcMessage,
+            session: Option<Arc<str>>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+            assert!(session.is_none());
+            match message {
+                ClientJsonRpcMessage::Request(request) => {
+                    let id = request.id;
+                    self.opened.lock().unwrap().push(id.clone());
+                    let reply = self.replies.lock().unwrap().remove(&id).unwrap();
+                    let stream = futures::stream::once(async move {
+                        Ok(fixture_event(reply.await.unwrap(), None))
+                    })
+                    .boxed();
+                    Ok(StreamableHttpPostResponse::Sse(stream, None))
+                }
+                ClientJsonRpcMessage::Response(_) => {
+                    self.control_posts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(StreamableHttpPostResponse::Accepted)
+                }
+                _ => panic!("unexpected budget fixture message"),
+            }
+        }
+
+        async fn delete_session(
+            &self,
+            _uri: Arc<str>,
+            _id: Arc<str>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<(), StreamableHttpError<Self::Error>> {
+            panic!("modern requests do not allocate a session");
+        }
+
+        async fn get_stream(
+            &self,
+            _uri: Arc<str>,
+            _session: Option<Arc<str>>,
+            _cursor: Option<String>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<BoxedSseStream, StreamableHttpError<Self::Error>> {
+            panic!("modern requests do not open a standalone listener");
+        }
+    }
+
+    #[tokio::test]
+    async fn active_response_stream_limit_preserves_control_lane() {
+        use crate::transport::Transport;
+        let (first, first_reply) = tokio::sync::oneshot::channel();
+        let (second, second_reply) = tokio::sync::oneshot::channel();
+        let ids = [RequestId::Number(1), RequestId::Number(2)];
+        let client = StreamBudgetClient {
+            opened: Arc::default(),
+            replies: Arc::new(Mutex::new(HashMap::from([
+                (ids[0].clone(), first_reply),
+                (ids[1].clone(), second_reply),
+            ]))),
+            control_posts: Arc::default(),
+        };
+        let mut transport = StreamableHttpClientTransport::with_client(
+            client.clone(),
+            StreamableHttpClientTransportConfig {
+                max_active_response_streams: 1,
+                ..Default::default()
+            },
+        );
+        let ping = |id| {
+            serde_json::from_value(json!({"jsonrpc":"2.0", "id":id, "method":"ping"})).unwrap()
+        };
+        fixture_deadline(transport.send(ping(1))).await.unwrap();
+        let mut send_second = Box::pin(transport.send(ping(2)));
+        assert!(futures::poll!(send_second.as_mut()).is_pending());
+        let control = ClientJsonRpcMessage::response(
+            crate::model::ClientResult::empty(()),
+            RequestId::Number(99),
+        );
+        tokio::select! {
+            result = &mut send_second => panic!("second POST bypassed stream budget: {result:?}"),
+            result = fixture_deadline(transport.send(control)) => result.unwrap(),
+        }
+        assert_eq!(*client.opened.lock().unwrap(), [ids[0].clone()]);
+        assert_eq!(
+            client
+                .control_posts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        first
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::empty(()),
+                ids[0].clone(),
+            ))
+            .unwrap();
+        fixture_deadline(send_second).await.unwrap();
+        assert_eq!(*client.opened.lock().unwrap(), ids);
+        second
+            .send(ServerJsonRpcMessage::response(
+                ServerResult::empty(()),
+                ids[1].clone(),
+            ))
+            .unwrap();
+        for id in ids {
+            let Some(ServerJsonRpcMessage::Response(response)) =
+                fixture_deadline(transport.receive()).await
+            else {
+                panic!("expected final response");
+            };
+            assert_eq!(response.id, id);
+        }
+        fixture_deadline(transport.close()).await.unwrap();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum RecoveryBehavior {
+        WrongId,
+        WrongResult,
+        UnsupportedVersion,
+        MissingSession,
+        ChangedPeer,
+        FailInitialized,
+        Success,
+        PendingOldCallback,
+    }
+
+    #[derive(Clone)]
+    struct RecoveryClient {
+        behavior: RecoveryBehavior,
+        initialize_count: Arc<std::sync::atomic::AtomicUsize>,
+        initialized: Arc<Mutex<Vec<String>>>,
+        deletes: Arc<Mutex<Vec<String>>>,
+        ordinary_posts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StreamableHttpClient for RecoveryClient {
+        type Error = std::io::Error;
+
+        async fn post_message(
+            &self,
+            _uri: Arc<str>,
+            message: ClientJsonRpcMessage,
+            session: Option<Arc<str>>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+            match message {
+                ClientJsonRpcMessage::Request(request)
+                    if matches!(request.request, ClientRequest::InitializeRequest(_)) =>
+                {
+                    assert!(session.is_none());
+                    let replacing = self
+                        .initialize_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        != 0;
+                    let mut response = legacy_init_response(request.id);
+                    let mut id = Some(if replacing { "S2" } else { "S1" }.to_owned());
+                    if replacing {
+                        let ServerJsonRpcMessage::Response(reply) = &mut response else {
+                            unreachable!("fixture initialize response");
+                        };
+                        let ServerResult::InitializeResult(result) = &mut reply.result else {
+                            unreachable!("fixture initialize result");
+                        };
+                        match self.behavior {
+                            RecoveryBehavior::WrongId => reply.id = RequestId::Number(42),
+                            RecoveryBehavior::WrongResult => reply.result = ServerResult::empty(()),
+                            RecoveryBehavior::UnsupportedVersion => {
+                                result.protocol_version =
+                                    serde_json::from_value(json!("2030-01-01")).unwrap();
+                            }
+                            RecoveryBehavior::ChangedPeer => {
+                                result.instructions = Some("different peer instructions".into());
+                            }
+                            RecoveryBehavior::MissingSession => id = None,
+                            _ => {}
+                        }
+                    }
+                    Ok(StreamableHttpPostResponse::Json(response, id))
+                }
+                ClientJsonRpcMessage::Notification(_) => {
+                    let session = session.unwrap().to_string();
+                    self.initialized.lock().unwrap().push(session.clone());
+                    if session == "S2" && self.behavior == RecoveryBehavior::FailInitialized {
+                        return Err(StreamableHttpError::UnexpectedEndOfStream);
+                    }
+                    Ok(StreamableHttpPostResponse::Accepted)
+                }
+                ClientJsonRpcMessage::Request(request) => {
+                    let session = session.unwrap().to_string();
+                    self.ordinary_posts.lock().unwrap().push(session.clone());
+                    if session == "S1" {
+                        Err(StreamableHttpError::SessionExpired)
+                    } else {
+                        Ok(StreamableHttpPostResponse::Json(
+                            ServerJsonRpcMessage::response(ServerResult::empty(()), request.id),
+                            None,
+                        ))
+                    }
+                }
+                unexpected => panic!("unexpected POST in recovery fixture: {unexpected:?}"),
+            }
+        }
+
+        async fn delete_session(
+            &self,
+            _uri: Arc<str>,
+            id: Arc<str>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<(), StreamableHttpError<Self::Error>> {
+            self.deletes.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+
+        async fn get_stream(
+            &self,
+            _uri: Arc<str>,
+            session: Option<Arc<str>>,
+            _cursor: Option<String>,
+            _auth: Option<String>,
+            _headers: HashMap<HeaderName, HeaderValue>,
+        ) -> Result<BoxedSseStream, StreamableHttpError<Self::Error>> {
+            if session.as_deref() != Some("S1")
+                || self.behavior != RecoveryBehavior::PendingOldCallback
+            {
+                return Err(StreamableHttpError::ServerDoesNotSupportSse);
+            }
+            let ping = serde_json::from_value(json!({
+                "jsonrpc":"2.0", "id":9, "method":"ping"
+            }))
+            .unwrap();
+            Ok(futures::stream::iter([Ok(fixture_event(ping, None))])
+                .chain(futures::stream::pending())
+                .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_validates_reply_and_session_and_signals_reset_before_replay() {
+        use crate::transport::Transport;
+
+        for behavior in [
+            RecoveryBehavior::WrongId,
+            RecoveryBehavior::WrongResult,
+            RecoveryBehavior::UnsupportedVersion,
+            RecoveryBehavior::MissingSession,
+            RecoveryBehavior::ChangedPeer,
+            RecoveryBehavior::FailInitialized,
+            RecoveryBehavior::Success,
+            RecoveryBehavior::PendingOldCallback,
+        ] {
+            let client = RecoveryClient {
+                behavior,
+                initialize_count: Arc::default(),
+                initialized: Arc::default(),
+                deletes: Arc::default(),
+                ordinary_posts: Arc::default(),
+            };
+            let mut transport = StreamableHttpClientTransport::with_client(
+                client.clone(),
+                StreamableHttpClientTransportConfig {
+                    allow_stateless: false,
+                    ..Default::default()
+                },
+            );
+            fixture_deadline(transport.send(legacy_initialize()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                fixture_deadline(transport.receive()).await,
+                Some(ServerJsonRpcMessage::Response(_))
+            ));
+            let initialized = ClientJsonRpcMessage::notification(
+                ClientNotification::InitializedNotification(InitializedNotification::default()),
+            );
+            fixture_deadline(transport.send(initialized)).await.unwrap();
+            if behavior == RecoveryBehavior::PendingOldCallback {
+                assert!(matches!(
+                    fixture_deadline(transport.receive()).await,
+                    Some(ServerJsonRpcMessage::Request(_))
+                ));
+            }
+            let ping = serde_json::from_value(json!({
+                "jsonrpc":"2.0", "id":2, "method":"ping"
+            }))
+            .unwrap();
+            let result = fixture_deadline(transport.send(ping)).await;
+            if behavior == RecoveryBehavior::Success {
+                result.unwrap();
+                let Some(ServerJsonRpcMessage::Notification(notification)) =
+                    fixture_deadline(transport.receive()).await
+                else {
+                    panic!("successful recovery must notify the client before replay");
+                };
+                let crate::model::ServerNotification::CustomNotification(reset) =
+                    notification.notification
+                else {
+                    panic!("expected a local reset signal");
+                };
+                assert!(
+                    reset
+                        .extensions
+                        .get::<StreamableHttpSessionReset>()
+                        .is_some()
+                );
+                assert!(matches!(
+                    fixture_deadline(transport.receive()).await,
+                    Some(ServerJsonRpcMessage::Response(_))
+                ));
+                assert_eq!(*client.ordinary_posts.lock().unwrap(), ["S1", "S2"]);
+            } else {
+                assert!(result.is_err(), "{behavior:?}");
+                assert_eq!(
+                    *client.ordinary_posts.lock().unwrap(),
+                    ["S1"],
+                    "{behavior:?}"
+                );
+                if behavior == RecoveryBehavior::PendingOldCallback {
+                    assert!(matches!(
+                        result,
+                        Err(StreamableHttpError::SessionReconnectRequired)
+                    ));
+                    let stale = ClientJsonRpcMessage::response(
+                        crate::model::ClientResult::empty(()),
+                        RequestId::Number(9),
+                    );
+                    assert!(fixture_deadline(transport.send(stale)).await.is_err());
+                }
+            }
+            let _ = fixture_deadline(transport.close()).await;
+            let mut deletes = client.deletes.lock().unwrap().clone();
+            deletes.sort();
+            match behavior {
+                RecoveryBehavior::Success => assert_eq!(deletes, ["S2"]),
+                RecoveryBehavior::MissingSession => assert_eq!(deletes, ["S1"]),
+                _ => assert_eq!(deletes, ["S1", "S2"], "{behavior:?}"),
+            }
+            if matches!(
+                behavior,
+                RecoveryBehavior::Success
+                    | RecoveryBehavior::FailInitialized
+                    | RecoveryBehavior::PendingOldCallback
+            ) {
+                assert_eq!(
+                    *client.initialized.lock().unwrap(),
+                    ["S1", "S2"],
+                    "{behavior:?}"
+                );
+            } else {
+                assert_eq!(*client.initialized.lock().unwrap(), ["S1"], "{behavior:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_listener_retries_initial_connection_failure() {
+        use crate::transport::Transport;
+        let client = StartupClient::new(StartupBehavior::RetryInitialGet);
+        let config = StreamableHttpClientTransportConfig {
+            retry_config: Arc::new(ExponentialBackoff {
+                max_times: Some(2),
+                base_duration: Duration::ZERO,
+                max_delay: None,
+            }),
+            ..Default::default()
+        };
+        let mut transport = StreamableHttpClientTransport::with_client(client.clone(), config);
+        fixture_deadline(transport.send(legacy_initialize()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture_deadline(transport.receive()).await,
+            Some(ServerJsonRpcMessage::Response(_))
+        ));
+        let initialized = ClientJsonRpcMessage::notification(
+            ClientNotification::InitializedNotification(InitializedNotification::default()),
+        );
+        fixture_deadline(transport.send(initialized)).await.unwrap();
+        assert!(matches!(
+            fixture_deadline(transport.receive()).await,
+            Some(ServerJsonRpcMessage::Notification(_))
+        ));
+        assert_eq!(
+            client
+                .initial_gets
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        fixture_deadline(transport.close()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_legacy_response_never_reopens_sse() {
+        let client = StatelessReconnectClient::default();
+        let records = client.reconnects.clone();
+        let id = RequestId::Number(1);
+        let mut event = fixture_event(legacy_init_response(id.clone()), Some("finished"));
+        event.retry = Some(0);
+        let stream =
+            StreamableHttpClientWorker::<StatelessReconnectClient>::response_sse_to_jsonrpc(
+                futures::stream::iter([Ok(event)]).boxed(),
+                None,
+                client,
+                Arc::from("http://localhost/mcp"),
+                None,
+                HashMap::new(),
+                DEFAULT_MAX_SSE_EVENT_SIZE,
+                Arc::new(ExponentialBackoff::default()),
+                false,
+            );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        fixture_deadline(
+            StreamableHttpClientWorker::<StatelessReconnectClient>::execute_sse_stream(
+                stream,
+                tx,
+                InboundStreamOrigin::OutboundRequest(id),
+                true,
+                CancellationToken::new(),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_generation_preserves_pages_and_evicts_removed_or_rejected_tools() {
+        let mut cache = ToolHeaderCache::default();
+        let version = ProtocolVersion::V_2026_07_28;
+        let annotated = |name| tool(name, json!({ "type": "string", "x-mcp-header": "Value" }));
+        let mut page = |id, cursor: Option<&str>, next: Option<&str>, tools| {
+            let id = RequestId::Number(id);
+            cache.track_page(id.clone(), cursor.map(str::to_owned));
+            let mut result = ListToolsResult::with_all_items(tools);
+            result.next_cursor = next.map(str::to_owned);
+            cache.handle(
+                &mut ServerJsonRpcMessage::response(ServerResult::ListToolsResult(result), id),
+                &version,
+            );
+            (
+                cache.get("old").is_some(),
+                cache.get("first").is_some(),
+                cache.get("second").is_some(),
+            )
+        };
+        assert_eq!(
+            page(1, None, None, vec![annotated("old")]),
+            (true, false, false)
+        );
+        assert_eq!(
+            page(2, None, Some("next"), vec![annotated("first")]),
+            (true, true, false)
+        );
+        assert_eq!(
+            page(3, Some("next"), None, vec![annotated("second")]),
+            (false, true, true)
+        );
+        let invalid = tool("first", json!({ "type": "string", "x-mcp-header": "" }));
+        assert_eq!(
+            page(4, None, Some("another"), vec![invalid]),
+            (false, false, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn modern_response_id_never_causes_reconnect_after_eof() {
+        let client = StatelessReconnectClient::default();
+        let records = client.reconnects.clone();
+        let initial = futures::stream::iter([Ok(Sse {
+            event: None,
+            data: None,
+            id: Some("ignored-modern-cursor".into()),
+            retry: Some(0),
+        })])
+        .boxed();
+        let mut stream =
+            StreamableHttpClientWorker::<StatelessReconnectClient>::response_sse_to_jsonrpc(
+                initial,
+                None,
+                client,
+                Arc::from("http://localhost/mcp"),
+                None,
+                HashMap::new(),
+                DEFAULT_MAX_SSE_EVENT_SIZE,
+                Arc::new(ExponentialBackoff::default()),
+                true,
+            );
+        assert!(fixture_deadline(stream.next()).await.is_none());
+        assert!(records.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_sse_forwarding_does_not_wait_for_capacity() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let message = legacy_init_response(RequestId::Number(1));
+        tx.send((message.clone(), None)).await.unwrap();
+        let ct = CancellationToken::new();
+        let stream = futures::stream::iter([Ok(message)]);
+        let future = StreamableHttpClientWorker::<StatelessReconnectClient>::execute_sse_stream(
+            stream,
+            tx,
+            InboundStreamOrigin::Unassociated,
+            false,
+            ct.clone(),
+            None,
+        );
+        let mut future = std::pin::pin!(future);
+        assert!(futures::poll!(future.as_mut()).is_pending());
+        ct.cancel();
+        fixture_deadline(future).await.unwrap();
+    }
+
+    #[test]
+    fn preview_preserves_lossy_prefix_at_multibyte_boundary() {
+        let mut body = vec![b'x'; JSON_RPC_BODY_PREVIEW_LEN - 1];
+        body.extend_from_slice("🦀suffix".as_bytes());
+        assert_eq!(
+            json_rpc_body_preview(&body),
+            "x".repeat(JSON_RPC_BODY_PREVIEW_LEN - 1)
+        );
+        let invalid = vec![0xff; 1024 * 1024];
+        assert_eq!(
+            json_rpc_body_preview(&invalid),
+            "�".repeat(JSON_RPC_BODY_PREVIEW_LEN / 3)
+        );
+    }
 
     #[test]
     fn json_rpc_body_preview_empty_html_and_object() {
@@ -2490,12 +4369,13 @@ mod tests {
                 origin.clone(),
                 false,
                 CancellationToken::new(),
+                None,
             )
             .await
             .expect("stream completes");
 
             let ServerJsonRpcMessage::Request(request) =
-                rx.recv().await.expect("request forwarded")
+                rx.recv().await.expect("request forwarded").0
             else {
                 panic!("expected request first");
             };
@@ -2506,7 +4386,7 @@ mod tests {
             );
             // Responses are correlated by JSON-RPC id; no marker needed or added.
             assert!(matches!(
-                rx.recv().await.expect("response forwarded"),
+                rx.recv().await.expect("response forwarded").0,
                 ServerJsonRpcMessage::Response(_)
             ));
         }
@@ -2634,6 +4514,7 @@ mod tests {
                     base_duration: Duration::ZERO,
                     max_delay: None,
                 }),
+                false,
             );
         let mut stream = std::pin::pin!(stream);
 
@@ -2692,11 +4573,10 @@ mod tests {
             let request = sampling_request_message(9);
             let response = ServerJsonRpcMessage::response(
                 ServerResult::ListToolsResult(ListToolsResult::default()),
-                NumberOrString::Number(1),
+                NumberOrString::Number(3),
             );
-            // Stay open after the response, like a live connection, so the
-            // post-response drain in `execute_sse_stream` doesn't trigger
-            // further reconnects.
+            // Stay open like a live connection: the matching response must
+            // finish execution without waiting for EOF or reconnecting.
             Ok(futures::stream::iter([request, response].map(|message| {
                 Ok(Sse {
                     event: None,
@@ -2739,6 +4619,7 @@ mod tests {
                     base_duration: Duration::ZERO,
                     max_delay: None,
                 }),
+                false,
             );
 
         let origin = InboundStreamOrigin::OutboundRequest(RequestId::Number(3));
@@ -2749,6 +4630,7 @@ mod tests {
             origin.clone(),
             true,
             CancellationToken::new(),
+            None,
         )
         .await
         .expect("stream completes");
@@ -2758,7 +4640,7 @@ mod tests {
             &[(None, Some("e1".into()))],
             "the request must arrive on the resumed connection"
         );
-        let ServerJsonRpcMessage::Request(request) = rx.recv().await.expect("request forwarded")
+        let ServerJsonRpcMessage::Request(request) = rx.recv().await.expect("request forwarded").0
         else {
             panic!("expected request first");
         };
@@ -2768,7 +4650,7 @@ mod tests {
             "origin marker must survive SSE resumption"
         );
         assert!(matches!(
-            rx.recv().await.expect("response forwarded"),
+            rx.recv().await.expect("response forwarded").0,
             ServerJsonRpcMessage::Response(_)
         ));
     }
@@ -2798,9 +4680,9 @@ mod tests {
             ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![valid, invalid])),
             NumberOrString::Number(1),
         );
-        let mut cache = HashMap::new();
-
-        cache_tools_from_response(&mut cache, &mut message, &ProtocolVersion::V_2026_07_28);
+        let mut cache = ToolHeaderCache::default();
+        cache.track_page(NumberOrString::Number(1), None);
+        cache.handle(&mut message, &ProtocolVersion::V_2026_07_28);
 
         let ServerJsonRpcMessage::Response(response) = &mut message else {
             panic!("expected tools/list response");
@@ -2815,7 +4697,11 @@ mod tests {
                     .iter()
                     .map(|tool| tool.name.as_ref())
                     .collect::<Vec<_>>(),
-                cache.keys().map(String::as_str).collect::<Vec<_>>(),
+                cache
+                    .complete
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
             ),
             (vec!["valid"], vec!["valid"])
         );
@@ -2839,9 +4725,9 @@ mod tests {
                 ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![valid])),
                 NumberOrString::Number(1),
             );
-            let mut cache = HashMap::new();
-
-            cache_tools_from_response(&mut cache, &mut message, &ProtocolVersion::V_2026_07_28);
+            let mut cache = ToolHeaderCache::default();
+            cache.track_page(NumberOrString::Number(1), None);
+            cache.handle(&mut message, &ProtocolVersion::V_2026_07_28);
 
             let ServerJsonRpcMessage::Response(response) = message else {
                 panic!("expected tools/list response");
@@ -2856,7 +4742,11 @@ mod tests {
                         .iter()
                         .map(|tool| tool.name.as_ref())
                         .collect::<Vec<_>>(),
-                    cache.keys().map(String::as_str).collect::<Vec<_>>(),
+                    cache
+                        .complete
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
                 ),
                 (vec!["valid"], vec!["valid"])
             );
@@ -2880,9 +4770,9 @@ mod tests {
             ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![nested, in_items])),
             NumberOrString::Number(1),
         );
-        let mut cache = HashMap::new();
-
-        cache_tools_from_response(&mut cache, &mut message, &ProtocolVersion::V_2026_07_28);
+        let mut cache = ToolHeaderCache::default();
+        cache.track_page(NumberOrString::Number(1), None);
+        cache.handle(&mut message, &ProtocolVersion::V_2026_07_28);
 
         let ServerJsonRpcMessage::Response(response) = &mut message else {
             panic!("expected tools/list response");
@@ -2897,7 +4787,11 @@ mod tests {
                     .iter()
                     .map(|tool| tool.name.as_ref())
                     .collect::<Vec<_>>(),
-                cache.keys().map(String::as_str).collect::<Vec<_>>(),
+                cache
+                    .complete
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
             ),
             (vec!["nested"], vec!["nested"])
         );
@@ -2910,9 +4804,9 @@ mod tests {
             ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![invalid])),
             NumberOrString::Number(1),
         );
-        let mut cache = HashMap::new();
-
-        cache_tools_from_response(&mut cache, &mut message, &ProtocolVersion::V_2025_11_25);
+        let mut cache = ToolHeaderCache::default();
+        cache.track_page(NumberOrString::Number(1), None);
+        cache.handle(&mut message, &ProtocolVersion::V_2025_11_25);
 
         let ServerJsonRpcMessage::Response(response) = message else {
             panic!("expected tools/list response");

@@ -7,8 +7,9 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_core::ready;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Frame;
+use smallvec::{smallvec, SmallVec};
 
-use super::io::MemRead;
+use super::io::{MemRead, TrailerRead};
 use super::role::DEFAULT_MAX_HEADERS;
 use super::DecodedLength;
 
@@ -18,6 +19,11 @@ use self::Kind::{Chunked, Eof, Length};
 ///
 /// This limit is currentlty applied for the entire body, not per chunk.
 const CHUNKED_EXTENSIONS_LIMIT: u64 = 1024 * 16;
+
+/// Bound the whole chunk-size line, leaving room for size and delimiters
+/// in addition to a single extension at the existing aggregate limit.
+const CHUNK_SIZE_LINE_LIMIT: usize = 16 * 1024 + 128;
+const CHUNK_STEPS_PER_POLL: usize = 1024;
 
 /// Maximum number of bytes allowed for all trailer fields.
 ///
@@ -41,6 +47,7 @@ enum Kind {
     Chunked {
         state: ChunkedState,
         chunk_len: u64,
+        chunk_line_bytes: usize,
         extensions_cnt: u64,
         trailers_buf: Option<BytesMut>,
         trailers_cnt: usize,
@@ -100,6 +107,7 @@ impl Decoder {
             kind: Kind::Chunked {
                 state: ChunkedState::new(),
                 chunk_len: 0,
+                chunk_line_bytes: 0,
                 extensions_cnt: 0,
                 trailers_buf: None,
                 trailers_cnt: 0,
@@ -135,12 +143,7 @@ impl Decoder {
             Length(0)
                 | Chunked {
                     state: ChunkedState::End,
-                    chunk_len: _,
-                    extensions_cnt: _,
-                    trailers_buf: _,
-                    trailers_cnt: _,
-                    h1_max_headers: _,
-                    h1_max_header_size: _,
+                    ..
                 }
                 | Eof(true)
         )
@@ -176,6 +179,7 @@ impl Decoder {
             Chunked {
                 state,
                 chunk_len,
+                chunk_line_bytes,
                 extensions_cnt,
                 trailers_buf,
                 trailers_cnt,
@@ -184,8 +188,11 @@ impl Decoder {
             } => {
                 let h1_max_headers = h1_max_headers.unwrap_or(DEFAULT_MAX_HEADERS);
                 let h1_max_header_size = h1_max_header_size.unwrap_or(TRAILER_LIMIT);
-                loop {
+                let mut remaining = CHUNK_STEPS_PER_POLL;
+                while remaining != 0 {
+                    remaining -= 1;
                     let mut buf = None;
+                    let previous = *state;
                     // advances the chunked state
                     *state = ready!(state.step(
                         cx,
@@ -198,8 +205,28 @@ impl Decoder {
                             trailers_cnt,
                             max_headers_cnt: h1_max_headers,
                             max_headers_bytes: h1_max_header_size,
+                            remaining: &mut remaining,
                         }
                     ))?;
+                    match previous {
+                        ChunkedState::Start
+                        | ChunkedState::Size
+                        | ChunkedState::SizeLws
+                        | ChunkedState::Extension
+                        | ChunkedState::SizeLf => {
+                            *chunk_line_bytes += 1;
+                            if *chunk_line_bytes > CHUNK_SIZE_LINE_LIMIT {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "chunk size line over limit",
+                                )));
+                            }
+                            if previous == ChunkedState::SizeLf {
+                                *chunk_line_bytes = 0;
+                            }
+                        }
+                        _ => (),
+                    }
                     if *state == ChunkedState::End {
                         trace!("end of chunked");
 
@@ -225,6 +252,8 @@ impl Decoder {
                         return Poll::Ready(Ok(Frame::data(buf)));
                     }
                 }
+                cx.waker().wake_by_ref();
+                Poll::Pending
             }
             Eof(is_eof) => {
                 if *is_eof {
@@ -279,14 +308,14 @@ macro_rules! or_overflow {
 
 macro_rules! put_u8 {
     ($trailers_buf:expr, $byte:expr, $limit:expr) => {
-        $trailers_buf.put_u8($byte);
-
+        // Include the final empty line in the nonempty trailer section.
         if $trailers_buf.len() >= $limit {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "chunk trailers bytes over limit",
             )));
         }
+        $trailers_buf.put_u8($byte);
     };
 }
 
@@ -298,6 +327,7 @@ struct StepArgs<'args> {
     trailers_cnt: &'args mut usize,
     max_headers_cnt: usize,
     max_headers_bytes: usize,
+    remaining: &'args mut usize,
 }
 
 impl ChunkedState {
@@ -316,6 +346,7 @@ impl ChunkedState {
             trailers_cnt,
             max_headers_cnt,
             max_headers_bytes,
+            remaining,
         }: StepArgs<'_>,
     ) -> Poll<Result<ChunkedState, io::Error>> {
         use self::ChunkedState::{
@@ -331,7 +362,13 @@ impl ChunkedState {
             Body => ChunkedState::read_body(cx, body, chunk_size, chunk_buf),
             BodyCr => ChunkedState::read_body_cr(cx, body),
             BodyLf => ChunkedState::read_body_lf(cx, body),
-            Trailer => ChunkedState::read_trailer(cx, body, trailers_buf, max_headers_bytes),
+            Trailer => ChunkedState::read_trailer(
+                cx,
+                body,
+                trailers_buf,
+                max_headers_bytes,
+                remaining,
+            ),
             TrailerLf => ChunkedState::read_trailer_lf(
                 cx,
                 body,
@@ -539,23 +576,33 @@ impl ChunkedState {
         rdr: &mut R,
         trailers_buf: &mut Option<BytesMut>,
         h1_max_header_size: usize,
+        remaining: &mut usize,
     ) -> Poll<Result<ChunkedState, io::Error>> {
         trace!("read_trailer");
-        let byte = byte!(rdr, cx);
-
-        put_u8!(
-            trailers_buf.as_mut().expect("trailers_buf is None"),
-            byte,
-            h1_max_header_size
-        );
-
-        match byte {
-            b'\r' => Poll::Ready(Ok(ChunkedState::TrailerLf)),
-            b'\n' => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid trailer line ending",
+        let dst = trailers_buf.as_mut().expect("trailers_buf is None");
+        // Charge each copied byte against the original poll budget, including
+        // the current step. Delimiters and unbuffered input use the byte path.
+        let limit = (*remaining + 1).min(h1_max_header_size.saturating_sub(dst.len()));
+        match ready!(rdr.read_trailer_text(cx, dst, limit))? {
+            TrailerRead::Text(copied) => {
+                *remaining -= copied - 1;
+                Poll::Ready(Ok(ChunkedState::Trailer))
+            }
+            TrailerRead::Cr => {
+                put_u8!(dst, b'\r', h1_max_header_size);
+                Poll::Ready(Ok(ChunkedState::TrailerLf))
+            }
+            TrailerRead::Lf => {
+                put_u8!(dst, b'\n', h1_max_header_size);
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid trailer line ending",
+                )))
+            }
+            TrailerRead::Eof => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during chunk size line",
             ))),
-            _ => Poll::Ready(Ok(ChunkedState::Trailer)),
         }
     }
 
@@ -616,7 +663,7 @@ impl ChunkedState {
                     None => {
                         // 64 will fit a single Expires header without reallocating
                         let mut buf = BytesMut::with_capacity(64);
-                        buf.put_u8(byte);
+                        put_u8!(buf, byte, h1_max_header_size);
                         *trailers_buf = Some(buf);
                     }
                     Some(trailers_buf) => {
@@ -653,7 +700,7 @@ impl ChunkedState {
 // TODO: disallow Transfer-Encoding, Content-Length, Trailer, etc in trailers ??
 fn decode_trailers(buf: &mut BytesMut, count: usize) -> Result<HeaderMap, io::Error> {
     let mut trailers = HeaderMap::new();
-    let mut headers = vec![httparse::EMPTY_HEADER; count];
+    let mut headers: SmallVec<[httparse::Header<'_>; 8]> = smallvec![httparse::EMPTY_HEADER; count];
     let res = httparse::parse_headers(buf, &mut headers);
     match res {
         Ok(httparse::Status::Complete((_, headers))) => {
@@ -679,7 +726,9 @@ fn decode_trailers(buf: &mut BytesMut, count: usize) -> Result<HeaderMap, io::Er
                     }
                 };
 
-                trailers.append(name, value);
+                trailers.try_append(name, value).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "too many trailer fields")
+                })?;
             }
 
             Ok(trailers)
@@ -709,6 +758,75 @@ mod tests {
     use crate::rt::{Read, ReadBuf};
     use std::pin::Pin;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn audit_buffered_trailers_keep_following_bytes_and_poll_budget() {
+        use crate::common::io::Compat;
+        use crate::proto::h1::io::Buffered;
+
+        let value = "a".repeat(CHUNK_STEPS_PER_POLL * 2);
+        let first = format!("0\r\nx-summary: {value}\r");
+        let trailing_input = b"\nx-second: next\r\n\r\nnext message";
+        let io = tokio_test::io::Builder::new()
+            .read(first.as_bytes())
+            .read(trailing_input)
+            .build();
+        let mut body = Buffered::<_, Bytes>::new(Compat::new(io));
+        let section_size = first.len() - b"0\r\n".len() + trailing_input.len() - b"next message".len();
+        let mut decoder = Decoder::chunked(Some(2), Some(section_size));
+        let first_poll = decoder.decode(
+            &mut Context::from_waker(futures_util::task::noop_waker_ref()),
+            &mut body,
+        );
+        assert!(first_poll.is_pending());
+
+        let frame = decoder.decode_fut(&mut body).await.unwrap();
+        let trailers = frame.into_trailers().unwrap();
+        assert_eq!(trailers["x-summary"], value);
+        assert_eq!(trailers["x-second"], "next");
+        let following = futures_util::future::poll_fn(|cx| body.read_mem(cx, 12))
+            .await
+            .unwrap();
+        assert_eq!(following, "next message");
+    }
+
+    #[tokio::test]
+    async fn audit_http1_exact_trailer_limit() {
+        for (limit, success) in [(7, false), (8, true), (9, true)] {
+            let mut decoder = Decoder::chunked(None, Some(limit));
+            let mut bytes = &b"0\r\nx: y\r\n\r\n"[..];
+            let result = decoder.decode_fut(&mut bytes).await;
+            assert_eq!(result.is_ok(), success);
+            if let Ok(frame) = result {
+                assert_eq!(frame.into_trailers().unwrap()["x"], "y");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_http1_chunk_framing_yields() {
+        // Valid extension data can span the per-poll work budget.
+        let mut bytes = Vec::from(&b"1;a="[..]);
+        bytes.resize(bytes.len() + CHUNK_STEPS_PER_POLL * 2, b'a');
+        bytes.extend_from_slice(b"\r\nz\r\n0\r\n\r\n");
+        let mut bytes = bytes.as_slice();
+        let mut decoder = Decoder::chunked(None, None);
+        assert!(decoder
+            .decode(
+                &mut Context::from_waker(futures_util::task::noop_waker_ref()),
+                &mut bytes,
+            )
+            .is_pending());
+        assert_eq!(
+            decoder
+                .decode_fut(&mut bytes)
+                .await
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            "z"
+        );
+    }
 
     impl MemRead for &[u8] {
         fn read_mem(&mut self, _: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>> {
@@ -829,6 +947,7 @@ mod tests {
                             trailers_cnt: &mut trailers_cnt,
                             max_headers_cnt: DEFAULT_MAX_HEADERS,
                             max_headers_bytes: TRAILER_LIMIT,
+                            remaining: &mut 0,
                         },
                     )
                 })
@@ -861,6 +980,7 @@ mod tests {
                             trailers_cnt: &mut trailers_cnt,
                             max_headers_cnt: DEFAULT_MAX_HEADERS,
                             max_headers_bytes: TRAILER_LIMIT,
+                            remaining: &mut 0,
                         },
                     )
                 })

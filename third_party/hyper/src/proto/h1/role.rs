@@ -3,6 +3,8 @@ use std::mem::MaybeUninit;
 #[cfg(feature = "client")]
 use std::fmt::{self, Write as _};
 
+#[cfg(feature = "client")]
+use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 #[cfg(feature = "client")]
@@ -22,7 +24,7 @@ use crate::ext::HeaderCaseMap;
 use crate::ext::OriginalHeaderOrder;
 use crate::headers;
 use crate::proto::h1::{
-    Encode, Encoder, Http1Transaction, ParseContext, ParseResult, ParsedMessage,
+    Encode, Encoder, Http1Transaction, ParseBudget, ParseContext, ParseResult, ParsedMessage,
 };
 #[cfg(feature = "client")]
 use crate::proto::RequestHead;
@@ -74,6 +76,7 @@ pub(super) fn parse_headers<T>(
     bytes: &mut BytesMut,
     prev_len: Option<usize>,
     ctx: ParseContext<'_>,
+    budget: &mut ParseBudget,
 ) -> ParseResult<T::Incoming>
 where
     T: Http1Transaction,
@@ -86,12 +89,76 @@ where
     let _entered = trace_span!("parse_headers");
 
     if let Some(prev_len) = prev_len {
-        if !is_complete_fast(bytes, prev_len) {
+        if (!ctx.h09_responses || has_http1_status_prefix(bytes))
+            && !is_complete_fast(bytes, prev_len)
+        {
             return Ok(None);
         }
     }
 
-    T::parse(bytes, ctx)
+    T::parse_with_budget(bytes, ctx, budget)
+}
+
+fn has_http1_status_prefix(bytes: &[u8]) -> bool {
+    let bytes = skip_empty_lines(bytes);
+    bytes.starts_with(b"HTTP/1.0 ") || bytes.starts_with(b"HTTP/1.1 ")
+}
+
+fn skip_empty_lines(mut bytes: &[u8]) -> &[u8] {
+    while matches!(bytes.first(), Some(b'\r' | b'\n')) {
+        bytes = &bytes[1..];
+    }
+    bytes
+}
+
+// Even when the caller has configured a very large count, don't allocate
+// more scratch entries than could fit in the data in this parsing attempt.
+// The shortest possible header is three bytes (a name, colon, and LF).
+fn header_scratch_capacity(configured: usize, bytes: usize) -> usize {
+    configured.min((bytes / 3).max(DEFAULT_MAX_HEADERS))
+}
+
+#[cfg(feature = "server")]
+fn has_expect_continue(bytes: &[u8]) -> bool {
+    fn is_continue(mut member: &[u8]) -> bool {
+        while matches!(member.first(), Some(b' ' | b'\t')) {
+            member = &member[1..];
+        }
+        while matches!(member.last(), Some(b' ' | b'\t')) {
+            member = &member[..member.len() - 1];
+        }
+        member.eq_ignore_ascii_case(b"100-continue")
+    }
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted && byte == b',' {
+            if is_continue(&bytes[start..i]) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    !quoted && is_continue(&bytes[start..])
+}
+
+fn outgoing_http1_version(version: Version) -> crate::Result<&'static [u8]> {
+    match version {
+        Version::HTTP_10 => Ok(b"HTTP/1.0"),
+        Version::HTTP_11 => Ok(b"HTTP/1.1"),
+        Version::HTTP_2 => {
+            debug!("HTTP/2 version coerced to HTTP/1.1");
+            Ok(b"HTTP/1.1")
+        }
+        _ => Err(crate::Error::new_user_unsupported_version()),
+    }
 }
 
 /// A fast scan for the end of a message.
@@ -137,13 +204,75 @@ pub(crate) enum Client {}
 pub(crate) enum Server {}
 
 #[cfg(feature = "server")]
+fn valid_host(host: &HeaderValue, target: &http::Uri, method: &Method) -> bool {
+    // RFC 9110/9112: an empty Host is only used when the target has no
+    // authority. For absolute-form requests the target, not Host, controls
+    // routing; still require a syntactically valid Host field.
+    if host.is_empty() {
+        return target.authority().is_none() && *method != Method::CONNECT;
+    }
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    if host.contains(['@', '/', '?', '#', ',']) {
+        return false;
+    }
+    let Ok(authority) = host.parse::<http::uri::Authority>() else {
+        return false;
+    };
+    let hostname = authority.host();
+    if hostname.is_empty() {
+        return false;
+    }
+    if hostname.starts_with('[') {
+        let Some(literal) = hostname.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            // RFC 3986 IPvFuture: 'v' HEXDIG+ '.' (unreserved / sub-delims / ':')+.
+            let Some((version, address)) = literal.strip_prefix(['v', 'V']).and_then(|s| s.split_once('.')) else {
+                return false;
+            };
+            if version.is_empty() || !version.bytes().all(|b| b.is_ascii_hexdigit())
+                || address.is_empty()
+                || !address.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+;=:".contains(&b))
+            {
+                return false;
+            }
+        }
+    } else {
+        let mut bytes = hostname.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' {
+                if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                    || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+            } else if !byte.is_ascii_alphanumeric() && !b"-._~!$&'()*+;=".contains(&byte) {
+                return false;
+            }
+        }
+    }
+    host.get(hostname.len()..).is_some_and(|suffix| {
+        suffix.is_empty() || suffix.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+#[cfg(feature = "server")]
 impl Http1Transaction for Server {
     type Incoming = RequestLine;
     type Outgoing = StatusCode;
     #[cfg(feature = "tracing")]
     const LOG: &'static str = "{role=server}";
 
-    fn parse(buf: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<RequestLine> {
+    fn parse_with_budget(
+        buf: &mut BytesMut,
+        ctx: ParseContext<'_>,
+        _budget: &mut ParseBudget,
+    ) -> ParseResult<RequestLine> {
         debug_assert!(!buf.is_empty(), "parse called with empty buf");
 
         let mut keep_alive;
@@ -161,13 +290,13 @@ impl Http1Transaction for Server {
         // a good ~5% on pipeline benchmarks.
         let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
             match ctx.h1_max_headers {
-                Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                Some(cap) => smallvec![MaybeUninit::uninit(); header_scratch_capacity(cap, buf.len())],
                 None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
             };
         {
             let mut headers: SmallVec<[MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS]> =
                 match ctx.h1_max_headers {
-                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                    Some(cap) => smallvec![MaybeUninit::uninit(); header_scratch_capacity(cap, buf.len())],
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };
             trace!(bytes = buf.len(), "Request.parse");
@@ -262,8 +391,9 @@ impl Http1Transaction for Server {
 
         let mut headers = ctx.cached_headers.take().unwrap_or_default();
         let mut saw_connection_close = false;
+        let mut saw_host = false;
 
-        headers.reserve(headers_len);
+        headers.try_reserve(headers_len).map_err(|_| Parse::TooLarge)?;
 
         for header in &headers_indices[..headers_len] {
             // SAFETY: array is valid up to `headers_len`
@@ -272,6 +402,12 @@ impl Http1Transaction for Server {
             let value = header_value!(slice.slice(header.value.0..header.value.1));
 
             match name {
+                header::HOST if is_http_11 => {
+                    if saw_host || !valid_host(&value, &subject.1, &subject.0) {
+                        return Err(Parse::Header(crate::error::Header::Token));
+                    }
+                    saw_host = true;
+                }
                 header::TRANSFER_ENCODING => {
                     // https://tools.ietf.org/html/rfc7230#section-3.3.3
                     // If Transfer-Encoding header is present, and 'chunked' is
@@ -284,6 +420,13 @@ impl Http1Transaction for Server {
                     is_te = true;
                     if is_cl && con_len.take().is_some() {
                         headers.remove(header::CONTENT_LENGTH);
+                        if let Some(case) = &mut header_case_map {
+                            case.remove(&header::CONTENT_LENGTH);
+                        }
+                        #[cfg(feature = "ffi")]
+                        if let Some(order) = &mut header_order {
+                            order.remove(&header::CONTENT_LENGTH);
+                        }
                     }
                     if headers::is_chunked_(&value) {
                         is_te_chunked = true;
@@ -326,10 +469,7 @@ impl Http1Transaction for Server {
                     }
                 }
                 header::EXPECT => {
-                    // According to https://datatracker.ietf.org/doc/html/rfc2616#section-14.20
-                    // Comparison of expectation values is case-insensitive for unquoted tokens
-                    // (including the 100-continue token)
-                    expect_continue = value.as_bytes().eq_ignore_ascii_case(b"100-continue");
+                    expect_continue |= has_expect_continue(value.as_bytes());
                 }
                 header::UPGRADE => {
                     // Upgrades are only allowed with HTTP/1.1
@@ -340,7 +480,7 @@ impl Http1Transaction for Server {
             }
 
             if let Some(header_case_map) = &mut header_case_map {
-                header_case_map.append(&name, slice.slice(header.name.0..header.name.1));
+                header_case_map.try_append(&name, slice.slice(header.name.0..header.name.1))?;
             }
 
             #[cfg(feature = "ffi")]
@@ -348,9 +488,12 @@ impl Http1Transaction for Server {
                 header_order.append(&name);
             }
 
-            headers.append(name, value);
+            headers.try_append(name, value).map_err(|_| Parse::TooLarge)?;
         }
 
+        if is_http_11 && !saw_host {
+            return Err(Parse::Header(crate::error::Header::Token));
+        }
         if is_te && !is_te_chunked {
             debug!("request with transfer-encoding header, but not chunked, bad request");
             return Err(Parse::transfer_encoding_invalid());
@@ -395,6 +538,8 @@ impl Http1Transaction for Server {
             msg.req_method
         );
 
+        let version = outgoing_http1_version(msg.head.version)?;
+
         let mut wrote_len = false;
 
         // hyper currently doesn't support returning 1xx status codes as a Response
@@ -434,17 +579,8 @@ impl Http1Transaction for Server {
         {
             extend(dst, b"HTTP/1.1 200 OK\r\n");
         } else {
-            match msg.head.version {
-                Version::HTTP_10 => extend(dst, b"HTTP/1.0 "),
-                Version::HTTP_11 => extend(dst, b"HTTP/1.1 "),
-                Version::HTTP_2 => {
-                    debug!("response with HTTP2 version coerced to HTTP/1.1");
-                    extend(dst, b"HTTP/1.1 ");
-                }
-                #[allow(clippy::panic)]
-                other => panic!("unexpected response version: {other:?}"),
-            }
-
+            extend(dst, version);
+            extend(dst, b" ");
             extend(dst, msg.head.subject.as_str().as_bytes());
             extend(dst, b" ");
 
@@ -509,8 +645,9 @@ impl Http1Transaction for Server {
         Some(msg)
     }
 
-    fn is_switching_protocols(head: &MessageHead<Self::Outgoing>) -> bool {
+    fn is_switching_protocols(head: &MessageHead<Self::Outgoing>, method: Option<&Method>) -> bool {
         head.subject == StatusCode::SWITCHING_PROTOCOLS
+            || method == Some(&Method::CONNECT) && head.subject.is_success()
     }
 
     fn is_server() -> bool {
@@ -529,26 +666,21 @@ impl Server {
     }
 
     fn can_chunked(method: Option<&Method>, status: StatusCode) -> bool {
-        if method == Some(&Method::HEAD)
-            || method == Some(&Method::CONNECT) && status.is_success()
-            || status.is_informational()
-        {
-            false
-        } else {
-            !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
-        }
+        method != Some(&Method::HEAD)
+            && Server::can_have_content_length(method, status)
+            && !matches!(status, StatusCode::NOT_MODIFIED | StatusCode::RESET_CONTENT)
     }
 
     fn can_have_content_length(method: Option<&Method>, status: StatusCode) -> bool {
-        if status.is_informational() || method == Some(&Method::CONNECT) && status.is_success() {
-            false
-        } else {
-            !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
-        }
+        !status.is_informational()
+            && status != StatusCode::NO_CONTENT
+            && !(method == Some(&Method::CONNECT) && status.is_success())
     }
 
     fn can_have_implicit_zero_content_length(method: Option<&Method>, status: StatusCode) -> bool {
-        Server::can_have_content_length(method, status) && method != Some(&Method::HEAD)
+        Server::can_have_content_length(method, status)
+            && method != Some(&Method::HEAD)
+            && status != StatusCode::NOT_MODIFIED
     }
 
     fn encode_headers_with_lower_case(
@@ -680,6 +812,11 @@ impl Server {
             dst.truncate(orig_len);
         };
 
+        let method = msg.req_method.as_ref();
+        let status = msg.head.subject;
+        let metadata_only = method == Some(&Method::HEAD) || status == StatusCode::NOT_MODIFIED;
+        let reset_content = status == StatusCode::RESET_CONTENT;
+        let body = if reset_content { None } else { msg.body };
         let mut encoder = Encoder::length(0);
         let mut allowed_trailer_fields: Option<Vec<HeaderName>> = None;
         let mut wrote_date = false;
@@ -721,99 +858,59 @@ impl Server {
                         rewind(dst);
                         return Err(crate::Error::new_user_header());
                     }
-                    match msg.body {
-                        Some(BodyLength::Known(known_len)) => {
-                            // The Body claims to know a length, and
-                            // the headers are already set. For performance
-                            // reasons, we are just going to trust that
-                            // the values match.
-                            //
-                            // In debug builds, we'll assert they are the
-                            // same to help developers find bugs.
-                            #[cfg(debug_assertions)]
-                            {
-                                if let Some(len) = headers::content_length_parse(&value) {
-                                    if msg.req_method != &Some(Method::HEAD) || known_len != 0 {
-                                        assert!(
-                                        len == known_len,
-                                        "payload claims content-length of {known_len}, custom content-length header claims {len}",
-                                    );
-                                    }
-                                }
-                            }
-
-                            if !is_name_written {
-                                encoder = Encoder::length(known_len);
-                                header_name_writer.write_header_name_with_colon(
-                                    dst,
-                                    "content-length: ",
-                                    header::CONTENT_LENGTH,
-                                );
-                                extend(dst, value.as_bytes());
-                                wrote_len = true;
-                                is_name_written = true;
-                            }
-                            continue 'headers;
+                    if !Server::can_have_content_length(method, status) {
+                        continue;
+                    }
+                    if !metadata_only || reset_content {
+                        if body.is_none() {
+                            // Never retain an application length when there
+                            // is no payload. Write implicit framing below.
+                            continue;
                         }
-                        Some(BodyLength::Unknown) => {
-                            // The Body impl didn't know how long the
-                            // body is, but a length header was included.
-                            // We have to parse the value to return our
-                            // Encoder...
+                    }
 
-                            if let Some(len) = headers::content_length_parse(&value) {
-                                if let Some(prev) = prev_con_len {
-                                    if prev != len {
-                                        warn!(
-                                            "multiple Content-Length values found: [{}, {}]",
-                                            prev, len
-                                        );
-                                        rewind(dst);
-                                        return Err(crate::Error::new_user_header());
-                                    }
-                                    debug_assert!(is_name_written);
-                                    continue 'headers;
-                                } else {
-                                    // we haven't written content-length yet!
-                                    encoder = Encoder::length(len);
-                                    header_name_writer.write_header_name_with_colon(
-                                        dst,
-                                        "content-length: ",
-                                        header::CONTENT_LENGTH,
-                                    );
-                                    extend(dst, value.as_bytes());
-                                    wrote_len = true;
-                                    is_name_written = true;
-                                    prev_con_len = Some(len);
-                                    continue 'headers;
-                                }
-                            } else {
-                                warn!("illegal Content-Length value: {:?}", value);
+                    let len = match headers::content_length_parse(&value) {
+                        Some(len) => len,
+                        None => {
+                            warn!("illegal Content-Length value: {:?}", value);
+                            rewind(dst);
+                            return Err(crate::Error::new_user_header());
+                        }
+                    };
+
+                    if !metadata_only {
+                        if let Some(BodyLength::Known(known)) = body {
+                            if len != known {
+                                warn!(
+                                    "body length {} does not match Content-Length {}",
+                                    known, len
+                                );
                                 rewind(dst);
                                 return Err(crate::Error::new_user_header());
                             }
                         }
-                        None => {
-                            // We have no body to actually send,
-                            // but the headers claim a content-length.
-                            // There's only 2 ways this makes sense:
-                            //
-                            // - The header says the length is `0`.
-                            // - This is a response to a `HEAD` request.
-                            if msg.req_method == &Some(Method::HEAD) {
-                                debug_assert_eq!(encoder, Encoder::length(0));
-                            } else {
-                                if value.as_bytes() != b"0" {
-                                    warn!(
-                                        "content-length value found, but empty body provided: {:?}",
-                                        value
-                                    );
-                                }
-                                continue 'headers;
-                            }
-                        }
                     }
+
+                    if let Some(prev) = prev_con_len {
+                        if prev != len {
+                            warn!("multiple Content-Length values found: [{}, {}]", prev, len);
+                            rewind(dst);
+                            return Err(crate::Error::new_user_header());
+                        }
+                        continue 'headers;
+                    }
+
+                    encoder = Encoder::length(len);
+                    header_name_writer.write_header_name_with_colon(
+                        dst,
+                        "content-length: ",
+                        header::CONTENT_LENGTH,
+                    );
+                    extend(dst, value.as_bytes());
                     wrote_len = true;
+                    is_name_written = true;
+                    prev_con_len = Some(len);
+                    continue 'headers;
                 }
                 header::TRANSFER_ENCODING => {
                     if wrote_len && !is_name_written {
@@ -929,7 +1026,7 @@ impl Server {
         handle_is_name_written!();
 
         if !wrote_len {
-            encoder = match msg.body {
+            encoder = match body {
                 Some(BodyLength::Unknown) => {
                     if msg.head.version == Version::HTTP_10
                         || !Server::can_chunked(msg.req_method.as_ref(), msg.head.subject)
@@ -958,7 +1055,11 @@ impl Server {
                     Encoder::length(0)
                 }
                 Some(BodyLength::Known(len)) => {
-                    if !Server::can_have_content_length(msg.req_method.as_ref(), msg.head.subject) {
+                    // A 304 needs the application's selected representation
+                    // length, not the declared size of a body we won't send.
+                    if !Server::can_have_content_length(method, status)
+                        || status == StatusCode::NOT_MODIFIED
+                    {
                         Encoder::length(0)
                     } else {
                         header_name_writer.write_header_name_with_colon(
@@ -1037,21 +1138,25 @@ impl Http1Transaction for Client {
     #[cfg(feature = "tracing")]
     const LOG: &'static str = "{role=client}";
 
-    fn parse(buf: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<StatusCode> {
+    fn parse_with_budget(
+        buf: &mut BytesMut,
+        ctx: ParseContext<'_>,
+        budget: &mut ParseBudget,
+    ) -> ParseResult<StatusCode> {
         debug_assert!(!buf.is_empty(), "parse called with empty buf");
 
         // Loop to skip information status code headers (100 Continue, etc).
         loop {
             let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
                 match ctx.h1_max_headers {
-                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                    Some(cap) => smallvec![MaybeUninit::uninit(); header_scratch_capacity(cap, buf.len())],
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };
             let (len, status, reason, version, headers_len) = {
                 let mut headers: SmallVec<
                     [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
                 > = match ctx.h1_max_headers {
-                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                    Some(cap) => smallvec![MaybeUninit::uninit(); header_scratch_capacity(cap, buf.len())],
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };
                 trace!(bytes = buf.len(), "Response.parse");
@@ -1071,11 +1176,38 @@ impl Http1Transaction for Client {
                         }
                         let status = StatusCode::from_u16(res.code.expect("httparse completed"))?;
 
+                        // Only an ordinary informational head with no consumer can be
+                        // discarded here. Keep the parser's syntax, count, byte, and
+                        // header-name limits. Larger or folded heads use the usual path.
+                        if ctx.on_informational.is_none()
+                            && status.is_informational()
+                            && status != StatusCode::SWITCHING_PROTOCOLS
+                            && res.headers.len() <= DEFAULT_MAX_HEADERS
+                            && !ctx
+                                .h1_parser_config
+                                .obsolete_multiline_headers_in_responses_are_allowed()
+                        {
+                            record_header_indices(bytes, res.headers, &mut headers_indices)?;
+                            drop(headers);
+                            buf.advance(len);
+                            budget.consume(len);
+                            if buf.is_empty() || budget.exhausted() {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+
                         let reason = {
                             let reason = res.reason.expect("httparse completed");
-                            // Only save the reason phrase if it isn't the canonical reason
-                            if Some(reason) != status.canonical_reason() {
-                                Some(Bytes::copy_from_slice(reason.as_bytes()))
+                            // httparse substitutes an empty string for validated
+                            // phrases that contain opaque, non-ASCII bytes.
+                            let reason = if reason.is_empty() {
+                                Client::raw_reason_phrase(bytes)
+                            } else {
+                                reason.as_bytes()
+                            };
+                            if Some(reason) != status.canonical_reason().map(str::as_bytes) {
+                                Some(Bytes::copy_from_slice(reason))
                             } else {
                                 None
                             }
@@ -1133,7 +1265,9 @@ impl Http1Transaction for Client {
                 None
             };
 
-            headers.reserve(headers_len);
+            headers
+                .try_reserve(headers_len)
+                .map_err(|_| Parse::TooLarge)?;
             for header in &headers_indices[..headers_len] {
                 // SAFETY: array is valid up to `headers_len`
                 let header = unsafe { header.assume_init_ref() };
@@ -1154,7 +1288,7 @@ impl Http1Transaction for Client {
                 }
 
                 if let Some(header_case_map) = &mut header_case_map {
-                    header_case_map.append(&name, slice.slice(header.name.0..header.name.1));
+                    header_case_map.try_append(&name, slice.slice(header.name.0..header.name.1))?;
                 }
 
                 #[cfg(feature = "ffi")]
@@ -1162,7 +1296,9 @@ impl Http1Transaction for Client {
                     header_order.append(&name);
                 }
 
-                headers.append(name, value);
+                headers
+                    .try_append(name, value)
+                    .map_err(|_| Parse::TooLarge)?;
             }
 
             // https://tools.ietf.org/html/rfc7230#section-3.3.3
@@ -1170,6 +1306,13 @@ impl Http1Transaction for Client {
             // the exposed headers match the server-side decoder.
             if headers.contains_key(header::TRANSFER_ENCODING) {
                 headers.remove(header::CONTENT_LENGTH);
+                if let Some(case) = &mut header_case_map {
+                    case.remove(&header::CONTENT_LENGTH);
+                }
+                #[cfg(feature = "ffi")]
+                if let Some(order) = &mut header_order {
+                    order.remove(&header::CONTENT_LENGTH);
+                }
             }
 
             let mut extensions = http::Extensions::default();
@@ -1216,7 +1359,8 @@ impl Http1Transaction for Client {
 
             // Parsing a 1xx response could have consumed the buffer, check if
             // it is empty now...
-            if buf.is_empty() {
+            budget.consume(len);
+            if buf.is_empty() || budget.exhausted() {
                 return Ok(None);
             }
         }
@@ -1229,6 +1373,7 @@ impl Http1Transaction for Client {
             msg.body
         );
 
+        let version = outgoing_http1_version(msg.head.version)?;
         *msg.req_method = Some(msg.head.subject.0.clone());
 
         let body = Client::set_length(msg.head, msg.body);
@@ -1241,16 +1386,7 @@ impl Http1Transaction for Client {
         //TODO: add API to http::Uri to encode without std::fmt
         let _ = write!(FastWrite(dst), "{} ", msg.head.subject.1);
 
-        match msg.head.version {
-            Version::HTTP_10 => extend(dst, b"HTTP/1.0"),
-            Version::HTTP_11 => extend(dst, b"HTTP/1.1"),
-            Version::HTTP_2 => {
-                debug!("request with HTTP2 version coerced to HTTP/1.1");
-                extend(dst, b"HTTP/1.1");
-            }
-            #[allow(clippy::panic)]
-            other => panic!("unexpected request version: {other:?}"),
-        }
+        extend(dst, version);
         extend(dst, b"\r\n");
 
         if let Some(orig_headers) = msg.head.extensions.get::<HeaderCaseMap>() {
@@ -1284,6 +1420,20 @@ impl Http1Transaction for Client {
 
 #[cfg(feature = "client")]
 impl Client {
+    // Only called for a status line already validated by httparse. The
+    // multiple-spaces setting cannot affect this raw fallback in Hyper's
+    // parser config (it is not enabled); skip the version and code delimiters.
+    fn raw_reason_phrase(bytes: &[u8]) -> &[u8] {
+        let line = skip_empty_lines(bytes);
+        let end = line
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(line.len());
+        line.get(12..end)
+            .and_then(|reason| reason.strip_prefix(b" "))
+            .unwrap_or_default()
+    }
+
     /// Returns `Some(length, wants_upgrade)` if successful.
     ///
     /// Returns `None` if this message head should be skipped (like a 100 status).
@@ -1300,6 +1450,10 @@ impl Client {
         // 6. (irrelevant to Response)
         // 7. Read till EOF.
 
+        if *method == Some(Method::CONNECT) && inc.subject.is_success() {
+            return Ok(Some((DecodedLength::ZERO, true)));
+        }
+
         match inc.subject.as_u16() {
             101 => {
                 return Ok(Some((DecodedLength::ZERO, true)));
@@ -1314,11 +1468,6 @@ impl Client {
         match *method {
             Some(Method::HEAD) => {
                 return Ok(Some((DecodedLength::ZERO, false)));
-            }
-            Some(Method::CONNECT) => {
-                if let 200..=299 = inc.subject.as_u16() {
-                    return Ok(Some((DecodedLength::ZERO, true)));
-                }
             }
             Some(_) => {}
             None => {
@@ -1355,6 +1504,9 @@ impl Client {
             body
         } else {
             head.headers.remove(header::TRANSFER_ENCODING);
+            if headers::content_length_parse_all(&head.headers) != Some(0) {
+                head.headers.remove(header::CONTENT_LENGTH);
+            }
             return Encoder::length(0);
         };
 
@@ -1386,6 +1538,7 @@ impl Client {
             } else {
                 // HTTP/1.0 client requests without a content-length
                 // cannot have any body at all.
+                headers.remove(header::CONTENT_LENGTH);
                 Encoder::length(0)
             };
         }
@@ -1430,7 +1583,10 @@ impl Client {
                     // assume no body here. If you *must* send a body,
                     // set the headers explicitly.
                     match head.subject.0 {
-                        Method::GET | Method::HEAD | Method::CONNECT => Some(Encoder::length(0)),
+                        Method::GET | Method::HEAD | Method::CONNECT => {
+                            should_remove_con_len = true;
+                            Some(Encoder::length(0))
+                        }
                         _ => {
                             te.insert(HeaderValue::from_static("chunked"));
                             // A valid Content-Length would have taken precedence above.
@@ -1628,7 +1784,10 @@ fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
     }
 }
 
-pub(crate) fn write_headers_title_case(headers: &HeaderMap, dst: &mut Vec<u8>) {
+pub(crate) fn write_headers_title_case<'a>(
+    headers: impl IntoIterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    dst: &mut Vec<u8>,
+) {
     for (name, value) in headers {
         title_case(dst, name.as_str().as_bytes());
         extend(dst, b": ");
@@ -1637,7 +1796,10 @@ pub(crate) fn write_headers_title_case(headers: &HeaderMap, dst: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn write_headers(headers: &HeaderMap, dst: &mut Vec<u8>) {
+pub(crate) fn write_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    dst: &mut Vec<u8>,
+) {
     for (name, value) in headers {
         extend(dst, name.as_str().as_bytes());
         extend(dst, b": ");
@@ -1711,6 +1873,302 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "client")]
+    #[test]
+    fn audit_ignored_informational_preserves_cached_headers_and_parse_budget() {
+        let hints = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n";
+        let final_head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        let mut buf = BytesMut::from([hints, final_head, "body"].concat().as_str());
+        let mut cached_headers = Some(HeaderMap::with_capacity(4));
+        let mut method = Some(Method::GET);
+        let mut consume = |buf: &mut BytesMut, budget: &mut ParseBudget| {
+            let result = Client::parse_with_budget(
+                buf,
+                ParseContext {
+                    cached_headers: &mut cached_headers,
+                    req_method: &mut method,
+                    h1_parser_config: Default::default(),
+                    h1_max_headers: Some(1),
+                    h1_max_header_size: Some(hints.len()),
+                    preserve_header_case: true,
+                    #[cfg(feature = "ffi")]
+                    preserve_header_order: true,
+                    h09_responses: false,
+                    on_informational: &mut None,
+                },
+                budget,
+            );
+            (result.unwrap(), cached_headers.as_ref().map(HeaderMap::capacity))
+        };
+
+        let mut budget = ParseBudget::new();
+        budget.heads = 1;
+        let (waiting, capacity) = consume(&mut buf, &mut budget);
+        assert!(waiting.is_none());
+        assert!(budget.exhausted());
+        assert!(capacity.unwrap() >= 4);
+        assert_eq!(buf, [final_head, "body"].concat().as_str());
+
+        let (finished, _) = consume(&mut buf, &mut ParseBudget::new());
+        let finished = finished.unwrap();
+        assert_eq!(finished.head.subject, StatusCode::OK);
+        assert_eq!(finished.head.headers["content-length"], "4");
+        assert!(!finished.head.headers.contains_key("link"));
+        assert_eq!(buf, "body");
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn audit_informational_callback_and_switching_protocols_still_get_headers() {
+        let mut req = http::Request::new(());
+        let (send, receive) = std::sync::mpsc::channel();
+        crate::ext::on_informational(&mut req, move |head| {
+            send.send((head.status(), head.headers()["link"].clone())).unwrap();
+        });
+        let mut callback = req.extensions_mut().remove();
+        let mut buf = BytesMut::from(concat!(
+            "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n",
+            "next protocol",
+        ));
+        let head = Client::parse(
+            &mut buf,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut Some(Method::GET),
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h1_max_header_size: None,
+                preserve_header_case: true,
+                #[cfg(feature = "ffi")]
+                preserve_header_order: true,
+                h09_responses: false,
+                on_informational: &mut callback,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let (status, link) = receive.try_recv().unwrap();
+        assert_eq!(status, StatusCode::EARLY_HINTS);
+        assert_eq!(link, "</style.css>; rel=preload");
+        assert!(receive.try_recv().is_err());
+        assert!(head.wants_upgrade);
+        assert_eq!(head.head.headers["upgrade"], "example");
+        assert_eq!(buf, "next protocol");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn audit_http1_response_framing() {
+        fn encode(
+            status: StatusCode,
+            method: Method,
+            body: Option<BodyLength>,
+            length: Option<&'static str>,
+        ) -> (crate::Result<Encoder>, Vec<u8>) {
+            let mut head = MessageHead {
+                version: Version::HTTP_11,
+                subject: status,
+                ..Default::default()
+            };
+            if let Some(length) = length {
+                head.headers
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+            }
+            let mut bytes = Vec::new();
+            let result = Server::encode(
+                Encode {
+                    head: &mut head,
+                    body,
+                    keep_alive: true,
+                    req_method: &mut Some(method),
+                    title_case_headers: false,
+                    date_header: false,
+                },
+                &mut bytes,
+            );
+            (result, bytes)
+        }
+
+        // Inconsistent local response metadata is rejected before a head can be sent.
+        let (result, wire) = encode(
+            StatusCode::OK,
+            Method::GET,
+            Some(BodyLength::Known(3)),
+            Some("4"),
+        );
+        assert!(result.is_err());
+        assert!(wire.is_empty());
+
+        for (status, method, advertised, expected) in [
+            (
+                StatusCode::OK,
+                Method::GET,
+                Some("3"),
+                Some("content-length: 3"),
+            ),
+            (
+                StatusCode::OK,
+                Method::HEAD,
+                Some("12"),
+                Some("content-length: 12"),
+            ),
+            (
+                StatusCode::NOT_MODIFIED,
+                Method::GET,
+                Some("12"),
+                Some("content-length: 12"),
+            ),
+            (StatusCode::NOT_MODIFIED, Method::GET, None, None),
+            (StatusCode::NO_CONTENT, Method::HEAD, Some("12"), None),
+            (
+                StatusCode::SWITCHING_PROTOCOLS,
+                Method::GET,
+                Some("3"),
+                None,
+            ),
+            (
+                StatusCode::RESET_CONTENT,
+                Method::GET,
+                Some("3"),
+                Some("content-length: 0"),
+            ),
+        ] {
+            let body = (status != StatusCode::NOT_MODIFIED).then_some(BodyLength::Known(3));
+            let is_head = method == Method::HEAD;
+            let (result, wire) = encode(status, method, body, advertised);
+            assert_eq!(
+                result.unwrap().is_eof(),
+                status != StatusCode::OK || is_head
+            );
+            let wire = std::str::from_utf8(&wire).unwrap();
+            assert_eq!(
+                wire.split("\r\n")
+                    .find(|line| line.starts_with("content-length: ")),
+                expected
+            );
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn audit_http1_expect_list_members() {
+        assert!(has_expect_continue(b"test=\"a,b\", 100-CoNtInUe"));
+        assert!(has_expect_continue(b"100-continue, 100-continue"));
+        assert!(!has_expect_continue(b"test=\"a, 100-continue, b\""));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn audit_http1_host_authorities() {
+        let parse = |wire: &str| {
+            let mut wire = BytesMut::from(wire);
+            Server::parse(
+                &mut wire,
+                ParseContext {
+                    cached_headers: &mut None,
+                    req_method: &mut None,
+                    h1_parser_config: Default::default(),
+                    h1_max_headers: None,
+                    h1_max_header_size: None,
+                    preserve_header_case: false,
+                    #[cfg(feature = "ffi")]
+                    preserve_header_order: false,
+                    h09_responses: false,
+                    #[cfg(feature = "client")]
+                    on_informational: &mut None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for request in [
+            "GET / HTTP/1.0\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.test:8080\r\n\r\n",
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
+        ] {
+            parse(request);
+        }
+        for host in ["example.test:port", "a,b", "[::::]", "example.test/path"] {
+            assert!(!valid_host(&HeaderValue::from_str(host).unwrap(), &http::Uri::from_static("/"), &Method::GET));
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn audit_http1_zero_body_request_length() {
+        let mut head: RequestHead = MessageHead::default();
+        head.subject.0 = Method::POST;
+        head.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        assert!(Client::set_length(&mut head, None).is_eof());
+        assert_eq!(head.headers[header::CONTENT_LENGTH], "0");
+
+        // A canceled/suppressed outgoing body cannot advertise payload bytes.
+        head.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("12"));
+        assert!(Client::set_length(&mut head, None).is_eof());
+        assert!(!head.headers.contains_key(header::CONTENT_LENGTH));
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn audit_http1_connect_and_opaque_reason() {
+        for (method, expected_upgrade) in [(Method::CONNECT, true), (Method::GET, false)] {
+            let mut bytes = BytesMut::from(&b"HTTP/1.1 204 Caf\xe9\r\n\r\n"[..]);
+            let msg = Client::parse(
+                &mut bytes,
+                ParseContext {
+                    cached_headers: &mut None,
+                    req_method: &mut Some(method),
+                    h1_parser_config: Default::default(),
+                    h1_max_headers: None,
+                    h1_max_header_size: None,
+                    preserve_header_case: false,
+                    #[cfg(feature = "ffi")]
+                    preserve_header_order: false,
+                    h09_responses: false,
+                    on_informational: &mut None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(msg.wants_upgrade, expected_upgrade);
+            assert_eq!(msg.decode, DecodedLength::ZERO);
+            assert_eq!(
+                msg.head
+                    .extensions
+                    .get::<crate::ext::ReasonPhrase>()
+                    .unwrap()
+                    .as_bytes(),
+                b"Caf\xe9"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_http1_outgoing_versions() {
+        assert_eq!(
+            outgoing_http1_version(Version::HTTP_10).unwrap(),
+            b"HTTP/1.0"
+        );
+        assert_eq!(
+            outgoing_http1_version(Version::HTTP_11).unwrap(),
+            b"HTTP/1.1"
+        );
+        assert_eq!(
+            outgoing_http1_version(Version::HTTP_2).unwrap(),
+            b"HTTP/1.1"
+        );
+        assert!(outgoing_http1_version(Version::HTTP_09)
+            .unwrap_err()
+            .is_user());
+        assert!(outgoing_http1_version(Version::HTTP_3)
+            .unwrap_err()
+            .is_user());
+    }
+
     #[cfg(feature = "server")]
     #[test]
     fn test_parse_request() {
@@ -1744,6 +2202,7 @@ mod tests {
         assert_eq!(method, Some(crate::Method::GET));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_parse_response() {
         let _ = pretty_env_logger::try_init();
@@ -1791,6 +2250,7 @@ mod tests {
 
     const H09_RESPONSE: &str = "Baguettes are super delicious, don't you agree?";
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_parse_response_h09_allowed() {
         let _ = pretty_env_logger::try_init();
@@ -1815,6 +2275,7 @@ mod tests {
         assert_eq!(msg.head.headers.len(), 0);
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_parse_response_h09_rejected() {
         let _ = pretty_env_logger::try_init();
@@ -1839,6 +2300,7 @@ mod tests {
     const RESPONSE_WITH_WHITESPACE_BETWEEN_HEADER_NAME_AND_COLON: &str =
         "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Credentials : true\r\n\r\n";
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_parse_allow_response_with_spaces_before_colons() {
         use httparse::ParserConfig;
@@ -1868,6 +2330,7 @@ mod tests {
         assert_eq!(msg.head.headers["Access-Control-Allow-Credentials"], "true");
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_parse_reject_response_with_spaces_before_colons() {
         let _ = pretty_env_logger::try_init();
@@ -1888,6 +2351,7 @@ mod tests {
         Client::parse(&mut raw, ctx).unwrap_err();
     }
 
+    #[cfg(feature = "server")]
     const REQUEST_WITH_MULTIPLE_SPACES_IN_REQUEST_LINE: &str =
         "GET  /echo  HTTP/1.1\r\nHost: hyper.rs\r\n\r\n";
 
@@ -2034,6 +2498,7 @@ mod tests {
             parse(
                 "\
                  GET / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  \r\n\
                  "
             )
@@ -2045,6 +2510,7 @@ mod tests {
             parse(
                 "\
                  POST / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  \r\n\
                  "
             )
@@ -2057,6 +2523,7 @@ mod tests {
             parse(
                 "\
                  POST / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  transfer-encoding: chunked\r\n\
                  \r\n\
                  "
@@ -2069,6 +2536,7 @@ mod tests {
             parse(
                 "\
                  POST / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  transfer-encoding: gzip, chunked\r\n\
                  \r\n\
                  "
@@ -2081,6 +2549,7 @@ mod tests {
             parse(
                 "\
                  POST / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  transfer-encoding: gzip\r\n\
                  transfer-encoding: chunked\r\n\
                  \r\n\
@@ -2095,6 +2564,7 @@ mod tests {
             parse(
                 "\
                  POST / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  content-length: 10\r\n\
                  \r\n\
                  "
@@ -2107,6 +2577,7 @@ mod tests {
         let msg = parse(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              content-length: 10\r\n\
              transfer-encoding: chunked\r\n\
              \r\n\
@@ -2119,6 +2590,7 @@ mod tests {
         let msg = parse(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              transfer-encoding: chunked\r\n\
              content-length: 10\r\n\
              \r\n\
@@ -2131,6 +2603,7 @@ mod tests {
         let msg = parse(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              transfer-encoding: gzip\r\n\
              content-length: 10\r\n\
              transfer-encoding: chunked\r\n\
@@ -2144,6 +2617,7 @@ mod tests {
         let msg = parse(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              connection: keep-alive\r\n\
              content-length: 10\r\n\
              transfer-encoding: chunked\r\n\
@@ -2159,6 +2633,7 @@ mod tests {
             parse(
                 "\
                  POST / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  content-length: 10\r\n\
                  content-length: 10\r\n\
                  \r\n\
@@ -2172,6 +2647,7 @@ mod tests {
         parse_err(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              content-length: 10\r\n\
              content-length: 11\r\n\
              \r\n\
@@ -2183,6 +2659,7 @@ mod tests {
         parse_err(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              content-length: +10\r\n\
              \r\n\
              ",
@@ -2193,6 +2670,7 @@ mod tests {
         parse_err(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              transfer-encoding: gzip\r\n\
              \r\n\
              ",
@@ -2202,6 +2680,7 @@ mod tests {
         parse_err(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              transfer-encoding: chunked, gzip\r\n\
              \r\n\
              ",
@@ -2211,6 +2690,7 @@ mod tests {
         parse_err(
             "\
              POST / HTTP/1.1\r\n\
+             Host: example.test\r\n\
              transfer-encoding: chunked\r\n\
              transfer-encoding: afterlol\r\n\
              \r\n\
@@ -2243,6 +2723,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_decoder_response() {
         fn parse(s: &str) -> ParsedMessage<StatusCode> {
@@ -2614,6 +3095,7 @@ mod tests {
             !parse(
                 "\
                  GET / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  connection: close\r\n\
                  connection: keep-alive\r\n\
                  \r\n\
@@ -2627,6 +3109,7 @@ mod tests {
             !parse(
                 "\
                  GET / HTTP/1.1\r\n\
+                 Host: example.test\r\n\
                  connection: keep-alive\r\n\
                  connection: close\r\n\
                  \r\n\
@@ -2763,6 +3246,7 @@ mod tests {
         assert_eq!(unfold("obs\r\n fold\r\n\t line"), "obs fold line",);
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_client_request_encode_explicit_transfer_encoding_removes_content_length() {
         use crate::proto::BodyLength;
@@ -2823,6 +3307,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_client_request_encode_automatic_transfer_encoding_removes_content_length() {
         use crate::proto::BodyLength;
@@ -2875,6 +3360,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_client_request_encode_title_case() {
         use crate::proto::BodyLength;
@@ -2906,6 +3392,7 @@ mod tests {
         assert_eq!(vec, b"GET / HTTP/1.1\r\nContent-Length: 10\r\nContent-Type: application/json\r\n*-*: o_o\r\n\r\n".to_vec());
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_client_request_encode_orig_case() {
         use crate::proto::BodyLength;
@@ -2943,6 +3430,7 @@ mod tests {
                 .as_ref(),
         );
     }
+    #[cfg(feature = "client")]
     #[test]
     fn test_client_request_encode_orig_and_title_case() {
         use crate::proto::BodyLength;
@@ -3146,6 +3634,7 @@ mod tests {
         assert_eq!(&vec, &expected_response);
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn parse_header_htabs() {
         let mut bytes = BytesMut::from("HTTP/1.1 200 OK\r\nserver: hello\tworld\r\n\r\n");
@@ -3171,17 +3660,22 @@ mod tests {
         assert_eq!(parsed.head.headers["server"], "hello\tworld");
     }
 
-    #[cfg(feature = "server")]
     #[test]
     fn parse_too_large_headers() {
+        #[cfg(feature = "server")]
         fn gen_req_with_headers(num: usize) -> String {
-            let mut req = String::from("GET / HTTP/1.1\r\n");
-            for i in 0..num {
+            let mut req = if num == 0 {
+                String::from("GET / HTTP/1.0\r\n")
+            } else {
+                String::from("GET / HTTP/1.1\r\nHost: example.test\r\n")
+            };
+            for i in 0..num.saturating_sub(1) {
                 req.push_str(&format!("key{i}: val{i}\r\n"));
             }
             req.push_str("\r\n");
             req
         }
+        #[cfg(feature = "client")]
         fn gen_resp_with_headers(num: usize) -> String {
             let mut req = String::from("HTTP/1.1 200 OK\r\n");
             for i in 0..num {
@@ -3191,6 +3685,7 @@ mod tests {
             req
         }
         fn parse(max_headers: Option<usize>, gen_size: usize, should_success: bool) {
+            #[cfg(feature = "server")]
             {
                 // server side
                 let mut bytes = BytesMut::from(gen_req_with_headers(gen_size).as_str());
@@ -3216,6 +3711,7 @@ mod tests {
                     result.expect_err("parse should err");
                 }
             }
+            #[cfg(feature = "client")]
             {
                 // client side
                 let mut bytes = BytesMut::from(gen_resp_with_headers(gen_size).as_str());
@@ -3243,23 +3739,26 @@ mod tests {
             }
         }
 
-        // check generator
-        assert_eq!(
-            gen_req_with_headers(0),
-            String::from("GET / HTTP/1.1\r\n\r\n")
-        );
-        assert_eq!(
-            gen_req_with_headers(1),
-            String::from("GET / HTTP/1.1\r\nkey0: val0\r\n\r\n")
-        );
-        assert_eq!(
-            gen_req_with_headers(2),
-            String::from("GET / HTTP/1.1\r\nkey0: val0\r\nkey1: val1\r\n\r\n")
-        );
-        assert_eq!(
-            gen_req_with_headers(3),
-            String::from("GET / HTTP/1.1\r\nkey0: val0\r\nkey1: val1\r\nkey2: val2\r\n\r\n")
-        );
+        #[cfg(feature = "server")]
+        {
+            // check generator
+            assert_eq!(
+                gen_req_with_headers(0),
+                String::from("GET / HTTP/1.0\r\n\r\n")
+            );
+            assert_eq!(
+                gen_req_with_headers(1),
+                String::from("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            );
+            assert_eq!(
+                gen_req_with_headers(2),
+                String::from("GET / HTTP/1.1\r\nHost: example.test\r\nkey0: val0\r\n\r\n")
+            );
+            assert_eq!(
+                gen_req_with_headers(3),
+                String::from("GET / HTTP/1.1\r\nHost: example.test\r\nkey0: val0\r\nkey1: val1\r\n\r\n")
+            );
+        }
 
         // default max_headers is 100, so
         //
@@ -3377,7 +3876,7 @@ mod tests {
 
     #[test]
     fn test_is_complete_fast() {
-        let s = b"GET / HTTP/1.1\r\na: b\r\n\r\n";
+        let s = b"GET / HTTP/1.1\r\nHost: example.test\r\na: b\r\n\r\n";
         for n in 0..s.len() {
             assert!(is_complete_fast(s, n), "{:?}; {}", s, n);
         }
@@ -3385,13 +3884,13 @@ mod tests {
         for n in 0..s.len() {
             assert!(is_complete_fast(s, n));
         }
-        let s = b"GET / HTTP/1.1\r\na: b\n\r\n";
+        let s = b"GET / HTTP/1.1\r\nHost: example.test\r\na: b\n\r\n";
         for n in 0..s.len() {
             assert!(is_complete_fast(s, n), "{:?}; {}", s, n);
         }
 
         // Not
-        let s = b"GET / HTTP/1.1\r\na: b\r\n\r";
+        let s = b"GET / HTTP/1.1\r\nHost: example.test\r\na: b\r\n\r";
         for n in 0..s.len() {
             assert!(!is_complete_fast(s, n));
         }
@@ -3399,7 +3898,7 @@ mod tests {
         for n in 0..s.len() {
             assert!(!is_complete_fast(s, n));
         }
-        let s = b"GET / HTTP/1.1\r\na: b\n\r";
+        let s = b"GET / HTTP/1.1\r\nHost: example.test\r\na: b\n\r";
         for n in 0..s.len() {
             assert!(!is_complete_fast(s, n));
         }
@@ -3411,7 +3910,7 @@ mod tests {
         // The full parser (httparse) accepts a bare-LF line ending followed
         // by a CRLF blank line as the end of the head, so the partial-read
         // fast path must recognize it too.
-        let mut bytes = BytesMut::from("GET / HTTP/1.1\r\na: b\n\r\n");
+        let mut bytes = BytesMut::from("GET / HTTP/1.1\r\nHost: example.test\r\na: b\n\r\n");
         Server::parse(
             &mut bytes,
             ParseContext {
@@ -3432,6 +3931,7 @@ mod tests {
         .expect("parse complete");
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_write_headers_orig_case_empty_value() {
         let mut headers = HeaderMap::new();
@@ -3449,6 +3949,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn test_write_headers_orig_case_multiple_entries() {
         let mut headers = HeaderMap::new();
@@ -3469,7 +3970,7 @@ mod tests {
     #[cfg(feature = "nightly")]
     use test::Bencher;
 
-    #[cfg(feature = "nightly")]
+    #[cfg(all(feature = "nightly", feature = "server"))]
     #[bench]
     fn bench_parse_incoming(b: &mut Bencher) {
         let mut raw = BytesMut::from(
@@ -3532,7 +4033,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "nightly")]
+    #[cfg(all(feature = "nightly", feature = "server"))]
     #[bench]
     fn bench_parse_short(b: &mut Bencher) {
         let s = &b"GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"[..];
@@ -3574,7 +4075,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "nightly")]
+    #[cfg(all(feature = "nightly", feature = "server"))]
     #[bench]
     fn bench_server_encode_headers_preset(b: &mut Bencher) {
         use crate::proto::BodyLength;
@@ -3608,7 +4109,7 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "nightly")]
+    #[cfg(all(feature = "nightly", feature = "server"))]
     #[bench]
     fn bench_server_encode_no_headers(b: &mut Bencher) {
         use crate::proto::BodyLength;

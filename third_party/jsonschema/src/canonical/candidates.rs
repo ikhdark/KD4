@@ -1,5 +1,5 @@
 //! Instances worth trying against a node, for the questions a form alone cannot answer.
-use std::cell::Cell;
+use std::{cell::Cell, io, mem::size_of};
 
 use serde_json::{Number, Value};
 
@@ -25,10 +25,81 @@ const CANDIDATE_LENGTH: u64 = 64;
 /// The key a filler entry is given, where an object needs more of them than it requires.
 const FILLER_KEY: &str = "a";
 
-/// How many instances one walk may build. Depth and width bound a candidate on their own, but a
-/// node wide at every level multiplies them - 64 keys six levels down is a number of values no
-/// machine holds - so the walk also spends from one count and gives up where it runs out.
+/// A shared limit on schema and literal nodes visited during one candidate search.
 pub(crate) const NODES: u32 = 4_096;
+
+/// Maximum bytes copied from const/enum payloads in one search, including nested values.
+const LITERAL_BYTES: usize = 1 << 20;
+/// Check stack depth before recursively sizing or cloning a stored JSON literal.
+const LITERAL_DEPTH: u32 = 128;
+
+struct InstanceBudget<'a> {
+    nodes: &'a Cell<u32>,
+    literal_bytes: Cell<usize>,
+}
+
+impl InstanceBudget<'_> {
+    fn take_node(&self) -> Option<()> {
+        self.nodes.set(self.nodes.get().checked_sub(1)?);
+        Some(())
+    }
+
+    fn clone_literal(&self, value: &Value) -> Option<Value> {
+        let mut bytes = self.literal_bytes.get();
+        self.measure_literal(value, &mut bytes, LITERAL_DEPTH)?;
+        self.literal_bytes.set(bytes);
+        Some(value.clone())
+    }
+
+    fn measure_literal(&self, value: &Value, bytes: &mut usize, depth: u32) -> Option<()> {
+        self.take_node()?;
+        if depth == 0 {
+            return None;
+        }
+        spend_bytes(bytes, size_of::<Value>())?;
+        match value {
+            Value::String(text) => spend_bytes(bytes, text.len())?,
+            Value::Number(number) => {
+                // Number can own arbitrarily many digits even when serde_json's feature is enabled
+                // transitively. Count serialized bytes without allocating the serialized number.
+                serde_json::to_writer(ByteBudget(bytes), number).ok()?;
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.measure_literal(item, bytes, depth - 1)?;
+                }
+            }
+            Value::Object(items) => {
+                for (key, item) in items {
+                    spend_bytes(bytes, size_of::<String>())?;
+                    spend_bytes(bytes, key.len())?;
+                    self.measure_literal(item, bytes, depth - 1)?;
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
+        }
+        Some(())
+    }
+}
+
+fn spend_bytes(remaining: &mut usize, count: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(count)?;
+    Some(())
+}
+
+struct ByteBudget<'a>(&'a mut usize);
+
+impl io::Write for ByteBudget<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        spend_bytes(self.0, bytes.len())
+            .map(|()| bytes.len())
+            .ok_or_else(|| io::ErrorKind::WriteZero.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Names tried per seed before the next one. A leaf wanting more is answered by later seeds, or
 /// left undecided.
@@ -53,24 +124,67 @@ pub(crate) fn instances<'a>(
     budget: &Cell<u32>,
     ctx: &CanonicalizationContext,
 ) -> Vec<Value> {
-    if depth == 0 || budget.get() == 0 {
+    let budget = InstanceBudget {
+        nodes: budget,
+        literal_bytes: Cell::new(LITERAL_BYTES),
+    };
+    build_instances(node, target, depth, &budget, ctx, usize::MAX)
+}
+
+fn build_instances<'a>(
+    node: &'a Schema,
+    target: &dyn Fn(&str) -> Option<&'a Schema>,
+    depth: u32,
+    budget: &InstanceBudget<'_>,
+    ctx: &CanonicalizationContext,
+    limit: usize,
+) -> Vec<Value> {
+    if depth == 0 || budget.take_node().is_none() {
         return Vec::new();
     }
-    budget.set(budget.get() - 1);
-    match node.kind() {
+    let first = |schema: &'a Schema| {
+        build_instances(schema, target, depth - 1, budget, ctx, 1)
+            .into_iter()
+            .next()
+    };
+    let collect_branches = |branches: &'a [Schema]| {
+        let mut candidates = Vec::new();
+        for branch in branches {
+            let remaining = limit - candidates.len();
+            if remaining == 0 || budget.nodes.get() == 0 {
+                break;
+            }
+            candidates.extend(build_instances(
+                branch,
+                target,
+                depth - 1,
+                budget,
+                ctx,
+                remaining,
+            ));
+        }
+        candidates
+    };
+    let mut candidates = match node.kind() {
         // A pointer accepts what its target does, so the instances worth trying are the target's.
         SchemaKind::Reference(uri) => target(uri)
-            .map(|named| instances(named, target, depth - 1, budget, ctx))
+            .map(|named| build_instances(named, target, depth - 1, budget, ctx, limit))
             .unwrap_or_default(),
         SchemaKind::True => vec![Value::Null],
-        SchemaKind::Const(value) => vec![value.as_value().clone()],
+        SchemaKind::Const(value) => budget.clone_literal(value.as_value()).into_iter().collect(),
         SchemaKind::Enum(values) => values
             .as_slice()
             .iter()
-            .map(|value| value.as_value().clone())
+            .take_while(|_| {
+                budget.nodes.get() > 0 && budget.literal_bytes.get() >= size_of::<Value>()
+            })
+            .filter_map(|value| budget.clone_literal(value.as_value()))
+            .take(limit)
             .collect(),
-        SchemaKind::MultiType(set) => set.iter().map(shortest_instance).collect(),
-        SchemaKind::TypedGroup { body, .. } => instances(body, target, depth - 1, budget, ctx),
+        SchemaKind::MultiType(set) => set.iter().take(limit).map(shortest_instance).collect(),
+        SchemaKind::TypedGroup { body, .. } => {
+            build_instances(body, target, depth - 1, budget, ctx, limit)
+        }
         SchemaKind::String(leaf) => string_candidates(leaf.get()),
         SchemaKind::Integer(leaf) => {
             // An integer bound is stored as the first integer it admits.
@@ -105,22 +219,14 @@ pub(crate) fn instances<'a>(
             let demanded: Option<Vec<Value>> = leaf
                 .contains
                 .iter()
-                .map(|facet| {
-                    instances(&facet.schema, target, depth - 1, budget, ctx)
-                        .into_iter()
-                        .next()
-                })
+                .map(|facet| first(&facet.schema))
                 .collect();
             let Some(demanded) = demanded else {
                 return Vec::new();
             };
             let element = |index: usize| {
                 let schema = leaf.prefix.get(index).or(leaf.items.as_ref());
-                schema.map_or(Some(Value::Null), |schema| {
-                    instances(schema, target, depth - 1, budget, ctx)
-                        .into_iter()
-                        .next()
-                })
+                schema.map_or(Some(Value::Null), first)
             };
             // A prefix schema governs the index it names, so demanded elements sit past the whole
             // prefix rather than at the head.
@@ -161,11 +267,7 @@ pub(crate) fn instances<'a>(
                             .map(|(_, schema)| schema)
                     })
                     .or(leaf.additional.as_ref());
-                let Some(value) = governing.map_or(Some(Value::Null), |schema| {
-                    instances(schema, target, depth - 1, budget, ctx)
-                        .into_iter()
-                        .next()
-                }) else {
+                let Some(value) = governing.map_or(Some(Value::Null), first) else {
                     return Vec::new();
                 };
                 object.insert(key, value);
@@ -173,17 +275,14 @@ pub(crate) fn instances<'a>(
             vec![Value::Object(object)]
         }
         // A branch's values are worth trying against the whole: `admits_value` decides.
-        SchemaKind::AllOf(branches) | SchemaKind::AnyOf(branches) => branches
-            .as_slice()
-            .iter()
-            .flat_map(|branch| instances(branch, target, depth - 1, budget, ctx))
-            .collect(),
-        SchemaKind::OneOf(branches) => branches
-            .iter()
-            .flat_map(|branch| instances(branch, target, depth - 1, budget, ctx))
-            .collect(),
+        SchemaKind::AllOf(branches) | SchemaKind::AnyOf(branches) => {
+            collect_branches(branches.as_slice())
+        }
+        SchemaKind::OneOf(branches) => collect_branches(branches),
         SchemaKind::False | SchemaKind::Not(_) | SchemaKind::Raw(_) => Vec::new(),
-    }
+    };
+    candidates.truncate(limit);
+    candidates
 }
 
 /// Keys to build a candidate object out of: the ones the leaf demands, then names its constraints
@@ -351,5 +450,68 @@ fn shortest_instance(ty: JsonType) -> Value {
         JsonType::Integer | JsonType::Number => Value::Number(0.into()),
         JsonType::Array => Value::Array(Vec::new()),
         JsonType::Object => Value::Object(serde_json::Map::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        instances, CanonicalizationContext, Cell, ObjectLeaf, Schema, SchemaKind, Value, DEPTH,
+        LITERAL_BYTES, NODES,
+    };
+    use crate::{
+        canonical::ir::{AtLeastTwo, CanonicalJson, NonEmpty},
+        options::PatternEngineOptions,
+        Draft,
+    };
+
+    fn context() -> CanonicalizationContext {
+        CanonicalizationContext::new(Draft::Draft202012, PatternEngineOptions::default(), false)
+    }
+
+    fn enum_values(values: [Value; 2]) -> Schema {
+        Schema::new(SchemaKind::Enum(AtLeastTwo::Two(
+            values.map(|value| CanonicalJson::from_value(&value)),
+        )))
+    }
+
+    #[test]
+    fn first_only_search_does_not_visit_unused_enum_members() {
+        let schema = enum_values([json!("a"), json!("b")]);
+        let nodes = Cell::new(NODES);
+        let reference = Schema::new(SchemaKind::Reference("#/$defs/x".into()));
+        let object = Schema::new(SchemaKind::Object(
+            NonEmpty::new(ObjectLeaf {
+                required: vec!["left".into(), "right".into()],
+                additional: Some(reference.clone()),
+                ..ObjectLeaf::default()
+            })
+            .unwrap(),
+        ));
+        let target = |_: &str| Some(&schema);
+        let context = context();
+        let values = instances(&object, &target, DEPTH, &nodes, &context);
+        assert_eq!(values, [json!({"left": "a", "right": "a"})]);
+        // Object, then a reference, enum and single literal per required property.
+        assert_eq!(nodes.get(), NODES - 7);
+        assert_eq!(
+            instances(&reference, &target, DEPTH, &Cell::new(NODES), &context),
+            [json!("a"), json!("b")]
+        );
+    }
+
+    #[test]
+    fn literal_budget_counts_entries_and_shared_payload_bytes() {
+        let many = CanonicalJson::from_value(&json!([1, 2, 3]));
+        let constant = Schema::new(SchemaKind::Const(many));
+        let context = context();
+        assert!(instances(&constant, &|_| None, DEPTH, &Cell::new(4), &context).is_empty());
+
+        let payload = "a".repeat(LITERAL_BYTES / 2);
+        let schema = enum_values([json!({"a": payload}), json!({"b": payload})]);
+        let values = instances(&schema, &|_| None, DEPTH, &Cell::new(NODES), &context);
+        assert_eq!(values, [json!({"a": payload})]);
     }
 }

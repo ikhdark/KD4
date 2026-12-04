@@ -16,6 +16,8 @@ use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_protocol::schema_validation::DenyExternalSchemaRetrieval;
+use codex_protocol::schema_validation::check_input_schema;
 use codex_utils_path_uri::PathUri;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -271,17 +273,36 @@ impl PartialEq for PreparedOutputSchema {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn prepared_output_input_schema_budget() {
+    let schema = serde_json::json!({
+        "$defs": {"text": {"type": "string"}},
+        "$ref": "#/$defs/text"
+    });
+    let output = PreparedOutputSchema::prepare(schema).unwrap();
+    assert!(output.validator.is_valid(&serde_json::json!("caption")));
+    assert!(!output.validator.is_valid(&serde_json::json!(123)));
+    let oversized = serde_json::json!({"type": "string", "description": "a".repeat(4 * 1024 * 1024)});
+    assert!(PreparedOutputSchema::prepare(oversized)
+        .unwrap_err()
+        .contains("byte limit"));
+}
+
 impl PreparedOutputSchema {
     pub(crate) fn prepare(original: Value) -> Result<Arc<Self>, String> {
-        // Retrieval features are disabled: external refs cannot fetch data.
-        let validator = jsonschema::validator_for(&original).map_err(|error| {
-            format!(
-                "Invalid output schema at {} ({} at {}): {error}",
-                error.instance_path(),
-                error.kind().keyword(),
-                error.schema_path(),
-            )
-        })?;
+        check_input_schema(&original).map_err(|error| format!("Invalid output schema: {error}"))?;
+        let validator = jsonschema::options()
+            .with_retriever(DenyExternalSchemaRetrieval)
+            .build(&original)
+            .map_err(|error| {
+                format!(
+                    "Invalid output schema at {} ({} at {}): {error}",
+                    error.instance_path(),
+                    error.kind().keyword(),
+                    error.schema_path(),
+                )
+            })?;
         let request = Arc::new(crate::client_common::RequestOutputSchema::new(
             original.clone(),
             true,

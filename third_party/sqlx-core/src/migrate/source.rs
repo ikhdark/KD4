@@ -193,8 +193,13 @@ pub fn resolve_blocking_with_config(
             source: Some(e),
         })?;
 
-        let entry_path = entry.path();
+        let file_name = entry.file_name();
+        if !file_name.as_encoded_bytes().ends_with(b".sql") {
+            continue;
+        }
 
+        let entry_path = entry.path();
+        // Follow symlinks for SQL candidates, but do not inspect ignored directory entries.
         let metadata = fs::metadata(&entry_path).map_err(|e| ResolveError {
             message: format!(
                 "error getting metadata of migration path {}",
@@ -204,63 +209,42 @@ pub fn resolve_blocking_with_config(
         })?;
 
         if !metadata.is_file() {
-            // not a file; ignore
             continue;
         }
 
-        let file_name = entry.file_name();
-        // This is arguably the wrong choice,
-        // but it really only matters for parsing the version and description.
-        //
-        // Using `.to_str()` and returning an error if the filename is not UTF-8
-        // would be a breaking change.
+        // Keep supporting filenames with non-UTF-8 descriptions.
         let file_name = file_name.to_string_lossy();
+        let parsed = file_name.split_once('_').and_then(|(prefix, description)| {
+            let version = prefix.parse::<i64>().ok().filter(|version| *version > 0)?;
+            let migration_type = MigrationType::from_filename(description);
+            let description = description.strip_suffix(migration_type.suffix())?;
+            Some((version, migration_type, description))
+        });
 
-        let parts = file_name.splitn(2, '_').collect::<Vec<_>>();
-
-        if parts.len() != 2 || !parts[1].ends_with(".sql") {
-            // A `.sql` file that doesn't parse is usually a migration that was named
-            // incorrectly, so erroring is more useful than skipping it without a word.
-            // Projects that keep other SQL scripts here can opt out.
-            if file_name.ends_with(".sql") {
-                match config.unrecognized_sql_files {
-                    UnrecognizedSqlFiles::Error => {
-                        return Err(ResolveError {
-                            message: format!(
-                                "error parsing migration filename {file_name:?}; \
-                                 expected the format `<VERSION>_<DESCRIPTION>.sql` \
-                                 (e.g. `01_foo.sql`)"
-                            ),
-                            source: None,
-                        });
-                    }
-                    UnrecognizedSqlFiles::Warn => {
-                        tracing::warn!(
-                            "skipping {file_name:?}: not of the format \
-                             `<VERSION>_<DESCRIPTION>.sql` (e.g. `01_foo.sql`)"
-                        );
-                    }
-                    UnrecognizedSqlFiles::Ignore => {}
+        let Some((version, migration_type, description)) = parsed else {
+            match config.unrecognized_sql_files {
+                UnrecognizedSqlFiles::Error => {
+                    return Err(ResolveError {
+                        message: format!(
+                            "error parsing migration filename {file_name:?}; \
+                             expected the format `<VERSION>_<DESCRIPTION>.sql` with a positive \
+                             integer version (e.g. `01_foo.sql`)"
+                        ),
+                        source: None,
+                    });
                 }
+                UnrecognizedSqlFiles::Warn => {
+                    tracing::warn!(
+                        "skipping {file_name:?}: not of the format \
+                         `<VERSION>_<DESCRIPTION>.sql` with a positive integer version \
+                         (e.g. `01_foo.sql`)"
+                    );
+                }
+                UnrecognizedSqlFiles::Ignore => {}
             }
-
-            // not of the format: <VERSION>_<DESCRIPTION>.<REVERSIBLE_DIRECTION>.sql; ignore
             continue;
-        }
-
-        let version: i64 = parts[0].parse()
-            .map_err(|_e| ResolveError {
-                message: format!("error parsing migration filename {file_name:?}; expected integer version prefix (e.g. `01_foo.sql`)"),
-                source: None,
-            })?;
-
-        let migration_type = MigrationType::from_filename(parts[1]);
-
-        // remove the `.sql` and replace `_` with ` `
-        let description = parts[1]
-            .trim_end_matches(migration_type.suffix())
-            .replace('_', " ")
-            .to_owned();
+        };
+        let description = description.replace('_', " ");
 
         let sql = fs::read_to_string(&entry_path).map_err(|e| ResolveError {
             message: format!(
@@ -337,36 +321,100 @@ fn checksum_with_ignored_chars() {
     assert_eq!(digest_ignored, digest_stripped);
 }
 
+const INVALID_NAMES: &[&str] = &[
+    "schema.sql",
+    "schema_dump.sql",
+    "_name.sql",
+    "9223372036854775808_name.sql",
+    "-1_name.sql",
+    "0_name.sql",
+];
+
 #[test]
-fn resolve_errors_on_sql_file_without_version_prefix() {
+fn resolve_errors_on_each_invalid_sql_filename() {
+    for name in INVALID_NAMES {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), "SELECT 1;").unwrap();
+
+        let error = resolve_blocking(dir.path()).unwrap_err();
+        assert!(
+            error.to_string().contains(name),
+            "error should name the offending file {name}, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn resolve_can_skip_invalid_sql_filenames() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("schema.sql"), "create table foo();").unwrap();
+    for name in INVALID_NAMES {
+        fs::write(dir.path().join(name), "SELECT 1;").unwrap();
+    }
+    for name in ["1_foo.sql", "9223372036854775807_bar.sql"] {
+        fs::write(dir.path().join(name), "SELECT 1;").unwrap();
+    }
 
-    let error = resolve_blocking(dir.path())
-        .expect_err("expected an error for a `.sql` file with no version prefix");
+    for behavior in [UnrecognizedSqlFiles::Warn, UnrecognizedSqlFiles::Ignore] {
+        let mut config = ResolveConfig::new();
+        config.unrecognized_sql_files(behavior);
 
-    assert!(
-        error.to_string().contains("schema.sql"),
-        "error should name the offending file, got: {error}"
+        let migrations = resolve_blocking_with_config(dir.path(), &config).unwrap();
+        let versions: Vec<_> = migrations.into_iter().map(|(m, _)| m.version).collect();
+        assert_eq!(versions, [1, i64::MAX]);
+    }
+}
+
+#[test]
+fn resolve_keeps_repeated_suffixes_in_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "1_daily_report.sql.sql",
+        "2_daily_report.up.sql.up.sql",
+        "2_daily_report.down.sql.down.sql",
+        "3_daily_report.sql",
+    ] {
+        fs::write(dir.path().join(name), "SELECT 1;").unwrap();
+    }
+
+    let migrations = resolve_blocking(dir.path()).unwrap();
+    let descriptions: Vec<_> = migrations
+        .iter()
+        .map(|(m, _)| (m.description.as_ref(), m.migration_type))
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            ("daily report.sql", MigrationType::Simple),
+            ("daily report.up.sql", MigrationType::ReversibleUp),
+            ("daily report.down.sql", MigrationType::ReversibleDown),
+            ("daily report", MigrationType::Simple),
+        ],
     );
 }
 
 #[test]
-fn resolve_can_opt_out_of_erroring_on_unparseable_sql_file() {
-    for behavior in [UnrecognizedSqlFiles::Warn, UnrecognizedSqlFiles::Ignore] {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("schema.sql"), "create table foo();").unwrap();
-        fs::write(dir.path().join("1_foo.sql"), "create table foo();").unwrap();
+fn resolve_does_not_ignore_invalid_sql_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("1_invalid.sql"), [0xff]).unwrap();
+    let mut config = ResolveConfig::new();
+    config.unrecognized_sql_files(UnrecognizedSqlFiles::Ignore);
+    let error = resolve_blocking_with_config(dir.path(), &config).unwrap_err();
+    assert_eq!(error.source.unwrap().kind(), io::ErrorKind::InvalidData);
+}
 
-        let mut config = ResolveConfig::new();
-        config.unrecognized_sql_files(behavior);
+#[cfg(windows)]
+#[test]
+fn resolve_ignores_non_sql_entries_before_following_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-target");
+    std::os::windows::fs::symlink_file(&missing, dir.path().join("README.md")).unwrap();
+    fs::write(dir.path().join("1_foo.sql"), "SELECT 1;").unwrap();
+    assert_eq!(resolve_blocking(dir.path()).unwrap().len(), 1);
 
-        let migrations = resolve_blocking_with_config(dir.path(), &config)
-            .unwrap_or_else(|e| panic!("expected {behavior:?} to skip `schema.sql`, got: {e}"));
-
-        assert_eq!(migrations.len(), 1);
-        assert_eq!(migrations[0].0.version, 1);
-    }
+    // SQL candidates still follow symlinks and report real filesystem errors.
+    std::os::windows::fs::symlink_file(&missing, dir.path().join("2_actual.sql")).unwrap();
+    let error = resolve_blocking(dir.path()).unwrap_err();
+    assert_eq!(error.source.unwrap().kind(), io::ErrorKind::NotFound);
 }
 
 #[test]

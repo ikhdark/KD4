@@ -312,7 +312,7 @@ pub trait MakeWriterExt<'a>: MakeWriter<'a> {
     ///     .with_max_level(Level::DEBUG)
     ///     .with_min_level(Level::INFO)
     ///     // Write the `WARN` and `ERROR` levels to stderr.
-    ///     .and(std::io::stderr.with_min_level(Level::WARN));
+    ///     .and(std::io::stderr.with_max_level(Level::WARN));
     ///
     /// tracing_subscriber::fmt().with_writer(mk_writer).init();
     /// ```
@@ -637,6 +637,11 @@ pub struct OrElse<A, B> {
 ///
 /// This is returned by the [`MakeWriterExt::and`] method. See the method
 /// documentation for details.
+///
+/// A successful write delivers all input bytes to both outputs. Both outputs
+/// are attempted even if one fails. Writes are not atomic across outputs: on
+/// error, either may have received some or all of the bytes, so retrying the
+/// same input after an error can duplicate output.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Tee<A, B> {
     a: A,
@@ -742,7 +747,9 @@ impl<'a> MakeWriter<'a> for TestWriter {
     type Writer = Self;
 
     fn make_writer(&'a self) -> Self::Writer {
-        Self::default()
+        Self {
+            use_stderr: self.use_stderr,
+        }
     }
 }
 
@@ -1083,8 +1090,8 @@ where
 {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let (a, b) = impl_tee!(self.write(buf));
-        Ok(std::cmp::max(a, b))
+        self.write_all(buf)?;
+        Ok(buf.len())
     }
 
     #[inline]
@@ -1095,8 +1102,15 @@ where
 
     #[inline]
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let (a, b) = impl_tee!(self.write_vectored(bufs));
-        Ok(std::cmp::max(a, b))
+        let len = bufs
+            .iter()
+            .try_fold(0usize, |len, buf| len.checked_add(buf.len()))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let a = write_all_vectored(&mut self.a, bufs);
+        let b = write_all_vectored(&mut self.b, bufs);
+        a?;
+        b?;
+        Ok(len)
     }
 
     #[inline]
@@ -1110,6 +1124,48 @@ where
         impl_tee!(self.write_fmt(fmt));
         Ok(())
     }
+}
+
+// Like Write::write_all, but keep using the sink's vectored implementation
+// on short writes. Use a one-element vector to finish a partially written
+// slice, avoiding an allocation to adjust the caller's slice descriptors.
+fn write_all_vectored<W: Write>(writer: &mut W, mut bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+    fn write_nonempty<W: Write>(writer: &mut W, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        loop {
+            match writer.write_vectored(bufs) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Err(ref error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
+    while let Some((first, rest)) = bufs.split_first() {
+        if first.is_empty() {
+            bufs = rest;
+            continue;
+        }
+
+        let mut n = write_nonempty(writer, bufs)?;
+        while let Some((first, rest)) = bufs.split_first() {
+            if n == 0 {
+                break;
+            }
+            if n < first.len() {
+                let mut remaining = &first[n..];
+                while !remaining.is_empty() {
+                    let prefix = [io::IoSlice::new(remaining)];
+                    let n = write_nonempty(writer, &prefix)?;
+                    remaining = &remaining[n..];
+                }
+                bufs = rest;
+                break;
+            }
+            n -= first.len();
+            bufs = rest;
+        }
+    }
+    Ok(())
 }
 
 // === impl OrElse ===
@@ -1225,10 +1281,10 @@ mod test {
     use crate::fmt::format::Format;
     use crate::fmt::test::{MockMakeWriter, MockWriter};
     use crate::fmt::Subscriber;
-    use alloc::vec::Vec;
+    use alloc::{collections::VecDeque, vec::Vec};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::{dbg, format, println};
+    use std::{format, println};
     use tracing::{debug, error, info, trace, warn, Level};
     use tracing_core::dispatcher::{self, Dispatch};
 
@@ -1259,14 +1315,184 @@ mod test {
 
     fn has_lines(buf: &Mutex<Vec<u8>>, msgs: &[(tracing::Level, &str)]) {
         let actual = String::from_utf8(buf.try_lock().unwrap().to_vec()).unwrap();
-        let mut expected_lines = msgs.iter();
-        for line in actual.lines() {
-            let line = dbg!(line).trim();
-            let (level, msg) = expected_lines
-                .next()
-                .unwrap_or_else(|| panic!("expected no more lines, but got: {:?}", line));
+        let mut actual_lines = actual.lines().map(str::trim);
+        for (level, msg) in msgs {
             let expected = format!("{} {}: {}", level, module_path!(), msg);
-            assert_eq!(line, expected.as_str());
+            assert_eq!(actual_lines.next(), Some(expected.as_str()));
+        }
+        assert_eq!(actual_lines.next(), None);
+    }
+
+    #[test]
+    fn has_lines_checks_both_sequences() {
+        let expected = [(Level::INFO, "first"), (Level::INFO, "second")];
+        let first = format!(" INFO {}: first\n", module_path!());
+        let second = format!(" INFO {}: second\n", module_path!());
+        let exact = format!("{}{}", first, second);
+        has_lines(&Mutex::new(exact.as_bytes().to_vec()), &expected);
+
+        for bad in [
+            String::new(),
+            first.clone(),
+            format!("{}{}", exact, second),
+            format!("{}{}", first, first),
+        ] {
+            let invalid = Mutex::new(bad.into_bytes());
+            assert!(std::panic::catch_unwind(|| has_lines(&invalid, &expected)).is_err());
+        }
+    }
+
+    #[test]
+    fn test_writer_preserves_output_stream() {
+        // libtest merges captured print!/eprint! output; observe the two real
+        // streams separately in a child running the same test binary.
+        let child = concat!(module_path!(), "::test_writer_stream_child");
+        let child = child.split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", child, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for (wanted, other, marker) in [
+            (&stdout, &stderr, "factory stdout marker"),
+            (&stderr, &stdout, "factory stderr marker"),
+            (&stdout, &stderr, "formatted stdout marker"),
+            (&stderr, &stdout, "formatted stderr marker"),
+        ] {
+            assert!(
+                wanted.contains(marker),
+                "missing {:?}: {:?}",
+                marker,
+                wanted
+            );
+            assert!(
+                !other.contains(marker),
+                "misrouted {:?}: {:?}",
+                marker,
+                other
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for test_writer_preserves_output_stream"]
+    fn test_writer_stream_child() {
+        let stdout = TestWriter::new();
+        let stderr = TestWriter::with_stderr();
+        stdout
+            .make_writer()
+            .write_all(b"factory stdout marker\n")
+            .unwrap();
+        stderr
+            .make_writer()
+            .write_all(b"factory stderr marker\n")
+            .unwrap();
+
+        let stdout = Subscriber::builder().with_writer(stdout).finish();
+        tracing::subscriber::with_default(stdout, || error!("formatted stdout marker"));
+        let stderr = Subscriber::builder().with_writer(stderr).finish();
+        tracing::subscriber::with_default(stderr, || error!("formatted stderr marker"));
+    }
+
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+        scripted: VecDeque<io::Result<usize>>,
+        scalar_calls: usize,
+    }
+
+    impl ShortWriter {
+        fn new(limit: usize, scripted: impl IntoIterator<Item = io::Result<usize>>) -> Self {
+            Self {
+                bytes: Vec::new(),
+                limit,
+                scripted: scripted.into_iter().collect(),
+                scalar_calls: 0,
+            }
+        }
+
+        fn next_limit(&mut self) -> io::Result<usize> {
+            self.scripted.pop_front().unwrap_or(Ok(self.limit))
+        }
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.scalar_calls += 1;
+            let n = self.next_limit()?.min(buf.len());
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            let mut remaining = self.next_limit()?;
+            let start = self.bytes.len();
+            for buf in bufs {
+                let n = remaining.min(buf.len());
+                self.bytes.extend_from_slice(&buf[..n]);
+                remaining -= n;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            Ok(self.bytes.len() - start)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tee_retries_short_writes_on_each_sink() {
+        let input = b"abcdefghi";
+        let mut tee = Tee::new(
+            ShortWriter::new(2, [Err(io::ErrorKind::Interrupted.into())]),
+            ShortWriter::new(5, []),
+        );
+        assert_eq!(tee.write(input).unwrap(), input.len());
+        assert_eq!(tee.a.bytes, input);
+        assert_eq!(tee.b.bytes, input);
+    }
+
+    #[test]
+    fn tee_retries_short_vectored_writes_on_each_sink() {
+        let bufs: [&[u8]; 6] = [b"", b"abc", b"", b"defg", b"hi", b""];
+        let bufs = bufs.map(io::IoSlice::new);
+        let mut tee = Tee::new(
+            ShortWriter::new(2, [Err(io::ErrorKind::Interrupted.into())]),
+            ShortWriter::new(5, []),
+        );
+        assert_eq!(tee.write_vectored(&bufs).unwrap(), 9);
+        assert_eq!(tee.write_vectored(&[io::IoSlice::new(b"")]).unwrap(), 0);
+        assert_eq!(tee.a.bytes, b"abcdefghi");
+        assert_eq!(tee.b.bytes, b"abcdefghi");
+        assert_eq!(tee.a.scalar_calls + tee.b.scalar_calls, 0);
+    }
+
+    #[test]
+    fn tee_reports_progress_failures_and_attempts_both_sinks() {
+        for vectored in [false, true] {
+            for failure in [Ok(0), Err(io::ErrorKind::BrokenPipe.into())] {
+                let expected = failure
+                    .as_ref()
+                    .err()
+                    .map_or(io::ErrorKind::WriteZero, io::Error::kind);
+                let mut tee = Tee::new(
+                    ShortWriter::new(2, [Ok(2), failure]),
+                    ShortWriter::new(4, []),
+                );
+                let result = if vectored {
+                    tee.write_vectored(&[io::IoSlice::new(b"abc"), io::IoSlice::new(b"def")])
+                } else {
+                    tee.write(b"abcdef")
+                };
+                assert_eq!(result.unwrap_err().kind(), expected);
+                assert_eq!(tee.a.bytes, b"ab");
+                assert_eq!(tee.b.bytes, b"abcdef");
+            }
         }
     }
 
@@ -1294,6 +1520,31 @@ mod test {
         let make_writer = Mutex::new(writer);
         let msg = "my mutex writer error";
         test_writer(make_writer, msg, &buf);
+    }
+
+    #[test]
+    fn documented_level_routing() {
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let make_writer = MockMakeWriter::new(stdout.clone())
+            .with_max_level(Level::DEBUG)
+            .with_min_level(Level::INFO)
+            .and(MockMakeWriter::new(stderr.clone()).with_max_level(Level::WARN));
+        let subscriber = Subscriber::builder()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(make_writer)
+            .with_max_level(Level::TRACE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            trace!("trace");
+            debug!("debug");
+            info!("info");
+            warn!("warn");
+            error!("error");
+        });
+        has_lines(&stdout, &[(Level::DEBUG, "debug"), (Level::INFO, "info")]);
+        has_lines(&stderr, &[(Level::WARN, "warn"), (Level::ERROR, "error")]);
     }
 
     #[test]

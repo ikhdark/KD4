@@ -17,7 +17,9 @@ include = [
     "Cargo.toml",
     "LICENSE-APACHE",
     "LICENSE-MIT",
-    "src/**/*.rs"
+    "src/**/*.rs",
+    "tests/audit_connector.rs",
+    "tests/audit_h3.rs",
 ]
 
 [package.metadata.docs.rs]
@@ -67,7 +69,7 @@ json = ["dep:serde", "dep:serde_json"]
 
 multipart = ["dep:mime_guess", "dep:futures-util"]
 
-hickory-dns = ["dep:hickory-resolver", "dep:once_cell"]
+hickory-dns = ["dep:hickory-resolver", "dep:once_cell", "tokio/sync"]
 
 stream = ["tokio/fs", "dep:futures-util", "dep:tokio-util", "dep:wasm-streams"]
 
@@ -155,7 +157,7 @@ hickory-resolver = { version = "0.26", optional = true, features = ["tokio"] }
 once_cell = { version = "1.18", optional = true }
 
 # HTTP/3 experimental support
-h3 = { version = "0.0.8", optional = true }
+h3 = { version = "0.0.8", optional = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = { version = "0.0.10", optional = true }
 quinn = { version = "0.11.1", default-features = false, features = ["runtime-tokio"], optional = true }
 futures-channel = { version = "0.3", optional = true }
@@ -190,6 +192,7 @@ features = [
     "RequestInit",
     "RequestMode",
     "Response",
+    "ResponseType",
     "Window",
     "FormData",
     "Blob",

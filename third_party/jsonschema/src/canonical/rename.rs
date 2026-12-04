@@ -255,8 +255,13 @@ pub(crate) fn reconcile(
         // The greater body gives way, so the choice is the pair's and not the caller's.
         pending.push((Arc::clone(uri), ours > theirs));
     }
-    // Renaming one key changes every body that refers to it, so those keys now differ between the
-    // sides too and take fresh names of their own. Following the references back settles which.
+    if pending.is_empty() {
+        return Some(renames);
+    }
+    // A holder with a counterpart now disagrees with that counterpart. A unique
+    // holder can keep its name, including when it names an external resource.
+    let left_referrers = shared_referrers(left, right);
+    let right_referrers = shared_referrers(right, left);
     while let Some((uri, on_left)) = pending.pop() {
         // A name the document does not declare privately names a resource, which no side may
         // rename - the same reason a disagreement over one is refused above.
@@ -278,11 +283,13 @@ pub(crate) fn reconcile(
             .expect("more suffixes than names to avoid");
         used.insert(Arc::clone(&fresh));
         side.insert(Arc::clone(&uri), fresh);
-        let map = if on_left { left } else { right };
-        for (holder, body) in map {
-            if refers_to(body, &uri) {
-                pending.push((Arc::clone(holder), on_left));
-            }
+        let referrers = if on_left {
+            &left_referrers
+        } else {
+            &right_referrers
+        };
+        for holder in referrers.get(&uri).into_iter().flatten() {
+            pending.push((Arc::clone(holder), on_left));
         }
     }
     Some(renames)
@@ -306,11 +313,29 @@ pub(crate) fn rename_keys(
         .collect()
 }
 
-/// Whether `schema` names `uri` anywhere inside it.
-fn refers_to(schema: &Schema, uri: &str) -> bool {
+/// Reverse reference edges for holders whose names may collide when combined.
+fn shared_referrers(
+    map: &DefinitionMap,
+    opposite: &DefinitionMap,
+) -> AHashMap<Arc<str>, Vec<Arc<str>>> {
+    let mut referrers: AHashMap<Arc<str>, Vec<Arc<str>>> = AHashMap::new();
     let mut found = Vec::new();
-    emptiness::collect_classified_references(schema, emptiness::Position::InPlace, &mut found);
-    found.iter().any(|(named, _)| named.as_ref() == uri)
+    for (holder, body) in map {
+        if opposite.contains_key(holder) {
+            emptiness::collect_classified_references(
+                body,
+                emptiness::Position::InPlace,
+                &mut found,
+            );
+            for (named, _) in found.drain(..) {
+                referrers
+                    .entry(Arc::clone(named))
+                    .or_default()
+                    .push(Arc::clone(holder));
+            }
+        }
+    }
+    referrers
 }
 
 /// Violations are held sorted, and a fresh name orders differently from the one it replaces.

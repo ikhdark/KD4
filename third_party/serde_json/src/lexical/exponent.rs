@@ -2,17 +2,10 @@
 
 //! Utilities to calculate exponents.
 
-/// Convert usize into i32 without overflow.
-///
-/// This is needed to ensure when adjusting the exponent relative to
-/// the mantissa we do not overflow for comically-long exponents.
+/// Clamp the combined exponent and digit offset, after any cancellation.
 #[inline]
-fn into_i32(value: usize) -> i32 {
-    if value > i32::MAX as usize {
-        i32::MAX
-    } else {
-        value as i32
-    }
+fn clamp_exponent(exponent: i128) -> i32 {
+    exponent.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
 }
 
 // EXPONENT CALCULATION
@@ -26,13 +19,12 @@ pub(crate) fn scientific_exponent(
     integer_digits: usize,
     fraction_start: usize,
 ) -> i32 {
-    if integer_digits == 0 {
-        let fraction_start = into_i32(fraction_start);
-        exponent.saturating_sub(fraction_start).saturating_sub(1)
+    let shift = if integer_digits == 0 {
+        -(fraction_start as i128) - 1
     } else {
-        let integer_shift = into_i32(integer_digits - 1);
-        exponent.saturating_add(integer_shift)
-    }
+        integer_digits as i128 - 1
+    };
+    clamp_exponent(i128::from(exponent) + shift)
 }
 
 // Calculate the mantissa exponent without overflow.
@@ -42,9 +34,25 @@ pub(crate) fn scientific_exponent(
 // to calculate the scaling factor for the mantissa from a raw exponent.
 #[inline]
 pub(crate) fn mantissa_exponent(exponent: i32, fraction_digits: usize, truncated: usize) -> i32 {
-    if fraction_digits > truncated {
-        exponent.saturating_sub(into_i32(fraction_digits - truncated))
-    } else {
-        exponent.saturating_add(into_i32(truncated - fraction_digits))
+    clamp_exponent(i128::from(exponent) + truncated as i128 - fraction_digits as i128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mantissa_exponent, scientific_exponent};
+
+    #[test]
+    fn exponent_offsets_cancel_before_clamping() {
+        let max = i32::MAX as usize;
+        assert_eq!(mantissa_exponent(i32::MAX, max + 1, 0), -1);
+        assert_eq!(mantissa_exponent(i32::MIN, 0, max + 1), 0);
+        assert_eq!(scientific_exponent(-i32::MAX, max + 2, 0), 1);
+        assert_eq!(scientific_exponent(i32::MAX, 0, max + 1), -2);
+
+        assert_eq!(mantissa_exponent(i32::MAX, 0, usize::MAX), i32::MAX);
+        assert_eq!(mantissa_exponent(i32::MIN, usize::MAX, 0), i32::MIN);
+        assert_eq!(mantissa_exponent(17, usize::MAX, usize::MAX), 17);
+        assert_eq!(scientific_exponent(i32::MAX, usize::MAX, 0), i32::MAX);
+        assert_eq!(scientific_exponent(i32::MIN, 0, usize::MAX), i32::MIN);
     }
 }

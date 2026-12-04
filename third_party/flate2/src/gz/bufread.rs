@@ -494,7 +494,7 @@ mod test {
 
         output.clear();
         assert_eq!(
-            decoder.read(&mut output).unwrap(),
+            decoder.read(&mut [0; 1]).unwrap(),
             0,
             "subsequent read of decoder returns 0, but inner reader can return additional data"
         );
