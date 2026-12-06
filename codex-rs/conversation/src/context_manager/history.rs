@@ -481,9 +481,6 @@ pub struct ContextManager {
     /// Snapshots share the vector until a caller needs to mutate it, avoiding
     /// deep copies while session state is locked.
     items: Arc<Vec<ResponseItem>>,
-    /// Positions of retained evidence advice in this exact raw history.
-    /// Shared snapshots keep their own index across append or replacement.
-    evidence_advisory_items: Arc<Vec<usize>>,
     /// Bumped whenever history is rewritten, such as compaction or rollback.
     history_version: u64,
     projection_revision: u64,
@@ -527,21 +524,10 @@ pub struct ContextManager {
     pressure_reasoning_retirement: bool,
 }
 
-fn evidence_advisory_text(item: &ResponseItem) -> Option<&str> {
-    let ResponseItem::Message { role, content, .. } = item else {
-        return None;
-    };
-    let [ContentItem::InputText { text }] = content.as_slice() else {
-        return None;
-    };
-    (role == "developer" && text.starts_with("<evidence_memory_advisory id=\"")).then_some(text.as_str())
-}
-
 impl ContextManager {
     pub fn new() -> Self {
         Self {
             items: Arc::new(Vec::new()),
-            evidence_advisory_items: Arc::default(),
             history_version: 0,
             projection_revision: 0,
             tool_history: Arc::new(ToolHistoryState::default()),
@@ -738,12 +724,6 @@ impl ContextManager {
             self.tool_result_token_counts = Arc::new(StdMutex::new(counts));
         }
         let append_start = self.items.len();
-        let mut advisory_positions = appended.iter().enumerate()
-            .filter_map(|(offset, item)| evidence_advisory_text(item).map(|_| append_start + offset))
-            .peekable();
-        if advisory_positions.peek().is_some() {
-            Arc::make_mut(&mut self.evidence_advisory_items).extend(advisory_positions);
-        }
         Arc::make_mut(&mut self.items).extend(appended);
         index.source = Arc::downgrade(&self.items);
         *index_slot = index;
@@ -1235,13 +1215,6 @@ impl ContextManager {
         &self.items
     }
 
-    /// Retained advice only; projection-only clones do not search raw output.
-    pub fn retained_evidence_advisories(&self) -> impl Iterator<Item = &str> {
-        self.evidence_advisory_items.iter().filter_map(|&index| {
-            self.items.get(index).and_then(evidence_advisory_text)
-        })
-    }
-
     /// Returns raw items in the history and consumes the snapshot.
     pub fn into_raw_items(self) -> Vec<ResponseItem> {
         Arc::unwrap_or_clone(self.items)
@@ -1630,9 +1603,6 @@ impl ContextManager {
     pub fn replace(&mut self, mut items: Vec<ResponseItem>) {
         items.retain(is_api_message);
         Arc::make_mut(&mut self.tool_history).retain_for_history(&items);
-        self.evidence_advisory_items = Arc::new(items.iter().enumerate()
-            .filter_map(|(index, item)| evidence_advisory_text(item).map(|_| index))
-            .collect());
         self.items = Arc::new(items);
         // Initial reconstruction may still seed its first persisted receipt.
         // An existing receipt describes the input before this replacement.
@@ -2541,6 +2511,12 @@ pub fn truncate_function_output_payload(
 /// calls).
 fn is_api_message(message: &ResponseItem) -> bool {
     match message {
+        // Rollouts keep their original bytes; do not re-inject retired advice
+        // when reconstructing model context from an older rollout.
+        ResponseItem::Message { role, content, .. }
+            if role == "developer"
+                && matches!(content.as_slice(), [ContentItem::InputText { text }]
+                    if text.starts_with("<evidence_memory_advisory id=\"")) => false,
         ResponseItem::Message { role, .. } => {
             role.as_str() != "system"
                 || crate::stable_context::is_trusted_selected_skill_item(message)

@@ -65,8 +65,7 @@ pub(crate) fn policy_refusal(
     ValidationPolicyRefusalOutput(output)
 }
 
-/// Full .5 refuses no workload for being a test or check; it only prevents
-/// duplicate launches and recompiles of unchanged inputs.
+/// Enforce Full .5 before reservation, including on repaired invocations.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reserve_policy(
     session: &Session,
@@ -85,6 +84,9 @@ pub(crate) async fn reserve_policy(
     fs: &dyn codex_exec_server::ExecutorFileSystem,
 ) -> Result<Option<codex_command_analysis::command_preflight::FullSuitePermit>, Box<dyn codex_tools::ToolOutput>> {
     use codex_command_analysis::validation::ValidationPolicyClassification as Class;
+    if let Some(reason) = classification.full_dot_five_refusal() {
+        return Err(Box::new(policy_refusal(turn, reason)));
+    }
     if classification == Class::ReadOnly { return Ok(None); }
     if !declared && !classification.is_validation() {
         return Ok(None);

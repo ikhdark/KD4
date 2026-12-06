@@ -26,7 +26,21 @@ pub(crate) fn normalize_path(path: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
 
 /// Normalizes a path to use `/` as a separator everywhere, even on platforms
 /// that recognize other characters as separators.
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn normalize_path(mut path: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    // On Windows only backslashes need rewriting. Find the first one without
+    // visiting each byte in Rust, and avoid copying already normalized paths.
+    if let Some(first) = path.find_byte(b'\\') {
+        for byte in &mut path.to_mut()[first..] {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    path
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn normalize_path(mut path: Cow<[u8]>) -> Cow<[u8]> {
     use std::path::is_separator;
 
@@ -101,4 +115,23 @@ mod tests {
     normalize!(normal4, b"foo\\bar/baz", b"foo\\bar/baz");
     #[cfg(not(unix))]
     normalize!(normal4, b"foo\\bar/baz", b"foo/bar/baz");
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_normalize_preserves_path_bytes_and_cow_storage() {
+        let forward = "srá/資料/file.rs".as_bytes();
+        assert!(matches!(normalize_path(Cow::Borrowed(forward)),
+            Cow::Borrowed(bytes) if std::ptr::eq(bytes, forward)));
+
+        // Keep the prefix, existing forward slashes, arbitrary non-UTF-8
+        // bytes, and the exact number of separators.
+        let mixed = b"prefix\\\xff//dir\\\\file\\";
+        let expected = b"prefix/\xff//dir//file/";
+        assert!(matches!(normalize_path(Cow::Borrowed(mixed)),
+            Cow::Owned(bytes) if bytes == expected));
+        let owned = mixed.to_vec();
+        let allocation = owned.as_ptr();
+        assert!(matches!(normalize_path(Cow::Owned(owned)),
+            Cow::Owned(bytes) if bytes == expected && bytes.as_ptr() == allocation));
+    }
 }

@@ -860,14 +860,13 @@ impl CommandBuilder {
         for entry in self.envs.values() {
             let key = &entry.preferred_key;
             let value = &entry.value;
-            let drive_directory = matches!(
-                key.as_encoded_bytes(),
-                [b'=', drive, b':'] if drive.is_ascii_alphabetic()
-            );
+            // A leading '=' marks a hidden variable. cmd.exe passes `=C:`, `=ExitCode` and
+            // `=::` to its children, so an inherited environment has them. Any other '='
+            // would end the name early.
+            let mut name = key.encode_wide().peekable();
+            name.next_if_eq(&(b'=' as u16));
             anyhow::ensure!(
-                !key.is_empty()
-                    && !key.encode_wide().any(|c| c == 0)
-                    && (drive_directory || !key.encode_wide().any(|c| c == b'=' as u16)),
+                name.peek().is_some() && name.all(|c| c != 0 && c != b'=' as u16),
                 "invalid Windows environment variable name {key:?}"
             );
             anyhow::ensure!(
@@ -1205,10 +1204,10 @@ mod tests {
             cmd.env_remove(&surrogate_lower);
             assert!(cmd.get_env(&surrogate_upper).is_none());
 
-            for name in ["", "BAD=KEY", "BAD\0KEY", "=XY:"] {
+            for name in ["", "=", "==", "=A=B", "BAD=KEY", "BAD\0KEY", "=BAD\0KEY"] {
                 let mut bad = cmd.clone();
                 bad.env(name, "value");
-                assert!(bad.windows_environment_block().is_err());
+                assert!(bad.windows_environment_block().is_err(), "{:?}", name);
             }
             cmd.env("STRING", "a\0b");
             assert!(cmd.windows_environment_block().is_err());
@@ -1216,6 +1215,39 @@ mod tests {
             // The process-side comparison must also handle arbitrary OsString
             // input when lookup happens before spawn validation.
             assert_eq!(cmd.get_env(""), None);
+        }
+
+        #[test]
+        fn windows_env_block_accepts_hidden_variables_inherited_from_cmd() {
+            let mut cmd = CommandBuilder::new("unused");
+            cmd.env_clear();
+            for (key, value) in [
+                ("A", "1"),
+                ("=ExitCode", "00000000"),
+                ("=ExitCodeAscii", "0"),
+                ("=C:", "C:\\w"),
+                ("=::", "::\\"),
+            ] {
+                cmd.env(key, value);
+            }
+            let block = cmd.windows_environment_block().unwrap();
+            let mut entries: Vec<String> = block
+                .split(|c| *c == 0)
+                .take(5)
+                .map(String::from_utf16_lossy)
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                [
+                    "=::=::\\",
+                    "=C:=C:\\w",
+                    "=ExitCode=00000000",
+                    "=ExitCodeAscii=0",
+                    "A=1"
+                ]
+            );
+            assert_eq!(&block[block.len() - 2..], [0, 0]);
         }
 
         #[test]

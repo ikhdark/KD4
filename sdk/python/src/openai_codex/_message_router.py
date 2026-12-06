@@ -54,6 +54,7 @@ class MessageRouter:
         self._notification_timeout_s = notification_timeout_s
         self._turn_timeout_s = turn_timeout_s
         self._response_waiters: dict[str, queue.Queue[ResponseQueueItem]] = {}
+        self._unobserved_compaction_starts: dict[str, object] = {}
         self._control_waiters: set[str] = set()
         self._login_notifications: dict[str, _NotificationQueue] = {}
         self._pending_login_notifications: dict[str, deque[tuple[Notification, int]]] = {}
@@ -189,7 +190,7 @@ class MessageRouter:
             self._budget.release(size)
 
     def create_response_waiter(
-        self, request_id: str, *, control: bool = False
+        self, request_id: str, *, control: bool = False, unobserved_compaction: bool = False
     ) -> queue.Queue[ResponseQueueItem]:
         """Register a one-shot queue for a JSON-RPC response id."""
 
@@ -203,6 +204,11 @@ class MessageRouter:
             limit = self._max_control_requests if control else self._max_requests
             if count >= limit:
                 raise CodexError("in-flight request limit exceeded")
+            if unobserved_compaction:
+                self._check_route_capacity("reservation", "")
+                reservation = object()
+                self._start_reservations[reservation] = "turn"
+                self._unobserved_compaction_starts[request_id] = reservation
             self._response_waiters[request_id] = waiter
             if control:
                 self._control_waiters.add(request_id)
@@ -214,6 +220,34 @@ class MessageRouter:
         with self._lock:
             self._response_waiters.pop(request_id, None)
             self._control_waiters.discard(request_id)
+            self._finish_compaction_start(request_id)
+
+    def _finish_compaction_start(
+        self, request_id: str, result: ResponseQueueItem = None
+    ) -> None:
+        """Under the router lock, retire only the turn named by this acknowledgment."""
+        reservation = self._unobserved_compaction_starts.pop(request_id, None)
+        if reservation is None:
+            return
+        turn_id = result.get("turnId") if isinstance(result, dict) else None
+        if isinstance(turn_id, str) and turn_id:
+            self._speculative_starts["turn"].pop(turn_id, None)
+            self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
+            route = self._turn_notifications.pop(turn_id, None)
+            completed = (
+                turn_id in self._observed_terminal_turns or turn_id in self._terminal_turns
+            )
+            self._observed_terminal_turns.discard(turn_id)
+            self._terminal_turns.pop(turn_id, None)
+            if not completed:
+                # Exchange the start reservation for a bounded tombstone.
+                # Its terminal will retire it even under payload pressure.
+                self._abandoned_turns.add(turn_id)
+            if route is not None:
+                route.fail(TransportClosedError("compaction notifications were not requested"))
+        # Without an ID (including older servers), keep independent notifications
+        # available to late attach. Neither timing nor thread ID identifies a turn.
+        self._consume_start(reservation, None)
 
     def check_failure(self) -> None:
         with self._lock:
@@ -494,6 +528,8 @@ class MessageRouter:
                     result = CodexError("Malformed JSON-RPC error response")
             else:
                 result = msg.get("result")
+            # Settle alongside the response, before any post-ack event can route.
+            self._finish_compaction_start(key, result)
             self._response_waiters.pop(key)
             self._control_waiters.discard(key)
         waiter.put_nowait(result)
@@ -701,6 +737,8 @@ class MessageRouter:
             response_waiters = list(self._response_waiters.values())
             self._response_waiters.clear()
             self._control_waiters.clear()
+            for request_id in tuple(self._unobserved_compaction_starts):
+                self._finish_compaction_start(request_id)
             retained_logins = set() if discard_completed else self._terminal_logins
             login_queues = [
                 (notifications, login_id in retained_logins)

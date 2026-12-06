@@ -12,7 +12,7 @@ export type PermissionsRequestApprovalParams = { threadId: string, turnId: strin
 startedAtMs: number,
 /**
  * Legacy native working directory. For foreign selected environments this
- * is a compatibility fallback; `cwd_uri` is authoritative.
+ * is a compatibility fallback; `cwdUri` is authoritative.
  */
 cwd: AbsolutePathBuf,
 /**

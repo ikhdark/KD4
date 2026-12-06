@@ -150,16 +150,11 @@ function Get-SafeTrashDirectory {
     }
 }
 
-function Get-SafeTrashDirectories {
-    $safe = @()
-    $candidates = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "\.trash-\d{17}$" })
-    foreach ($candidate in $candidates) {
-        $current = Get-SafeTrashDirectory -CandidatePath $candidate.FullName
-        if ($null -ne $current) {
-            $safe += $current
-        }
-    }
-    return @($safe | Sort-Object -Property LastWriteTimeUtc)
+function Get-TrashCandidates {
+    # Names and age only. Safety must be proved at each deletion attempt.
+    Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "\.trash-\d{17}$" } |
+        Sort-Object -Property LastWriteTimeUtc
 }
 
 $lockStream = $null
@@ -192,48 +187,56 @@ try {
     }
 
     if ($Prune) {
-        # Reuse the synchronous administrative implementation after acquiring
-        # the worker lock. Python discovers current owners, not a launch snapshot.
+        # The prune owner validates the root again and discovers current
+        # owners under the GC protocol; it needs no formatted disk report.
         $env:CODEX_CARGO_LANE_ACTIVE_NAMES = $null
         $env:CODEX_CARGO_LANE_DISABLE_BACKGROUND_DELETE = "1"
-        $shell = (Get-Process -Id $PID).Path
-        & $shell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "cargo-lane.ps1") -Lane maintenance -LanesRoot $root -MaintenanceOnly *>> $logPath
-        if ($LASTEXITCODE -ne 0) { Write-CleanupLog "maintenance command failed with exit code $LASTEXITCODE" }
+        $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $python) {
+            Write-CleanupLog "maintenance command failed: python executable was not found"
+        }
+        else {
+            # PowerShell 5.1 can promote redirected native stderr to a
+            # terminating error. Pruning is advisory; still check detached
+            # trash even when the prune owner refused or reported a failure.
+            $oldErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $global:LASTEXITCODE = $null
+                & $python.Source -X utf8 -I -B (Join-Path $PSScriptRoot "rust_build_status.py") maintain-lanes --lanes-root $root *>> $logPath
+                $pruneExit = $global:LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $oldErrorActionPreference
+            }
+            if ($null -eq $pruneExit -or $pruneExit -ne 0) { Write-CleanupLog "maintenance command did not complete successfully (exit code '$pruneExit')" }
+        }
     }
 
-    for ($pass = 1; $pass -le $MaxPasses; $pass++) {
-        $trashDirs = @(Get-SafeTrashDirectories)
-        if ($trashDirs.Count -eq 0) {
-            break
-        }
-
+    $trashDirs = @(Get-TrashCandidates)
+    for ($pass = 1; $pass -le $MaxPasses -and $trashDirs.Count -gt 0; $pass++) {
+        $failedDeletes = [System.Collections.Generic.List[object]]::new()
         foreach ($trash in $trashDirs) {
+            $currentTrash = Get-SafeTrashDirectory -CandidatePath $trash.FullName
+            if ($null -eq $currentTrash) { continue }
             try {
-                # Re-fetch and revalidate immediately before the destructive
-                # operation instead of trusting the earlier enumeration.
-                $currentTrash = Get-SafeTrashDirectory -CandidatePath $trash.FullName
-                if ($null -eq $currentTrash) {
-                    continue
-                }
                 Remove-Item -LiteralPath $currentTrash.FullName -Recurse -Force -ErrorAction Stop
             }
             catch {
+                $failedDeletes.Add($trash)
                 Write-CleanupLog ("failed attempt {0}/{1}: {2}: {3}" -f $pass, $MaxPasses, $trash.FullName, $_.Exception.Message)
             }
         }
 
-        $remainingAfterPass = @(Get-SafeTrashDirectories)
-        if ($remainingAfterPass.Count -eq 0) {
-            break
-        }
-        if ($pass -lt $MaxPasses) {
+        # A failed removal is worth a bounded retry. Already removed or unsafe
+        # candidates need no further scans in this worker.
+        $trashDirs = $failedDeletes
+        if ($trashDirs.Count -gt 0 -and $pass -lt $MaxPasses) {
             Start-Sleep -Seconds $RetryDelaySeconds
         }
     }
-
-    $remaining = @(Get-SafeTrashDirectories)
-    if ($remaining.Count -gt 0) {
-        Write-CleanupLog ("remaining trash directories after cleanup worker: {0}" -f $remaining.Count)
+    if ($trashDirs.Count -gt 0) {
+        Write-CleanupLog ("remaining failed trash deletions after cleanup worker: {0}" -f $trashDirs.Count)
     }
 }
 catch {

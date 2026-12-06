@@ -67,10 +67,10 @@ impl WebSocketLiveness {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.1 == generation {
+        if state.1 == generation && state.0.deadline().is_none() {
             state.0.ping_sent(Instant::now());
+            self.changed.notify_one();
         }
-        self.changed.notify_one();
     }
 
     pub(crate) fn received_pong(&self) {
@@ -79,8 +79,9 @@ impl WebSocketLiveness {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.1 = state.1.wrapping_add(1);
-        state.0.received_pong();
-        self.changed.notify_one();
+        if state.0.deadline.take().is_some() {
+            self.changed.notify_one();
+        }
     }
 
     pub(crate) async fn expired(&self) {
@@ -104,3 +105,64 @@ impl WebSocketLiveness {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::WEBSOCKET_PONG_TIMEOUT;
+    use super::WebSocketLiveness;
+    use super::WebSocketPongWatchdog;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    fn take_notification(liveness: &WebSocketLiveness) -> Poll<()> {
+        pin!(liveness.changed.notified()).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn liveness_signals_only_changed_deadlines() {
+        let liveness = WebSocketLiveness::new(WEBSOCKET_PONG_TIMEOUT);
+        let first = liveness.pong_generation();
+        liveness.ping_flushed(first);
+        assert_eq!(take_notification(&liveness), Poll::Ready(()));
+        liveness.ping_flushed(first);
+        assert_eq!(take_notification(&liveness), Poll::Pending);
+
+        liveness.received_pong();
+        assert_eq!(take_notification(&liveness), Poll::Ready(()));
+        liveness.received_pong();
+        assert_eq!(take_notification(&liveness), Poll::Pending);
+
+        // Pongs without an armed deadline must still fence an in-flight flush.
+        liveness.ping_flushed(first);
+        assert_eq!(take_notification(&liveness), Poll::Pending);
+        liveness.ping_flushed(liveness.pong_generation());
+        assert_eq!(take_notification(&liveness), Poll::Ready(()));
+    }
+
+    #[tokio::test]
+    async fn armed_liveness_still_expires() {
+        let liveness = WebSocketLiveness::new(Duration::ZERO);
+        liveness.ping_flushed(liveness.pong_generation());
+        tokio::time::timeout(Duration::from_secs(1), liveness.expired())
+            .await
+            .expect("an armed deadline must expire");
+    }
+
+    #[test]
+    fn read_pause_only_excludes_time_after_ping() {
+        let mut watchdog = WebSocketPongWatchdog::new(Duration::from_secs(60));
+        let paused_at = Instant::now();
+        let ping_at = paused_at + Duration::from_secs(5);
+        watchdog.ping_sent(ping_at);
+        let resumed_at = ping_at + Duration::from_secs(10);
+        watchdog.exclude_read_pause(paused_at, resumed_at);
+        assert_eq!(
+            watchdog.deadline(),
+            Some(resumed_at + Duration::from_secs(60))
+        );
+    }
+}

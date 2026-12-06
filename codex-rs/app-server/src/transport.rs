@@ -3,6 +3,7 @@ use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingWriteReceipt;
 use codex_app_server_protocol_types::ExperimentalApi;
 use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_protocol_types::OverloadReason;
 use codex_app_server_protocol_types::RequestId;
@@ -236,14 +237,14 @@ impl StdioOutboundDrain {
 struct StdioStagedMessage {
     message: QueuedOutgoingMessage,
     credit: tokio::sync::OwnedSemaphorePermit,
-    oversized: bool,
+    single_frame: bool,
 }
 
 struct StdioDelivery {
     sender: mpsc::Sender<Arc<Mutex<Option<StdioStagedMessage>>>>,
     tail: Weak<Mutex<Option<StdioStagedMessage>>>,
     bytes: Arc<tokio::sync::Semaphore>,
-    oversized_frames: Arc<tokio::sync::Semaphore>,
+    single_frame_reserve: Arc<tokio::sync::Semaphore>,
 }
 
 const STDIO_DELIVERY_BYTES: usize = 16 * 1024 * 1024;
@@ -254,6 +255,25 @@ const STDIO_STAGED_MESSAGE_BYTES: usize = 1024;
 const REMOTE_PREPARED_JSON_BYTES: usize = 16 * 1024;
 
 impl StdioDelivery {
+    fn try_reserve_remote_response(
+        &self,
+        remote_preview: bool,
+        message: &OutgoingMessage,
+        error: tokio::sync::TryAcquireError,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if remote_preview
+            && matches!(error, tokio::sync::TryAcquireError::NoPermits)
+            && matches!(message, OutgoingMessage::Response(_))
+        {
+            // A response burst may use the existing one-frame allowance,
+            // but never alongside an oversized frame. Keep the exact value
+            // in the same FIFO; real pressure can still retire this client.
+            Arc::clone(&self.single_frame_reserve).try_acquire_owned().ok()
+        } else {
+            None
+        }
+    }
+
     fn try_send(
         &mut self,
         connection_id: ConnectionId,
@@ -268,7 +288,7 @@ impl StdioDelivery {
             &message.message, STDIO_DELIVERY_BYTES,
         );
         let oversized_credit = if size > STDIO_DELIVERY_BYTES {
-            match Arc::clone(&self.oversized_frames).try_acquire_owned() {
+            match Arc::clone(&self.single_frame_reserve).try_acquire_owned() {
                 Ok(credit) => Some(credit),
                 Err(error) => {
                     warn_stdio_rejected_frame(
@@ -307,14 +327,23 @@ impl StdioDelivery {
         } else {
             None
         };
-        let oversized = oversized_credit.is_some();
-        let credit = match oversized_credit {
-            Some(credit) => Ok(credit),
-            None => Arc::clone(&self.bytes).try_acquire_many_owned(size.max(1) as u32),
-        };
-        let Ok(mut credit) = credit else {
-            warn_stdio_rejected_frame(connection_id, &message.message, size, "payload_byte_credit");
-            return false;
+        let (mut credit, mut single_frame) = if let Some(credit) = oversized_credit {
+            (credit, true)
+        } else {
+            match Arc::clone(&self.bytes).try_acquire_many_owned(size.max(1) as u32) {
+                Ok(credit) => (credit, false),
+                Err(error) => {
+                    let Some(credit) =
+                        self.try_reserve_remote_response(remote_preview, &message.message, error)
+                    else {
+                        warn_stdio_rejected_frame(
+                            connection_id, &message.message, size, "payload_byte_credit",
+                        );
+                        return false;
+                    };
+                    (credit, true)
+                }
+            }
         };
         // mpsc does not expose a mutable queued tail. The handoff node permits
         // adjacent text to append only until the existing consumer takes it.
@@ -322,7 +351,7 @@ impl StdioDelivery {
         if let Some(tail) = self.tail.upgrade() {
             let Ok(mut queued) = tail.lock() else { return false; };
             if let Some(queued) = queued.as_mut()
-                && !oversized && !queued.oversized
+                && !single_frame && !queued.single_frame
                 && coalesce_stdio_text(&mut queued.message, &message, remote_preview)
             {
                 queued.credit.merge(credit);
@@ -331,14 +360,24 @@ impl StdioDelivery {
         }
         // Coalesced fragments share their existing node; charge this minimum
         // only for a new node, retaining the physical-flush credit lifetime.
-        if !oversized && size < STDIO_STAGED_MESSAGE_BYTES {
-            let Ok(overhead) = Arc::clone(&self.bytes).try_acquire_many_owned(
+        if !single_frame && size < STDIO_STAGED_MESSAGE_BYTES {
+            match Arc::clone(&self.bytes).try_acquire_many_owned(
                 (STDIO_STAGED_MESSAGE_BYTES - size.max(1)) as u32,
-            ) else {
-                warn_stdio_rejected_frame(connection_id, &message.message, size, "node_byte_credit");
-                return false;
-            };
-            credit.merge(overhead);
+            ) {
+                Ok(overhead) => credit.merge(overhead),
+                Err(error) => {
+                    let Some(reserve) =
+                        self.try_reserve_remote_response(remote_preview, &message.message, error)
+                    else {
+                        warn_stdio_rejected_frame(
+                            connection_id, &message.message, size, "node_byte_credit",
+                        );
+                        return false;
+                    };
+                    credit = reserve;
+                    single_frame = true;
+                }
+            }
         }
         let Ok(slot) = self.sender.try_reserve() else {
             return false;
@@ -348,7 +387,7 @@ impl StdioDelivery {
                 "mobile_response_staging_admitted", connection_id.0, &message.message,
             );
         }
-        let queued = Arc::new(Mutex::new(Some(StdioStagedMessage { message, credit, oversized })));
+        let queued = Arc::new(Mutex::new(Some(StdioStagedMessage { message, credit, single_frame })));
         slot.send(Arc::clone(&queued));
         self.tail = Arc::downgrade(&queued);
         true
@@ -469,6 +508,14 @@ impl OutboundConnectionState {
         if let Some(drain) = self.stdio_drain() {
             drain.mark_incomplete();
         }
+    }
+
+    fn failed_native_stdio_generation(&self) -> Option<ConnectionId> {
+        // Only a native stdio generation can request replacement on the same
+        // pipes. A different route must not overwrite its retirement reason.
+        let drain = self.stdio_drain()?;
+        drain.mark_incomplete();
+        Some(drain.connection_id)
     }
 
     pub(crate) fn with_remote_preview(mut self) -> Self {
@@ -626,9 +673,9 @@ async fn send_message_to_connection(
                     STDIO_DELIVERY_BYTES / STDIO_STAGED_MESSAGE_BYTES + 1,
                 );
             let bytes = Arc::new(tokio::sync::Semaphore::new(STDIO_DELIVERY_BYTES));
-            let oversized_frames = Arc::new(tokio::sync::Semaphore::new(1));
+            let single_frame_reserve = Arc::new(tokio::sync::Semaphore::new(1));
             let drained_bytes = Arc::clone(&bytes);
-            let drained_oversized = Arc::clone(&oversized_frames);
+            let drained_single_frame = Arc::clone(&single_frame_reserve);
             let shutdown = shutdown.clone();
             let remote = connection_state.remote_preview;
             let encode_limit = if remote {
@@ -641,7 +688,7 @@ async fn send_message_to_connection(
                 // handed to the native writer, not just this channel's length.
                 let idle = || {
                     drained_bytes.available_permits() == STDIO_DELIVERY_BYTES
-                        && drained_oversized.available_permits() == 1
+                        && drained_single_frame.available_permits() == 1
                 };
                 let complete = loop {
                     let next = tokio::select! {
@@ -726,7 +773,7 @@ async fn send_message_to_connection(
                     _ = shutdown.cancelled() => false,
                     _ = async {
                         let _bytes = drained_bytes.acquire_many(STDIO_DELIVERY_BYTES as u32).await;
-                        let _oversized = drained_oversized.acquire().await;
+                        let _single_frame = drained_single_frame.acquire().await;
                     } => true,
                 };
                 if let Some(drain) = drain
@@ -735,7 +782,7 @@ async fn send_message_to_connection(
                     drain.mark_incomplete();
                 }
             });
-            StdioDelivery { sender, tail: Weak::new(), bytes, oversized_frames }
+            StdioDelivery { sender, tail: Weak::new(), bytes, single_frame_reserve }
         });
         if connection_state.remote_preview {
             codex_app_server_transport::observe_remote_response(
@@ -746,13 +793,12 @@ async fn send_message_to_connection(
         if sent {
             return false;
         }
-        connection_state.mark_stdio_delivery_incomplete();
         // Queue saturation is a local, explicit delivery failure. Durable
         // thread state remains available to surviving/reconnecting clients.
         warn!(?connection_id, "retiring stdio connection after bounded output admission failed");
-        // A stdio client that asked to reattach gets a replacement connection on
-        // the same pipes; the transport needs the reason before the cancel.
-        codex_app_server_transport::note_stdio_output_retirement(connection_id);
+        if let Some(stdio_id) = connection_state.failed_native_stdio_generation() {
+            codex_app_server_transport::note_stdio_output_retirement(stdio_id);
+        }
         disconnect_connection(connections, connection_id)
     }
 }
@@ -765,6 +811,12 @@ fn filter_outgoing_message_for_connection(
         .experimental_api_enabled
         .load(Ordering::Acquire);
     match message {
+        OutgoingMessage::AppServerNotification(ServerNotification::ThreadStarted(mut notification))
+            if !experimental_api_enabled =>
+        {
+            notification.thread.extra = None;
+            OutgoingMessage::AppServerNotification(ServerNotification::ThreadStarted(notification))
+        }
         OutgoingMessage::Request(ServerRequest::CommandExecutionRequestApproval {
             request_id,
             mut params,
@@ -825,6 +877,9 @@ pub(crate) async fn route_outgoing_envelope(
         .await;
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 fn target_connection_ids(
     connections: &HashMap<ConnectionId, OutboundConnectionState>,

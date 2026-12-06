@@ -373,13 +373,14 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        (*self).with_context(Some((ContextWaker::Write, cx)), |s| cvt(s.flush())).map(|r| {
-            self.ready = true;
-            match r {
-                // WebSocket connection has just been closed. Flushing completed, not an error.
-                Err(WsError::ConnectionClosed) => Ok(()),
-                other => other,
-            }
+        let result = (*self).with_context(Some((ContextWaker::Write, cx)), |s| cvt(s.flush()));
+        // A cancelled flush can leave buffered bytes even if start_send returned Ok.
+        // Drive that flush to completion before accepting another message.
+        self.ready = result.is_ready();
+        result.map(|r| match r {
+            // WebSocket connection has just been closed. Flushing completed, not an error.
+            Err(WsError::ConnectionClosed) => Ok(()),
+            other => other,
         })
     }
 
@@ -450,6 +451,101 @@ mod tests {
         is_unpin::<WebSocketStream<tokio::net::TcpStream>>();
         #[cfg(feature = "connect")]
         is_unpin::<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>();
+    }
+
+    #[cfg(feature = "handshake")]
+    #[tokio::test]
+    async fn cancelled_flush_applies_backpressure_until_buffered_data_can_drain() {
+        use futures_util::{Sink, SinkExt, StreamExt, task::noop_waker_ref};
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::{
+            io::{AsyncRead, AsyncWrite, ReadBuf},
+            net::{TcpListener, TcpStream},
+            time::{Duration, timeout},
+        };
+        use tungstenite::{Message, protocol::WebSocketConfig};
+
+        struct Gate {
+            stream: TcpStream,
+            writes_blocked: bool,
+        }
+
+        impl AsyncRead for Gate {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for Gate {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.writes_blocked {
+                    Poll::Pending
+                } else {
+                    Pin::new(&mut self.stream).poll_write(cx, buf)
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_flush(cx)
+            }
+
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_shutdown(cx)
+            }
+        }
+
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, mut server) = tokio::join!(
+                async {
+                    let stream = TcpStream::connect(addr).await.unwrap();
+                    let gate = Gate { stream, writes_blocked: false };
+                    let config =
+                        WebSocketConfig::default().write_buffer_size(64).max_write_buffer_size(80);
+                    crate::client_async_with_config(format!("ws://{addr}/"), gate, Some(config))
+                        .await
+                        .unwrap()
+                        .0
+                },
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    crate::accept_async(stream).await.unwrap()
+                }
+            );
+            let mut client = client;
+            client.get_mut().writes_blocked = true;
+            let first = Message::text("a".repeat(40));
+            let second = Message::text("b".repeat(40));
+            // Each masked frame fits by itself, but both won't fit in the write buffer.
+            client.feed(first.clone()).await.unwrap();
+            let mut cx = Context::from_waker(noop_waker_ref());
+            {
+                let mut flush = std::pin::pin!(client.flush());
+                assert!(std::future::Future::poll(flush.as_mut(), &mut cx).is_pending());
+            }
+
+            assert!(Pin::new(&mut client).poll_ready(&mut cx).is_pending());
+
+            client.get_mut().writes_blocked = false;
+            client.send(second.clone()).await.unwrap();
+            assert_eq!(server.next().await.unwrap().unwrap(), first);
+            assert_eq!(server.next().await.unwrap().unwrap(), second);
+        })
+        .await
+        .expect("loopback handshake and messages should complete");
     }
 
     #[tokio::test]

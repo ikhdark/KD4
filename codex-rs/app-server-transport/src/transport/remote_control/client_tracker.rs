@@ -14,6 +14,7 @@ use crate::transport::ControlReserveSender;
 use crate::transport::remote_control::QueuedServerEnvelope;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -95,7 +96,7 @@ impl OutboundLane {
 pub(super) type ClientStreamKey = (ClientId, StreamId);
 
 pub(super) enum IngressTrackerEvent {
-    WriterStopped(ClientStreamKey),
+    WriterStopped,
     Closed(ClientStreamKey),
 }
 
@@ -162,6 +163,9 @@ pub(crate) struct ClientTracker {
     unknown_legacy_stream_id: StreamId,
     active_clients_tx: watch::Sender<bool>,
     join_set: JoinSet<(ClientId, StreamId, ConnectionId)>,
+    // A physical socket can end after joining a writer but before committing
+    // earlier ingress on its route. Retain that retirement with the clients.
+    stopped_writers: HashSet<ClientStreamKey>,
     cleanup: JoinSet<Result<(), Stopped>>,
     closing: HashMap<Id, ClientStreamKey>,
     data_lane: OutboundLane,
@@ -188,6 +192,7 @@ impl ClientTracker {
             unknown_legacy_stream_id: StreamId::new_random(),
             active_clients_tx: watch::channel(false).0,
             join_set: JoinSet::new(),
+            stopped_writers: HashSet::new(),
             cleanup: JoinSet::new(),
             closing: HashMap::new(),
             data_lane: OutboundLane::new(server_event_tx, super::REPLAY_BYTE_BUDGET),
@@ -208,7 +213,8 @@ impl ClientTracker {
                         let key = (client_id, stream_id);
                         // Old writers may exit after same-stream replacement.
                         if self.clients.get(&key).is_some_and(|client| client.connection_id == connection_id) {
-                            return Ok(IngressTrackerEvent::WriterStopped(key));
+                            self.stopped_writers.insert(key);
+                            return Ok(IngressTrackerEvent::WriterStopped);
                         }
                     }
                 }
@@ -224,6 +230,23 @@ impl ClientTracker {
                 else => return futures::future::pending().await,
             }
         }
+    }
+
+    pub(super) fn record_already_stopped_writers(&mut self) {
+        // A route can lose its writer between sockets, before any ingress
+        // owner has polled its JoinSet. Fence that route before reading replay.
+        self.stopped_writers.extend(
+            self.clients
+                .iter()
+                .filter(|(_, client)| {
+                    client.disconnect_token.is_cancelled() || client.writer.is_closed()
+                })
+                .map(|(key, _)| key.clone()),
+        );
+    }
+
+    pub(super) fn stopped_writers(&self) -> &HashSet<ClientStreamKey> {
+        &self.stopped_writers
     }
 
     pub(super) fn active_clients(&self) -> watch::Receiver<bool> {
@@ -274,6 +297,7 @@ impl ClientTracker {
     // Cleanup tasks remain owned by the tracker across connection-worker aborts.
     pub(super) fn retire_clients(&mut self) {
         let clients = std::mem::take(&mut self.clients);
+        self.stopped_writers.clear();
         self.legacy_stream_ids.clear();
         self.unknown_legacy_stream_id = StreamId::new_random();
         for (key, client) in clients {
@@ -724,6 +748,7 @@ impl ClientTracker {
     }
 
     fn remove_client(&mut self, client_key: &(ClientId, StreamId)) -> Option<ClientState> {
+        self.stopped_writers.remove(client_key);
         let client = self.clients.remove(client_key)?;
         if self
             .legacy_stream_ids

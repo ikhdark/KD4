@@ -315,6 +315,7 @@ impl CommandExecRequestProcessor {
         let timeout_ms = timeout_ms.map(|timeout| u64::try_from(timeout)
             .map_err(|_| invalid_params(format!("command/exec timeoutMs must be non-negative, got {timeout}")))).transpose()?;
         let cwd = cwd.map_or_else(|| self.fallback_cwd.clone(), |cwd| self.fallback_cwd.join(cwd));
+        crate::command_exec::enforce_command_admission(&command, cwd.as_path()).await?;
         // Resolve every execution setting from one effective snapshot. In particular,
         // sandbox setup and persisted permission changes must not leave one-off
         // commands using the server's startup environment or Windows backend.

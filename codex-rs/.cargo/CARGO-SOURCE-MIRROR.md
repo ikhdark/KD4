@@ -6,6 +6,8 @@ package has a versioned directory and a Cargo checksum manifest. Cargo uses
 the mirror automatically through `cargo-vendor.local.toml` when that file is
 present; checkouts without the local file retain their normal registry and Git
 configuration. Both the mirror and the generated configuration stay out of Git.
+KDR's native launcher also uses this file when present. Without it, KDR still
+runs Cargo offline and resolves dependencies from the existing Cargo cache.
 
 Existing path-based KD4 patches and forks still use their original paths.
 Both pinned Rustix versions are path patches so Cargo can resolve its

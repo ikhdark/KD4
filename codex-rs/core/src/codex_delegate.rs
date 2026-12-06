@@ -502,6 +502,8 @@ async fn shutdown_delegate(codex: &Codex) {
                 trace: None,
             },
             mailbox_admission: None,
+            terminal_cleanup: None,
+            manual_compact: None,
             preparation_permit: None,
         });
     }

@@ -8,6 +8,7 @@ export type ThreadBackgroundTerminalsListParams = { threadId: string,
  */
 cursor?: string | null,
 /**
- * Optional page size.
+ * Maximum number of rows to return. Omit or pass null to return all remaining rows.
+ * The server treats zero as one.
  */
 limit?: number | null, };

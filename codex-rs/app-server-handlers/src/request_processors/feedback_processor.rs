@@ -18,6 +18,7 @@ use super::internal_error;
 use super::invalid_request;
 use super::warn;
 
+use codex_feedback::FeedbackCollectionOmissions;
 use codex_feedback::MAX_FEEDBACK_EXTRA_ATTACHMENT_ATTEMPTS;
 use codex_feedback::bounded_feedback_tag;
 use futures::FutureExt;
@@ -112,23 +113,23 @@ impl FeedbackRequestProcessor {
         let mut seen_attachment_paths = HashSet::new();
         let prepare_logs = async {
             let Some(conversation_id) = conversation_id.filter(|_| include_logs) else {
-                return (Vec::new(), None);
+                return ((Vec::new(), FeedbackCollectionOmissions::default()), None);
             };
 
             // The query and rollout lookups need the same bounded selection, but only
             // the query needs to wait for the log writer.
             let select_threads = async {
-                let (selected, original_len) = match self
+                let (selected, original_len, subtree_unavailable) = match self
                     .thread_manager
                     .newest_agent_subtree_thread_ids(conversation_id, MAX_FEEDBACK_TREE_THREADS - 1)
                     .await
                 {
-                    Ok(selection) => selection,
+                    Ok((selected, original_len)) => (selected, original_len, false),
                     Err(err) => {
                         warn!(
                             "failed to list feedback subtree for thread_id={conversation_id}: {err}"
                         );
-                        (vec![conversation_id], 1)
+                        (vec![conversation_id], 1, true)
                     }
                 };
                 if original_len > MAX_FEEDBACK_TREE_THREADS {
@@ -136,7 +137,12 @@ impl FeedbackRequestProcessor {
                         "feedback log upload for thread_id={conversation_id:?} truncated from {original_len} threads to root plus the most recent descendants"
                     );
                 }
-                selected
+                let omissions = FeedbackCollectionOmissions {
+                    subtree_unavailable,
+                    unselected_threads: original_len.saturating_sub(selected.len()),
+                    ..Default::default()
+                };
+                (selected, omissions)
             }
             .shared();
 
@@ -159,7 +165,7 @@ impl FeedbackRequestProcessor {
                     }
                     true
                 };
-                let (logs_settled, feedback_thread_ids) = tokio::join!(flush, select_threads.clone());
+                let (logs_settled, (feedback_thread_ids, _)) = tokio::join!(flush, select_threads.clone());
                 if !logs_settled || log_db.is_some_and(LogDbLayer::has_write_failure) {
                     return None;
                 }
@@ -190,7 +196,8 @@ impl FeedbackRequestProcessor {
             let attachment_threads = select_threads.clone();
             let prepare_attachments = async {
                 let mut attachment_paths = Vec::new();
-                let rollout_paths = futures::stream::iter(attachment_threads.await)
+                let (selected, mut omissions) = attachment_threads.await;
+                let rollout_paths = futures::stream::iter(selected)
                     .map(|feedback_thread_id| async move {
                         (
                             feedback_thread_id,
@@ -207,11 +214,15 @@ impl FeedbackRequestProcessor {
                 while let Some((feedback_thread_id, result)) = rollout_paths.next().await {
                     let rollout_path = match result {
                         Ok(Some(path)) => path,
-                        Ok(None) => continue,
-                        Err(err) => {
-                            warn!(
-                                "failed to resolve rollout path for thread_id={feedback_thread_id}: {err}"
-                            );
+                        unresolved => {
+                            if let Err(err) = unresolved {
+                                warn!(
+                                    "failed to resolve rollout path for thread_id={feedback_thread_id}: {err}"
+                                );
+                            }
+                            // A selected thread without a materialized rollout
+                            // is omitted just as one whose lookup failed.
+                            omissions.unresolved_rollouts = omissions.unresolved_rollouts.saturating_add(1);
                             continue;
                         }
                     };
@@ -223,7 +234,7 @@ impl FeedbackRequestProcessor {
                         });
                     }
                 }
-                attachment_paths
+                (attachment_paths, omissions)
             };
             tokio::join!(prepare_attachments, query_logs)
         };
@@ -234,7 +245,7 @@ impl FeedbackRequestProcessor {
                 None
             }
         };
-        let ((mut attachment_paths, sqlite_feedback_logs), doctor_report) =
+        let (((mut attachment_paths, collection_omissions), sqlite_feedback_logs), doctor_report) =
             tokio::join!(prepare_logs, prepare_doctor);
 
         // A failed batch can surface during the query or while doctor is still running.
@@ -283,7 +294,7 @@ impl FeedbackRequestProcessor {
 
         let upload_result = tokio::task::spawn_blocking(move || {
             let tags = (!upload_tags.is_empty()).then_some(&upload_tags);
-            snapshot.upload_feedback_with_unexamined_candidates(
+            snapshot.upload_feedback_with_collection_omissions(
                 FeedbackUploadOptions {
                     classification: &classification,
                     reason: reason.as_deref(),
@@ -295,6 +306,7 @@ impl FeedbackRequestProcessor {
                     logs_override: sqlite_feedback_logs,
                 },
                 unexamined_candidates,
+                collection_omissions,
             )
         })
         .await;

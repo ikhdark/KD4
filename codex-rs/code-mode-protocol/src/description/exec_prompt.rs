@@ -65,7 +65,7 @@ fn build_exec_helper_index() -> String {
                 "native": {"exec_command": ["arguments", "piped_input", "separate_streams", "output_custody"],
                     "write_stdin": ["stdin_acknowledgement", "pipe_eof", "event_filter", "event_result",
                         "status_only", "status_result", "shutdown", "separate_streams"]},
-                "boundary": "Resume the owned handle; readiness, exit observation and compilation reuse are not freshly collected success. Separate streams require complete coverage. To recover both exact UTF-8 streams after a bounded stop, resume the same owner with await_command(error.evidence.terminal, {recover_streams:true}); combined logs are not separate streams."
+                "boundary": "Resume the owned handle; readiness, exit observation and compilation reuse are not freshly collected success. Separate streams require complete coverage. To recover both exact UTF-8 streams after a bounded stop, resume the same owner with await_command(error.evidence.terminal, {recover_streams:true}). A retired owner may return exact streams from its command ledger without a fresh execution; durable-history-only receipts and combined logs do not provide separate streams."
             },
             "declared_workflows": {
                 "helpers": ["run_graph", "run_graph.each", "run_graph.frontier", "spawn_read_wave",

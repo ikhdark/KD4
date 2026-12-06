@@ -30,7 +30,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.build.rust_tool_env import direct_compiler_env
+from scripts.build.rust_tool_env import compiler_creation_flags, direct_compiler_env
 
 # The PowerShell entrypoint executes this file directly. Resource admission
 # imports this owner too: share cancellation context and exception identities.
@@ -116,7 +116,7 @@ class CleanupFailed(RuntimeError):
 
 
 class WindowsJob:
-    def __init__(self, name=None):
+    def __init__(self, name=None, *, below_normal=False):
         from ctypes import wintypes as w
 
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -170,6 +170,11 @@ class WindowsJob:
             raise FileExistsError(f"owning job already exists: {name}")
         limits = ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if below_normal:
+            # A shim can launch a child with an image-specific priority default.
+            # Keep the whole owned batch below normal, not just its first process.
+            limits.basic.flags |= 0x20  # JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            limits.basic.priority = subprocess.BELOW_NORMAL_PRIORITY_CLASS
         self.limits = limits
         if not self.api.SetInformationJobObject(
             self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
@@ -251,12 +256,12 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
         raise ValueError("owned process execution requires Windows")
     if preserve_descendants_on_success and subprocess.PIPE in (kwargs.get("stdout"), kwargs.get("stderr")):
         raise ValueError("preserving descendants requires stdout/stderr without captured pipes")
-    job = WindowsJob(name=job_name)
+    flags = kwargs.pop("creationflags", 0)
+    job = WindowsJob(name=job_name, below_normal=bool(flags & subprocess.BELOW_NORMAL_PRIORITY_CLASS))
     process = None
     preserve = False
     try:
         kwargs.pop("start_new_session", None)
-        flags = kwargs.pop("creationflags", 0)
         try:
             process = subprocess.Popen(
                 args,
@@ -579,7 +584,6 @@ def main(argv=None):
         help="Use the shared Windows managed-build CPU/memory budget.",
     )
     parser.add_argument("--cargo-cold", action="store_true")
-    parser.add_argument("--cargo-resource-no-wait", action="store_true")
     parser.add_argument("--lane-wait-ms", type=float, default=0.0)
     parser.add_argument(
         "--cleanup-failed-marker",
@@ -619,10 +623,16 @@ def main(argv=None):
             runner = run_owned
             resource_options = {}
             if args.cargo_resources:
-                from scripts.build.cargo_resources import run_build, BuildResourcesBusy
+                # Admission waits in arrival order; a busy pool is never a refusal.
+                from scripts.build.cargo_resources import run_build
                 runner = run_build
-                resource_options = {"cold": args.cargo_cold, "lane_wait_ms": args.lane_wait_ms,
-                                    "wait": not args.cargo_resource_no_wait}
+                resource_options = {"cold": args.cargo_cold, "lane_wait_ms": args.lane_wait_ms}
+            elif Path(command[0]).stem.casefold() in {"cargo", "rustup", "rustc", "rustdoc"}:
+                from scripts.build.rust_build_status import _cargo_subcommand_index
+
+                resource_options["creationflags"] = compiler_creation_flags(
+                    command, _cargo_subcommand_index,
+                )
             return runner(
                 command,
                 stdout=sys.stdout,
@@ -640,14 +650,6 @@ def main(argv=None):
         except CancelledError:
             # The parent is gone and run_owned has already stopped the tree.
             return 1
-        except RuntimeError as error:
-            if args.cargo_resources and isinstance(error, BuildResourcesBusy):
-                print(json.dumps({"kind": "codex_rust_admission_v1", "status": "busy",
-                    "exit_code": 75, "resource": "global_build_budget", "validation_status": "pending",
-                    "executed": False, "queued": False, "automatic_retry": False,
-                    "automatic_resume": False, "pending_command": command}), file=sys.stderr)
-                return 75
-            raise
 
 
 if __name__ == "__main__":

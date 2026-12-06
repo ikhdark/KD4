@@ -138,7 +138,8 @@ pub(crate) fn spawn_noise_virtual_stream(
     closed_stream_tx: mpsc::Sender<ClosedNoiseVirtualStream>,
     transport: NoiseTransport,
 ) -> NoiseVirtualStream {
-    let (json_outgoing_tx, mut json_outgoing_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let (json_outgoing_tx, mut json_outgoing_rx) =
+        mpsc::channel::<crate::connection::JsonRpcOutbound>(CHANNEL_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (disconnected_tx, disconnected_rx) = watch::channel(false);
     let transport = Arc::new(Mutex::new(Some(transport)));
@@ -150,7 +151,7 @@ pub(crate) fn spawn_noise_virtual_stream(
         let mut next_seq = 0u32;
         'writer: while let Some(message) = json_outgoing_rx.recv().await {
             // Each chunk becomes one Noise record and consumes one nonce.
-            let framed = match frame_jsonrpc_message(&message) {
+            let framed = match frame_jsonrpc_message(&message.message) {
                 Ok(framed) => framed,
                 Err(error) => {
                     warn!("failed to frame Noise virtual stream JSON-RPC payload: {error}");

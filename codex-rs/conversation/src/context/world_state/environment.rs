@@ -62,16 +62,7 @@ impl EnvironmentsState {
     fn rendered_full(&self) -> RenderedEnvironments {
         RenderedEnvironments {
             primary_environment_id: self.primary_environment_id.clone(),
-            updates: self
-                .environments
-                .iter()
-                .map(|(id, environment)| {
-                    (
-                        id.clone(),
-                        EnvironmentUpdate::Current(environment.clone(), false),
-                    )
-                })
-                .collect(),
+            environments: self.environments.clone(),
             legacy_single: is_legacy_single(&self.environments),
             replace_all: false,
             filesystem: self.filesystem_xml(),
@@ -121,18 +112,16 @@ impl WorldStateSection for EnvironmentsState {
         else {
             return false;
         };
-        previous.len() == current.len() + 1
+        let filesystem = self.filesystem_xml();
+        let filesystem_matches = match (filesystem.as_deref(), previous.get("filesystem")) {
+            (Some(current), Some(serde_json::Value::String(previous))) => current == previous,
+            (None, None) => true,
+            _ => false,
+        };
+        filesystem_matches
+            && previous.len() == current.len() + 1 + usize::from(filesystem.is_some())
             && previous.contains_key("_retained_delivery")
-            && current.iter().all(|(key, value)| {
-                if key == "filesystem" {
-                    match self.filesystem_xml().as_deref() {
-                        Some(xml) => previous.get(key).and_then(serde_json::Value::as_str) == Some(xml),
-                        None => previous.get(key).is_some_and(serde_json::Value::is_null),
-                    }
-                } else {
-                    previous.get(key) == Some(value)
-                }
-            })
+            && current.iter().all(|(key, value)| previous.get(key) == Some(value))
     }
 
     fn accepts_recorded_delivery(text: &str) -> bool {
@@ -194,69 +183,39 @@ impl WorldStateSection for EnvironmentsState {
         };
         let filesystem_changed = current.filesystem != previous.filesystem;
         let clears_legacy_subagents = replace_all || previous.subagents.is_some();
-        let mut updates =
-            self.environments
-                .iter()
-                .filter(|(id, _)| {
-                    let environment = &current.environments[*id];
-                    previous
-                        .environments
-                        .get(*id)
-                        .is_none_or(|previous| !environment.has_same_diff_value(previous))
-                })
-                .map(|(id, environment)| {
-                    let mut environment = environment.clone();
-                    if environment.shell.is_none()
-                        && previous
-                            .environments
-                            .get(id)
-                            .is_some_and(|previous| previous.shell.is_some())
-                    {
-                        environment.shell = Some("unknown".to_string());
-                    }
-                    if environment.os.is_none()
-                        && previous
-                            .environments
-                            .get(id)
-                            .is_some_and(|previous| previous.os.is_some())
-                    {
-                        environment.os = Some("unknown".to_string());
-                    }
-                    (
-                        id.clone(),
-                        EnvironmentUpdate::Current(environment, replace_visible_context),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-        updates.extend(
-            previous
-                .environments
-                .keys()
-                .filter(|id| !self.environments.contains_key(*id))
-                .map(|id| (id.clone(), EnvironmentUpdate::Unavailable)),
-        );
-        let legacy_single = is_legacy_single(&self.environments)
-            && updates
-                .values()
-                .all(|update| matches!(update, EnvironmentUpdate::Current(..)));
-        let fragment = (!updates.is_empty()
+        let environment_removed = previous
+            .environments
+            .keys()
+            .any(|id| !self.environments.contains_key(id));
+        let environments_changed = environment_removed
+            || current.environments.iter().any(|(id, environment)| {
+                previous
+                    .environments
+                    .get(id)
+                    .is_none_or(|previous| !environment.has_same_diff_value(previous))
+            });
+        let fragment = (environments_changed
             || filesystem_changed
             || clears_legacy_subagents
             || current.primary_environment_id != previous.primary_environment_id)
             .then(|| {
-                // Stable-context projection replaces the previous environment
-                // block. Include unchanged current fields as well as removals.
-                for (id, environment) in &self.environments {
-                    updates
-                        .entry(id.clone())
-                        .or_insert_with(|| {
-                            EnvironmentUpdate::Current(environment.clone(), replace_visible_context)
-                        });
+                // Send all current facts; the replacement header withdraws omitted IDs.
+                let mut environments = self.environments.clone();
+                for (id, environment) in &mut environments {
+                    let Some(previous) = previous.environments.get(id) else {
+                        continue;
+                    };
+                    if environment.shell.is_none() && previous.shell.is_some() {
+                        environment.shell = Some("unknown".to_string());
+                    }
+                    if environment.os.is_none() && previous.os.is_some() {
+                        environment.os = Some("unknown".to_string());
+                    }
                 }
                 Box::new(RenderedEnvironments {
                     primary_environment_id: current.primary_environment_id.clone(),
-                    updates,
-                    legacy_single,
+                    environments,
+                    legacy_single: !environment_removed && is_legacy_single(&self.environments),
                     // This block contains all current facts. Make omission semantics explicit
                     // so its delivery remains sufficient if an earlier clearing delta is lost.
                     replace_all: replace_visible_context,
@@ -294,16 +253,11 @@ const ENVIRONMENT_REPLACEMENT: &str = "  This environment context replaces previ
 
 struct RenderedEnvironments {
     primary_environment_id: Option<String>,
-    updates: BTreeMap<String, EnvironmentUpdate>,
+    environments: BTreeMap<String, EnvironmentState>,
     legacy_single: bool,
     replace_all: bool,
     filesystem: Option<Arc<str>>,
     clears_legacy_subagents: bool,
-}
-
-enum EnvironmentUpdate {
-    Current(EnvironmentState, bool),
-    Unavailable,
 }
 
 impl ContextualUserFragment for RenderedEnvironments {
@@ -333,34 +287,17 @@ impl ContextualUserFragment for RenderedEnvironments {
                 );
             }
             if self.legacy_single {
-                if let Some(EnvironmentUpdate::Current(environment, report_available)) =
-                    self.updates.values().next()
-                {
-                    push_environment_values(&mut rendered, environment, "  ", *report_available);
+                if let Some(environment) = self.environments.values().next() {
+                    push_environment_values(&mut rendered, environment, "  ", self.replace_all);
                 }
-            } else if !self.updates.is_empty() {
+            } else if !self.environments.is_empty() {
                 rendered.push_str("  <environments>\n");
-                for (id, update) in &self.updates {
-                    match update {
-                        EnvironmentUpdate::Current(environment, report_available) => {
-                            rendered.push_str("    <environment id=\"");
-                            push_xml_escaped_attribute(&mut rendered, id);
-                            rendered.push('"');
-                            rendered.push_str(">\n");
-                            push_environment_values(
-                                &mut rendered,
-                                environment,
-                                "      ",
-                                *report_available,
-                            );
-                            rendered.push_str("    </environment>\n");
-                        }
-                        EnvironmentUpdate::Unavailable => {
-                            rendered.push_str("    <environment id=\"");
-                            push_xml_escaped_attribute(&mut rendered, id);
-                            rendered.push_str("\" status=\"unavailable\" />\n");
-                        }
-                    }
+                for (id, environment) in &self.environments {
+                    rendered.push_str("    <environment id=\"");
+                    push_xml_escaped_attribute(&mut rendered, id);
+                    rendered.push_str("\">\n");
+                    push_environment_values(&mut rendered, environment, "      ", self.replace_all);
+                    rendered.push_str("    </environment>\n");
                 }
                 rendered.push_str("  </environments>\n");
             }
@@ -593,6 +530,102 @@ fn environment_context_markers() -> (&'static str, &'static str) {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::world_state::WorldState;
 
+    const FIRST: &str = "<filesystem>first</filesystem>";
+    const SECOND: &str = "<filesystem>second</filesystem>";
 
+    fn world(filesystem: Option<&str>, count: usize) -> WorldState {
+        let mut world = WorldState::default();
+        let environments = (0..count)
+            .map(|i| {
+                (
+                    format!("worker-{i:03}"),
+                    EnvironmentState {
+                        owner_id: Some("test:local".into()),
+                        cwd: PathUri::parse("file:///C:/workspace").unwrap(),
+                        status: EnvironmentStatus::Available,
+                        shell: Some("pwsh".into()),
+                        os: Some("windows".into()),
+                    },
+                )
+            })
+            .collect();
+        world.add_section(EnvironmentsState::from_rendered_filesystem(
+            environments,
+            None,
+            filesystem.map(Arc::from),
+        ));
+        world
+    }
 
+    #[test]
+    fn retained_environment_filesystem_transitions() {
+        for (before, after) in [
+            (None, None),
+            (None, Some(FIRST)),
+            (Some(FIRST), Some(FIRST)),
+            (Some(FIRST), None),
+            (Some(FIRST), Some(SECOND)),
+        ] {
+            let (initial, snapshot) = world(before, 1).render_history_diff_with_snapshot(None, &[]);
+            assert_eq!(initial.len(), 1);
+            let history = vec![initial.into_iter().next().unwrap().into_boxed_response_item()];
+            let before_entry = snapshot.section("environments").unwrap();
+            assert!(before_entry["_retained_delivery"].is_string());
+            let (fragments, next) =
+                world(after, 1).render_history_diff_with_snapshot(Some(&snapshot), &history);
+            let next_entry = next.section("environments").unwrap();
+            assert_eq!(
+                next_entry.get("filesystem").and_then(serde_json::Value::as_str),
+                after,
+                "{before:?} -> {after:?}"
+            );
+            if before == after {
+                assert!(fragments.is_empty());
+                assert!(std::ptr::eq(before_entry, next_entry), "{before:?} -> {after:?}");
+            } else {
+                assert_eq!(fragments.len(), 1);
+                assert!(fragments[0].render().contains(
+                    after.unwrap_or("<filesystem status=\"unspecified\" />"),
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_or_missing_delivery_never_reuses_filesystem_snapshot() {
+        let state = world(Some(FIRST), 1);
+        let (fragments, snapshot) = state.render_history_diff_with_snapshot(None, &[]);
+        let items = fragments.into_iter().map(|fragment| fragment.into_boxed_response_item()).collect::<Vec<_>>();
+        let mut malformed = snapshot.clone().into_value();
+        malformed["environments"]["filesystem"] = serde_json::Value::Bool(true);
+        let malformed: super::super::WorldStateSnapshot = serde_json::from_value(malformed).unwrap();
+        let (repaired, _) = state.render_history_diff_with_snapshot(Some(&malformed), &items);
+        assert_eq!(repaired.len(), 1);
+        assert!(repaired[0].render().contains(FIRST));
+        let (replayed, _) = state.render_history_diff_with_snapshot(Some(&snapshot), &[]);
+        assert_eq!(replayed.len(), 1);
+        assert!(replayed[0].render().contains(FIRST));
+    }
+
+    #[test]
+    fn retained_environment_replaces_removed_workers() {
+        let (first, snapshot) = world(Some(FIRST), 100).render_history_diff_with_snapshot(None, &[]);
+        let history = first.into_iter().map(|part| part.into_boxed_response_item()).collect::<Vec<_>>();
+        for count in [1, 0] {
+            let (next, accepted) =
+                world(Some(FIRST), count).render_history_diff_with_snapshot(Some(&snapshot), &history);
+            assert_eq!(next.len(), 1);
+            let text = next[0].render();
+            assert!(text.contains("Unlisted environments are unavailable"));
+            assert!(!text.contains("worker-099"));
+            assert_eq!(text.contains("worker-000"), count != 0);
+            assert!(text.contains(FIRST));
+            assert_eq!(accepted.section("environments").unwrap()["environments"].as_object().unwrap().len(), count);
+        }
+    }
+}

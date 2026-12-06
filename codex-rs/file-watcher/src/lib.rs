@@ -140,6 +140,11 @@ struct SubscriberWatchRegistration {
     fallback: bool,
 }
 
+struct RegisteredPaths {
+    newly_covered: Vec<PathBuf>,
+    matched: Vec<(PathBuf, PathBuf)>,
+}
+
 /// Receives coalesced change notifications for a single subscriber.
 pub struct Receiver {
     inner: Arc<ReceiverInner>,
@@ -574,14 +579,15 @@ impl FileWatcherSubscriber {
                 fallback,
             });
         }
-        let newly_covered_paths =
-            self.file_watcher
-                .register_paths(self.id, &watched_paths, abandoned)?;
+        let registered = self
+            .file_watcher
+            .register_paths(self.id, &watched_paths, abandoned)?;
 
         Ok(WatchRegistration {
             file_watcher: Arc::downgrade(&self.file_watcher),
             subscriber_id: self.id,
-            newly_covered_paths,
+            newly_covered_paths: registered.newly_covered,
+            matched_paths: registered.matched,
             watched_paths: watched_paths
                 .iter()
                 .map(|watch| watch.key.clone())
@@ -603,9 +609,19 @@ pub struct WatchRegistration {
     subscriber_id: SubscriberId,
     watched_paths: Vec<SubscriberWatchKey>,
     newly_covered_paths: Vec<PathBuf>,
+    matched_paths: Vec<(PathBuf, PathBuf)>,
 }
 
 impl WatchRegistration {
+    /// Match path at registration time. For an absent target this is the
+    /// canonical existing ancestor with the remaining components appended.
+    pub fn matched_path(&self, requested: &Path) -> Option<&Path> {
+        self.matched_paths
+            .iter()
+            .find(|(path, _)| path == requested)
+            .map(|(_, matched)| matched.as_path())
+    }
+
     /// Requested roots that had no continuously registered content owner before
     /// this lease. Consumers must reconcile snapshots made before acquisition.
     pub fn newly_covered_paths(&self) -> &[PathBuf] {
@@ -620,6 +636,7 @@ impl Default for WatchRegistration {
             subscriber_id: 0,
             watched_paths: Vec::new(),
             newly_covered_paths: Vec::new(),
+            matched_paths: Vec::new(),
         }
     }
 }
@@ -780,7 +797,7 @@ impl FileWatcher {
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],
         abandoned: Option<&AtomicBool>,
-    ) -> notify::Result<Vec<PathBuf>> {
+    ) -> notify::Result<RegisteredPaths> {
         check_registration_active(abandoned)?;
         let mut state = self
             .state
@@ -804,7 +821,7 @@ impl FileWatcher {
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],
         abandoned: Option<&AtomicBool>,
-    ) -> notify::Result<Vec<PathBuf>> {
+    ) -> notify::Result<RegisteredPaths> {
         if state.terminal {
             return Err(notify::Error::generic("filesystem observer has terminated"));
         }
@@ -965,7 +982,23 @@ impl FileWatcher {
 
         newly_covered_paths.sort_unstable();
         newly_covered_paths.dedup();
-        Ok(newly_covered_paths)
+        // Reconciliation can change which target the native watcher follows.
+        // Snapshot installed matches under the same lock, not the setup guesses.
+        let watches = &state.subscribers[&subscriber_id].watched_paths;
+        let matched = watched_paths
+            .iter()
+            .filter(|watch| !watch.key.namespace_guard)
+            .map(|watch| {
+                (
+                    watch.key.requested.path.clone(),
+                    watches[&watch.key].matched.path.clone(),
+                )
+            })
+            .collect();
+        Ok(RegisteredPaths {
+            newly_covered: newly_covered_paths,
+            matched,
+        })
     }
 
     fn reconcile_registered_paths_locked<'a>(

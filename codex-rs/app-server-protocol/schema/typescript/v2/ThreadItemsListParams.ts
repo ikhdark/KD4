@@ -5,7 +5,9 @@ import type { SortDirection } from "./SortDirection";
 
 export type ThreadItemsListParams = { threadId: string,
 /**
- * Optional turn id to filter by. When omitted, returns items across the thread.
+ * Optional turn id to filter by. When omitted, returns a flat list across
+ * the thread without turn IDs. To group by turn, use `thread/turns/list` or
+ * query a known turn and retain its ID with the results.
  */
 turnId?: string | null,
 /**
@@ -13,7 +15,9 @@ turnId?: string | null,
  */
 cursor?: string | null,
 /**
- * Optional item page size.
+ * Optional item page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.
+ * Limits item count, not body size. For lightweight turn history, use
+ * `thread/turns/list` with a summary or notLoaded items view.
  */
 limit?: number | null,
 /**

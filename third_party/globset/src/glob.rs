@@ -759,11 +759,15 @@ impl Tokens {
                     push_escaped_literal(c, re);
                 }
                 Token::Any => {
-                    if options.literal_separator {
-                        re.push_str("[^/]");
+                    // One character, not one byte: `[^/]` here would never match a
+                    // non-ASCII character and `??` would match a two-byte one.
+                    re.push_str(if options.literal_separator {
+                        r"(?:[^/\x80-\xFF]|"
                     } else {
-                        re.push_str(".");
-                    }
+                        r"(?:[\x00-\x7F]|"
+                    });
+                    re.push_str(NON_ASCII_SCALAR);
+                    re.push(')');
                 }
                 Token::ZeroOrMore => {
                     if options.literal_separator {
@@ -815,14 +819,22 @@ impl Tokens {
                         // Scope Unicode mode to classes with non-ASCII
                         // members. The surrounding glob still matches bytes.
                         let unicode = ranges_to_use.iter().any(|&(_, end)| !end.is_ascii());
+                        // A negated ASCII class also matches every non-ASCII
+                        // character, which takes more than one byte.
+                        let any_non_ascii = negated && !unicode;
                         if unicode {
                             re.push_str("(?u-i:");
+                        } else if any_non_ascii {
+                            re.push_str("(?:");
                         }
                         re.push('[');
                         if negated {
                             re.push('^');
                             if options.literal_separator {
                                 re.push('/');
+                            }
+                            if any_non_ascii {
+                                re.push_str(r"\x80-\xFF");
                             }
                         }
                         for &(start, end) in ranges_to_use {
@@ -843,7 +855,11 @@ impl Tokens {
                             }
                         }
                         re.push(']');
-                        if unicode {
+                        if any_non_ascii {
+                            re.push('|');
+                            re.push_str(NON_ASCII_SCALAR);
+                        }
+                        if unicode || any_non_ascii {
                             re.push(')');
                         }
                     }
@@ -870,6 +886,12 @@ impl Tokens {
         }
     }
 }
+
+/// One non-ASCII character of a UTF-8 path, as alternatives of a non-Unicode regex. Byte
+/// classes keep the regex small; a Unicode class for the same set costs several times more to
+/// compile.
+const NON_ASCII_SCALAR: &str =
+    r"[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3}";
 
 /// Append an escaped literal to a non-Unicode regex.
 fn push_escaped_literal(c: char, re: &mut String) {
@@ -1625,14 +1647,65 @@ mod tests {
 
     toregex!(re_casei, "a", "(?i)^a$", &CASEI);
 
-    toregex!(re_slash1, "?", r"^[^/]$", SLASHLIT);
+    // `?` is one character: an ASCII byte or one multi-byte UTF-8 sequence.
+    const NON_ASCII: &str =
+        r"[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3}";
+    fn any() -> String {
+        format!(r"(?:[\x00-\x7F]|{NON_ASCII})")
+    }
+
+    toregex!(re_slash1, "?", format!(r"^(?:[^/\x80-\xFF]|{NON_ASCII})$"), SLASHLIT);
     toregex!(re_slash2, "*", r"^[^/]*$", SLASHLIT);
+    toregex!(re_slash3, "[!a]", format!(r"^(?:[^/\x80-\xFFa]|{NON_ASCII})$"), SLASHLIT);
+    toregex!(re_negated_ascii_class, "[!a-c]", format!(r"^(?:[^\x80-\xFFa-c]|{NON_ASCII})$"));
+    toregex!(re_negated_non_ascii_class, "[!é]", r"^(?u-i:[^é])$");
 
     toregex!(re1, "a", "^a$");
-    toregex!(re2, "?", "^.$");
+    toregex!(re2, "?", format!("^{}$", any()));
     toregex!(re3, "*", "^.*$");
-    toregex!(re4, "a?", "^a.$");
-    toregex!(re5, "?a", "^.a$");
+    toregex!(re4, "a?", format!("^a{}$", any()));
+    toregex!(re5, "?a", format!("^{}a$", any()));
+
+    #[test]
+    fn wildcard_and_negated_class_consume_one_character() {
+        use crate::GlobSetBuilder;
+        for casei in [false, true] {
+            let build = |pattern: &str| {
+                GlobBuilder::new(pattern)
+                    .case_insensitive(casei)
+                    .literal_separator(true)
+                    .allow_unclosed_class(true)
+                    .build()
+                    .unwrap()
+            };
+            for c in ["a", "\u{e9}", "\u{20ac}", "\u{1f511}"] {
+                let one = format!("dir/k{c}.pem");
+                let two = format!("dir/k{c}{c}.pem");
+                for pattern in ["dir/k?.pem", "dir/k[!x].pem", "dir/k[!/].pem", "dir/k[!x-z0-9].pem"] {
+                    let glob = build(pattern);
+                    let matcher = glob.compile_matcher();
+                    assert!(matcher.is_match(&one), "{pattern} {one} casei={casei}");
+                    assert!(!matcher.is_match(&two), "{pattern} {two} casei={casei}");
+                    let set = GlobSetBuilder::new().add(glob).build().unwrap();
+                    assert!(set.is_match(&one), "set {pattern} {one} casei={casei}");
+                    assert!(!set.is_match(&two), "set {pattern} {two} casei={casei}");
+                }
+                assert!(build("dir/k??.pem").compile_matcher().is_match(&two), "{two}");
+            }
+            assert!(!build("dir/k[!x].pem").compile_matcher().is_match("dir/kx.pem"));
+            assert_eq!(build("dir/k[!x].pem").compile_matcher().is_match("dir/kX.pem"), !casei);
+            assert!(!build("dir/k?.pem").compile_matcher().is_match("dir/k/.pem"));
+            assert!(!build("dir/k[!x].pem").compile_matcher().is_match("dir/k/.pem"));
+        }
+        // Without `literal_separator`, `?` and a negated class also match a separator.
+        for pattern in ["k?m", "k[!x]m"] {
+            let matcher = Glob::new(pattern).unwrap().compile_matcher();
+            for path in ["k/m", "k\u{e9}m", "k\u{1f511}m"] {
+                assert!(matcher.is_match(path), "{pattern} {path}");
+            }
+            assert!(!matcher.is_match("k\u{e9}\u{e9}m"), "{pattern}");
+        }
+    }
     toregex!(re6, "a*", "^a.*$");
     toregex!(re7, "*a", "^.*a$");
     toregex!(re8, "[*]", r"^[\*]$");

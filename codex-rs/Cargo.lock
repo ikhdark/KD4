@@ -2534,6 +2534,7 @@ dependencies = [
  "http",
  "mime_guess",
  "sentry",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",

@@ -267,6 +267,7 @@ def stage_python_sdk_package(
     sdk_version: str,
     runtime_version: str,
     *,
+    runtime_archives: dict[str, Path],
     regenerate: bool = False,
 ) -> Path:
     source = sdk_root()
@@ -291,6 +292,7 @@ def stage_python_sdk_package(
         pyproject_text = _rewrite_project_version(pyproject_text, package_version)
         pyproject_text = _rewrite_runtime_dependency(pyproject_text, runtime_version)
         pyproject_path.write_text(pyproject_text)
+        _write_sdk_runtime_pin(private_stage, runtime_version, runtime_archives, Path(td))
         if regenerate:
             token = _generation_root.set(private_stage)
             try:
@@ -300,6 +302,39 @@ def stage_python_sdk_package(
         (private_stage / STAGE_MARKER).write_text(f"{SDK_DISTRIBUTION_NAME}\n", encoding="utf-8")
         _publish_staged_paths([(private_stage, destination)])
     return staging_dir
+
+
+def _write_sdk_runtime_pin(
+    staged_sdk: Path, version: str, archives: dict[str, Path], work_dir: Path,
+) -> None:
+    script = staged_sdk / "src" / "openai_codex" / "_runtime_integrity.py"
+    spec = importlib.util.spec_from_file_location("_runtime_integrity", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load SDK runtime verifier: {script}")
+    integrity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(integrity)
+    if archives.keys() != integrity.PLATFORMS.keys():
+        raise RuntimeError("SDK release requires one native archive for each Windows wheel platform")
+    root = str(repo_root())
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.codex_package.layout import validate_package_dir
+    from scripts.codex_package.targets import PACKAGE_VARIANTS, TARGET_SPECS
+
+    inventories = {}
+    for platform, target in integrity.PLATFORMS.items():
+        archive = archives[platform].resolve(strict=True)
+        payload = work_dir / platform
+        _extract_codex_package_archive(archive, payload)
+        _require_codex_package_version(payload, archive, version)
+        validate_package_dir(payload, PACKAGE_VARIANTS["codex"], TARGET_SPECS[target])
+        inventories[platform] = integrity.runtime_inventory(payload)
+    pin = script.with_name(integrity.PIN_FILENAME)
+    pin.write_text(
+        json.dumps({"format": 1, "runtimeVersion": version, "platforms": inventories},
+                   sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def stage_python_runtime_package(
@@ -971,11 +1006,49 @@ def _preserve_patterned_url_strings(definitions: dict[str, Any]) -> None:
                     schema.pop("format")
 
 
+def _retain_experimental_output_fields(definitions: dict[str, Any]) -> None:
+    """Decode experimental output from peers while still accepting stable/older frames."""
+    path = Path(__file__).with_name("compatibility") / "experimental_output_fields.json"
+    output_fields = json.loads(path.read_text(encoding="utf-8"))
+    for name, fields in output_fields.items():
+        properties = definitions[name]["properties"]
+        for key, shape in fields.items():
+            if key in properties and properties[key] != shape:
+                raise RuntimeError(f"Reconcile the experimental output schema for {name}.{key}")
+            properties.setdefault(key, shape)
+
+
+def _retain_compatible_request_variants(definitions: dict[str, Any]) -> None:
+    """Keep negotiated requests available without widening the stable server export."""
+    path = Path(__file__).with_name("compatibility") / "experimental_request_variants.json"
+    for name, variants in json.loads(path.read_text(encoding="utf-8")).items():
+        current = definitions[name]["oneOf"]
+        existing = {_string_literal(variant["properties"]["type"]) for variant in current}
+        current.extend(v for v in variants if _string_literal(v["properties"]["type"]) not in existing)
+
+
+def _retain_legacy_directory_response(definitions: dict[str, Any]) -> None:
+    """Accept both current pages and successful full listings from older runtimes."""
+    response = definitions["FsReadDirectoryResponse"]
+    properties = response["properties"]
+    entries = properties["entries"]
+    entries["maxItems"] = max(entries["maxItems"], 10_000)
+    entries["description"] = "Direct child entries in the current page or legacy full listing."
+    pagination = properties["pagination"]
+    if "pagination" in response["required"]:
+        response["required"].remove("pagination")
+        pagination["anyOf"] = [pagination.pop("allOf")[0], {"type": "null"}]
+    pagination["description"] = "Continuation metadata when available; absent on legacy full listings."
+
+
 def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     """Normalize the schema bundle before feeding it to the Python type generator."""
     schema = json.loads(schema_bundle_path(schema_dir).read_text())
     _merge_legacy_goal_definitions(schema)
     definitions = schema["definitions"]
+    _retain_experimental_output_fields(definitions)
+    _retain_compatible_request_variants(definitions)
+    _retain_legacy_directory_response(definitions)
     _preserve_patterned_url_strings(definitions)
     _retain_experimental_notifications(definitions["ServerNotification"], definitions)
     _preserve_schema_assertion_field_types(definitions)
@@ -1774,20 +1847,22 @@ def _render_codex_block(
         *_approval_mode_override_signature_lines(),
         *_kw_signature_lines(resume_fields),
         "    ) -> Thread:",
-        '        """Resume an existing conversation thread by ID."""',
+        '        """Resume a thread and attach any requested page as ``initial_turns_page``."""',
         _approval_mode_assignment_line("_approval_mode_override_settings"),
         "        params = ThreadResumeParams(",
         "            thread_id=thread_id,",
         *_approval_mode_model_arg_lines(),
         *_model_arg_lines(resume_fields),
         "        )",
-        "        # This facade returns a handle, not history. Keep the low-level API's",
-        "        # full response and the nonexperimental wire contract unchanged.",
+        "        # Default to a lightweight resume without overriding explicit caller choices.",
+        "        # Keep the low-level API's full response and the nonexperimental default.",
         "        resume_params: ThreadResumeParams | JsonObject = params",
-        "        if self._client.config.experimental_api:",
+        "        if exclude_turns is None and self._client.config.experimental_api:",
         '            resume_params = {**_params_dict(params), "excludeTurns": True}',
         "        resumed = self._client.thread_resume(thread_id, resume_params)",
-        "        return Thread(self._client, resumed.thread.id)",
+        "        return Thread(",
+        "            self._client, resumed.thread.id, initial_turns_page=resumed.initial_turns_page",
+        "        )",
         "",
         "    def thread_fork(",
         "        self,",
@@ -1860,7 +1935,7 @@ def _render_async_codex_block(
         *_approval_mode_override_signature_lines(),
         *_kw_signature_lines(resume_fields),
         "    ) -> AsyncThread:",
-        '        """Resume an existing conversation thread by ID."""',
+        '        """Resume a thread and attach any requested page as ``initial_turns_page``."""',
         "        await self._ensure_initialized()",
         _approval_mode_assignment_line("_approval_mode_override_settings"),
         "        params = ThreadResumeParams(",
@@ -1870,10 +1945,12 @@ def _render_async_codex_block(
         "        )",
         "        # Match the sync facade without changing the low-level response API.",
         "        resume_params: ThreadResumeParams | JsonObject = params",
-        "        if self._client._sync.config.experimental_api:",
+        "        if exclude_turns is None and self._client._sync.config.experimental_api:",
         '            resume_params = {**_params_dict(params), "excludeTurns": True}',
         "        resumed = await self._client.thread_resume(thread_id, resume_params)",
-        "        return AsyncThread(self, resumed.thread.id)",
+        "        return AsyncThread(",
+        "            self, resumed.thread.id, initial_turns_page=resumed.initial_turns_page",
+        "        )",
         "",
         "    async def thread_fork(",
         "        self,",
@@ -2184,6 +2261,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    for platform in ("win-amd64", "win-arm64"):
+        stage_sdk_parser.add_argument(
+            f"--{platform}-archive", type=Path, required=True,
+            help=f"Native .tar.gz staged with the {platform} runtime wheel",
+        )
+
     stage_runtime_parser = subparsers.add_parser(
         "stage-runtime",
         help="Stage a releasable runtime package for the current platform",
@@ -2222,7 +2305,12 @@ def run_command(args: argparse.Namespace) -> None:
         generate_types()
     elif args.command == "stage-sdk":
         stage_python_sdk_package(
-            args.staging_dir, args.sdk_version, args.codex_version, regenerate=True,
+            args.staging_dir, args.sdk_version, args.codex_version,
+            runtime_archives={
+                "win_amd64": args.win_amd64_archive,
+                "win_arm64": args.win_arm64_archive,
+            },
+            regenerate=True,
         )
     elif args.command == "stage-runtime":
         _validate_staging_destination(python_runtime_root(), args.staging_dir)

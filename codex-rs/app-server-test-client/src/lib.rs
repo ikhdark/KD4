@@ -144,7 +144,7 @@ const TRACE_DISABLED_MESSAGE: &str =
     author = "Codex",
     version,
     about = "Bootstrap Codex app-server",
-    long_about = "Bootstrap Codex app-server. Use --command-timeout-seconds 600 to bound setup, connection, and execution (including turn completion); transport and telemetry cleanup are separate. Terminal user-input requests are rejected in this mode. On timeout, a remote turn may still be running: inspect its state rather than automatically resubmitting. Watch and login retain intentional unbounded waits. Set CODEX_APP_SERVER_TEST_CLIENT_WIRE_DUMP to enable full wire diagnostics (user input answers are redacted)."
+    long_about = "Bootstrap Codex app-server. Use --command-timeout-seconds 600 to bound setup, connection, and execution (including turn completion); transport and telemetry cleanup are separate. Terminal user-input requests are rejected in this mode. The test client never grants command or file-change approvals. On timeout, a remote turn may still be running: inspect its state rather than automatically resubmitting. Watch and login retain intentional unbounded waits. Set CODEX_APP_SERVER_TEST_CLIENT_WIRE_DUMP to enable full wire diagnostics (user input answers are redacted)."
 )]
 struct Cli {
     /// Path to the `codex` CLI binary. When set, requests use stdio by
@@ -781,7 +781,8 @@ async fn thread_resume_follow(
 async fn watch(endpoint: &Endpoint, config_overrides: &[String]) -> Result<()> {
     with_client("watch", endpoint, config_overrides, |client| {
         client.observe_only = true;
-        let initialize = client.initialize()?;
+        client.wire_dump = true;
+        let initialize = client.initialize_with_notifications(true, &[])?;
         client.output.line(format_args!("< initialize response: {initialize:?}"))?;
         client.output.line(format_args!("< streaming inbound messages until process is terminated"))?;
 
@@ -1920,6 +1921,14 @@ impl CodexClient {
         &mut self,
         experimental_api: bool,
     ) -> Result<InitializeResponse> {
+        self.initialize_with_notifications(experimental_api, NOTIFICATIONS_TO_OPT_OUT)
+    }
+
+    fn initialize_with_notifications(
+        &mut self,
+        experimental_api: bool,
+        notifications_to_opt_out: &[&str],
+    ) -> Result<InitializeResponse> {
         let request_id = self.request_id();
         let request = ClientRequest::Initialize {
             request_id: request_id.clone(),
@@ -1932,11 +1941,8 @@ impl CodexClient {
                 capabilities: Some(InitializeCapabilities {
                     experimental_api,
                     request_attestation: false,
-                    opt_out_notification_methods: Some(
-                        NOTIFICATIONS_TO_OPT_OUT
-                            .iter()
-                            .map(|method| (*method).to_string())
-                            .collect(),
+                    opt_out_notification_methods: (!notifications_to_opt_out.is_empty()).then(
+                        || notifications_to_opt_out.iter().map(|method| (*method).to_string()).collect(),
                     ),
                     mcp_server_openai_form_elicitation: false,
                     file_change_effects: false,
@@ -2425,7 +2431,7 @@ impl CodexClient {
                 self.handle_command_execution_request_approval(request_id, params)
             }
             ServerRequest::FileChangeRequestApproval { request_id, params } => {
-                self.approve_file_change_request(request_id, params)
+                self.decline_file_change_request(request_id, params)
             }
             ServerRequest::ToolRequestUserInput { request_id, params } => {
                 if self.noninteractive {
@@ -2627,17 +2633,13 @@ impl CodexClient {
             self.output.line(format_args!("< proposed network policy amendments: {network_policy_amendments:?}"))?;
         }
 
-        let decision = CommandExecutionApprovalDecision::Accept;
-        if available_decisions
-            .as_ref()
-            .is_some_and(|decisions| !decisions.contains(&decision))
-        {
-            // Neither a broader approval nor a veto is a substitute for the
-            // legacy one-shot policy. Leave another eligible client to decide.
+        let Some(decision) = test_client_command_approval(available_decisions.as_deref()) else {
+            // A JSON-RPC error would settle the shared approval as a denial.
+            // With no offered denial, leave another eligible client to decide.
             return self.output.line(format_args!(
-                "< commandExecution request for item {item_id} offers no one-shot Accept; left unanswered"
+                "< commandExecution request for item {item_id} offers no denial; left unanswered"
             ));
-        }
+        };
         let response = CommandExecutionRequestApprovalResponse {
             decision: decision.clone(),
         };
@@ -2649,7 +2651,7 @@ impl CodexClient {
         Ok(())
     }
 
-    fn approve_file_change_request(
+    fn decline_file_change_request(
         &mut self,
         request_id: RequestId,
         params: FileChangeRequestApprovalParams,
@@ -2674,10 +2676,10 @@ impl CodexClient {
         }
 
         let response = FileChangeRequestApprovalResponse {
-            decision: FileChangeApprovalDecision::Accept,
+            decision: FileChangeApprovalDecision::Decline,
         };
         self.send_server_request_response(request_id, &response)?;
-        self.output.line(format_args!("< approved fileChange request for item {item_id}"))?;
+        self.output.line(format_args!("< declined fileChange request for item {item_id}"))?;
         Ok(())
     }
 
@@ -2781,6 +2783,34 @@ fn wire_diagnostic(message: &JSONRPCMessage, enabled: bool) -> Result<Option<Str
         )));
     }
     Ok(Some(serde_json::to_string_pretty(message)?))
+}
+
+fn test_client_command_approval(
+    offered: Option<&[CommandExecutionApprovalDecision]>,
+) -> Option<CommandExecutionApprovalDecision> {
+    use CommandExecutionApprovalDecision::{Cancel, Decline};
+
+    match offered {
+        None => Some(Decline),
+        Some(offered) if offered.contains(&Decline) => Some(Decline),
+        Some(offered) if offered.contains(&Cancel) => Some(Cancel),
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::CommandExecutionApprovalDecision::{Accept, AcceptForSession, Cancel, Decline};
+    use super::test_client_command_approval;
+
+    #[test]
+    fn contract_audit_command_approval_resolves_only_to_an_offered_denial() {
+        assert_eq!(test_client_command_approval(None), Some(Decline));
+        assert_eq!(test_client_command_approval(Some(&[Accept, Decline])), Some(Decline));
+        assert_eq!(test_client_command_approval(Some(&[Cancel])), Some(Cancel));
+        assert_eq!(test_client_command_approval(Some(&[Accept, AcceptForSession])), None);
+        assert_eq!(test_client_command_approval(Some(&[])), None);
+    }
 }
 
 struct TestClientTracing {

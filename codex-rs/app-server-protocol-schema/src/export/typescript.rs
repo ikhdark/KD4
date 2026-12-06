@@ -1,6 +1,9 @@
 //! TypeScript filtering, declaration scanning, and generated-file post-processing.
 
+use super::EXPERIMENTAL_LOGIN_ACCOUNT_TAGS;
 use super::GENERATED_TS_HEADER;
+use super::LOGIN_ACCOUNT_PARAMS;
+use super::LOGIN_ACCOUNT_TAG;
 use super::experimental_method_types;
 use super::remove_generated_type_files;
 use super::trim_trailing_line_whitespace;
@@ -108,12 +111,17 @@ pub(super) fn filter_experimental_ts(out_dir: &Path) -> Result<()> {
     let registered_fields = experimental_fields();
     let experimental_method_types = experimental_method_types();
     // Filter the generated method unions and types with `#[experimental(...)]` fields.
-    filter_method_union_ts(out_dir, "ClientRequest.ts", EXPERIMENTAL_CLIENT_METHODS)?;
-    filter_method_union_ts(out_dir, "ServerRequest.ts", EXPERIMENTAL_SERVER_METHODS)?;
-    filter_method_union_ts(
-        out_dir,
-        "ServerNotification.ts",
-        EXPERIMENTAL_SERVER_NOTIFICATION_METHODS,
+    for (file, methods) in [
+        ("ClientRequest.ts", EXPERIMENTAL_CLIENT_METHODS),
+        ("ServerRequest.ts", EXPERIMENTAL_SERVER_METHODS),
+        ("ServerNotification.ts", EXPERIMENTAL_SERVER_NOTIFICATION_METHODS),
+    ] {
+        filter_tagged_union_ts(&out_dir.join(file), "method", methods)?;
+    }
+    filter_tagged_union_ts(
+        &out_dir.join("v2").join(format!("{LOGIN_ACCOUNT_PARAMS}.ts")),
+        LOGIN_ACCOUNT_TAG,
+        EXPERIMENTAL_LOGIN_ACCOUNT_TAGS,
     )?;
     filter_experimental_type_fields_ts(out_dir, &registered_fields)?;
     remove_generated_type_files(out_dir, &experimental_method_types, "ts")?;
@@ -121,43 +129,42 @@ pub(super) fn filter_experimental_ts(out_dir: &Path) -> Result<()> {
 }
 
 
-/// Removes union arms for methods marked experimental.
-fn filter_method_union_ts(
-    out_dir: &Path,
-    file_name: &str,
-    experimental_methods: &[&str],
-) -> Result<()> {
-    let path = out_dir.join(file_name);
+/// Removes experimental arms from an internally tagged union.
+fn filter_tagged_union_ts(path: &Path, tag_name: &str, excluded: &[&str]) -> Result<()> {
     let content =
-        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let content = filter_method_union_ts_contents(content, experimental_methods)?;
-
-    fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))?;
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let content = filter_tagged_union_ts_contents(content, tag_name, excluded)
+        .with_context(|| format!("Failed to filter {}", path.display()))?;
+    fs::write(path, content).with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(())
 }
 
-fn filter_method_union_ts_contents(
-    mut content: String,
-    experimental_methods: &[&str],
+fn filter_tagged_union_ts_contents(
+    content: String,
+    tag_name: &str,
+    excluded: &[&str],
 ) -> Result<String> {
     let (prefix, body, suffix) =
-        split_type_alias(&content).context("cannot parse generated method union type alias")?;
-    let experimental_methods: HashSet<&str> = experimental_methods
+        split_type_alias(&content).context("cannot parse generated tagged union type alias")?;
+    let excluded: HashSet<&str> = excluded
         .iter()
         .copied()
-        .filter(|method| !method.is_empty())
+        .filter(|tag| !tag.is_empty())
         .collect();
-    let arms = split_top_level(&body, '|');
-    let filtered_arms: Vec<String> = arms
+    let filtered_arms: Vec<String> = split_top_level(&body, '|')
         .into_iter()
         .filter(|arm| {
-            extract_method_from_arm(arm)
-                .is_none_or(|method| !experimental_methods.contains(method.as_str()))
+            extract_tag_from_arm(arm, tag_name).is_none_or(|tag| !excluded.contains(tag.as_str()))
         })
         .collect();
-    let new_body = if filtered_arms.is_empty() { "never".to_string() } else { filtered_arms.join(" | ") };
-    content = format!("{prefix}{new_body}{suffix}");
-    Ok(prune_unused_type_imports(content))
+    let new_body = if filtered_arms.is_empty() {
+        "never".to_string()
+    } else {
+        filtered_arms.join(" | ")
+    };
+    Ok(prune_unused_type_imports(format!(
+        "{prefix}{new_body}{suffix}"
+    )))
 }
 
 /// Removes experimental properties from generated TypeScript type files.
@@ -381,14 +388,14 @@ fn split_top_level_multi(input: &str, delimiters: &[char]) -> Vec<String> {
     parts
 }
 
-fn extract_method_from_arm(arm: &str) -> Option<String> {
+fn extract_tag_from_arm(arm: &str, tag_name: &str) -> Option<String> {
     let (open, close) = find_top_level_brace_span(arm)?;
     let inner = &arm[open + 1..close];
     for field in split_top_level(inner, ',') {
         let Some((name, value)) = parse_property(field.as_str()) else {
             continue;
         };
-        if name != "method" {
+        if name != tag_name {
             continue;
         }
         let value = value.trim_start();

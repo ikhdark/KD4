@@ -1,25 +1,7 @@
+# The shared Cargo settings own target rustflags and the dev profile.
 # This checkout's mirror is used automatically when present. Other checkouts
 # keep their normal source configuration.
-include = [{ path = "cargo-vendor.local.toml", optional = true }]
-
-# Use Cargo's profile defaults for incremental compilation: dev/test enable it,
-# release disables it. CARGO_INCREMENTAL remains an explicit per-run override.
-
-# Shared by x64 and ARM64. KD4 tooling links both with lld-link when installed
-# (scripts/build/rust_tool_env.py), and lld-link rejects link.exe-only arguments such
-# as upstream's ARM64 /arm64hazardfree warning suppressor, so add none here.
-# Setting RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, even to an empty value, replaces
-# these tables outright and silently drops the 8 MiB stack and static CRT. Add
-# flags with CARGO_TARGET_<TRIPLE>_RUSTFLAGS instead; Cargo joins it with them.
-# Native CPU tuning is detected at build time and applies to all Windows profiles.
-# These builds target this machine, not portable distribution or cross-compilation.
-[target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static", "-C", "target-cpu=native"]
-
-# rustc 1.99.1 (LLVM 23.1.1) can crash compiling p256/p384 with native
-# AVX-512 enabled (observed on Zen 5). Keep native tuning without AVX-512.
-[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))']
-rustflags = ["-C", "target-feature=-avx512f"]
-
-[target.'cfg(all(windows, target_env = "gnu"))']
-rustflags = ["-C", "link-arg=-Wl,--stack,8388608", "-C", "target-cpu=native"]
+include = [
+    { path = "../../scripts/build/cargo-config.toml" },
+    { path = "cargo-vendor.local.toml", optional = true },
+]

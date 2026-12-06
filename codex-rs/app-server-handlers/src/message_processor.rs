@@ -46,6 +46,8 @@ use crate::request_serialization::RequestSerializationQueues;
 use crate::request_serialization::ThreadPreparationIdentity;
 use crate::skills_watcher::SkillsWatcher;
 use crate::thread_state::ConnectionCapabilities;
+use crate::thread_state::DirectTurnStartCancellation;
+use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::ThreadStateManager;
 use crate::transport::AppServerTransport;
 use crate::transport::RemoteControlHandle;
@@ -64,6 +66,8 @@ use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_protocol_types::JSONRPCResponse;
 use codex_app_server_protocol_types::OverloadReason;
+use codex_app_server_protocol_types::TurnStartCancelResponse;
+use codex_app_server_protocol_types::TurnStartCancelStatus;
 use codex_app_server_protocol_types::experimental_required_message;
 use codex_app_server_protocol_types::overloaded_error;
 use codex_arg0::Arg0DispatchPaths;
@@ -132,6 +136,8 @@ struct InitializedClientMetadata {
     supports_openai_form_elicitation: bool,
     rpc_gate: Arc<ConnectionRpcGate>,
     turn_start_cancellation: Option<CancellationToken>,
+    direct_turn_start: Option<DirectTurnStartRegistration>,
+    direct_turn_start_cancel: Option<DirectTurnStartCancellation>,
     mobile_observation_id: Option<String>,
     prepared_thread_id: Option<ThreadId>,
 }
@@ -281,6 +287,80 @@ pub struct MessageProcessorArgs {
     pub rpc_transport: AppServerRpcTransport,
     pub remote_control_handle: Option<RemoteControlHandle>,
     pub plugin_startup_tasks: crate::PluginStartupTasks,
+}
+
+// These handlers can transfer effects to blocking/durable owners. Keep their
+// publication and reconciliation in the serialized request owner.
+fn request_retains_settlement(request: &ClientRequest) -> bool {
+    matches!(request,
+            ClientRequest::ConfigValueWrite { .. } | ClientRequest::ConfigBatchWrite { .. }
+            | ClientRequest::SkillsExtraRootsSet { .. } | ClientRequest::SkillsConfigWrite { .. }
+            | ClientRequest::PluginInstall { .. } | ClientRequest::PluginUninstall { .. }
+            | ClientRequest::PluginShareSave { .. }
+            | ClientRequest::PluginShareCheckout { .. } | ClientRequest::PluginShareDelete { .. }
+            | ClientRequest::MarketplaceAdd { .. } | ClientRequest::MarketplaceRemove { .. }
+            | ClientRequest::ThreadStart { .. } | ClientRequest::ThreadFork { .. }
+            | ClientRequest::ThreadResume { .. } | ClientRequest::ThreadInjectItems { .. })
+            // Durable enable must settle live publication after committing.
+            // Durable disable can retire this very connection before saving.
+            || matches!(request, ClientRequest::RemoteControlEnable { params, .. }
+                if !params.as_ref().is_some_and(|params| params.ephemeral))
+            || matches!(request, ClientRequest::RemoteControlDisable { params, .. }
+                if !params.as_ref().is_some_and(|params| params.ephemeral))
+}
+
+async fn observe_request_until_disconnect<T>(
+    cancellation: &CancellationToken,
+    retain_settlement: bool,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled(), if !retain_settlement => None,
+        result = future => Some(result),
+    }
+}
+
+#[cfg(test)]
+mod share_settlement_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn admitted_share_finalize_keeps_local_settlement_after_disconnect() {
+        let home = tempfile::tempdir().unwrap();
+        let request: ClientRequest = serde_json::from_value(serde_json::json!({
+            "id": 1, "method": "plugin/share/save", "params": { "pluginPath": home.path() }
+        })).unwrap();
+        let retain = request_retains_settlement(&request);
+        let gate = Arc::new(ConnectionRpcGate::new());
+        let cancellation = gate.cancellation_token();
+        let (finalized, finalization) = oneshot::channel();
+        let (response, blocked) = oneshot::channel();
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let queued = QueuedInitializedRequest::new_with_estimated_bytes(
+            Arc::clone(&gate), 0,
+            async move {
+                let settlement = observe_request_until_disconnect(&cancellation, retain, async {
+                    finalized.send(()).unwrap();
+                    blocked.await.unwrap();
+                }).await;
+                outcome_tx.send(settlement).unwrap();
+            },
+        ).retain_settlement(retain);
+        let task = tokio::spawn(queued.run());
+        tokio::time::timeout(std::time::Duration::from_secs(5), finalization).await.unwrap().unwrap();
+        gate.close().await;
+        response.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(outcome_rx.await.unwrap(), Some(()), "admitted mutation lost its local settlement");
+        assert_eq!(gate.shutdown().await, 0);
+        assert_eq!(
+            observe_request_until_disconnect(&gate.cancellation_token(), false, async {}).await,
+            None,
+            "ordinary requests still observe disconnect",
+        );
+    }
 }
 
 impl MessageProcessor {
@@ -556,6 +636,7 @@ impl MessageProcessor {
             &thread_processor,
             turn_processor.clone(),
         );
+        thread_queue_processor.start_shared_revision_observer();
         thread_processor.thread_queue_processor = Some(thread_queue_processor.clone());
         if matches!(plugin_startup_tasks, crate::PluginStartupTasks::Start) {
             // Keep plugin startup warmups aligned at app-server startup.
@@ -1220,6 +1301,32 @@ impl MessageProcessor {
             }
             _ => None,
         };
+        let thread_state_manager = &self.thread_processor.thread_state_manager;
+        let direct_turn_start = match &codex_request {
+            ClientRequest::TurnStart { params, .. } => {
+                let thread_id = ThreadId::from_string(&params.thread_id)
+                    .map_err(|error| invalid_request(format!("invalid thread ID: {error}")))?;
+                Some(thread_state_manager.register_direct_turn_start(
+                    connection_request_id.clone(),
+                    thread_id,
+                ))
+            }
+            _ => None,
+        };
+        let direct_turn_start_cancel = match &codex_request {
+            ClientRequest::TurnStartCancel { params, .. } => {
+                ThreadId::from_string(&params.thread_id).ok().and_then(|thread_id| {
+                    thread_state_manager.bind_direct_turn_start_cancellation(
+                        &ConnectionRequestId {
+                            connection_id,
+                            request_id: params.request_id.clone(),
+                        },
+                        thread_id,
+                    )
+                })
+            },
+            _ => None,
+        };
         let resume_thread_id = match &codex_request {
             ClientRequest::ThreadResume { params, .. } => {
                 ThreadId::from_string(&params.thread_id).ok()
@@ -1232,6 +1339,8 @@ impl MessageProcessor {
             supports_openai_form_elicitation: session.supports_openai_form_elicitation(),
             rpc_gate: Arc::clone(&session.rpc_gate),
             turn_start_cancellation,
+            direct_turn_start,
+            direct_turn_start_cancel,
             mobile_observation_id: request_context.mobile_observation_id().map(str::to_string),
             prepared_thread_id: None,
         };
@@ -1240,22 +1349,7 @@ impl MessageProcessor {
         let rpc_gate = Arc::clone(&session.rpc_gate);
         let rpc_cancellation = rpc_gate.cancellation_token();
         let handler_rpc_gate = Arc::clone(&rpc_gate);
-        // These handlers can transfer effects to blocking/durable owners. Keep
-        // their publication and reconciliation in the serialized request owner.
-        let retain_settlement = matches!(&codex_request,
-            ClientRequest::ConfigValueWrite { .. } | ClientRequest::ConfigBatchWrite { .. }
-            | ClientRequest::SkillsExtraRootsSet { .. } | ClientRequest::SkillsConfigWrite { .. }
-            | ClientRequest::PluginInstall { .. } | ClientRequest::PluginUninstall { .. }
-            | ClientRequest::PluginShareCheckout { .. } | ClientRequest::PluginShareDelete { .. }
-            | ClientRequest::MarketplaceAdd { .. } | ClientRequest::MarketplaceRemove { .. }
-            | ClientRequest::ThreadStart { .. } | ClientRequest::ThreadFork { .. }
-            | ClientRequest::ThreadResume { .. } | ClientRequest::ThreadInjectItems { .. })
-            // Durable enable must settle live publication after committing.
-            // Durable disable can retire this very connection before saving.
-            || matches!(&codex_request, ClientRequest::RemoteControlEnable { params, .. }
-                if !params.as_ref().is_some_and(|params| params.ephemeral))
-            || matches!(&codex_request, ClientRequest::RemoteControlDisable { params, .. }
-                if !params.as_ref().is_some_and(|params| params.ephemeral));
+        let retain_settlement = request_retains_settlement(&codex_request);
         let processor = Arc::clone(self);
         let span = request_context.span();
         let queue_observation = request_context.mobile_observation_id().map(|operation| {
@@ -1271,10 +1365,10 @@ impl MessageProcessor {
                     observation.finish("started", serde_json::Value::Null);
                 }
                 let processor_for_request = Arc::clone(&processor);
-                tokio::select! {
-                    biased;
-                    _ = rpc_cancellation.cancelled(), if !retain_settlement => {}
-                    result = AssertUnwindSafe(processor_for_request.handle_initialized_client_request(
+                if let Some(result) = observe_request_until_disconnect(
+                    &rpc_cancellation,
+                    retain_settlement,
+                    AssertUnwindSafe(processor_for_request.handle_initialized_client_request(
                         connection_request_id,
                         codex_request,
                         request_context,
@@ -1283,18 +1377,19 @@ impl MessageProcessor {
                             prepared_thread_id,
                             ..client_metadata
                         },
-                    )).catch_unwind() => {
-                        match result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => {
-                                processor.outgoing.send_error(error_request_id, error).await;
-                            }
-                            Err(_) => {
-                                processor.outgoing.send_error(
-                                    error_request_id,
-                                    internal_error("initialized request handler panicked"),
-                                ).await;
-                            }
+                    ))
+                    .catch_unwind(),
+                ).await {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            processor.outgoing.send_error(error_request_id, error).await;
+                        }
+                        Err(_) => {
+                            processor.outgoing.send_error(
+                                error_request_id,
+                                internal_error("initialized request handler panicked"),
+                            ).await;
                         }
                     }
                 }
@@ -1535,6 +1630,8 @@ impl MessageProcessor {
                 supports_openai_form_elicitation,
                 rpc_gate,
                 turn_start_cancellation,
+                direct_turn_start,
+                direct_turn_start_cancel,
                 mobile_observation_id,
                 prepared_thread_id,
             } = client_metadata;
@@ -2036,8 +2133,22 @@ impl MessageProcessor {
                                 /*supports_openai_form_elicitation*/
                                 supports_openai_form_elicitation,
                                 turn_start_cancellation,
+                                direct_turn_start.ok_or_else(|| {
+                                    internal_error("turn/start has no admission owner")
+                                })?,
                             )
                             .await
+                    }
+                    ClientRequest::TurnStartCancel { .. } => {
+                        let status = if direct_turn_start_cancel
+                            .as_ref()
+                            .is_some_and(DirectTurnStartCancellation::cancel)
+                        {
+                            TurnStartCancelStatus::Cancelled
+                        } else {
+                            TurnStartCancelStatus::NotMatched
+                        };
+                        Ok(Some(TurnStartCancelResponse { status }.into()))
                     }
                     ClientRequest::ThreadInjectItems { params, .. } => self
                         .turn_processor

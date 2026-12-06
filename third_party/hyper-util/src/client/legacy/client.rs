@@ -52,6 +52,8 @@ struct Config {
     retry_canceled_requests: bool,
     set_host: bool,
     ver: Ver,
+    #[cfg(feature = "tokio")]
+    connection_acquisition_timeout: Option<Duration>,
 }
 
 /// Client errors
@@ -282,7 +284,7 @@ where
         pool_key: PoolKey,
     ) -> Result<Response<hyper::body::Incoming>, TrySendError<B>> {
         let mut pooled = self
-            .connection_for(pool_key)
+            .acquire_connection(pool_key)
             .await
             // `connection_for` already retries checkout errors, so if
             // it returns an error, there's not much else to retry
@@ -368,6 +370,19 @@ where
         }
 
         Ok(res)
+    }
+
+    async fn acquire_connection(
+        &self,
+        pool_key: PoolKey,
+    ) -> Result<pool::Pooled<PoolClient<B>, PoolKey>, Error> {
+        #[cfg(feature = "tokio")]
+        if let Some(timeout) = self.config.connection_acquisition_timeout {
+            return tokio::time::timeout(timeout, self.connection_for(pool_key))
+                .await
+                .map_err(|err| e!(Connect, std::io::Error::new(std::io::ErrorKind::TimedOut, err)))?;
+        }
+        self.connection_for(pool_key).await
     }
 
     async fn connection_for(
@@ -1076,6 +1091,8 @@ impl Builder {
                 retry_canceled_requests: true,
                 set_host: true,
                 ver: default_version(),
+                #[cfg(feature = "tokio")]
+                connection_acquisition_timeout: None,
             },
             exec: exec.clone(),
             #[cfg(feature = "http1")]
@@ -1161,6 +1178,16 @@ impl Builder {
     /// connections are established without a limit.
     pub fn connect_budget(&mut self, budget: Arc<tokio::sync::Semaphore>) -> &mut Self {
         self.connect_budget = Some(budget);
+        self
+    }
+
+    /// Limit the time waiting for a usable connection, including checkout,
+    /// the connection budget, and establishment. This does not time out the
+    /// request or response after acquisition. Requires a Tokio time driver
+    /// when set; the default is no acquisition timeout.
+    #[cfg(feature = "tokio")]
+    pub fn connection_acquisition_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.client_config.connection_acquisition_timeout = Some(timeout);
         self
     }
 

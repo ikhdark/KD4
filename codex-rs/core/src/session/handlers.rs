@@ -57,10 +57,6 @@ pub async fn interrupt(sess: &Arc<Session>) {
     sess.request_task_interrupt().await;
 }
 
-pub async fn clean_background_terminals(sess: &Arc<Session>) {
-    sess.close_unified_exec_processes().await;
-}
-
 pub async fn user_input_or_turn(
     sess: &Arc<Session>,
     sub_id: String,
@@ -90,13 +86,18 @@ pub async fn update_thread_settings(
                     CodexErrorInfo::InternalServerError
                 }
             };
-            sess.send_event_raw_without_materializing_rollout(Event {
-                id: sub_id,
-                msg: EventMsg::Error(ErrorEvent {
-                    message: err.to_string(),
-                    codex_error_info: Some(codex_error_info),
-                }),
-            })
+            // This error settles the settings request, not the current
+            // turn. Rollout records do not retain the submission ID.
+            sess.send_event_raw_with_persistence(
+                Event {
+                    id: sub_id,
+                    msg: EventMsg::Error(ErrorEvent {
+                        message: err.to_string(),
+                        codex_error_info: Some(codex_error_info),
+                    }),
+                },
+                /*persist*/ false,
+            )
             .await;
         }
     }
@@ -695,11 +696,29 @@ pub async fn reload_user_config(sess: &Arc<Session>) {
     sess.reload_user_config_layer().await;
 }
 
-pub async fn compact(sess: &Arc<Session>, sub_id: String) {
-    let turn_context = sess.new_default_turn_with_sub_id(sub_id).await;
-
-    sess.spawn_task(Arc::clone(&turn_context), Vec::new(), CompactTask)
-        .await;
+async fn compact(
+    sess: &Arc<Session>,
+    sub_id: String,
+    admission: &super::ManualCompactAdmission,
+) {
+    let result = if admission.is_cancelled() {
+        Err(CodexErr::TurnAborted)
+    } else {
+        let turn_context = sess.new_default_turn_with_sub_id(sub_id.clone()).await;
+        sess.spawn_replacing_task(turn_context, Vec::new(), CompactTask, Some(admission))
+            .await
+    };
+    if let Err(error) = result {
+        let reason = if admission.is_cancelled() {
+            TurnAbortReason::Interrupted
+        } else if sess.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            TurnAbortReason::SessionShutdown
+        } else {
+            warn!(%error, turn_id = %sub_id, "manual compaction was not installed");
+            TurnAbortReason::InternalError
+        };
+        cancel_queued_preparation(sess, sub_id, true, reason).await;
+    }
 }
 
 pub async fn thread_rollback(sess: &Arc<Session>, sub_id: String, num_turns: u32) {
@@ -1355,7 +1374,7 @@ pub(super) async fn submission_loop(
                     let sub_id = sub_id.clone();
                     rx_sub.close();
                     while let Ok(queued) = rx_sub.try_recv() {
-                        let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. });
+                        let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. } | Op::Compact);
                         cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
                     }
                     finish_shutdown(&sess, sub_id, runtime_shutdown).await;
@@ -1371,7 +1390,7 @@ pub(super) async fn submission_loop(
                         {
                             dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued, Some(&mut exec_approval_tail)).await;
                         } else {
-                            let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. });
+                            let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. } | Op::Compact);
                             cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
                         }
                     }
@@ -1391,7 +1410,7 @@ pub(super) async fn submission_loop(
             let queued: super::QueuedSubmission = queued;
             let cancellable = matches!(
                 queued.submission.op,
-                Op::UserInput { .. } | Op::Review { .. }
+                Op::UserInput { .. } | Op::Review { .. } | Op::Compact
             );
             pending = Some((
                 queued.submission.id.clone(),
@@ -1461,7 +1480,7 @@ pub(super) async fn submission_loop(
             while let Some(deferred) = ordered.pop_front() {
                 let cancellable = matches!(
                     deferred.submission.op,
-                    Op::UserInput { .. } | Op::Review { .. }
+                    Op::UserInput { .. } | Op::Review { .. } | Op::Compact
                 );
                 if shutting_down || cancellable {
                     cancel_queued_preparation(
@@ -1509,7 +1528,7 @@ pub(super) async fn submission_loop(
     for queued in ordered {
         let cancellable = matches!(
             queued.submission.op,
-            Op::UserInput { .. } | Op::Review { .. }
+            Op::UserInput { .. } | Op::Review { .. } | Op::Compact
         );
         cancel_queued_preparation(
             &sess,
@@ -1588,6 +1607,8 @@ async fn dispatch_submission(
     let super::QueuedSubmission {
         submission: sub,
         mailbox_admission,
+        terminal_cleanup,
+        manual_compact,
         preparation_permit: _preparation_permit,
     } = queued;
     let _execution_permit_cleanup = sess
@@ -1619,7 +1640,13 @@ async fn dispatch_submission(
                 false
             }
             Op::CleanBackgroundTerminals => {
-                clean_background_terminals(&sess).await;
+                let result = sess.close_unified_exec_processes().await;
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "background process cleanup remains unconfirmed");
+                }
+                if let Some(completion) = terminal_cleanup {
+                    let _ = completion.send(result);
+                }
                 false
             }
             op @ Op::UserInput { .. } => {
@@ -1680,7 +1707,8 @@ async fn dispatch_submission(
                 false
             }
             Op::Compact => {
-                compact(&sess, sub.id.clone()).await;
+                let admission = manual_compact.expect("compact submissions carry an admission");
+                compact(&sess, sub.id.clone(), &admission).await;
                 false
             }
             Op::ThreadRollback { num_turns } => {

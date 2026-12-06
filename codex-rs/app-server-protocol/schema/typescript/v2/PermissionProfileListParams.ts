@@ -8,7 +8,8 @@ export type PermissionProfileListParams = {
  */
 cursor?: string | null,
 /**
- * Optional page size; defaults to the full result set.
+ * Page size. Omitted or null means 100, zero means one, and larger values
+ * are capped at 1,000. Follow `nextCursor` for additional pages.
  */
 limit?: number | null,
 /**

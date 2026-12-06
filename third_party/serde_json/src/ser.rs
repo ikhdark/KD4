@@ -2117,6 +2117,10 @@ where
 
         i += 1;
         if escape == 0 {
+            // Keep the byte loop for short runs, especially consecutive escapes.
+            if i == 8 {
+                i += skip_unescaped_words(&bytes[i..]);
+            }
             continue;
         }
 
@@ -2151,6 +2155,36 @@ where
     }
 
     formatter.write_string_fragment(writer, string_run)
+}
+
+#[inline]
+fn skip_unescaped_words(bytes: &[u8]) -> usize {
+    #[cfg(fast_arithmetic = "64")]
+    type Chunk = u64;
+    #[cfg(fast_arithmetic = "32")]
+    type Chunk = u32;
+
+    const STEP: usize = core::mem::size_of::<Chunk>();
+    const ONES: Chunk = Chunk::MAX / 255; // 0x0101...01
+
+    // In a little-endian word, subtraction may mark later bytes after a match,
+    // but never an earlier one. Only use the first marked byte of each word.
+    let chunks = bytes.chunks_exact(STEP);
+    let tail = chunks.remainder();
+    for (i, chunk) in chunks.enumerate() {
+        let word = Chunk::from_le_bytes(chunk.try_into().unwrap());
+        let control = word.wrapping_sub(ONES * 0x20) & !word;
+        let quote = word ^ (ONES * b'"' as Chunk);
+        let backslash = word ^ (ONES * b'\\' as Chunk);
+        let mask = (control
+            | (quote.wrapping_sub(ONES) & !quote)
+            | (backslash.wrapping_sub(ONES) & !backslash))
+            & (ONES << 7);
+        if mask != 0 {
+            return i * STEP + mask.trailing_zeros() as usize / 8;
+        }
+    }
+    bytes.len() - tail.len()
 }
 
 const BB: u8 = b'b'; // \x08
@@ -2303,4 +2337,106 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    #[test]
+    fn escapes_ascii_at_every_word_offset() {
+        let suffix = "/\u{2029}🦊";
+        for offset in 0..24 {
+            let prefix = format!("{}é🦊\u{2028}", "a".repeat(offset));
+            for byte in 0..=127 {
+                let ch = char::from(byte);
+                let input = format!("{prefix}{ch}{suffix}");
+                let escaped = match byte {
+                    8 => String::from(r"\b"),
+                    9 => String::from(r"\t"),
+                    10 => String::from(r"\n"),
+                    12 => String::from(r"\f"),
+                    13 => String::from(r"\r"),
+                    0..=31 => format!(r"\u{byte:04x}"),
+                    b'"' => String::from(r#"\""#),
+                    b'\\' => String::from(r"\\"),
+                    _ => String::from(ch),
+                };
+                let json = to_string(&input).unwrap();
+                assert_eq!(json, format!("\"{prefix}{escaped}{suffix}\""));
+                assert_eq!(crate::from_str::<String>(&json).unwrap(), input);
+            }
+        }
+    }
+
+    struct DisplayFragments;
+
+    impl Display for DisplayFragments {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("")?;
+            f.write_str("some long fragment 🦊\\")?;
+            f.write_str("\t\"")?;
+            f.write_str("café")
+        }
+    }
+
+    impl Serialize for DisplayFragments {
+        fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+        where
+            S: ser::Serializer,
+        {
+            serializer.collect_str(self)
+        }
+    }
+
+    #[test]
+    fn collect_str_preserves_fragments_and_escapes() {
+        assert_eq!(
+            to_string(&DisplayFragments).unwrap(),
+            "\"some long fragment 🦊\\\\\\t\\\"café\"",
+        );
+        assert_eq!(to_string("").unwrap(), r#""""#);
+    }
+
+    #[test]
+    fn escape_write_failure_stops_serialization() {
+        struct EscapeFailWriter {
+            bytes: Vec<u8>,
+            failed: bool,
+        }
+
+        impl io::Write for EscapeFailWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(!self.failed, "write attempted after an error");
+                assert!(!bytes.is_empty(), "unexpected empty fragment");
+                if bytes == br"\\" {
+                    self.failed = true;
+                    return Err(io::Error::new(io::ErrorKind::Other, "escape write failed"));
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for display in [false, true] {
+            let mut writer = EscapeFailWriter {
+                bytes: Vec::new(),
+                failed: false,
+            };
+            let error = if display {
+                to_writer(&mut writer, &DisplayFragments)
+            } else {
+                to_writer(&mut writer, "some long fragment 🦊\\\t\"café")
+            }
+            .unwrap_err();
+            assert!(error.is_io());
+            assert!(writer.failed);
+            assert_eq!(writer.bytes, "\"some long fragment 🦊".as_bytes());
+        }
+    }
 }

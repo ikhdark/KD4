@@ -285,7 +285,9 @@ async fn load_tool_history_state(
             ToolHistoryLoadOutcome::Loaded(state)
             | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } => {
                 hydrate_legacy_artifact_directories(codex_home, thread_id, state).await;
-                if repair && !state.operation_attempts.is_empty() {
+                if repair && state.operation_attempts.iter().any(|(operation, attempts)| {
+                    attempts.needs_migration(operation)
+                }) {
                     let original = state.clone();
                     let home = codex_home.to_path_buf();
                     let id = thread_id.to_owned();
@@ -1281,6 +1283,45 @@ fn operation_archive_path(codex_home: &Path, thread_id: &str) -> Result<std::pat
     Ok(codex_home.join("tool-history").join(format!("{id}.attempts")))
 }
 
+fn open_operation_archive_for_append(path: &Path, read: bool) -> Result<Option<std::fs::File>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err("indirect operation archive".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(read).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: never follow a replaced leaf.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if file.metadata().map_err(|error| error.to_string())?.file_attributes()
+            & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err("indirect operation archive".into());
+        }
+    }
+    Ok(Some(file))
+}
+
+fn publish_operation_archive_file(
+    staged: tempfile::NamedTempFile,
+    path: &Path,
+    directory: &Path,
+) -> Result<(), String> {
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    codex_file_system::persist_synced_file(staged, path, directory)
+        .map_err(|error| error.to_string())
+}
+
 /// Original records are private ranges in the per-thread archive. Write and
 /// sync the exact bytes before returning a locator eligible for the journal.
 fn archive_operation_attempt_blocking(
@@ -1294,40 +1335,15 @@ fn archive_operation_attempt_blocking(
     let directory = path.parent().ok_or("operation archive has no parent directory")?;
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let _transaction = codex_file_system::acquire_atomic_write_lock(path).map_err(|error| error.to_string())?;
-    let offset = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            let mut options = std::fs::OpenOptions::new();
-            options.append(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                // FILE_FLAG_OPEN_REPARSE_POINT: never follow a replaced leaf.
-                options.custom_flags(0x0020_0000);
-            }
-            let mut file = options.open(path).map_err(|error| error.to_string())?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                if file.metadata().map_err(|error| error.to_string())?.file_attributes()
-                    & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                {
-                    return Err("indirect operation archive".into());
-                }
-            }
-            let offset = file.metadata().map_err(|error| error.to_string())?.len();
-            file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
-            offset
-        }
-        Ok(_) => return Err("indirect operation archive".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-            staged.as_file_mut().write_all(&bytes).and_then(|()| staged.as_file().sync_all())
-                .map_err(|error| error.to_string())?;
-            codex_file_system::persist_synced_file(staged, path, directory).map_err(|error| error.to_string())?;
-            0
-        }
-        Err(error) => return Err(error.to_string()),
+    let offset = if let Some(mut file) = open_operation_archive_for_append(path, /*read*/ false)? {
+        let offset = file.metadata().map_err(|error| error.to_string())?.len();
+        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
+        offset
+    } else {
+        let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+        staged.as_file_mut().write_all(&bytes).map_err(|error| error.to_string())?;
+        publish_operation_archive_file(staged, path, directory)?;
+        0
     };
     Ok(Some(ArchivedOperationAttempt {
         offset,
@@ -1372,21 +1388,153 @@ pub async fn archive_operation_attempt(
 fn migrate_operation_attempts(
     codex_home: &Path,
     thread_id: &str,
-    mut state: ToolHistoryState,
+    state: ToolHistoryState,
 ) -> Result<ToolHistoryState, String> {
     if state.operation_attempts.is_empty() {
         return Ok(state);
     }
     let path = operation_archive_path(codex_home, thread_id)?;
+    migrate_operation_attempts_at(&path, state, |staged, archive| {
+        std::io::copy(staged, archive)
+    })
+}
+
+fn migrate_operation_attempts_at(
+    path: &Path,
+    mut state: ToolHistoryState,
+    append: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64>,
+) -> Result<ToolHistoryState, String> {
+    let mut batch = None;
     for (operation, attempts) in &mut state.operation_attempts {
         attempts.try_archive(operation, |attempt| {
-            if let Some(original) = archive_operation_attempt_blocking(&path, attempt)? {
-                attempt.archive(original);
-            }
+            let batch = match &mut batch {
+                Some(batch) => batch,
+                batch @ None => batch.insert(OperationMigrationBatch::open(path)?),
+            };
+            attempt.archive(batch.stage(attempt)?);
             Ok(())
         })?;
     }
+    if let Some(batch) = batch {
+        batch.commit(append)?;
+    }
     Ok(state)
+}
+
+/// Migration alone needs to re-find durable bytes after losing its checkpoint
+/// publication race or being interrupted. Persist planned locators before any
+/// append. The plan is never a read authority: reuse checks the exact digest
+/// against the archive and commit flushes even an all-reused batch.
+struct OperationMigrationBatch<'a> {
+    path: &'a Path,
+    directory: &'a Path,
+    _transaction: codex_file_system::AtomicWriteLock,
+    archive: Option<std::fs::File>,
+    // Find duplicates in both the existing archive and the staged suffix.
+    plan: BTreeMap<String, u64>,
+    staged_digests: BTreeSet<String>,
+    staged: Option<tempfile::NamedTempFile>,
+    start: u64,
+    end: u64,
+}
+
+impl<'a> OperationMigrationBatch<'a> {
+    fn open(path: &'a Path) -> Result<Self, String> {
+        let directory = path.parent().ok_or("operation archive has no parent directory")?;
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let transaction = codex_file_system::acquire_atomic_write_lock(path)
+            .map_err(|error| error.to_string())?;
+        let archive = open_operation_archive_for_append(path, /*read*/ true)?;
+        let start = archive.as_ref().map(std::fs::File::metadata).transpose()
+            .map_err(|error| error.to_string())?.map_or(0, |metadata| metadata.len());
+        let plan = match codex_file_system::open_regular_file_no_follow(&path.with_extension("attempts-migration")) {
+            Ok(file) => match serde_json::from_reader(BufReader::new(file)) {
+                Ok(plan) => plan,
+                Err(error) if !error.is_io() => {
+                    // This is only a deduplication hint. Retain the archive and
+                    // rebuild the plan from inline records without trusting any
+                    // malformed offsets or overwriting existing archive bytes.
+                    tracing::warn!("rebuilding malformed operation archive migration plan");
+                    BTreeMap::new()
+                }
+                Err(error) => return Err(error.to_string()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        Ok(Self {
+            path,
+            directory,
+            _transaction: transaction,
+            archive,
+            plan,
+            staged_digests: BTreeSet::new(),
+            staged: None,
+            start,
+            end: start,
+        })
+    }
+
+    fn stage(&mut self, attempt: &OperationAttempt) -> Result<ArchivedOperationAttempt, String> {
+        let bytes = serde_json::to_vec(attempt).map_err(|error| error.to_string())?;
+        let mut record = ArchivedOperationAttempt {
+            offset: self.end,
+            bytes: bytes.len() as u64,
+            sha256: sha256(&bytes),
+        };
+        if let Some(&offset) = self.plan.get(&record.sha256) {
+            record.offset = offset;
+            if self.staged_digests.contains(&record.sha256)
+                || (record.end().is_some_and(|end| end <= self.start)
+                    && self.archive.as_mut().is_some_and(|file| {
+                        verify_operation_attempt_range(file, &record).is_ok()
+                    }))
+            {
+                return Ok(record);
+            }
+            // An interrupted partial write or replaced archive is not proof of
+            // these bytes. Preserve existing offsets and append a new copy.
+            record.offset = self.end;
+        }
+        let staged = match &mut self.staged {
+            Some(staged) => staged,
+            staged @ None => staged.insert(
+                tempfile::NamedTempFile::new_in(self.directory)
+                    .map_err(|error| error.to_string())?,
+            ),
+        };
+        self.end = record.end().ok_or("operation archive range overflow")?;
+        staged.as_file_mut().write_all(&bytes).map_err(|error| error.to_string())?;
+        self.staged_digests.insert(record.sha256.clone());
+        self.plan.insert(record.sha256.clone(), record.offset);
+        Ok(record)
+    }
+
+    fn commit(
+        mut self,
+        append: impl FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64>,
+    ) -> Result<(), String> {
+        if let Some(mut staged) = self.staged.take() {
+            let mut plan = tempfile::NamedTempFile::new_in(self.directory)
+                .map_err(|error| error.to_string())?;
+            let mut buffer = BufWriter::new(plan.as_file_mut());
+            serde_json::to_writer(&mut buffer, &self.plan).map_err(|error| error.to_string())?;
+            buffer.flush().map_err(|error| error.to_string())?;
+            drop(buffer);
+            publish_operation_archive_file(plan, &self.path.with_extension("attempts-migration"), self.directory)?;
+            if let Some(archive) = &mut self.archive {
+                staged.as_file_mut().rewind().map_err(|error| error.to_string())?;
+                let written = append(staged.as_file_mut(), archive).map_err(|error| error.to_string())?;
+                if written != self.end - self.start {
+                    return Err("incomplete operation archive migration".into());
+                }
+            } else {
+                return publish_operation_archive_file(staged, self.path, self.directory);
+            }
+        }
+        let archive = self.archive.ok_or("missing operation archive")?;
+        archive.sync_all().map_err(|error| error.to_string())
+    }
 }
 
 /// Check existence and extent before publishing references. Exact range
@@ -1581,4 +1729,79 @@ fn sync_tool_history_ledger_directory_impl(directory: &std::path::Path) -> Resul
     #[cfg(not(unix))]
     let _ = directory; // Windows checkpoint publication and quarantine use write-through.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operation_history::OperationAttemptInput;
+
+    const THREAD: &str = "1a83d753-2008-4dbd-96b2-b44ffd3f2370";
+
+    fn legacy_attempt(call_id: &str, bytes: usize) -> OperationAttempt {
+        OperationAttempt::new(OperationAttemptInput {
+            thread_id: THREAD.into(),
+            turn_id: "turn".into(),
+            call_id: call_id.into(),
+            source: serde_json::Value::Null,
+            strategy: codex_tools::ToolName::plain("test"),
+            operation: "migration".into(),
+            input_revision: Some("input".into()),
+            effective_input_known: true,
+            parameters: Some(serde_json::Value::String("a".repeat(bytes))),
+            backend: serde_json::Value::Null,
+            configuration_revision: "config".into(),
+            observed_state_revision: "state".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn migration_reuses_exact_records_after_interruption_and_discarded_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let path = operation_archive_path(home.path(), THREAD).unwrap();
+        // Seed a legacy archive at a nonzero offset; existing bytes cannot be
+        // removed even if the later migration fails.
+        let seed = legacy_attempt("existing", 2_048);
+        let seed_location = archive_operation_attempt_blocking(&path, &seed).unwrap().unwrap();
+        let first = legacy_attempt("first", 2_048);
+        let second = legacy_attempt("second", 2_048);
+        let inline = legacy_attempt("small", 0);
+        let mut original = ToolHistoryState::default();
+        for attempt in [&first, &second, &inline] {
+            assert!(ToolHistoryMutation::RecordOperationAttempt {
+                attempt: Box::new(attempt.clone()),
+            }.apply(&mut original));
+        }
+        let first_bytes = serde_json::to_vec(&first).unwrap();
+        let fault = migrate_operation_attempts_at(&path, original.clone(), |staged, archive| {
+            std::io::copy(&mut staged.take((first_bytes.len() + 5) as u64), archive)?;
+            Err(std::io::Error::other("simulated mid-migration interruption"))
+        });
+        assert!(fault.unwrap_err().contains("simulated mid-migration"));
+        let end_after_failure = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(end_after_failure, seed_location.bytes + first_bytes.len() as u64 + 5);
+        assert!(original.operation_attempts["migration"].iter().all(|row| row.archived_original().is_none()));
+
+        let migrated = migrate_operation_attempts(home.path(), THREAD, original.clone()).unwrap();
+        let mut rows = migrated.operation_attempts["migration"].iter();
+        let first_row = rows.next().unwrap();
+        assert_eq!(first_row.archived_original().unwrap().offset, seed_location.bytes);
+        let second_row = rows.next().unwrap();
+        assert_eq!(second_row.archived_original().unwrap().offset, end_after_failure);
+        assert!(rows.next().unwrap().archived_original().is_none());
+        assert!(!migrated.operation_attempts["migration"].needs_migration("migration"));
+        for (row, exact) in [(first_row, &first), (second_row, &second)] {
+            let loaded = read_operation_attempt_original(home.path(), THREAD, Arc::clone(row))
+                .await.unwrap();
+            assert_eq!(serde_json::to_value(loaded).unwrap(), serde_json::to_value(exact).unwrap());
+        }
+
+        // Lose the migrated state again: startup repair may have abandoned
+        // checkpoint publication after discovering a changed ledger.
+        let length = std::fs::metadata(&path).unwrap().len();
+        let _ = migrate_operation_attempts_at(&path, original, |_, _| {
+            panic!("retry rewrote authenticated records")
+        }).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), length);
+    }
 }

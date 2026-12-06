@@ -1689,7 +1689,7 @@ class FsReadDirectoryParams(BaseModel):
     pagination: Annotated[
         FsReadDirectoryPageParams | None,
         Field(
-            description="Set to an object (including `{}`) to opt into lexicographic pages. Omit or set to null for a non-paged listing; exceeding the response budget returns an error."
+            description="Omit or set to null for the first lexicographic page with the default limit."
         ),
     ] = None
     path: Annotated[
@@ -1706,11 +1706,14 @@ class FsReadDirectoryResponse(BaseModel):
     )
     entries: Annotated[
         list[FsReadDirectoryEntry],
-        Field(description="Direct child entries in the requested directory.", max_length=10000),
+        Field(
+            description="Direct child entries in the current page or legacy full listing.",
+            max_length=10000,
+        ),
     ]
     pagination: Annotated[
         FsReadDirectoryPageInfo | None,
-        Field(description="Present only when the server applied opt-in pagination."),
+        Field(description="Continuation metadata when available; absent on legacy full listings."),
     ] = None
 
 
@@ -1743,7 +1746,7 @@ class FsReadFileRangeParams(BaseModel):
         str | None,
         Field(
             alias="expectedRevision",
-            description="Refuse a file revision different from a preceding range response.",
+            description="Refuse a weak metadata revision different from a preceding range response. Matching revisions do not bind the ranges to one content version.",
         ),
     ] = None
     len: Annotated[
@@ -2342,7 +2345,7 @@ class InitializeCapabilities(BaseModel):
         bool | None,
         Field(
             alias="stdioReattach",
-            description="Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
+            description="Opt into a replacement connection when the server retires this stdio connection because its input or output backlog cannot be admitted. The server writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
         ),
     ] = None
 
@@ -4893,6 +4896,13 @@ class ThreadCompactStartResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    turn_id: Annotated[
+        str | None,
+        Field(
+            alias="turnId",
+            description="Accepted compaction turn ID, also used by its lifecycle notifications. Older servers can omit it.",
+        ),
+    ] = None
 
 
 class ThreadDecrementElicitationParams(BaseModel):
@@ -5708,6 +5718,15 @@ class ThreadSetNameResponse(BaseModel):
     )
 
 
+class ThreadSettingsUpdateRejectedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    message: str
+    thread_id: Annotated[str, Field(alias="threadId")]
+    update_id: Annotated[str, Field(alias="updateId")]
+
+
 class ThreadShellCommandParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6034,6 +6053,25 @@ class TurnRequiredEvidenceFrontier(BaseModel):
         Field(alias="resultIds", description="Oracle-owned references; not final-answer prose."),
     ]
     source_snapshot: Annotated[str, Field(alias="sourceSnapshot")]
+
+
+class TurnStartCancelParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    request_id: Annotated[
+        RequestId,
+        Field(
+            alias="requestId",
+            description="The same connection's original turn/start JSON-RPC ID, including its type. Do not recycle the ID until the cancellation exchange has also settled.",
+        ),
+    ]
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class TurnStartCancelStatus(Enum):
+    cancelled = "cancelled"
+    not_matched = "notMatched"
 
 
 class TurnStartParamsValue(Enum):
@@ -8412,6 +8450,21 @@ class PluginUninstallRequest(BaseModel):
     params: PluginUninstallParams
 
 
+class TurnStartCancelRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    trace: Annotated[
+        W3cTraceContext | None,
+        Field(
+            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
+        ),
+    ] = None
+    id: RequestId
+    method: Annotated[Literal["turn/start/cancel"], Field(title="Turn/start/cancelRequestMethod")]
+    params: TurnStartCancelParams
+
+
 class TurnInterruptRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9271,7 +9324,7 @@ class CommandExecResponse(BaseModel):
     stderr: Annotated[
         str,
         Field(
-            description="Buffered stderr capture.\n\nEmpty when stderr was streamed via `command/exec/outputDelta`."
+            description="Buffered stderr capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`."
         ),
     ]
     stderr_base64: Annotated[
@@ -9286,7 +9339,7 @@ class CommandExecResponse(BaseModel):
     stdout: Annotated[
         str,
         Field(
-            description="Buffered stdout capture.\n\nEmpty when stdout was streamed via `command/exec/outputDelta`."
+            description="Buffered stdout capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`."
         ),
     ]
     stdout_base64: Annotated[
@@ -10958,6 +11011,17 @@ class ThreadProjectUpdatedServerNotification(BaseModel):
     params: ThreadProjectUpdatedNotification
 
 
+class ThreadSettingsUpdateRejectedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    method: Annotated[
+        Literal["thread/settings/updateRejected"],
+        Field(title="Thread/settings/updateRejectedNotificationMethod"),
+    ]
+    params: ThreadSettingsUpdateRejectedNotification
+
+
 class HookStartedServerNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11803,6 +11867,13 @@ class ThreadSettings(_WireDefaultModel):
     ] = None
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
+    permission_profile: Annotated[
+        PermissionProfileForAbsolutePathBuf | None,
+        Field(
+            alias="permissionProfile",
+            description="Exact permission profile enforced for this thread.",
+        ),
+    ] = None
     personality: Personality | None = None
     sandbox_policy: Annotated[SandboxPolicy, Field(alias="sandboxPolicy")]
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
@@ -12120,6 +12191,13 @@ class TurnPlanUpdatedNotification(BaseModel):
     plan: list[TurnPlanStep]
     thread_id: Annotated[str, Field(alias="threadId")]
     turn_id: Annotated[str, Field(alias="turnId")]
+
+
+class TurnStartCancelResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    status: TurnStartCancelStatus
 
 
 class TurnStartParams(BaseModel):
@@ -13603,6 +13681,7 @@ class Config(BaseModel):
     )
     analytics: AnalyticsConfig | None = None
     approval_policy: AskForApproval | None = None
+    apps: AppsConfig | None = None
     compact_prompt: str | None = None
     desktop: dict[str, Any] | None = None
     developer_instructions: str | None = None
@@ -13646,7 +13725,7 @@ class ConfigBatchWriteParams(BaseModel):
         bool | None,
         Field(
             alias="reloadUserConfig",
-            description="When true, hot-reload the updated user config into all loaded threads after writing.",
+            description="Legacy compatibility field. The server refreshes the user config for loaded threads after writing, regardless of this value.",
         ),
     ] = None
 
@@ -14812,7 +14891,9 @@ class ConfigRequirements(BaseModel):
     feature_requirements: Annotated[dict[str, bool] | None, Field(alias="featureRequirements")] = (
         None
     )
+    hooks: ManagedHooksRequirements | None = None
     models: ModelsRequirements | None = None
+    network: NetworkRequirements | None = None
 
 
 class ConfigRequirementsReadResponse(BaseModel):
@@ -15369,6 +15450,7 @@ class ClientRequest(
         | PluginInstallRequest
         | PluginUninstallRequest
         | TurnStartRequest
+        | TurnStartCancelRequest
         | TurnSteerRequest
         | TurnInterruptRequest
         | BugCreateRequest
@@ -15491,6 +15573,7 @@ class ClientRequest(
         | PluginInstallRequest
         | PluginUninstallRequest
         | TurnStartRequest
+        | TurnStartCancelRequest
         | TurnSteerRequest
         | TurnInterruptRequest
         | BugCreateRequest
@@ -15729,6 +15812,9 @@ class Thread(_WireDefaultModel):
             description="Whether the thread is ephemeral and should not be materialized on disk."
         ),
     ]
+    extra: Annotated[
+        ThreadExtra | None, Field(description="Optional implementation-specific thread data.")
+    ] = None
     forked_from_id: Annotated[
         str | None,
         Field(
@@ -15831,6 +15917,13 @@ class ThreadForkResponse(_WireDefaultModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    active_permission_profile: Annotated[
+        ActivePermissionProfile | None,
+        Field(
+            alias="activePermissionProfile",
+            description="Named or implicit built-in profile that produced the active permissions, when known.",
+        ),
+    ] = None
     approval_policy: Annotated[AskForApproval, Field(alias="approvalPolicy")]
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
@@ -15851,13 +15944,35 @@ class ThreadForkResponse(_WireDefaultModel):
     ] = []
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
+    permission_profile: Annotated[
+        PermissionProfileForAbsolutePathBuf | None,
+        Field(
+            alias="permissionProfile",
+            description="Exact permission profile enforced for this thread.",
+        ),
+    ] = None
     reasoning_effort: Annotated[ReasoningEffort | None, Field(alias="reasoningEffort")] = None
+    runtime_workspace_roots: Annotated[
+        list[AbsolutePathBuf] | None,
+        Field(
+            alias="runtimeWorkspaceRoots",
+            description="Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
+            validate_default=True,
+        ),
+    ] = []
     sandbox: Annotated[
         SandboxPolicy,
         Field(
             description="Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export."
         ),
     ]
+    selected_environment: Annotated[
+        ThreadSelectedEnvironment | None,
+        Field(
+            alias="selectedEnvironment",
+            description="Authoritative primary environment selected for tool execution. Legacy host-native fields remain populated for older clients.",
+        ),
+    ] = None
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
     thread: Thread
 
@@ -15908,6 +16023,13 @@ class ThreadResumeResponse(_WireDefaultModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    active_permission_profile: Annotated[
+        ActivePermissionProfile | None,
+        Field(
+            alias="activePermissionProfile",
+            description="Named or implicit built-in profile that produced the active permissions, when known.",
+        ),
+    ] = None
     approval_policy: Annotated[AskForApproval, Field(alias="approvalPolicy")]
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
@@ -15935,13 +16057,35 @@ class ThreadResumeResponse(_WireDefaultModel):
     ] = []
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
+    permission_profile: Annotated[
+        PermissionProfileForAbsolutePathBuf | None,
+        Field(
+            alias="permissionProfile",
+            description="Exact permission profile enforced for this thread.",
+        ),
+    ] = None
     reasoning_effort: Annotated[ReasoningEffort | None, Field(alias="reasoningEffort")] = None
+    runtime_workspace_roots: Annotated[
+        list[AbsolutePathBuf] | None,
+        Field(
+            alias="runtimeWorkspaceRoots",
+            description="Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
+            validate_default=True,
+        ),
+    ] = []
     sandbox: Annotated[
         SandboxPolicy,
         Field(
             description="Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export."
         ),
     ]
+    selected_environment: Annotated[
+        ThreadSelectedEnvironment | None,
+        Field(
+            alias="selectedEnvironment",
+            description="Authoritative primary environment selected for tool execution. Legacy host-native fields remain populated for older clients.",
+        ),
+    ] = None
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
     thread: Thread
 
@@ -15975,6 +16119,13 @@ class ThreadStartResponse(_WireDefaultModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    active_permission_profile: Annotated[
+        ActivePermissionProfile | None,
+        Field(
+            alias="activePermissionProfile",
+            description="Named or implicit built-in profile that produced the active permissions, when known.",
+        ),
+    ] = None
     approval_policy: Annotated[AskForApproval, Field(alias="approvalPolicy")]
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
@@ -15995,13 +16146,35 @@ class ThreadStartResponse(_WireDefaultModel):
     ] = []
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
+    permission_profile: Annotated[
+        PermissionProfileForAbsolutePathBuf | None,
+        Field(
+            alias="permissionProfile",
+            description="Exact permission profile enforced for this thread.",
+        ),
+    ] = None
     reasoning_effort: Annotated[ReasoningEffort | None, Field(alias="reasoningEffort")] = None
+    runtime_workspace_roots: Annotated[
+        list[AbsolutePathBuf] | None,
+        Field(
+            alias="runtimeWorkspaceRoots",
+            description="Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
+            validate_default=True,
+        ),
+    ] = []
     sandbox: Annotated[
         SandboxPolicy,
         Field(
             description="Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export."
         ),
     ]
+    selected_environment: Annotated[
+        ThreadSelectedEnvironment | None,
+        Field(
+            alias="selectedEnvironment",
+            description="Authoritative primary environment selected for tool execution. Legacy host-native fields remain populated for older clients.",
+        ),
+    ] = None
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
     thread: Thread
 
@@ -16064,6 +16237,7 @@ class ServerNotification(
         | ProjectChangedServerNotification
         | ThreadProjectUpdatedServerNotification
         | ThreadSettingsUpdatedServerNotification
+        | ThreadSettingsUpdateRejectedServerNotification
         | ThreadTokenUsageUpdatedServerNotification
         | TurnStartedServerNotification
         | HookStartedServerNotification
@@ -16125,6 +16299,7 @@ class ServerNotification(
         | ProjectChangedServerNotification
         | ThreadProjectUpdatedServerNotification
         | ThreadSettingsUpdatedServerNotification
+        | ThreadSettingsUpdateRejectedServerNotification
         | ThreadTokenUsageUpdatedServerNotification
         | TurnStartedServerNotification
         | HookStartedServerNotification

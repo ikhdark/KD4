@@ -924,16 +924,34 @@ async fn run_client_ingress(
     tracker: Arc<Mutex<ClientTracker>>,
     state: Arc<Mutex<WebsocketState>>,
     mut ingress: mpsc::Receiver<ClientIngressWork>,
+    ready: oneshot::Sender<()>,
     shutdown: CancellationToken,
 ) {
     let mut tracker = tracker.lock().await;
+    loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        tracker.record_already_stopped_writers();
+        let stopped = tracker.stopped_writers().iter().cloned().collect::<Vec<_>>();
+        if stopped.is_empty() {
+            break;
+        }
+        for key in stopped {
+            retire_ingress_stream(&mut tracker, &state, &key, "outbound_stopped").await;
+        }
+        // The state lock may have yielded to other writers while we retired
+        // this batch. Recheck before exposing the new reader to replay.
+    }
+    if ready.send(()).is_err() {
+        return;
+    }
     let mut idle_sweep = tokio::time::interval(REMOTE_CONTROL_IDLE_SWEEP_INTERVAL);
     idle_sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut queued = VecDeque::<(IngressKey, ClientIngressWork)>::new();
     let mut waiting_to_open = Vec::<(IngressKey, Box<PendingClientOpen>, IngressReceipts)>::new();
     let mut opening = std::collections::HashSet::<IngressKey>::new();
     let mut closing = HashMap::<ClientStreamKey, (IngressKey, IngressReceipts)>::new();
-    let mut retiring = Vec::<ClientStreamKey>::new();
     let mut opens = futures::stream::FuturesUnordered::<IngressOpen>::new();
     let mut commits = futures::stream::FuturesUnordered::<IngressCommit>::new();
     let mut uncommitted = HashMap::<IngressKey, usize>::new();
@@ -942,11 +960,15 @@ async fn run_client_ingress(
         if shutdown.is_cancelled() {
             return;
         }
-        while let Some(index) = retiring.iter().position(|(client, stream)| {
-            let key = (client.clone(), Some(stream.clone()));
-            !uncommitted.keys().any(|other| ingress_keys_conflict(&key, other))
-        }) {
-            let key = retiring.swap_remove(index);
+        loop {
+            let stopped = tracker.stopped_writers().iter().find(|(client, stream)| {
+                !uncommitted.keys().any(|(other, other_stream)| {
+                    other == client && other_stream.as_ref().is_none_or(|current| current == stream)
+                })
+            }).cloned();
+            let Some(key) = stopped else { break };
+            // The tracker deletes the retirement only with the route, after
+            // the state lock. Cancellation before that point leaves it intact.
             retire_ingress_stream(&mut tracker, &state, &key, "outbound_stopped").await;
         }
         let mut index = 0;
@@ -968,7 +990,7 @@ async fn run_client_ingress(
         if let Some(index) = queued.iter().enumerate().position(|(index, (key, (envelope, _, _, _, _)))| {
             !opening.iter().any(|other| ingress_keys_conflict(key, other))
                 && !tracker.cleanup_pending(&key.0, key.1.as_ref())
-                && !retiring.iter().any(|(client, stream)| {
+                && !tracker.stopped_writers().iter().any(|(client, stream)| {
                     &key.0 == client && key.1.as_ref().is_none_or(|current| current == stream)
                 })
                 && (!ingress_is_initialize(&envelope.event) || tracker.can_start_initialize())
@@ -1020,7 +1042,7 @@ async fn run_client_ingress(
                         complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits);
                     }
                 }
-                Ok(IngressTrackerEvent::WriterStopped(stream)) => retiring.push(stream),
+                Ok(IngressTrackerEvent::WriterStopped) => {}
                 Err(Stopped) => return,
             },
             Some((key, open, receipts, result)) = opens.next() => {
@@ -2356,15 +2378,22 @@ impl RemoteControlWebsocket {
     async fn run_websocket_reader_inner(
         client_tracker: Arc<Mutex<ClientTracker>>,
         state: Arc<Mutex<WebsocketState>>,
-        mut websocket_reader: SplitStream<WebSocketConnection>,
+        mut websocket_reader: impl futures::Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
+        + Unpin,
         pong_timeout: std::time::Duration,
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
     ) -> io::Result<()> {
         let (ingress_tx, ingress_rx) = mpsc::channel(crate::transport::INGRESS_CAPACITY);
+        let (ready_tx, ready_rx) = oneshot::channel();
         let mut ingress_worker = AbortOnDropHandle::new(tokio::spawn(run_client_ingress(
-            client_tracker, state.clone(), ingress_rx, shutdown_token.clone(),
+            client_tracker, state.clone(), ingress_rx, ready_tx, shutdown_token.clone(),
         )));
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => return Ok(()),
+            result = ready_rx => result.map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "remote control ingress worker stopped"))?,
+        }
         let decode_owner = {
             let mut state = state.lock().await;
             state.client_segment_reassembler.start_socket();
@@ -3701,5 +3730,371 @@ fn format_remote_control_websocket_connect_error(
     message
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outgoing_message::ConnectionId;
+    use codex_app_server_protocol_types::JSONRPCRequest;
+    use codex_app_server_protocol_types::RequestId;
 
+    fn send_test_ingress(
+        tx: &mpsc::Sender<ClientIngressWork>,
+        key: &ClientStreamKey,
+        seq: u64,
+        method: &str,
+    ) -> (oneshot::Receiver<Result<bool, Stopped>>, oneshot::Sender<()>) {
+        let message = JSONRPCMessage::Request(JSONRPCRequest {
+            id: RequestId::Integer(seq as i64),
+            method: method.to_owned(),
+            params: None,
+            trace: None,
+        });
+        let cursor = format!("{}-{seq}", key.1.0);
+        let (tx_complete, rx_complete) = oneshot::channel();
+        let (tx_commit, rx_commit) = oneshot::channel();
+        let initialize_cursor = (method == "initialize").then(|| Arc::from(cursor.as_str()));
+        tx.try_send((
+            ClientEnvelope {
+                client_id: key.0.clone(),
+                stream_id: Some(key.1.clone()),
+                seq_id: Some(seq),
+                cursor: Some(cursor),
+                event: ClientEvent::ClientMessage { message },
+            },
+            initialize_cursor,
+            Some(128),
+            tx_complete,
+            rx_commit,
+        )).unwrap();
+        (rx_complete, tx_commit)
+    }
 
+    fn read_initialized_connection(
+        events: &mut mpsc::Receiver<TransportEvent>,
+    ) -> (ConnectionId, CancellationToken) {
+        let TransportEvent::ConnectionOpened {
+            connection_id, disconnect_sender: Some(disconnect), ..
+        } = events.try_recv().unwrap() else {
+            panic!("expected connection open");
+        };
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            TransportEvent::IncomingMessage { connection_id: id, .. } if id == connection_id
+        ));
+        (connection_id, disconnect)
+    }
+
+    type LoopbackSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn connect_loopback_reader(
+        tracker: &Arc<Mutex<ClientTracker>>,
+        state: &Arc<Mutex<WebsocketState>>,
+        shutdown: &CancellationToken,
+        expected_cursor: Option<&str>,
+    ) -> (LoopbackSocket, AbortOnDropHandle<io::Result<()>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = super::super::protocol::normalize_remote_control_url(&format!(
+            "http://{address}"
+        )).unwrap();
+        let enrollment = RemoteControlEnrollment {
+            remote_control_target: target.clone(),
+            account_id: "local-account".into(),
+            environment_id: "local-environment".into(),
+            server_id: "local-server".into(),
+            server_name: "local-server".into(),
+            remote_control_token: Some("loopback-only".into()),
+            expires_at: None,
+            next_refresh_at: None,
+        };
+        let cursor = state.lock().await.subscribe_cursor.clone();
+        let request = build_remote_control_websocket_request(
+            &target.websocket_url, &enrollment, "local-installation", cursor.as_deref(),
+        ).unwrap();
+        let (client, relay) = tokio::join!(
+            async {
+                let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                tokio_tungstenite::client_async(request, stream).await.unwrap().0
+            },
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_hdr_async(stream, |request: &tungstenite::handshake::server::Request, response| {
+                    let received = request.headers().get(REMOTE_CONTROL_SUBSCRIBE_CURSOR_HEADER)
+                        .map(|header| header.to_str().unwrap());
+                    assert_eq!(received, expected_cursor);
+                    Ok(response)
+                }).await.unwrap()
+            },
+        );
+        let reader = AbortOnDropHandle::new(tokio::spawn(
+            RemoteControlWebsocket::run_websocket_reader_inner(
+                tracker.clone(), state.clone(), client,
+                REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT, shutdown.clone(), None,
+            ),
+        ));
+        (relay, reader)
+    }
+
+    async fn send_wire_event(
+        relay: &mut LoopbackSocket,
+        key: &ClientStreamKey,
+        seq_id: u64,
+        cursor: &str,
+        event: ClientEvent,
+    ) {
+        let envelope = ClientEnvelope {
+            client_id: key.0.clone(),
+            stream_id: Some(key.1.clone()),
+            seq_id: Some(seq_id),
+            cursor: Some(cursor.to_owned()),
+            event,
+        };
+        relay.send(tungstenite::Message::Text(serde_json::to_string(&envelope).unwrap().into()))
+            .await.unwrap();
+    }
+
+    async fn fence_wire_reader(relay: &mut LoopbackSocket) {
+        let ping = tungstenite::Message::Ping(vec![7].into());
+        relay.send(ping).await.unwrap();
+        assert_eq!(
+            relay.next().await.unwrap().unwrap(),
+            tungstenite::Message::Pong(vec![7].into()),
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_reconnect_preserves_segment_prefix_and_virtual_route() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (outbound_buffer, _) = BoundedOutboundBuffer::new();
+            let shutdown = CancellationToken::new();
+            let (server_event_tx, _server_event_rx) = mpsc::channel(8);
+            let (server_status_tx, _server_status_rx) = mpsc::channel(8);
+            let (transport_tx, mut events) = ControlReserveSender::channel(8);
+            let tracker = Arc::new(Mutex::new(ClientTracker::new(
+                server_event_tx, server_status_tx, transport_tx,
+                outbound_buffer.retired_tx.clone(), &shutdown,
+            )));
+            let state = Arc::new(Mutex::new(WebsocketState {
+                outbound_buffer,
+                subscribe_cursor: None,
+                next_seq_id_by_stream: HashMap::new(),
+                last_ack_activity_by_stream: HashMap::new(),
+                client_segment_reassembler: ClientSegmentReassembler::default(),
+                inbound_decode: Arc::default(),
+                encoding_admission: std::array::from_fn(|_| Arc::new(Semaphore::new(1))),
+            }));
+            let key = (ClientId("phone".to_owned()), StreamId("stream".to_owned()));
+            let initialize = JSONRPCMessage::Request(JSONRPCRequest {
+                id: RequestId::Integer(1),
+                method: "initialize".to_owned(),
+                params: None,
+                trace: None,
+            });
+            let request = JSONRPCMessage::Request(JSONRPCRequest {
+                id: RequestId::Integer(2),
+                method: "thread/list".to_owned(),
+                params: Some(serde_json::json!({"test_payload": "x".repeat(INBOUND_DECODE_OFFLOAD_BYTES)})),
+                trace: None,
+            });
+            let serialized = serde_json::to_vec(&request).unwrap();
+            let (prefix, suffix) = serialized.split_at(serialized.len() / 2);
+            let segment = |id, data: &[u8]| ClientEvent::ClientMessageChunk {
+                segment_id: id,
+                segment_count: 2,
+                message_size_bytes: serialized.len(),
+                message_chunk_base64: base64::engine::general_purpose::STANDARD.encode(data),
+            };
+            let (mut relay, reader) = connect_loopback_reader(&tracker, &state, &shutdown.child_token(), None).await;
+            send_wire_event(&mut relay, &key, 1, "baseline", ClientEvent::ClientMessage {
+                message: initialize.clone(),
+            }).await;
+            let Some(TransportEvent::ConnectionOpened { connection_id, disconnect_sender: Some(disconnect), .. }) =
+                events.recv().await else { panic!("expected a virtual connection open") };
+            assert!(matches!(events.recv().await,
+                Some(TransportEvent::IncomingMessage { connection_id: id, message, .. })
+                    if id == connection_id && message == initialize));
+            while state.lock().await.subscribe_cursor.as_deref() != Some("baseline") {
+                tokio::task::yield_now().await;
+            }
+
+            send_wire_event(&mut relay, &key, 2, "prefix", segment(0, prefix)).await;
+            send_wire_event(&mut relay, &key, 99, "later-ack", ClientEvent::Ack { segment_id: None }).await;
+            fence_wire_reader(&mut relay).await;
+            assert_eq!(state.lock().await.subscribe_cursor.as_deref(), Some("baseline"));
+            assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            // TCP EOF without a WebSocket Close is one source of the broad
+            // InvalidData/protocol observation. Do not assume it is the only one.
+            drop(relay);
+            let error = reader.await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(matches!(
+                error.get_ref().and_then(|source| source.downcast_ref::<tungstenite::Error>()),
+                Some(tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+                ))
+            ));
+
+            let second_socket = shutdown.child_token();
+            let (mut relay, reader) = connect_loopback_reader(&tracker, &state, &second_socket, Some("baseline")).await;
+            send_wire_event(&mut relay, &key, 2, "suffix", segment(1, suffix)).await;
+            assert!(matches!(events.recv().await,
+                Some(TransportEvent::IncomingMessage { connection_id: id, message, .. })
+                    if id == connection_id && message == request));
+            assert!(!disconnect.is_cancelled());
+            // Replaying a complete operation is not a second app-server admission.
+            send_wire_event(&mut relay, &key, 2, "duplicate-prefix", segment(0, prefix)).await;
+            send_wire_event(&mut relay, &key, 2, "duplicate-suffix", segment(1, suffix)).await;
+            while state.lock().await.subscribe_cursor.as_deref() != Some("duplicate-suffix") {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            second_socket.cancel();
+            reader.await.unwrap().unwrap();
+            shutdown.cancel();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbound_retirement_survives_socket_loss_before_cursor_commit() {
+        check_outbound_retirement_on_reconnect(true).await;
+    }
+
+    #[tokio::test]
+    async fn outbound_retirement_fences_reconnect_even_before_join_is_observed() {
+        check_outbound_retirement_on_reconnect(false).await;
+    }
+
+    async fn check_outbound_retirement_on_reconnect(join_observed: bool) {
+        let (outbound_buffer, _) = BoundedOutboundBuffer::new();
+        let mut retired = outbound_buffer.retired_tx.subscribe();
+        let (server_event_tx, _server_event_rx) = mpsc::channel(8);
+        let (server_status_tx, _server_status_rx) = mpsc::channel(8);
+        let (transport_tx, mut events) = ControlReserveSender::channel(8);
+        let full_transport = CancellationToken::new();
+        let tracker = Arc::new(Mutex::new(ClientTracker::new(
+            server_event_tx, server_status_tx, transport_tx,
+            outbound_buffer.retired_tx.clone(), &full_transport,
+        )));
+        let state = Arc::new(Mutex::new(WebsocketState {
+            outbound_buffer,
+            subscribe_cursor: Some("before-stopped-route".to_owned()),
+            next_seq_id_by_stream: HashMap::new(),
+            last_ack_activity_by_stream: HashMap::new(),
+            client_segment_reassembler: ClientSegmentReassembler::default(),
+            inbound_decode: Arc::default(),
+            encoding_admission: std::array::from_fn(|_| Arc::new(Semaphore::new(1))),
+        }));
+        let client = ClientId("phone".to_owned());
+        let stopped = (client.clone(), StreamId("retired".to_owned()));
+        let sibling = (client, StreamId("sibling".to_owned()));
+        {
+            let mut state = state.lock().await;
+            for (client_id, stream_id) in [&stopped, &sibling] {
+                assert!(matches!(
+                    state.client_segment_reassembler.observe(ClientEnvelope {
+                        client_id: client_id.clone(),
+                        stream_id: Some(stream_id.clone()),
+                        seq_id: Some(2),
+                        cursor: Some("uncommitted-segment".to_owned()),
+                        event: ClientEvent::ClientMessageChunk {
+                            segment_id: 0,
+                            segment_count: 2,
+                            message_size_bytes: 2,
+                            message_chunk_base64: "YQ==".to_owned(),
+                        },
+                    }),
+                    ClientSegmentObservation::Pending
+                ));
+            }
+        }
+        let first_socket = full_transport.child_token();
+        let (first_tx, first_rx) = mpsc::channel(8);
+        let (first_ready, mut first_ready_rx) = oneshot::channel();
+        let mut first = Box::pin(run_client_ingress(
+            tracker.clone(), state.clone(), first_rx, first_ready, first_socket.clone(),
+        ));
+        let (mut sibling_ready, sibling_commit) = send_test_ingress(&first_tx, &sibling, 1, "initialize");
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(matches!(sibling_ready.try_recv(), Ok(Ok(true))));
+        first_ready_rx.try_recv().unwrap();
+        let (sibling_id, sibling_token) = read_initialized_connection(&mut events);
+        sibling_commit.send(()).unwrap();
+
+        // App-server admitted this initialize, but the reader hasn't committed the
+        // cursor. The app-server signals that only this route lost its writer.
+        let (mut stopped_ready, stopped_commit) = send_test_ingress(&first_tx, &stopped, 1, "initialize");
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(matches!(stopped_ready.try_recv(), Ok(Ok(true))));
+        let (old_id, disconnect) = read_initialized_connection(&mut events);
+        if join_observed {
+            disconnect.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(2), retired.changed())
+                .await.unwrap().unwrap();
+            // The previous owner observes the exit but is still waiting for
+            // the reader to publish its pending receive frontier.
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+        first_socket.cancel();
+        drop(first);
+        drop(stopped_commit);
+        if !join_observed {
+            // No ingress task owns the JoinSet while the physical socket is down.
+            disconnect.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(2), retired.changed())
+                .await.unwrap().unwrap();
+            assert!(tracker.lock().await.stopped_writers().is_empty());
+        }
+        assert_eq!(state.lock().await.subscribe_cursor.as_deref(), Some("before-stopped-route"));
+
+        let next_socket = full_transport.child_token();
+        let (next_tx, next_rx) = mpsc::channel(8);
+        let (next_ready, mut next_ready_rx) = oneshot::channel();
+        let mut next = Box::pin(run_client_ingress(
+            tracker.clone(), state.clone(), next_rx, next_ready, next_socket.clone(),
+        ));
+        {
+            let _state_lock = state.lock().await;
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(std::future::Future::poll(next.as_mut(), &mut cx).is_pending());
+            assert!(matches!(
+                next_ready_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        assert!(futures::poll!(&mut next).is_pending());
+        next_ready_rx.try_recv().unwrap();
+        {
+            let state = state.lock().await;
+            assert!(!state.client_segment_reassembler.stream_has_incomplete(&stopped.0, Some(&stopped.1)));
+            assert!(state.client_segment_reassembler.stream_has_incomplete(&sibling.0, Some(&sibling.1)));
+            assert_eq!(state.subscribe_cursor.as_deref(), Some("before-stopped-route"));
+        }
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await,
+            Ok(Some(TransportEvent::ConnectionClosed { connection_id })) if connection_id == old_id
+        ));
+
+        // A sibling retains exactly the same live generation across reconnect.
+        let (mut ready, committed) = send_test_ingress(&next_tx, &sibling, 2, "thread/list");
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(matches!(ready.try_recv(), Ok(Ok(true))));
+        committed.send(()).unwrap();
+        assert!(!sibling_token.is_cancelled());
+        assert!(matches!(events.try_recv().unwrap(), TransportEvent::IncomingMessage {
+            connection_id, ..
+        } if connection_id == sibling_id));
+
+        // Replay may reinitialize the stopped route, but not on its dead writer.
+        let (mut ready, committed) = send_test_ingress(&next_tx, &stopped, 1, "initialize");
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(matches!(ready.try_recv(), Ok(Ok(true))));
+        committed.send(()).unwrap();
+        let (new_id, new_token) = read_initialized_connection(&mut events);
+        assert_ne!(new_id, old_id);
+        assert!(!new_token.is_cancelled());
+        assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        next_socket.cancel();
+        assert!(futures::poll!(&mut next).is_ready());
+    }
+}

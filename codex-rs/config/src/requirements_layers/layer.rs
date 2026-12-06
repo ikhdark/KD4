@@ -109,7 +109,9 @@ impl ComposableRequirementsLayer {
             domain_fields: DomainMergedRequirementsFields {
                 rules: requirements.rules,
                 hooks: requirements.hooks,
-                permissions: requirements.permissions,
+                deny_read: requirements.permissions
+                    .and_then(|permissions| permissions.filesystem)
+                    .and_then(|filesystem| filesystem.deny_read),
             },
         })
     }
@@ -119,7 +121,7 @@ impl ComposableRequirementsLayer {
 pub(super) struct DomainMergedRequirementsFields {
     pub(super) rules: Option<RequirementsExecPolicyToml>,
     pub(super) hooks: Option<ManagedHooksRequirementsToml>,
-    pub(super) permissions: Option<crate::config_requirements::PermissionsRequirementsToml>,
+    pub(super) deny_read: Option<Vec<crate::FilesystemDenyReadPattern>>,
 }
 
 fn parse_layer_toml(

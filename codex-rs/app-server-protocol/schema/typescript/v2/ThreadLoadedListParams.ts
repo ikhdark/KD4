@@ -8,6 +8,6 @@ export type ThreadLoadedListParams = {
  */
 cursor?: string | null,
 /**
- * Optional page size; defaults to no limit.
+ * Optional page size; defaults to no limit. Zero is treated as one.
  */
 limit?: number | null, };

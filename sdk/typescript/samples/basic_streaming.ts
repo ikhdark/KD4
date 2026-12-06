@@ -29,6 +29,9 @@ const handleItemCompleted = (item: ThreadItem): void => {
         console.error(`Assistant (${label}): ${item.text}`);
       }
       break;
+    case "error":
+      console.error(item.message);
+      break;
     case "reasoning":
       console.log(`Reasoning: ${item.text}`);
       break;
@@ -59,9 +62,32 @@ const handleItemUpdated = (item: ThreadItem): void => {
 };
 
 const createEventHandler = (): ((event: ThreadEvent) => void) => {
-  let legacyResponse = "";
-  let assistantCandidateSeen = false;
-  let explicitFinalSeen = false;
+  const settledResponses = new Map<string, Extract<ThreadItem, { type: "agent_message" | "plan" }>>();
+  const rememberResponse = (item: ThreadItem): void => {
+    const previous = settledResponses.get(item.id);
+    if (previous?.type === "plan" && item.type === "plan" && previous.text === item.text) return;
+    if (item.type !== "agent_message" && item.type !== "plan") return;
+    settledResponses.delete(item.id);
+    settledResponses.set(item.id, item);
+  };
+  const legacyResponse = (): string => {
+    // Only use this for producers that provide no accepted answer receipt.
+    let candidate = "";
+    let bestRank = 0;
+    for (const item of settledResponses.values()) {
+      let rank = 0;
+      if (item.type === "plan" && item.text.length > 0) rank = 1;
+      if (item.type === "agent_message" && item.interruption === undefined) {
+        if (item.phase === undefined) rank = 2;
+        if (item.phase === "final_answer") rank = 3;
+      }
+      if (rank > 0 && rank >= bestRank) {
+        candidate = item.text;
+        bestRank = rank;
+      }
+    }
+    return candidate;
+  };
 
   return (event) => {
     if (event.type !== "item.progress" || event.kind !== "agent_message") finishLiveText();
@@ -79,24 +105,14 @@ const createEventHandler = (): ((event: ThreadEvent) => void) => {
         break;
       case "item.completed": {
         const { item } = event;
-        // Match run()'s legacy fallback only for producers with no answer receipt.
-        if (
-          item.type === "agent_message" &&
-          item.interruption === undefined &&
-          item.phase !== "commentary" &&
-          item.phase !== "partial_answer" &&
-          (!explicitFinalSeen || item.phase === "final_answer")
-        ) {
-          assistantCandidateSeen = true;
-          explicitFinalSeen ||= item.phase === "final_answer";
-          legacyResponse = item.text;
-        } else if (item.type === "plan" && !assistantCandidateSeen) {
-          legacyResponse = item.text;
-        }
+        rememberResponse(item);
         handleItemCompleted(item);
         break;
       }
       case "item.updated":
+        if (settledResponses.has(event.item.id)) rememberResponse(event.item);
+        handleItemUpdated(event.item);
+        break;
       case "item.started":
         handleItemUpdated(event.item);
         break;
@@ -110,7 +126,7 @@ const createEventHandler = (): ((event: ThreadEvent) => void) => {
             console.log(`Tool result (${result.adapter}): ${JSON.stringify(result.value)}`);
           }
         } else {
-          const response = finalAnswer === undefined ? legacyResponse : finalAnswer.message?.text;
+          const response = finalAnswer === undefined ? legacyResponse() : finalAnswer.message?.text;
           if (response) console.log(`Assistant: ${response}`);
         }
         const usage = event.usage;
@@ -127,6 +143,9 @@ const createEventHandler = (): ((event: ThreadEvent) => void) => {
         }
         break;
       }
+      case "error":
+        if (event.code === "item_tracking_limit") console.error(event.message);
+        break;
       case "turn.failed":
         console.error(`Turn failed: ${event.error.message}`);
         break;

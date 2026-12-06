@@ -357,7 +357,7 @@ pub struct CoreBPE {
     regex_tls: Vec<Regex>,
     special_regex_tls: Vec<Regex>,
     special_token_lengths: Vec<usize>,
-    attaches_o200k_contractions: bool,
+    is_o200k_pattern: bool,
     sorted_token_bytes: Vec<Vec<u8>>,
 }
 
@@ -367,7 +367,17 @@ impl CoreBPE {
         special_tokens_encoder: HashMap<String, Rank>,
         pattern: &str,
     ) -> anyhow::Result<Self> {
-        let regex = Regex::new(pattern)?;
+        let is_o200k_pattern = pattern == crate::O200K_BASE_PAT_STR;
+        // Avoid running the backtracking VM for the canonical pattern. The scanner
+        // below restores the one changed piece boundary. Custom patterns are unchanged.
+        let regex = if is_o200k_pattern {
+            let prefix = pattern
+                .strip_suffix(r"\s+(?!\S)|\s+")
+                .ok_or_else(|| anyhow::anyhow!("unexpected o200k whitespace alternatives"))?;
+            Regex::new(&format!(r"{prefix}\s+"))?
+        } else {
+            Regex::new(pattern)?
+        };
         anyhow::ensure!(
             regex.find("")?.is_none(),
             "Ordinary tokenization patterns must not match empty pieces"
@@ -424,7 +434,7 @@ impl CoreBPE {
             regex_tls: (0..MAX_NUM_THREADS).map(|_| regex.clone()).collect(),
             special_regex_tls,
             special_token_lengths,
-            attaches_o200k_contractions: pattern == crate::O200K_BASE_PAT_STR,
+            is_o200k_pattern,
             sorted_token_bytes,
         })
     }
@@ -480,11 +490,30 @@ impl CoreBPE {
 
     // The span sink receives rank, piece start, token start, and token width.
     fn visit_ordinary_spans(
-        &self, text: &str, offset: usize, mut visit: impl FnMut(Rank, usize, usize, usize),
+        &self, text: &str, offset: usize, visit: impl FnMut(Rank, usize, usize, usize),
+    ) -> Result<usize, EncodeError> {
+        self.visit_ordinary_spans_until(text, offset, visit, |_| false)
+    }
+
+    fn visit_ordinary_spans_until(
+        &self,
+        text: &str,
+        offset: usize,
+        mut visit: impl FnMut(Rank, usize, usize, usize),
+        mut stop_after_piece: impl FnMut(usize) -> bool,
     ) -> Result<usize, EncodeError> {
         let mut end = 0;
         let mut last_piece_token_len = 0;
-        for mat in self._get_tl_regex().find_iter(text) {
+        let regex = self._get_tl_regex();
+        let mut matches = regex.find_iter(text);
+        loop {
+            let mat = if self.is_o200k_pattern {
+                // The corrected boundary may lie inside the previous regex match.
+                regex.find_from_pos(text, end).transpose()
+            } else {
+                matches.next()
+            };
+            let Some(mat) = mat else { break };
             let mat = mat.map_err(regex_encode_error)?;
             if mat.start() != end || mat.start() == mat.end() {
                 return Err(EncodeError {
@@ -492,7 +521,20 @@ impl CoreBPE {
                 });
             }
             let start = offset + mat.start();
-            let piece = mat.as_str().as_bytes();
+            end = mat.end();
+            // Only the final whitespace alternative can end in non-CR/LF whitespace.
+            // The original lookahead leaves the last character of a non-final run
+            // for the next piece, unless the run is only one character long.
+            if self.is_o200k_pattern && end < text.len() {
+                let last = mat.as_str().chars().next_back().expect("nonempty piece");
+                if last.is_whitespace()
+                    && !matches!(last, '\r' | '\n')
+                    && mat.as_str().len() > last.len_utf8()
+                {
+                    end -= last.len_utf8();
+                }
+            }
+            let piece = text[mat.start()..end].as_bytes();
             last_piece_token_len = 0;
             if let Some(&rank) = self.encoder.get(piece) {
                 visit(rank, start, start, piece.len());
@@ -505,7 +547,9 @@ impl CoreBPE {
                     last_piece_token_len += 1;
                 })?;
             }
-            end = mat.end();
+            if stop_after_piece(last_piece_token_len) {
+                return Ok(last_piece_token_len);
+            }
         }
         if end != text.len() {
             return Err(EncodeError {
@@ -513,6 +557,31 @@ impl CoreBPE {
             });
         }
         Ok(last_piece_token_len)
+    }
+
+    /// Count ordinary tokens exactly through `limit`, returning
+    /// `limit.saturating_add(1)` when the completed pieces exceed it. Special
+    /// token spellings are treated as literal text.
+    ///
+    /// # Panics
+    /// Panics if the pattern or vocabulary cannot encode a visited piece.
+    /// Overflow does not validate the unvisited suffix. Use
+    /// [Self::try_ordinary_token_count_capped] to handle visited errors.
+    pub fn ordinary_token_count_capped(&self, text: &str, limit: usize) -> usize {
+        self.try_ordinary_token_count_capped(text, limit)
+            .expect("ordinary tokenization failed")
+    }
+
+    /// Checked form of [Self::ordinary_token_count_capped].
+    pub fn try_ordinary_token_count_capped(
+        &self, text: &str, limit: usize,
+    ) -> Result<usize, EncodeError> {
+        let mut count = 0;
+        self.visit_ordinary_spans_until(text, 0, |_, _, _, _| {}, |piece_len| {
+            count += piece_len;
+            count > limit
+        })?;
+        Ok(count.min(limit.saturating_add(1)))
     }
 
     /// Count ordinary tokens, retaining decoded byte lengths only at the
@@ -653,7 +722,7 @@ impl CoreBPE {
     // word. A trailing apostrophe (or the start of 'll, 're, or 've) has
     // instead been split into a later piece until the contraction is complete.
     fn partial_o200k_contraction(&self, text: &str) -> Option<(usize, &'static [&'static str])> {
-        if !self.attaches_o200k_contractions {
+        if !self.is_o200k_pattern {
             return None;
         }
         let (len, completions): (usize, &[_]) = match text.as_bytes() {
@@ -892,6 +961,22 @@ mod tests {
     }
 
     #[test]
+    fn capped_ordinary_count_validates_complete_visited_pieces_only() {
+        let ranks = [(b"a".to_vec(), Rank::from(b'a'))].into_iter().collect::<HashMap<_, _>>();
+        let separate = CoreBPE::new(ranks.clone(), HashMap::default(), ".").unwrap();
+        assert_eq!(separate.try_ordinary_token_count_capped("", 0).unwrap(), 0);
+        assert_eq!(separate.try_ordinary_token_count_capped("a", 1).unwrap(), 1);
+        assert_eq!(separate.try_ordinary_token_count_capped("ab", 0).unwrap(), 1);
+        let full = separate.try_encode_ordinary("ab").unwrap_err().message;
+        assert!(full.contains("0x62"));
+        assert_eq!(separate.try_ordinary_token_count_capped("ab", 1).unwrap_err().message, full);
+        assert_eq!(separate.try_ordinary_token_byte_edges("ab", 0, 0).unwrap_err().message, full);
+
+        let together = CoreBPE::new(ranks, HashMap::default(), ".+").unwrap();
+        assert_eq!(together.try_ordinary_token_count_capped("ab", 0).unwrap_err().message, full);
+    }
+
+    #[test]
     fn regex_runtime_failure_is_propagated_by_checked_entrypoints() {
         let pattern = r"^(a|aa)+\1$";
         let mut bpe = CoreBPE::new(bytes_vocabulary(), HashMap::default(), pattern).unwrap();
@@ -1077,6 +1162,103 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn o200k_regular_scanner_matches_the_canonical_pattern() {
+        let bpe = o200k_base_singleton();
+        let reference = fancy_regex::Regex::new(crate::O200K_BASE_PAT_STR).unwrap();
+        let whitespace: Vec<char> = (0..=0x3000)
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_whitespace())
+            .collect();
+        assert!(whitespace.len() > 20);
+        for &first in &whitespace {
+            for &second in &whitespace {
+                for run_len in [1, 2, 3] {
+                    let mut run = String::from(first);
+                    (1..run_len).for_each(|_| run.push(second));
+                    for tail in ["", "x", "X", "é", "世", "7", "!", "!/\r\n", "'s", "<|endoftext|>"] {
+                        let text = format!("prefix{run}{tail}");
+                        let expected: Vec<usize> = reference.find_iter(&text)
+                            .map(|piece| piece.unwrap().start())
+                            .collect();
+                        let mut actual = Vec::new();
+                        bpe.visit_ordinary_spans(&text, 0, |_, piece, token, _| {
+                            if piece == token {
+                                actual.push(piece);
+                            }
+                        }).unwrap();
+                        assert_eq!(actual, expected, "{text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn o200k_tokenizes_whitespace_runs_the_regex_engine_cannot_scan() {
+        let bpe = o200k_base_singleton();
+        let run = " ".repeat(1_100_000);
+        let reference = fancy_regex::Regex::new(crate::O200K_BASE_PAT_STR).unwrap();
+        assert!(reference.find(&run).is_err(), "test must hit the original engine limit");
+        let whole = super::byte_pair_encode(run.as_bytes(), &bpe.encoder).unwrap();
+        let short = super::byte_pair_encode(&run.as_bytes()[1..], &bpe.encoder).unwrap();
+
+        // The piece is the run less its last character, unless the run ends the text. The
+        // last case's run ends with the tail's U+3000, so the piece is every space.
+        for (head, tail, piece_len) in [
+            ("", "", run.len()),
+            ("", "x", run.len() - 1),
+            ("fn main() {\n", "let x = 1;\n", run.len() - 1),
+            ("é", "\u{3000}世界", run.len()),
+        ] {
+            let text = format!("{head}{run}{tail}");
+            let mut expected = bpe.encode_ordinary(head);
+            expected.extend_from_slice(if piece_len == run.len() { &whole } else { &short });
+            expected.extend(bpe.encode_ordinary(&text[head.len() + piece_len..]));
+
+            // `assert!` keeps a failure from printing a million tokens.
+            assert!(bpe.try_encode_ordinary(&text).unwrap() == expected, "{head:?} {tail:?}");
+            assert!(bpe.encode_with_special_tokens(&text) == expected, "{head:?} {tail:?}");
+            assert!(bpe.decode_bytes(&expected).unwrap() == text.as_bytes(), "{head:?} {tail:?}");
+            let sizes: Vec<_> = expected.iter().map(|rank| bpe.decoder[rank].len()).collect();
+            let (count, head_sizes, tail_sizes) = bpe.ordinary_token_byte_edges(&text, 3, 3);
+            assert_eq!(count, expected.len());
+            assert_eq!(head_sizes, &sizes[..3]);
+            assert_eq!(tail_sizes.into_iter().collect::<Vec<_>>(), &sizes[sizes.len() - 3..]);
+        }
+
+        // An enabled marker splits the ordinary scan. The first run is therefore
+        // trailing whitespace in its own slice and must not lose its last space.
+        let marker = "<|endoftext|>";
+        let text = format!("log{run}{marker}\r\nfinished");
+        let mut expected = bpe.encode_ordinary("log");
+        expected.extend_from_slice(&whole);
+        expected.push(bpe.special_tokens_encoder[marker]);
+        expected.extend(bpe.encode_ordinary("\r\nfinished"));
+        assert!(bpe.encode_with_special_tokens(&text) == expected);
+        assert!(bpe.encode(&text, &HashSet::from_iter([marker])).unwrap().0 == expected);
+        let literal = bpe.try_encode_ordinary(&text).unwrap();
+        assert!(!literal.contains(&bpe.special_tokens_encoder[marker]));
+        assert!(bpe.decode_bytes(&literal).unwrap() == text.as_bytes());
+
+        // Two runs that exceed the original engine limit, with a nonzero caller offset.
+        let text = format!("a{run}b\n{run}");
+        let mut next = 7;
+        let last_piece_token_len = bpe
+            .visit_ordinary_spans(&text, 7, |_, piece_start, token_start, size| {
+                assert!(piece_start <= token_start);
+                assert_eq!(token_start, next);
+                next += size;
+            })
+            .unwrap();
+        assert_eq!(next, 7 + text.len());
+        assert_eq!(last_piece_token_len, whole.len());
+
+        // Only the o200k pattern has this rule; any other pattern still reports the failure.
+        let other = CoreBPE::new(bytes_vocabulary(), HashMap::default(), r"\s+(?!\S)|\s|\S").unwrap();
+        assert!(other.try_encode_ordinary(&format!("{run}x")).unwrap_err().message.starts_with("Regex error"));
     }
 
     fn setup_ranks() -> HashMap<Vec<u8>, Rank> {

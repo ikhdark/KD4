@@ -1070,15 +1070,6 @@ impl AsyncHandoff<TerminalRow> {
     }
 }
 
-/// A terminal outcome could not acquire its exact scope without waiting.
-pub fn note_terminal_scope_loss() {
-    if let Some(sink) = terminal_sink()
-        && let Some(at_ns) = occurrence_now()
-    {
-        sink.note_loss(at_ns);
-    }
-}
-
 fn write_terminal_lane(
     directory: PathBuf,
     rollover: bool,

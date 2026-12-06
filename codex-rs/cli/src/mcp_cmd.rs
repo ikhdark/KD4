@@ -956,7 +956,22 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
         };
         out_println!("  default_tools_approval_mode: {approval_mode}")?;
     }
-    out_println!("  remove: codex mcp remove {}", get_args.name)?;
+    // The remove command can edit only the global config. An entry there
+    // may be an overlay, so removing it need not remove the effective server.
+    match load_global_mcp_server_names(&config.codex_home).await {
+        Ok(names) if names.contains(&get_args.name) => {
+            out_println!(
+                "  remove global config entry: codex mcp remove {} (other sources are unchanged)",
+                get_args.name
+            )?;
+        }
+        Ok(_) => {
+            out_println!("  remove: manage this server in its source configuration or plugin")?;
+        }
+        Err(_) => {
+            out_println!("  remove: unable to determine whether the global config has an entry for this server")?;
+        }
+    }
 
     Ok(())
 }

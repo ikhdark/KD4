@@ -334,6 +334,9 @@ impl ShellCommandHandler {
             )
             .await
             .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
+        if let Some(reason) = policy_classification.full_dot_five_refusal() {
+            return Ok(Box::new(crate::validation_task::policy_refusal(&turn, reason)));
+        }
         let preflight = preflight_invocation_for_kd4_runtime(
             turn.config.features.enabled(Feature::Kd4Runtime),
             &original_invocation,

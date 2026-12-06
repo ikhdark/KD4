@@ -9,11 +9,13 @@ export type ListMcpServerStatusParams = {
  */
 cursor?: string | null,
 /**
- * Optional page size; defaults to a server-defined value.
+ * Maximum servers per page, from 0 to 100. Omission or null means 100;
+ * zero is accepted as a one-server page so pagination still makes progress.
  */
 limit?: number | null,
 /**
  * Controls how much MCP inventory data to fetch for each server.
- * Defaults to `Full` when omitted.
+ * Defaults to `Full` for compatibility. Use `toolsAndAuthOnly` if resources
+ * and resource templates are not needed.
  */
 detail?: McpServerStatusDetail | null, threadId?: string | null, };

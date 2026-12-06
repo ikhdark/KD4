@@ -7,4 +7,14 @@ export type ServerCapabilities = {
 /**
  * Effective feature keys enabled for this app-server process.
  */
-enabledFeatures: Array<string>, diagnostics?: ServerDiagnosticCapabilities, };
+enabledFeatures: Array<string>, diagnostics?: ServerDiagnosticCapabilities,
+/**
+ * This connection can correlate thread settings updates by updateId.
+ * The client must still be subscribed to the target thread.
+ */
+threadSettingsUpdateCorrelation?: boolean,
+/**
+ * Supports cancelling an unclaimed turn/start by its original request ID
+ * on this connection. After the start is claimed, use its assigned turn ID.
+ */
+turnStartCancellation?: boolean, };

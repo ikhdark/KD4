@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "TurnStartCancelStatus": {
+      "oneOf": [
+        {
+          "description": "The targeted request lost the dispatch claim and cannot start a turn.",
+          "enum": [
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "No cancellable owner matched. This can also mean dispatch won the race; use the original request's result to learn the exact turn ID, if any.",
+          "enum": [
+            "notMatched"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "properties": {
+    "status": {
+      "$ref": "#/definitions/TurnStartCancelStatus"
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "title": "TurnStartCancelResponse",
+  "type": "object"
+}

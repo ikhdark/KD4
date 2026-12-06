@@ -12,7 +12,7 @@ import type { AskForApproval } from "./AskForApproval";
 import type { SandboxPolicy } from "./SandboxPolicy";
 import type { ThreadSelectedEnvironment } from "./ThreadSelectedEnvironment";
 
-export type ThreadSettings = { cwd: AbsolutePathBuf,
+export type ThreadSettings = {cwd: AbsolutePathBuf,
 /**
  * Ordered applied selection; first is primary, empty disables environment access.
  * Absent only when restoring legacy settings without selection information.

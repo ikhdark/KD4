@@ -282,31 +282,12 @@ function Get-AffinityLaneBase {
     return $lane
 }
 
-function Get-ActiveCargoLaneNames {
-    param(
-        [string]$LanesRoot
-    )
-
+function Get-ExcludedCargoLaneNames {
     if (-not [string]::IsNullOrWhiteSpace($env:CODEX_CARGO_LANE_ACTIVE_NAMES)) {
         return @($env:CODEX_CARGO_LANE_ACTIVE_NAMES -split "[,;\s]+" | Where-Object {
                 -not [string]::IsNullOrWhiteSpace($_)
             } | ForEach-Object { ConvertTo-SafeLaneName $_ })
     }
-
-    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    if (Test-Path -LiteralPath $LanesRoot -PathType Container) {
-        foreach ($lane in @(Get-ChildItem -LiteralPath $LanesRoot -Directory -ErrorAction SilentlyContinue)) {
-            if (($lane.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            if ((Test-CargoLockBusy -TargetDir $lane.FullName) -or (Test-LaneActiveLockBusy -TargetDir $lane.FullName)) {
-                [void]$names.Add((ConvertTo-SafeLaneName $lane.Name))
-            }
-        }
-    }
-
-    # Rootless command-line text cannot establish ownership of these lanes.
-    # Reservation rechecks actual locks; Python diagnostics retain unresolved
-    # process ownership as uncertainty rather than matching a foreign basename.
-    return @($names)
 }
 
 function Test-V8GnSourceLink {
@@ -501,11 +482,14 @@ function Start-CargoLaneTrashCleanup {
         return
     }
 
-    $firstTrash = @(Get-ChildItem -LiteralPath $LanesRoot -Directory -Filter "*.trash-*" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match "\.trash-\d{17}$" } |
-        Select-Object -First 1)
-    if (-not $Prune -and $firstTrash.Count -eq 0) {
-        return
+    if (-not $Prune) {
+        # Match Python's trash-only cooldown; leave the GC interval alone.
+        $lastWorker = Get-Item -LiteralPath (Join-Path $LanesRoot ".cargo-lane-trash-cleanup.lock") -ErrorAction SilentlyContinue
+        if ($null -ne $lastWorker -and ([DateTime]::UtcNow - $lastWorker.LastWriteTimeUtc).TotalSeconds -lt 60) { return }
+        $firstTrash = @(Get-ChildItem -LiteralPath $LanesRoot -Directory -Filter "*.trash-*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "\.trash-\d{17}$" } |
+            Select-Object -First 1)
+        if ($firstTrash.Count -eq 0) { return }
     }
 
     $shell = Get-PowerShellExecutable
@@ -693,23 +677,26 @@ function Test-CargoLaneWarm {
     $direct = @(Get-ChildItem -LiteralPath $Target -Directory -ErrorAction Stop | Where-Object {
         ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0
     })
-    $nested = @(foreach ($entry in $direct) {
-        Get-ChildItem -LiteralPath $entry.FullName -Directory -ErrorAction SilentlyContinue | Where-Object {
-            ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0
+    foreach ($profile in $direct) {
+        if (Test-CargoProfileWarm -ProfileDir $profile.FullName) { return $true }
+    }
+    foreach ($entry in $direct) {
+        foreach ($profile in (Get-ChildItem -LiteralPath $entry.FullName -Directory -ErrorAction SilentlyContinue)) {
+            if (($profile.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
+                (Test-CargoProfileWarm -ProfileDir $profile.FullName)) { return $true }
         }
-    })
-    foreach ($profile in ($direct + $nested)) {
-        if ((Test-Path -LiteralPath (Join-Path $profile.FullName ".fingerprint") -PathType Container) -and
-            (Test-Path -LiteralPath (Join-Path $profile.FullName "deps") -PathType Container) -and
-            ((Test-Path -LiteralPath (Join-Path $profile.FullName "build") -PathType Container) -or
-             (Test-Path -LiteralPath (Join-Path $profile.FullName "incremental") -PathType Container))) { return $true }
-        if (Test-CargoBuildUnitFingerprint -ProfileDir $profile.FullName) { return $true }
     }
     return $false
 }
 
-# Newer Cargo build-dir layout (default in Cargo 1.100; codex-rs pins 1.99.1,
-# which writes the older one): per-unit fingerprints live in
+function Test-CargoProfileWarm {
+    param([string]$ProfileDir)
+    if ((Test-Path -LiteralPath (Join-Path $ProfileDir ".fingerprint") -PathType Container) -and
+        (Test-Path -LiteralPath (Join-Path $ProfileDir "deps") -PathType Container) -and
+        ((Test-Path -LiteralPath (Join-Path $ProfileDir "build") -PathType Container) -or
+         (Test-Path -LiteralPath (Join-Path $ProfileDir "incremental") -PathType Container))) { return $true }
+    return (Test-CargoBuildUnitFingerprint -ProfileDir $ProfileDir)
+}
 # build/<package>/<hash>/fingerprint, with no .fingerprint/ or deps/. Mirrors
 # rust_build_status._has_build_unit_fingerprint; an unreadable tree is not warm.
 function Test-CargoBuildUnitFingerprint {
@@ -782,7 +769,7 @@ function Try-AcquireCargoLaneReservation {
             $inUse = 0
             foreach ($candidate in $unique) {
                 $target = Join-Path $LaneRoot $candidate
-                if ((Test-CargoLockBusy -TargetDir $target -ForAdmission) -or (Test-LaneActiveLockBusy -TargetDir $target)) {
+                if ((Test-LaneActiveLockBusy -TargetDir $target) -or (Test-CargoLockBusy -TargetDir $target -ForAdmission)) {
                     $inUse++
                     if ($inUse -ge $MaxActiveLanes) { return $null }
                 }
@@ -804,15 +791,21 @@ function Try-AcquireCargoLaneReservation {
             if ($busy -and -not $warm[$candidate] -and -not $AllowColdOverflow) { return $null }
             New-Item -ItemType Directory -Force -Path $target | Out-Null
             if (Test-CargoLanesRootReparsePoint -LanesRoot $target) { continue }
-            # The earlier process/lock snapshot can be stale while waiting for
-            # coordination. Recheck Cargo's profile locks before reservation.
-            if (Test-CargoLockBusy -TargetDir $target -ForAdmission) { $busy = $true; continue }
             $lockPath = Join-Path $target ".lane-active.lock"
             $stream = $null
             try {
                 # Exclusive but inheritable: the process_owner.py that runs
                 # the command co-holds the reservation until its tree is gone.
                 $stream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Inheritable)
+                # Reject a managed holder at open, before walking Cargo profiles.
+                # Native Cargo does not co-hold this lock: still probe its locks
+                # before handing the reservation to the new owner.
+                if (Test-CargoLockBusy -TargetDir $target -ForAdmission) {
+                    $stream.Dispose()
+                    $stream = $null
+                    $busy = $true
+                    continue
+                }
                 $stream.SetLength(0)
                 $lockText = "pid=$PID`nlane=$candidate`nstarted=$([DateTime]::UtcNow.ToString("o", [Globalization.CultureInfo]::InvariantCulture))`n"
                 $bytes = [Text.Encoding]::UTF8.GetBytes($lockText)
@@ -858,8 +851,11 @@ function Acquire-CargoLaneReservation {
         [switch]$AllowColdOverflow,
         [double]$WarmWaitSeconds = 0
     )
+    # A busy lane is a queue, not a refusal: wait for its owner until a lane
+    # is reserved, as rust_build_status.py run-lane does. -WarmWaitSeconds only
+    # delays the cold overflow that -AllowColdOverflow permits.
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $announced = $false
+    $reportedAt = -1.0
     $retryMilliseconds = 10
     $maxActiveLanes = if ($AllowColdOverflow) {
         Get-EnvIntValue -Name "CODEX_CARGO_LANE_MAX_ACTIVE_PER_BASE" -DefaultValue 8 -MinimumValue 1
@@ -867,21 +863,21 @@ function Acquire-CargoLaneReservation {
     while ($true) {
         $expired = $watch.Elapsed.TotalSeconds -ge $WarmWaitSeconds
         # Match Python admission: unrelated lane probes get a one-second
-        # grace, not a zero-wait failure or a fresh budget on every retry.
-        $remaining = [Math]::Max(0, [Math]::Max(1, $WarmWaitSeconds) - $watch.Elapsed.TotalSeconds)
-        $remaining = [Math]::Min(1, $remaining)
-        $reservation = Try-AcquireCargoLaneReservation -LaneRoot $LaneRoot -BaseLane $BaseLane -ActiveNames $ActiveNames -AllowColdOverflow:($AllowColdOverflow -and $expired) -MaxActiveLanes $maxActiveLanes -CoordinationWaitSeconds $remaining
+        # grace, not a zero-wait failure.
+        $reservation = Try-AcquireCargoLaneReservation -LaneRoot $LaneRoot -BaseLane $BaseLane -ActiveNames $ActiveNames -AllowColdOverflow:($AllowColdOverflow -and $expired) -MaxActiveLanes $maxActiveLanes -CoordinationWaitSeconds 1
         if ($null -ne $reservation) { return $reservation }
-        if ($watch.Elapsed.TotalSeconds -ge $WarmWaitSeconds) {
-            return $null
+        $elapsed = $watch.Elapsed.TotalSeconds
+        if ($reportedAt -lt 0) {
+            [Console]::Error.WriteLine("waiting for a reusable Cargo lane for '$BaseLane'")
+            $reportedAt = $elapsed
         }
-        if (-not $announced) {
-            [Console]::Error.WriteLine("waiting up to ${WarmWaitSeconds}s for a reusable Cargo lane for '$BaseLane'")
-            $announced = $true
+        elseif ($elapsed - $reportedAt -ge 60) {
+            [Console]::Error.WriteLine("still waiting for a Cargo lane for '$BaseLane' after $([int]$elapsed)s")
+            $reportedAt = $elapsed
         }
         # Try-Acquire releases coordination before sleeping: owners can finish.
-        Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min($retryMilliseconds, ($WarmWaitSeconds - $watch.Elapsed.TotalSeconds) * 1000)))
-        $retryMilliseconds = [Math]::Min(50, $retryMilliseconds * 1.5)
+        Start-Sleep -Milliseconds ([int]$retryMilliseconds)
+        $retryMilliseconds = [Math]::Min(250, $retryMilliseconds * 1.5)
     }
 }
 
@@ -968,7 +964,6 @@ function Set-IsolatedCargoConfig {
     $sourceHash = $null
     if (Test-Path -LiteralPath $sourceConfig -PathType Leaf) {
         $sourceBytes = [IO.File]::ReadAllBytes($sourceConfig)
-        $sourceHash = Get-CargoConfigContentHash $sourceBytes
     }
     $markerPath = Join-Path $CargoHome ".codex-config-source.json"
     $previous = $null
@@ -985,8 +980,14 @@ function Set-IsolatedCargoConfig {
         $targetHash = Get-CargoConfigContentHash ([IO.File]::ReadAllBytes($configPath))
         # An old unmarked copy is safe to adopt only when it still equals its
         # source. Never overwrite a user's independently edited lane config.
-        if (($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-            ($targetHash -cne $previousHash -and $targetHash -cne $sourceHash -and $targetHash -cne $pendingHash)) {
+        $indirect = ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+        $owned = $targetHash -ceq $previousHash -or $targetHash -ceq $pendingHash
+        if (-not $indirect -and -not $owned -and $null -ne $sourceBytes) {
+            # Only an unowned existing config needs the legacy adoption comparison.
+            $sourceHash = Get-CargoConfigContentHash $sourceBytes
+            $owned = $targetHash -ceq $sourceHash
+        }
+        if ($indirect -or -not $owned) {
             Write-Warning "Preserving independently managed isolated Cargo config '$configPath'; source is '$sourceConfig'."
             return $configPath
         }
@@ -1000,6 +1001,7 @@ function Set-IsolatedCargoConfig {
     }
     $include = $sourceConfig
     if ([IO.Path]::GetExtension($sourceConfig) -cne ".toml") {
+        if ($null -eq $sourceHash) { $sourceHash = Get-CargoConfigContentHash $sourceBytes }
         $include = Get-LegacyCargoConfigInclude -LegacyConfig $sourceConfig -Bytes $sourceBytes -ContentHash $sourceHash
     }
     # Keep the user config at home priority, but let Cargo load each file at
@@ -1086,7 +1088,8 @@ function Get-CargoLaneOwnedCommand {
     }
     $prepareArgs = @(if ($PrepareSccache) { "--prepare-sccache" })
     if ($PrepareSccache) {
-        $prepareArgs += @("--cargo-resources", "--cargo-resource-no-wait", "--lane-wait-ms", $laneWaitMs.ToString("R", [Globalization.CultureInfo]::InvariantCulture))
+        # Resource admission queues in arrival order; it never refuses the build.
+        $prepareArgs += @("--cargo-resources", "--lane-wait-ms", $laneWaitMs.ToString("R", [Globalization.CultureInfo]::InvariantCulture))
         if ($coldBuild) { $prepareArgs += "--cargo-cold" }
     }
     # Legacy native splatting cannot carry quotes or empty argv elements.
@@ -1172,8 +1175,7 @@ finally {
     Pop-Location
 }
 Initialize-CargoLanesRoot -RepoRoot $repoRoot -LanesRoot $cargoLanesRoot
-$activeLaneNames = @(Get-ActiveCargoLaneNames -LanesRoot $cargoLanesRoot)
-$excludedLaneNames = if ([string]::IsNullOrWhiteSpace($env:CODEX_CARGO_LANE_ACTIVE_NAMES)) { @() } else { $activeLaneNames }
+$excludedLaneNames = @(Get-ExcludedCargoLaneNames)
 $previousLaneTargetDir = $env:CODEX_CARGO_LANE_TARGET_DIR
 $didPushLocation = $false
 # OS observations may become idle while waiting for coordination. Reservation
@@ -1181,19 +1183,6 @@ $didPushLocation = $false
 $laneWaitWatch = [Diagnostics.Stopwatch]::StartNew()
 $reservation = Acquire-CargoLaneReservation -LaneRoot $cargoLanesRoot -BaseLane $candidateLane -ActiveNames $excludedLaneNames -AllowColdOverflow:$parsedArgs.AllowColdOverflow -WarmWaitSeconds $parsedArgs.WarmWaitSeconds
 $laneWaitMs = $laneWaitWatch.Elapsed.TotalMilliseconds
-if ($null -eq $reservation) {
-    [Console]::Error.WriteLine("Cargo lane '$candidateLane' is busy; no cold overflow was started. Required validation remains pending.")
-    $status = @{
-        kind = "codex_rust_admission_v1"; status = "busy"; exit_code = 75
-        resource = (Join-Path $cargoLanesRoot $candidateLane); validation_status = "pending"
-        executed = $false; queued = $false; automatic_retry = $false
-        automatic_resume = $false; working_directory = (Get-Location).Path
-        invocation = @((Get-Process -Id $PID).Path, "-NoProfile", "-File", $PSCommandPath) + @($args)
-        wait_option = "-WarmWaitSeconds"; pending_command = @($commandArgs)
-    }
-    [Console]::Error.WriteLine(($status | ConvertTo-Json -Compress -Depth 4))
-    exit 75
-}
 try {
     $resolvedLane = $reservation.Lane
     $targetDir = $reservation.TargetDir

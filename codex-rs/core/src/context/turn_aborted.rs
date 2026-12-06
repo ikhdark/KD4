@@ -8,6 +8,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
+use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::ToolExecutionId;
 use codex_protocol::protocol::TurnTiming;
@@ -28,7 +29,22 @@ pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String
     let mut rows = TimingRows::default();
     let mut timing_observed_at = None;
     let mut usage_by_sampling: HashMap<&str, HashMap<&str, &TokenUsage>> = HashMap::new();
-    for item in &items[start..] {
+    fn collect_usage<'a>(
+        usage_by_sampling: &mut HashMap<&'a str, HashMap<&'a str, &'a TokenUsage>>,
+        event: &'a TokenCountEvent,
+    ) {
+        // Aggregate totals (including compaction) never establish ownership.
+        if let Some(receipt) = &event.sampling_attempt {
+            usage_by_sampling
+                .entry(&receipt.sampling_request_id)
+                .or_default()
+                .entry(&receipt.physical_attempt_id)
+                .or_insert(&receipt.usage);
+        }
+    }
+    let mut items = items[start..].iter();
+    let mut selected_last_full = false;
+    while let Some(item) = items.next() {
         match item {
             RolloutItem::EventMsg(EventMsg::TurnStarted(value)) => {
                 timing.started_at_unix_ms =
@@ -36,6 +52,24 @@ pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String
             }
             RolloutItem::SamplingBoundary(value) => {
                 if let Some(observation) = &value.timing_checkpoint {
+                    if !observation.incremental && !selected_last_full {
+                        selected_last_full = true;
+                        let remaining = items.as_slice();
+                        if let Some(last_full) = remaining.iter().rposition(|item| {
+                            matches!(item, RolloutItem::SamplingBoundary(boundary)
+                                if boundary.timing_checkpoint.as_ref().is_some_and(|checkpoint| !checkpoint.incremental))
+                        }) {
+                            // A later full snapshot replaces all prior timing but
+                            // may reference a token receipt recorded before it.
+                            for item in &remaining[..last_full] {
+                                if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = item {
+                                    collect_usage(&mut usage_by_sampling, event);
+                                }
+                            }
+                            items = remaining[last_full..].iter();
+                            continue;
+                        }
+                    }
                     let mut latest = observation.timing.as_ref().clone();
                     if observation.incremental {
                         latest.counters.logical_generation_count = latest
@@ -58,14 +92,7 @@ pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String
                     .observe_boundary(&value.sampling_request_id, &value.physical_attempt_id);
             }
             RolloutItem::EventMsg(EventMsg::TokenCount(event)) => {
-                // Aggregate totals (including compaction) never establish ownership.
-                if let Some(receipt) = &event.sampling_attempt {
-                    usage_by_sampling
-                        .entry(&receipt.sampling_request_id)
-                        .or_default()
-                        .entry(&receipt.physical_attempt_id)
-                        .or_insert(&receipt.usage);
-                }
+                collect_usage(&mut usage_by_sampling, event);
             }
             _ => {}
         }
@@ -417,5 +444,101 @@ impl<K: Eq + Hash, V> IndexedRows<K, V> {
                 self.push_snapshot(key, update);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lost_turn_recovery;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::RolloutItem;
+    use codex_protocol::protocol::SamplingAttemptUsageReceipt;
+    use codex_protocol::protocol::SamplingBoundaryItem;
+    use codex_protocol::protocol::SamplingTimingCheckpoint;
+    use codex_protocol::protocol::TokenCountEvent;
+    use codex_protocol::protocol::TokenUsage;
+    use codex_protocol::protocol::TurnTiming;
+    use codex_protocol::protocol::TurnTimingModelRequest;
+
+    fn checkpoint(id: &str, incremental: bool, observed_at_unix_ms: i64) -> RolloutItem {
+        RolloutItem::SamplingBoundary(SamplingBoundaryItem {
+            sampling_request_id: id.into(),
+            physical_attempt_id: id.into(),
+            workspace_freshness_notices: Vec::new(),
+            turn_id: None,
+            unresolved_context: false,
+            timing_checkpoint: Some(SamplingTimingCheckpoint {
+                timing: Box::new(TurnTiming {
+                    model_requests: vec![TurnTimingModelRequest {
+                        sampling_request_id: Some(id.into()),
+                        physical_attempt_ids: vec![id.into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                incremental,
+                observed_at_unix_ms,
+                tail_unknown: true,
+                runtime_identity: Default::default(),
+                harness_build: None,
+            }),
+        })
+    }
+
+    fn token_receipt(id: &str, output_tokens: i64) -> RolloutItem {
+        RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
+            info: None,
+            rate_limits: None,
+            sampling_attempt: Some(SamplingAttemptUsageReceipt {
+                sampling_request_id: id.into(),
+                physical_attempt_id: id.into(),
+                usage: TokenUsage {
+                    output_tokens,
+                    ..Default::default()
+                },
+            }),
+        }))
+    }
+
+    #[test]
+    fn later_full_timing_keeps_preceding_receipts_but_not_superseded_rows() {
+        let items = [
+            token_receipt("kept", 1),
+            checkpoint("superseded", /*incremental*/ false, 1),
+            token_receipt("kept", 5),
+            checkpoint("also-superseded", /*incremental*/ true, 2),
+            checkpoint("kept", /*incremental*/ false, 3),
+            token_receipt("kept", 10),
+            checkpoint("sparse", /*incremental*/ true, 4),
+        ];
+        let (notice, timing) = lost_turn_recovery(&items, /*start*/ 1);
+        assert!(notice.contains("Unix millisecond 4"));
+        assert_eq!(timing.model_requests.len(), 2);
+        assert_eq!(
+            timing.model_requests[0].sampling_request_id.as_deref(),
+            Some("kept")
+        );
+        assert_eq!(timing.model_requests[0].output_tokens, 5);
+        assert_eq!(
+            timing.model_requests[1].sampling_request_id.as_deref(),
+            Some("sparse")
+        );
+    }
+
+    #[test]
+    fn only_sparse_timing_keeps_all_observed_rows() {
+        let items = [
+            checkpoint("before-turn", /*incremental*/ false, 1),
+            checkpoint("first", /*incremental*/ true, 2),
+            checkpoint("second", /*incremental*/ true, 3),
+        ];
+        let (notice, timing) = lost_turn_recovery(&items, /*start*/ 1);
+        assert!(notice.contains("Unix millisecond 3"));
+        let ids = timing
+            .model_requests
+            .iter()
+            .map(|row| row.sampling_request_id.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [Some("first"), Some("second")]);
     }
 }

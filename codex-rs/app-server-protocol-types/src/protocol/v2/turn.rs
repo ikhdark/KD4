@@ -1,6 +1,7 @@
 use super::AskForApproval;
 use super::SandboxPolicy;
 use super::Turn;
+use crate::RequestId;
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
@@ -167,6 +168,34 @@ pub struct TurnStartParams {
 #[ts(export_to = "v2/")]
 pub struct TurnStartResponse {
     pub turn: Turn,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnStartCancelParams {
+    pub thread_id: String,
+    /// The same connection's original turn/start JSON-RPC ID, including its type.
+    /// Do not recycle the ID until the cancellation exchange has also settled.
+    pub request_id: RequestId,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum TurnStartCancelStatus {
+    /// The targeted request lost the dispatch claim and cannot start a turn.
+    Cancelled,
+    /// No cancellable owner matched. This can also mean dispatch won the race;
+    /// use the original request's result to learn the exact turn ID, if any.
+    NotMatched,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnStartCancelResponse {
+    pub status: TurnStartCancelStatus,
 }
 
 #[derive(

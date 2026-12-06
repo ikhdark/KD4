@@ -238,7 +238,9 @@ impl ThreadWatchManager {
 
     pub(crate) async fn note_system_error(&self, thread_id: &str) {
         self.update_runtime_for_thread(thread_id, |runtime| {
-            runtime.running = false;
+            // An error is visible before the core terminal event. Keep the turn
+            // registered with the shutdown drain until that event registers
+            // its delivery receipts and retires the turn.
             runtime.pending_permission_requests = 0;
             runtime.pending_user_input_requests = 0;
             runtime.lifecycle = Arc::new(());
@@ -474,7 +476,11 @@ impl ThreadWatchState {
         phases: Vec<codex_protocol::protocol::HarnessPhase>,
     ) -> Option<ThreadStatusChangedNotification> {
         let runtime = self.runtime_by_thread_id.get_mut(thread_id)?;
-        if !runtime.is_loaded || !runtime.running || runtime.harness_phases == phases {
+        if !runtime.is_loaded
+            || !runtime.running
+            || runtime.has_system_error
+            || runtime.harness_phases == phases
+        {
             return None;
         }
         let previous_status = Some(loaded_thread_status(runtime));
@@ -572,11 +578,11 @@ fn loaded_thread_status(runtime: &RuntimeFacts) -> ThreadStatus {
         active_flags.push(ThreadActiveFlag::WaitingOnUserInput);
     }
 
-    if runtime.running || !active_flags.is_empty() {
+    let visibly_running = runtime.running && !runtime.has_system_error;
+    if visibly_running || !active_flags.is_empty() {
         return ThreadStatus::Active {
             active_flags,
-            harness_phases: runtime
-                .running
+            harness_phases: visibly_running
                 .then(|| runtime.harness_phases.clone())
                 .filter(|phases| !phases.is_empty()),
         };
@@ -587,5 +593,57 @@ fn loaded_thread_status(runtime: &RuntimeFacts) -> ThreadStatus {
     }
 
     ThreadStatus::Idle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_turn_stays_counted_until_terminal_dispatch() {
+        let (publications, mut notifications) = mpsc::channel(16);
+        let manager = ThreadWatchManager {
+            state: Arc::new(Mutex::new(ThreadWatchState::default())),
+            publications,
+            publication_failure: tokio_util::sync::CancellationToken::new(),
+            running_turn_count_tx: watch::channel(0).0,
+        };
+        let thread_id = "test-thread";
+        let running = manager.subscribe_running_turn_count();
+        manager.note_turn_started(thread_id).await;
+        assert_eq!(*running.borrow(), 1);
+        assert!(matches!(
+            notifications.try_recv().map(|notification| notification.status),
+            Ok(ThreadStatus::Active { .. })
+        ));
+
+        manager.note_system_error(thread_id).await;
+        assert_eq!(
+            manager.loaded_status_for_thread(thread_id).await,
+            ThreadStatus::SystemError
+        );
+        assert!(matches!(
+            notifications.try_recv().map(|notification| notification.status),
+            Ok(ThreadStatus::SystemError)
+        ));
+        assert_eq!(*running.borrow(), 1);
+
+        manager.note_turn_completed(thread_id, /*failed*/ true).await;
+        assert_eq!(*running.borrow(), 0);
+        assert!(notifications.try_recv().is_err());
+
+        manager.note_turn_started(thread_id).await;
+        assert_eq!(*running.borrow(), 1);
+        assert!(matches!(
+            notifications.try_recv().map(|notification| notification.status),
+            Ok(ThreadStatus::Active { .. })
+        ));
+        manager.note_turn_completed(thread_id, /*failed*/ false).await;
+        assert_eq!(*running.borrow(), 0);
+        assert!(matches!(
+            notifications.try_recv().map(|notification| notification.status),
+            Ok(ThreadStatus::Idle)
+        ));
+    }
 }
 

@@ -108,6 +108,7 @@ const PLAN_LINEAGE_GAP_TEXT: &str =
 
 const INVENTORY_ID_PREFIX: &str = "inventory:";
 const DELEGATION_ID_PREFIX: &str = "host-delegation-";
+const APPROVED_PLAN_ID_PREFIX: &str = "approved-plan:";
 
 use codex_agent_task_store::{AssignmentId, PlanWorkerProofTarget, VerifiedPlanWorkerProof};
 
@@ -314,7 +315,8 @@ impl PlanLineage {
                 requirement.status == StepStatus::Completed
             };
             // Both consumers project pins and inventory separately.
-            (!closed && requirement.source.is_none() && requirement.inventory.is_none()
+            (!closed && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX))
+                && requirement.inventory.is_none()
                 && !represented.get_or_init(|| self.represented_requirement_ids(plan)).contains(id.as_str()))
                 .then(|| (id.clone(), requirement.text.clone()))
         }).collect();
@@ -341,6 +343,9 @@ impl PlanLineage {
 
     pub fn pinned_requirements(&self) -> BTreeMap<String, serde_json::Value> {
         self.requirements.iter().filter_map(|(id, requirement)| {
+            if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
+                return None;
+            }
             let source = requirement.source.as_ref()?;
             let state = if requirement.superseded_reason.is_some()
                 && self.accepted_supersessions.contains_key(id)
@@ -382,25 +387,107 @@ impl PlanLineage {
 
     /// Inventory rows are independent of the checklist and returned by exact external ID.
     pub fn inventory(&self) -> BTreeMap<&str, serde_json::Value> {
-        self.requirements.iter().filter_map(|(id, requirement)| {
-            let item = requirement.inventory.as_ref()?;
-            let external_id = id.strip_prefix(INVENTORY_ID_PREFIX)?;
-            let mut row = serde_json::json!({"requirement": requirement.text});
-            if let Some(identity) = &item.validation_argv {
-                row["validation_argv"] = serde_json::json!(identity);
-            }
-            if let Some(requirement) = &item.worker_evidence {
-                row["worker_evidence"] = serde_json::json!(requirement);
-            }
-            if let Some(reference) = self.accepted_supersessions.get(id) {
-                row["disposition"] = serde_json::json!({
-                    "status": "superseded", "evidence": requirement.superseded_reason, "source": reference,
-                });
-            } else if let Some(disposition) = &item.disposition {
-                row["disposition"] = serde_json::json!(disposition);
-            }
-            Some((external_id, row))
-        }).collect()
+        self.requirements
+            .iter()
+            .filter_map(|(id, requirement)| {
+                let item = requirement.inventory.as_ref()?;
+                let external_id = id.strip_prefix(INVENTORY_ID_PREFIX)?;
+                Some((external_id, self.render_inventory_row(id, requirement, item)))
+            })
+            .collect()
+    }
+
+    /// Select the rows for a targeted direct receipt before rendering their evidence.
+    /// The boolean is true only when at least one real inventory row was omitted.
+    pub fn direct_inventory(
+        &self,
+        required: &BTreeSet<String>,
+        dispositions: &BTreeSet<String>,
+    ) -> (BTreeMap<&str, serde_json::Value>, bool) {
+        // An empty status selection must still recover host delegation coverage.
+        if required.is_empty()
+            && dispositions.is_empty()
+            && self
+                .inventory_entries(&format!("{INVENTORY_ID_PREFIX}{DELEGATION_ID_PREFIX}"))
+                .next()
+                .is_some()
+        {
+            return (self.inventory(), false);
+        }
+
+        let targets =
+            required
+                .iter()
+                .map(|id| self.inventory_entry(id))
+                .chain(dispositions.iter().map(|id| {
+                    // A qualified name wins only if it denotes an actual inventory row.
+                    // Otherwise the request used the prefix as part of its external ID.
+                    id.strip_prefix(INVENTORY_ID_PREFIX)
+                        .and_then(|external| self.inventory_entry(external))
+                        .or_else(|| self.inventory_entry(id))
+                }));
+        let mut selected = BTreeMap::new();
+        for (id, requirement, item) in targets.flatten() {
+            selected
+                .entry(Self::inventory_external_id(id))
+                .or_insert_with(|| self.render_inventory_row(id, requirement, item));
+        }
+        // The selected rows are distinct members of the full view. Look only
+        // for one more inventory row, rather than counting the whole history.
+        let omitted = self
+            .inventory_entries(INVENTORY_ID_PREFIX)
+            .nth(selected.len())
+            .is_some();
+        (selected, omitted)
+    }
+
+    fn inventory_entries<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a PlanRequirement, &'a InventoryItem)> {
+        use std::ops::Bound::{Included, Unbounded};
+        self.requirements
+            .range::<str, _>((Included(prefix), Unbounded))
+            .map_while(move |(id, row)| id.starts_with(prefix).then_some((id.as_str(), row)))
+            .filter_map(|(id, row)| Some((id, row, row.inventory.as_ref()?)))
+    }
+
+    fn inventory_entry(
+        &self,
+        external_id: &str,
+    ) -> Option<(&str, &PlanRequirement, &InventoryItem)> {
+        let (id, row) = self
+            .requirements
+            .get_key_value(&format!("{INVENTORY_ID_PREFIX}{external_id}"))?;
+        Some((id.as_str(), row, row.inventory.as_ref()?))
+    }
+
+    fn inventory_external_id(id: &str) -> &str {
+        // Inventory iterators and lookups only return keys with this prefix.
+        &id[INVENTORY_ID_PREFIX.len()..]
+    }
+
+    fn render_inventory_row(
+        &self,
+        id: &str,
+        requirement: &PlanRequirement,
+        item: &InventoryItem,
+    ) -> serde_json::Value {
+        let mut row = serde_json::json!({"requirement": requirement.text});
+        if let Some(identity) = &item.validation_argv {
+            row["validation_argv"] = serde_json::json!(identity);
+        }
+        if let Some(requirement) = &item.worker_evidence {
+            row["worker_evidence"] = serde_json::json!(requirement);
+        }
+        if let Some(reference) = self.accepted_supersessions.get(id) {
+            row["disposition"] = serde_json::json!({
+                "status": "superseded", "evidence": requirement.superseded_reason, "source": reference,
+            });
+        } else if let Some(disposition) = &item.disposition {
+            row["disposition"] = serde_json::json!(disposition);
+        }
+        row
     }
 
     fn existing_inventory_key(requirements: &BTreeMap<String, PlanRequirement>, id: &str) -> Result<String, String> {
@@ -540,6 +627,14 @@ impl PlanLineage {
     }
 
     fn retain_identified_input(&mut self, id: String, text: String, source: PlanInputReference) {
+        // The approval already has exact, input-bound checklist rows. Adding
+        // a pin for the whole message would make the same approval close twice.
+        if self.requirements.range(APPROVED_PLAN_ID_PREFIX.to_owned()..)
+            .take_while(|(id, _)| id.starts_with(APPROVED_PLAN_ID_PREFIX))
+            .any(|(_, requirement)| requirement.source.as_ref() == Some(&source))
+        {
+            return;
+        }
         // Reusing the same input must not reopen finished work.
         self.requirements.entry(id).or_insert(PlanRequirement {
             text, status: StepStatus::Pending, source: Some(source), superseded_reason: None, inventory: None,
@@ -724,7 +819,7 @@ impl PlanLineage {
                 // continuation, even when the checklist text changes. Pending
                 // descendants still reopen it and unresolved renames still need resolve.
                 if completed && (((same_text || requirement.status == StepStatus::Completed)
-                    && requirement.source.is_none())
+                    && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX)))
                     || self.resolved_requirements.contains(&id)) {
                     requirement.superseded_reason = None;
                     StepStatus::Completed
@@ -2018,6 +2113,58 @@ impl PlanStore {
         self.current.lock().await.plan.clone()
     }
 
+    /// Durable checklist state, not independent verification or terminal success.
+    pub async fn approved_plan_tracker(&self) -> Option<serde_json::Value> {
+        #[derive(Default, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Approval<'a> {
+            input_id: &'a str,
+            sha256: &'a str,
+            completed: usize,
+            superseded: usize,
+            unresolved: Vec<&'a str>,
+        }
+
+        let current = self.current.lock().await;
+        let mut approvals = BTreeMap::new();
+        for (id, requirement) in current.lineage.requirements.range(APPROVED_PLAN_ID_PREFIX.to_owned()..) {
+            if !id.starts_with(APPROVED_PLAN_ID_PREFIX) {
+                break;
+            }
+            let Some(source) = &requirement.source else {
+                continue;
+            };
+            let approval = approvals.entry((&source.input_id, &source.sha256)).or_insert_with(|| Approval {
+                input_id: &source.input_id,
+                sha256: &source.sha256,
+                ..Approval::default()
+            });
+            if requirement.superseded_reason.is_some()
+                && current.lineage.accepted_supersessions.contains_key(id)
+            {
+                approval.superseded += 1;
+            } else if requirement.status == StepStatus::Completed
+                && requirement.superseded_reason.is_none()
+            {
+                approval.completed += 1;
+            } else {
+                approval.unresolved.push(id);
+            }
+        }
+        if approvals.is_empty() {
+            return None;
+        }
+        let incomplete = current.lineage.lineage_gap
+            || approvals.values().any(|approval| !approval.unresolved.is_empty());
+        Some(serde_json::json!({
+            "schemaVersion": 1,
+            "authority": "native_checklist_state_not_independent_verification",
+            "planRevision": current.revision(),
+            "state": if incomplete { "incomplete" } else { "complete" },
+            "approvals": approvals.into_values().collect::<Vec<_>>(),
+        }))
+    }
+
     pub async fn execution_snapshot(&self) -> Option<PlanExecutionSnapshot> {
         let current = self.current.lock().await;
         current
@@ -2383,6 +2530,80 @@ impl PlanStore {
         Some(StagedPlanUpdate::new(current, Some(next), update))
     }
 
+    /// Add rows at the same commit boundary as the accepted approval message.
+    /// Prior rows and lineage remain authoritative, even across approvals.
+    pub async fn stage_approved_plan(
+        &self,
+        input_id: &str,
+        exact_input: &str,
+        rows: Vec<String>,
+    ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let source = PlanInputReference {
+            input_id: input_id.to_owned(),
+            sha256: hex::encode(Sha256::digest(exact_input.as_bytes())),
+        };
+        let current = self.current.lock().await;
+        let mut next = current.clone();
+        let mut plan = next.plan.take().unwrap_or(UpdatePlanArgs {
+            explanation: None,
+            plan: Vec::new(),
+        });
+        let lineage = Arc::make_mut(&mut next.lineage);
+        if lineage.requirements.iter().any(|(id, requirement)| {
+            id.starts_with(APPROVED_PLAN_ID_PREFIX) && requirement.source.as_ref() == Some(&source)
+        }) {
+            return Ok(None);
+        }
+        let mut active = plan.plan.iter().any(|row| row.status == StepStatus::InProgress);
+        for (ordinal, text) in rows.into_iter().enumerate() {
+            let id = format!("{APPROVED_PLAN_ID_PREFIX}{}", PlanLineage::input_id(
+                &format!("{ordinal}:{text}"), &source,
+            )?);
+            let mut label = text.clone();
+            // Keep the exact original obligation, but give repeated display
+            // text distinct stable step IDs, including after a prior approval.
+            while lineage.step_requirements.contains_key(&lineage.step_id(&label))
+                || plan.plan.iter().any(|row| row.step == label)
+            {
+                label.push_str(&format!(" [approved step {}]", ordinal + 1));
+            }
+            let status = if std::mem::replace(&mut active, true) {
+                StepStatus::Pending
+            } else {
+                StepStatus::InProgress
+            };
+            let step_id = lineage.step_id(&label);
+            lineage.step_requirements.insert(step_id, vec![id.clone()]);
+            lineage.requirements.insert(id, PlanRequirement {
+                text: label.clone(),
+                status,
+                source: Some(source.clone()),
+                superseded_reason: None,
+                inventory: None,
+            });
+            plan.plan.push(PlanItemArg { step: label, status });
+        }
+        next.plan = Some(plan.clone());
+        next.derived = Default::default();
+        next.sampling_owner = None;
+        next.last_closure = None;
+        next.checklist_observation = Arc::new(());
+        next.delegation_predecessors.clear();
+        let update = PlanStoreUpdate {
+            current: plan,
+            lineage: next.lineage.clone(),
+            effect: if current.plan.is_none() {
+                PlanUpdateEffect::Initial
+            } else {
+                PlanUpdateEffect::StructuralRevision
+            },
+        };
+        Ok(Some(StagedPlanUpdate::new(current, Some(next), update)))
+    }
+
     /// Stage authentic steering with the existing obligation owner. The caller
     /// appends the input and resulting plan snapshot in the same history batch.
     pub async fn stage_steering(
@@ -2740,7 +2961,8 @@ impl PlanStore {
                 if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
                     return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));
                 }
-                let pinned = lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
+                let pinned = !id.starts_with(APPROVED_PLAN_ID_PREFIX)
+                    && lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
                 if !lineage.requirements.contains_key(&id)
                     || !descendants_completed.get(id.as_str()).copied().unwrap_or(pinned)
                 {
@@ -2895,15 +3117,19 @@ impl PlanStore {
         }
         if let Some(inventory) = inventory {
             let mut seen = HashSet::new();
-            for id in inventory.required.iter().map(|row| row.id.as_str())
-                .chain(inventory.dispositions.iter().map(|row| row.id.as_str()))
-            {
-                if !seen.insert(id) || id.len() > 128 {
-                    continue;
-                }
-                let key = format!("{INVENTORY_ID_PREFIX}{id}");
-                if let Some(row) = state.lineage.requirements.get(&key) {
-                    let disposition = row.inventory.as_ref().and_then(|item| item.disposition.as_ref());
+            let declarations = inventory.required.iter()
+                .filter(|row| row.id.len() <= 128)
+                .map(|row| (row.id.as_str(), format!("{INVENTORY_ID_PREFIX}{}", row.id)));
+            let dispositions = inventory.dispositions.iter().filter_map(|row| {
+                PlanLineage::existing_inventory_key(&state.lineage.requirements, &row.id)
+                    .ok().map(|key| (row.id.as_str(), key))
+            });
+            for (id, key) in declarations.chain(dispositions) {
+                if let Some(row) = state.lineage.requirements.get(&key)
+                    && let Some(item) = &row.inventory
+                    && seen.insert(key)
+                {
+                    let disposition = item.disposition.as_ref();
                     obligations.push(serde_json::json!({
                         "inventory_id": id, "active": row.superseded_reason.is_none(), "status": row.status,
                         "disposition_status": disposition.map(|value| value.status),
@@ -3323,4 +3549,49 @@ fn in_progress_conflict(
         "update_plan permits at most one in_progress step at a time; no changes were made. In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows. Repair rows at revision {revision}: {}",
         serde_json::json!(repair)
     )
+}
+
+#[cfg(test)]
+mod inventory_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn contract_audit_conflict_view_resolves_disposition_ids_without_reinterpreting_declarations() -> serde_json::Result<()> {
+        let mut state = PlanState::default();
+        for (id, status) in [
+            ("inventory:build", StepStatus::Pending),
+            ("inventory:inventory:build", StepStatus::Completed),
+        ] {
+            Arc::make_mut(&mut state.lineage).requirements.insert(
+                id.to_string(),
+                PlanRequirement {
+                    text: id.to_string(),
+                    status,
+                    source: None,
+                    superseded_reason: None,
+                    inventory: Some(InventoryItem::default()),
+                },
+            );
+        }
+        let disposition = serde_json::json!({
+            "id": "inventory:build", "status": "unverified", "evidence": "test"
+        });
+        for (required, expected) in [
+            (serde_json::json!([]), serde_json::json!(["pending"])),
+            (
+                serde_json::json!([{"id": "inventory:build", "requirement": "test"}]),
+                serde_json::json!(["completed", "pending"]),
+            ),
+        ] {
+            let inventory = serde_json::from_value(serde_json::json!({
+                "required": required, "dispositions": [disposition.clone()]
+            }))?;
+            let view = PlanStore::conflict_view(&state, "current", None, None, Some(&inventory), &[], &[]);
+            let statuses: Vec<_> = view["obligations"]["requested"]
+                .as_array().expect("requested obligation rows")
+                .iter().map(|row| &row["status"]).collect();
+            assert_eq!(serde_json::json!(statuses), expected);
+        }
+        Ok(())
+    }
 }

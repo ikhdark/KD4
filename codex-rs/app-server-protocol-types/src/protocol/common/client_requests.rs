@@ -40,7 +40,7 @@ macro_rules! experimental_reason_expr {
 pub fn client_request_is_control(method: &str) -> bool {
     matches!(
         method,
-        "turn/interrupt" | "command/exec/terminate" | "process/kill"
+        "turn/interrupt" | "turn/start/cancel" | "command/exec/terminate" | "process/kill"
             | "thread/backgroundTerminals/clean" | "thread/backgroundTerminals/terminate"
             | "thread/incrementElicitation" | "thread/increment_elicitation"
             | "thread/decrementElicitation" | "thread/decrement_elicitation"
@@ -408,6 +408,21 @@ macro_rules! client_request_definitions {
                         }
                     )*
                 }
+            }
+
+            /// Project a wire reply without redacting the authoritative payload used for analytics.
+            pub fn into_projected_jsonrpc_parts(
+                self,
+                request_id: RequestId,
+                experimental_api_enabled: bool,
+            ) -> std::result::Result<(RequestId, crate::Result, Option<Self>), serde_json::Error> {
+                let (id, mut value, response) = self.into_jsonrpc_parts_and_payload(request_id)?;
+                if !experimental_api_enabled
+                    && let Some(response) = &response
+                {
+                    response.strip_experimental_output_fields(&mut value);
+                }
+                Ok((id, value, response))
             }
 
             pub fn into_client_response(self, request_id: RequestId) -> Option<ClientResponse> {
@@ -949,6 +964,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnStartResponse,
     },
+    TurnStartCancel => "turn/start/cancel" {
+        params: v2::TurnStartCancelParams,
+        serialization: thread_control_id(params.thread_id),
+        response: v2::TurnStartCancelResponse,
+    },
     TurnSteer => "turn/steer" {
         params: v2::TurnSteerParams,
         inspect_params: true,
@@ -1302,4 +1322,105 @@ client_request_definitions! {
         serialization: fuzzy_session_id(params.session_id),
         response: FuzzyFileSearchSessionStopResponse,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_start_cancel_wire_is_stable_thread_control_with_typed_ids() {
+        for (wire_id, expected_id) in [
+            (serde_json::json!(42), RequestId::Integer(42)),
+            (serde_json::json!("42"), RequestId::String("42".to_string())),
+        ] {
+            let expected = serde_json::json!({
+                "method": "turn/start/cancel",
+                "id": "stop",
+                "params": { "threadId": "thread", "requestId": wire_id },
+            });
+            let request: ClientRequest = serde_json::from_value(expected.clone()).unwrap();
+            assert!(request.is_control());
+            assert!(
+                crate::experimental_api::ExperimentalApi::experimental_reason(&request).is_none()
+            );
+            assert!(matches!(
+                request.serialization_scope(),
+                Some(ClientRequestSerializationScope::ThreadControl { thread_id })
+                    if thread_id == "thread"
+            ));
+            assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+            assert!(matches!(request, ClientRequest::TurnStartCancel { params, .. }
+                if params.request_id == expected_id));
+        }
+        for (status, wire) in [
+            (v2::TurnStartCancelStatus::Cancelled, "cancelled"),
+            (v2::TurnStartCancelStatus::NotMatched, "notMatched"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(v2::TurnStartCancelResponse { status }).unwrap(),
+                serde_json::json!({"status": wire}),
+            );
+        }
+    }
+}
+
+impl ClientResponsePayload {
+    fn strip_experimental_output_fields(&self, result: &mut serde_json::Value) {
+        fn remove(value: &mut serde_json::Value, fields: &[&str]) {
+            if let Some(object) = value.as_object_mut() {
+                for field in fields {
+                    object.remove(*field);
+                }
+            }
+        }
+
+        fn strip_thread(container: &mut serde_json::Value) {
+            if let Some(thread) = container.get_mut("thread") {
+                remove(thread, &["extra"]);
+            }
+        }
+
+        match self {
+            Self::ThreadStart(_) | Self::ThreadResume(_) | Self::ThreadFork(_) => {
+                remove(
+                    result,
+                    &[
+                        "activePermissionProfile",
+                        "permissionProfile",
+                        "runtimeWorkspaceRoots",
+                        "selectedEnvironment",
+                    ],
+                );
+                strip_thread(result);
+            }
+            Self::ThreadMetadataUpdate(_) | Self::ThreadRead(_) | Self::ThreadRollback(_)
+            | Self::ThreadUnarchive(_) => strip_thread(result),
+            Self::ThreadList(_) => {
+                if let Some(entries) = result.get_mut("data").and_then(serde_json::Value::as_array_mut) {
+                    for thread in entries {
+                        remove(thread, &["extra"]);
+                    }
+                }
+            }
+            Self::ThreadSearch(_) => {
+                if let Some(entries) = result.get_mut("data").and_then(serde_json::Value::as_array_mut) {
+                    for entry in entries {
+                        strip_thread(entry);
+                    }
+                }
+            }
+            Self::ConfigRead(_) => {
+                if let Some(config) = result.get_mut("config") {
+                    remove(config, &["apps"]);
+                }
+            }
+            Self::ConfigRequirementsRead(_) => {
+                if let Some(requirements) = result.get_mut("requirements") {
+                    remove(requirements, &["hooks", "network"]);
+                }
+            }
+            _ => {}
+        }
+    }
 }

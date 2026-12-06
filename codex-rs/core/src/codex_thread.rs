@@ -432,6 +432,15 @@ impl CodexThread {
         live_thread.fork_history_snapshot().await.map(Some)
     }
 
+    /// Terminate the background terminals owned at dispatch, in submission order.
+    /// Success confirms the process manager's cleanup result, not just enqueueing.
+    pub async fn clean_background_terminals(
+        &self,
+        trace: Option<W3cTraceContext>,
+    ) -> Result<(), String> {
+        self.codex.clean_background_terminals(trace).await
+    }
+
     pub async fn submit_with_trace(
         &self,
         op: Op,
@@ -573,6 +582,13 @@ impl CodexThread {
             self.codex.session.reject_unaccepted_start_receipt(&reserved_turn_id).await?;
         }
         result
+    }
+
+    /// Revoke queued compactions without waiting for older ordered operations.
+    /// Return any dispatch that already claimed the task-start gate so the
+    /// caller can fence installation and stop that exact turn.
+    pub fn cancel_pending_manual_compacts(&self, turn_id: Option<&str>) -> (bool, Option<String>) {
+        self.codex.cancel_pending_manual_compacts(turn_id)
     }
 
     /// An acknowledged startup stop must not be overtaken by an older installer.

@@ -153,7 +153,7 @@ export type ThreadError = {
   phase?: string;
 };
 
-/** Represents an unrecoverable error emitted directly by the event stream. */
+/** Stream error; older exec also sent the nonfatal item_tracking_limit warning here. */
 export type ThreadErrorEvent = {
   type: "error";
   message: string;

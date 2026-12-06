@@ -41,6 +41,7 @@ use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result as JsonRpcResult;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_protocol_types::ServerRuntimeWarning;
 use codex_app_server_protocol_types::overloaded_error;
 use codex_app_server_protocol_types::server_notification_requires_delivery;
 use codex_http_client::maybe_build_rustls_client_config_with_custom_ca;
@@ -1406,6 +1407,46 @@ fn remote_websocket_config() -> WebSocketConfig {
         .max_message_size(Some(REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE))
 }
 
+// Runtime provenance describes the server filesystem, which may not use
+// native path syntax. Validate its wire shape without resolving those paths.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // Used only to validate the original JSON kept by the facade.
+struct RemoteRuntimeInfo {
+    executable_path: Option<RemoteAbsolutePath>,
+    install_method: String,
+    package_layout: Option<RemotePackageLayout>,
+    expected_local_binary_path: Option<RemoteAbsolutePath>,
+    local_binary_match: Option<bool>,
+    warnings: Vec<ServerRuntimeWarning>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct RemotePackageLayout {
+    package_dir: RemoteAbsolutePath,
+    bin_dir: RemoteAbsolutePath,
+    resources_dir: Option<RemoteAbsolutePath>,
+    path_dir: Option<RemoteAbsolutePath>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(try_from = "String")]
+struct RemoteAbsolutePath;
+
+impl TryFrom<String> for RemoteAbsolutePath {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        if path.starts_with('/') || codex_utils_absolute_path::is_windows_absolute_path(&path) {
+            Ok(Self)
+        } else {
+            Err("expected an absolute server path")
+        }
+    }
+}
+
 fn validate_initialize_result(raw: &JsonRpcResult) -> IoResult<()> {
     let object = raw.as_object().ok_or_else(|| IoError::new(ErrorKind::InvalidData, "initialize result must be an object"))?;
     for key in ["userAgent", "codexHome"] {
@@ -1425,7 +1466,7 @@ fn validate_initialize_result(raw: &JsonRpcResult) -> IoResult<()> {
         Ok(())
     }
     optional::<codex_app_server_protocol_types::ServerBuildInfo>(raw, "buildInfo")?;
-    optional::<codex_app_server_protocol_types::ServerRuntimeInfo>(raw, "runtimeInfo")?;
+    optional::<RemoteRuntimeInfo>(raw, "runtimeInfo")?;
     optional::<codex_app_server_protocol_types::ServerCapabilities>(raw, "serverCapabilities")?;
     optional::<codex_app_server_protocol_types::ServerLocalWatermark>(raw, "localWatermark")?;
     Ok(())
@@ -1558,18 +1599,7 @@ where
         }?;
 
         if let Some(expected) = expected_home {
-            let actual = initialize_response.codex_home()
-                .and_then(|home| AbsolutePathBuf::from_absolute_path(home).ok())
-                .ok_or_else(|| IoError::new(ErrorKind::InvalidData, format!(
-                    "local app-server identity unavailable at `{endpoint}`; expected home `{}`",
-                    expected.display()
-                )))?;
-            if !codex_utils_absolute_path::paths_match_after_normalization(expected, &actual) {
-                return Err(IoError::new(ErrorKind::InvalidData, format!(
-                    "local app-server home mismatch at `{endpoint}`: expected `{}`, actual `{}`",
-                    expected.display(), actual.display()
-                )));
-            }
+            validate_discovered_home(endpoint, initialize_response.codex_home(), expected)?;
         }
 
         write_jsonrpc_message(
@@ -1590,6 +1620,37 @@ where
             format!("timed out initializing remote app server at `{endpoint}`"),
         )
     })?
+}
+
+fn validate_discovered_home(
+    endpoint: &str,
+    advertised_home: Option<&str>,
+    expected: &AbsolutePathBuf,
+) -> IoResult<()> {
+    let actual = advertised_home
+        .map(std::path::Path::new)
+        .filter(|home| home.is_absolute())
+        .and_then(|home| AbsolutePathBuf::from_absolute_path(home).ok())
+        .ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "local app-server identity unavailable at `{endpoint}`; expected home `{}`",
+                    expected.display()
+                ),
+            )
+        })?;
+    if !codex_utils_absolute_path::paths_match_after_normalization(expected, &actual) {
+        return Err(IoError::new(
+            ErrorKind::InvalidData,
+            format!(
+                "local app-server home mismatch at `{endpoint}`: expected `{}`, actual `{}`",
+                expected.display(),
+                actual.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn app_server_event_from_notification(
@@ -1650,6 +1711,27 @@ fn forward_remote_event(
     if !pending_delivery.is_empty() {
         *skipped_events = skipped_events.saturating_add(1);
         return Ok(rejected(event));
+    }
+    if *skipped_events > 0 && !matches!(&event.event, AppServerEvent::ServerRequest(_)) {
+        // Like the in-process path, reserve the usable update first. With
+        // one available slot, an advisory lag marker must not displace it.
+        let permit = match event_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                *skipped_events = skipped_events.saturating_add(1);
+                return Ok(None);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
+        };
+        match event_tx.try_send(BudgetedRemoteEvent::metadata(AppServerEvent::Lagged {
+            skipped: *skipped_events,
+        })) {
+            Ok(()) => *skipped_events = 0,
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
+        }
+        permit.send(event);
+        return Ok(None);
     }
     let mut sent_lagged = false;
     if *skipped_events > 0 {
@@ -1761,5 +1843,111 @@ fn websocket_close_error_is_already_closed(err: &TungsteniteError) -> bool {
             ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
         ),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn forward_diff(
+        tx: &mpsc::Sender<BudgetedRemoteEvent>,
+        pending: &mut PendingRemoteEvents,
+        skipped: &mut usize,
+        diff: &str,
+    ) {
+        let credit = pending.budget.try_acquire_wire(diff.len()).unwrap();
+        let event = AppServerEvent::ServerNotification(ServerNotification::TurnDiffUpdated(
+            codex_app_server_protocol_types::TurnDiffUpdatedNotification {
+                thread_id: "thread".into(),
+                turn_id: "turn".into(),
+                diff: diff.into(),
+            },
+        ));
+        assert!(forward_remote_event(tx, pending, skipped, event, credit).unwrap().is_none());
+    }
+
+    fn assert_diff(rx: &mut mpsc::Receiver<BudgetedRemoteEvent>, expected: &str) {
+        let received = rx.try_recv().unwrap().event;
+        match received {
+            AppServerEvent::ServerNotification(ServerNotification::TurnDiffUpdated(update)) => {
+                assert_eq!(update.diff, expected);
+            }
+            event => panic!("expected a turn diff, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn lag_notice_does_not_displace_a_notification_in_a_one_slot_channel() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut pending = PendingRemoteEvents::default();
+        let mut skipped = 0;
+
+        forward_diff(&tx, &mut pending, &mut skipped, "first");
+        forward_diff(&tx, &mut pending, &mut skipped, "dropped");
+        assert_diff(&mut rx, "first");
+
+        forward_diff(&tx, &mut pending, &mut skipped, "latest");
+        assert_diff(&mut rx, "latest");
+        assert_eq!(skipped, 1);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn lag_notice_remains_ahead_of_notification_with_spare_capacity() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut pending = PendingRemoteEvents::default();
+        let mut skipped = 1;
+
+        forward_diff(&tx, &mut pending, &mut skipped, "latest");
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            AppServerEvent::Lagged { skipped: 1 }
+        ));
+        assert_diff(&mut rx, "latest");
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn initialize_preserves_server_runtime_paths() {
+        for (family, root) in [("unix", "/opt/codex"), ("windows", "C:/opt/codex")] {
+            let mut raw = json!({
+                "userAgent": "codex/1.0",
+                "codexHome": root,
+                "platformFamily": family,
+                "runtimeInfo": {
+                    "executablePath": format!("{root}/bin/codex"),
+                    "installMethod": "package",
+                    "packageLayout": {
+                        "packageDir": root,
+                        "binDir": format!("{root}/bin"),
+                    },
+                    "warnings": [{"code": "test", "message": "warning"}],
+                },
+            });
+            validate_initialize_result(&raw).unwrap();
+            let response = AppServerInitializeResponse::from_json(raw.clone());
+            assert_eq!(response.raw(), &raw);
+            assert_eq!(response.runtime_warnings()[0].code, "test");
+
+            raw["runtimeInfo"]["packageLayout"]["binDir"] = json!("relative/bin");
+            assert_eq!(
+                validate_initialize_result(&raw).unwrap_err().kind(),
+                ErrorKind::InvalidData,
+            );
+        }
+    }
+
+    #[test]
+    fn discovered_socket_requires_an_advertised_native_absolute_home() {
+        let expected = AbsolutePathBuf::current_dir().unwrap();
+        validate_discovered_home("local", expected.as_path().to_str(), &expected).unwrap();
+        assert_eq!(
+            validate_discovered_home("local", Some("."), &expected)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData,
+        );
     }
 }

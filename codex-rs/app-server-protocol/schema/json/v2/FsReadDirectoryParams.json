@@ -8,7 +8,7 @@
     },
     "FsReadDirectoryPageParams": {
       "additionalProperties": false,
-      "description": "Options for one opt-in directory page.",
+      "description": "Options for one directory page.",
       "properties": {
         "cursor": {
           "description": "Opaque cursor from the previous page of this exact path on this server.",
@@ -44,7 +44,7 @@
           "type": "null"
         }
       ],
-      "description": "Set to an object (including `{}`) to opt into lexicographic pages. Omit or set to null for a non-paged listing; exceeding the response budget returns an error."
+      "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; the server returns an error if that listing cannot fit."
     },
     "path": {
       "allOf": [

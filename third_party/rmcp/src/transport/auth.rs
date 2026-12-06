@@ -1400,6 +1400,12 @@ impl DiscoveryState {
     }
 }
 
+enum RefreshReason<'a> {
+    Forced,
+    Expiring(&'a (dyn Fn() -> u64 + Sync)),
+    Rejected(&'a str),
+}
+
 /// oauth2 auth manager
 pub struct AuthorizationManager {
     http_client: Arc<dyn OAuthHttpClient>,
@@ -2832,7 +2838,7 @@ impl AuthorizationManager {
             .ok_or(AuthError::AuthorizationRequired)?;
         let token = self.check_stored_token(&stored)?;
         if Self::needs_refresh(token, stored.token_received_at, clock()) {
-            return self.refresh_or_reauth(Some(&clock)).await;
+            return self.refresh_or_reauth(RefreshReason::Expiring(&clock)).await;
         }
         Ok(token.access_token().secret().to_owned())
     }
@@ -2917,14 +2923,16 @@ impl AuthorizationManager {
     /// so the caller can re-prompt the user. Infrastructure errors (e.g. store
     /// I/O failures, misconfigured client) are propagated as-is.
     pub(crate) async fn try_refresh_or_reauth(&self) -> Result<String, AuthError> {
-        self.refresh_or_reauth(None).await
+        self.refresh_or_reauth(RefreshReason::Forced).await
     }
 
-    async fn refresh_or_reauth(
-        &self,
-        clock: Option<&(dyn Fn() -> u64 + Sync)>,
-    ) -> Result<String, AuthError> {
-        match self.refresh_token_inner(clock).await {
+    /// Refresh a rejected stored token, or reuse a replacement already saved by another request.
+    pub(crate) async fn refresh_rejected_token(&self, rejected: &str) -> Result<String, AuthError> {
+        self.refresh_or_reauth(RefreshReason::Rejected(rejected)).await
+    }
+
+    async fn refresh_or_reauth(&self, reason: RefreshReason<'_>) -> Result<String, AuthError> {
+        match self.refresh_token_inner(reason).await {
             Ok(new_creds) => {
                 tracing::info!("Refreshed access token.");
                 Ok(new_creds.access_token().secret().to_string())
@@ -2939,12 +2947,12 @@ impl AuthorizationManager {
 
     /// refresh access token
     pub async fn refresh_token(&self) -> Result<OAuthTokenResponse, AuthError> {
-        self.refresh_token_inner(None).await
+        self.refresh_token_inner(RefreshReason::Forced).await
     }
 
     async fn refresh_token_inner(
         &self,
-        clock: Option<&(dyn Fn() -> u64 + Sync)>,
+        reason: RefreshReason<'_>,
     ) -> Result<OAuthTokenResponse, AuthError> {
         // Keep the load, exchange and save inside both the per-manager section
         // and (where supported) the store's cross-manager section.
@@ -2956,13 +2964,23 @@ impl AuthorizationManager {
             .await?
             .ok_or(AuthError::AuthorizationRequired)?;
         let current_credentials = self.check_stored_token(&stored_credentials)?;
-        if let Some(clock) = clock
-            && !Self::needs_refresh(
+        let reusable = match reason {
+            RefreshReason::Forced => false,
+            RefreshReason::Expiring(clock) => !Self::needs_refresh(
                 current_credentials,
                 stored_credentials.token_received_at,
                 clock(),
-            )
-        {
+            ),
+            RefreshReason::Rejected(rejected) => {
+                current_credentials.access_token().secret() != rejected
+                    && !Self::needs_refresh(
+                        current_credentials,
+                        stored_credentials.token_received_at,
+                        Self::now_epoch_secs(),
+                    )
+            }
+        };
+        if reusable {
             return Ok(current_credentials.clone());
         }
 

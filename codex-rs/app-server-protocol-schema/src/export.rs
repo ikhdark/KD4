@@ -69,6 +69,12 @@ use ts_rs::TS;
 pub(crate) const GENERATED_TS_HEADER: &str = "// GENERATED CODE! DO NOT MODIFY BY HAND!\n\n";
 const JSON_V1_ALLOWLIST: &[&str] = &["InitializeParams", "InitializeResponse"];
 
+// This request-only union has a runtime capability gate on one of its
+// variants. Shared enums used by responses must not be filtered this way.
+const LOGIN_ACCOUNT_PARAMS: &str = "LoginAccountParams";
+const LOGIN_ACCOUNT_TAG: &str = "type";
+const EXPERIMENTAL_LOGIN_ACCOUNT_TAGS: &[&str] = &["chatgptAuthTokens"];
+
 #[derive(Clone)]
 pub(crate) struct GeneratedSchema {
     namespace: Option<String>,
@@ -537,5 +543,102 @@ pub(crate) fn trim_trailing_line_whitespace(content: &str) -> String {
         trimmed.push_str(ending);
     }
     trimmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::ExperimentalApi;
+
+    #[test]
+    fn stable_export_hides_experimental_login_request_variant() -> Result<()> {
+        use serde_json::json;
+
+        let request = serde_json::from_value(json!({
+            "id": 1,
+            "method": "account/login/start",
+            "params": {
+                "type": "chatgptAuthTokens",
+                "accessToken": "placeholder",
+                "chatgptAccountId": "test-workspace"
+            }
+        }))?;
+        let request = ClientRequest::decode_jsonrpc(request)?;
+        assert_eq!(
+            request.experimental_reason(),
+            Some("account/login/start.chatgptAuthTokens")
+        );
+
+        let public = ["apiKey", "chatgpt", "chatgptDeviceCode"];
+        for experimental_api in [false, true] {
+            let dir = tempfile::tempdir()?;
+            generate_ts_files(
+                dir.path(),
+                GenerateTsOptions {
+                    experimental_api,
+                    ..GenerateTsOptions::default()
+                },
+            )?;
+            let ts = fs::read_to_string(dir.path().join("v2/LoginAccountParams.ts"))?;
+            for tag in public {
+                assert!(
+                    ts.contains(&format!("\"type\": \"{tag}\"")),
+                    "missing TS tag {tag}"
+                );
+            }
+            assert_eq!(
+                ts.contains("\"type\": \"chatgptAuthTokens\""),
+                experimental_api
+            );
+
+            let mut expected = public.to_vec();
+            if experimental_api {
+                expected.push("chatgptAuthTokens");
+            }
+            let tree = generate_json_schema_values(experimental_api)?;
+            for (file, pointer) in [
+                ("v2/LoginAccountParams.json", ""),
+                ("ClientRequest.json", "/definitions/LoginAccountParams"),
+                (
+                    "codex_app_server_protocol.schemas.json",
+                    "/definitions/v2/LoginAccountParams",
+                ),
+                (
+                    "codex_app_server_protocol.v2.schemas.json",
+                    "/definitions/LoginAccountParams",
+                ),
+            ] {
+                let variants = tree[Path::new(file)]
+                    .pointer(pointer)
+                    .and_then(|schema| schema.get("oneOf"))
+                    .and_then(Value::as_array)
+                    .with_context(|| format!("missing login request union at {file}{pointer}"))?;
+                let tags = variants
+                    .iter()
+                    .map(|arm| {
+                        arm.pointer("/properties/type/enum/0")
+                            .and_then(Value::as_str)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .with_context(|| format!("missing login request tag at {file}{pointer}"))?;
+                assert_eq!(
+                    tags, expected,
+                    "wrong login request variants at {file}{pointer}"
+                );
+            }
+
+            // The shared config/response enum must still describe granular
+            // policies the server can return to a stable connection.
+            let approval = fs::read_to_string(dir.path().join("v2/AskForApproval.ts"))?;
+            assert!(approval.contains("\"granular\""));
+            let bundle = &tree[Path::new("codex_app_server_protocol.v2.schemas.json")];
+            assert!(
+                bundle["definitions"]["AskForApproval"]
+                    .to_string()
+                    .contains("\"granular\"")
+            );
+        }
+        Ok(())
+    }
 }
 

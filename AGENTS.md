@@ -13,4 +13,12 @@
 - Opt-ins are forbidden. Apply behavior automatically when its stated
   conditions are met, without requiring an enablement flag, setting, or
   separate command. Preserve explicit authorization and safety gates.
+- Put KDR-owned outputs and scratch in the KDR checkout by default. Use
+  `.local/scratch/` for temporary work, not Windows Temp. Preserve explicit user
+  destinations and keep read-only inputs untouched.
+- Write new KDR code in Rust. Do not add new Python scripts or extend legacy
+  Python implementations; put new behavior in the owning Rust component.
+- Keep Windows build and Cargo tooling and shared settings in KD4's
+  `scripts/build/`. KD4, KDR, KDA, and KDvUP use that owner; keep only thin
+  entrypoints and project-specific Cargo configuration in the consumers.
 - Keep both root `AGENTS.md` files byte-for-byte identical.

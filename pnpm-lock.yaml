@@ -29,6 +29,9 @@ importers:
 
   .:
     devDependencies:
+      acorn:
+        specifier: 8.19.0
+        version: 8.19.0
       markdownlint-cli2:
         specifier: 0.18.1
         version: 0.18.1

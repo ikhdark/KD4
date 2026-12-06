@@ -6,7 +6,9 @@ import type { TurnTimingGenerationPurpose } from "./TurnTimingGenerationPurpose"
 
 export type TurnTimingGenerationPurposeAggregate = { coverage?: TokenUsageCoverage,
 /**
- * Expected physical usage reports; absent in legacy aggregates.
+ * Expected physical usage reports. Absent in legacy aggregates and when
+ * model request history is truncated; in that case token totals cover
+ * retained history only, not the whole turn.
  */
 expectedUsageCount?: number,
 /**

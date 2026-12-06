@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from ._goal import _GoalOperationState
 from ._run import _raise_for_failed_turn
-from .client import CodexClient, CodexConfig, _CONTROL_METHODS, _Operation
+from .client import ApprovalHandler, CodexClient, CodexConfig, _is_control_request, _Operation
 from .errors import CodexError, InvalidRequestError, TransportClosedError
 from .generated.v2_all import (
     AccountLoginCompletedNotification,
@@ -109,9 +109,11 @@ class _RpcWorkers:
 class AsyncCodexClient:
     """Async wrapper around CodexClient using thread offloading."""
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        """Create the wrapped sync client that owns the transport process."""
-        self._sync = CodexClient(config=config)
+    def __init__(
+        self, config: CodexConfig | None = None, *, approval_handler: ApprovalHandler | None = None
+    ) -> None:
+        """Use the sync client's optional synchronous server-request handler."""
+        self._sync = CodexClient(config=config, approval_handler=approval_handler)
         self._worker_slots = threading.BoundedSemaphore(self._sync.config.max_in_flight_requests)
         self._control_slots = threading.BoundedSemaphore(self._sync.config.max_control_requests)
         self._close_slot = threading.BoundedSemaphore(1)
@@ -312,7 +314,7 @@ class AsyncCodexClient:
         """Send a typed JSON-RPC request through the wrapped sync client."""
         return await self._run_sync(
             lambda: self._sync.request(method, params, response_model=response_model),
-            control=method in _CONTROL_METHODS,
+            control=_is_control_request(method, params),
         )
 
     async def account_login_start(
@@ -388,8 +390,11 @@ class AsyncCodexClient:
         return await self._call_sync(self._sync.thread_set_name, thread_id, name)
 
     async def thread_compact(self, thread_id: str) -> ThreadCompactStartResponse:
-        """Start thread compaction using the wrapped sync client."""
+        """Start compaction and retain its turn notifications for late attach."""
         return await self._call_sync(self._sync.thread_compact, thread_id)
+
+    async def _thread_compact_unobserved(self, thread_id: str) -> ThreadCompactStartResponse:
+        return await self._call_sync(self._sync._thread_compact_unobserved, thread_id)
 
     async def thread_goal_clear(self, thread_id: str) -> ThreadGoalClearResponse:
         """Clear the persisted goal through the wrapped sync client."""
@@ -403,6 +408,8 @@ class AsyncCodexClient:
         status: ThreadGoalStatus | None = None,
     ) -> ThreadGoalSetResponse:
         """Create or update a persisted goal through the wrapped sync client."""
+        if objective is None and status is ThreadGoalStatus.paused:
+            return await self.pause_goal(thread_id)
         return await self._call_sync(
             self._sync.thread_goal_set,
             thread_id,
@@ -535,7 +542,7 @@ class AsyncCodexClient:
                 method, params, response_model=response_model, max_attempts=max_attempts,
                 initial_delay_s=initial_delay_s, max_delay_s=max_delay_s,
             ),
-            control=method in _CONTROL_METHODS,
+            control=_is_control_request(method, params),
         )
 
     async def next_notification(self) -> Notification:

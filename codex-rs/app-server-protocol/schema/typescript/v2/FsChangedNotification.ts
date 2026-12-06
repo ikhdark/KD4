@@ -12,6 +12,8 @@ export type FsChangedNotification = {
  */
 watchId: string,
 /**
- * File or directory paths associated with this event.
+ * Distinct file or directory paths in this event. Non-Unicode paths are
+ * sent as lossless `file:` URIs that can be passed to filesystem requests.
+ * The watch root is reported if detailed changes could not be retained.
  */
 changedPaths: Array<AbsolutePathBuf>, };

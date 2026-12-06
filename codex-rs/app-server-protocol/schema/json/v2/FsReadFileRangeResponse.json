@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Bounded contents and the opened file's size and revision.",
+  "description": "Bounded contents and the opened file's size and weak metadata revision.",
   "properties": {
     "dataBase64": {
       "anyOf": [

@@ -59,7 +59,14 @@ impl FileSystemContext {
         let permission_profile = permission_profile
             .clone()
             .materialize_project_roots_with_workspace_roots(workspace_roots);
-        let workspace_roots = workspace_roots.to_vec();
+        // Deduplicate prompt facts only; materialization above still consumes
+        // the original roots in the order supplied by the permission owner.
+        let mut seen = HashSet::new();
+        let workspace_roots = workspace_roots
+            .iter()
+            .filter(|root| seen.insert(*root))
+            .cloned()
+            .collect();
         let permission_profile = match permission_profile {
             PermissionProfile::Managed { file_system, .. } => {
                 FileSystemPermissionProfileContext::Managed(ManagedFileSystemContext::from(
@@ -294,4 +301,23 @@ pub(crate) fn push_xml_escaped_attribute(rendered: &mut String, value: &str) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn filesystem_prompt_deduplicates_exact_roots_in_first_seen_order() {
+        let first = AbsolutePathBuf::try_from(std::path::PathBuf::from(r"C:\Repo")).unwrap();
+        let second = AbsolutePathBuf::try_from(std::path::PathBuf::from(r"C:\Other")).unwrap();
+        let projection = |roots: &[AbsolutePathBuf]| {
+            FileSystemContext::from_permission_profile(&PermissionProfile::Disabled, roots)
+                .render()
+        };
+        assert_eq!(
+            projection(&[first.clone(), second.clone(), first.clone()]),
+            projection(&[first.clone(), second.clone()])
+        );
+        assert_ne!(projection(&[second.clone(), first.clone()]), projection(&[first.clone(), second]));
+        assert_ne!(projection(&[]), projection(&[first]));
+    }
+}

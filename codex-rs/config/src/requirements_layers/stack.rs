@@ -17,7 +17,7 @@ use crate::ConfigRequirementsToml;
 use crate::ConfigRequirementsWithSources;
 use crate::RequirementSource;
 use crate::Sourced;
-use crate::merge::merge_toml_values;
+use crate::merge::merge_owned_config_values;
 use std::cell::OnceCell;
 use std::io;
 use thiserror::Error;
@@ -117,13 +117,29 @@ impl RequirementsLayerStack {
         self,
     ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
         let Self {
-            layers,
+            mut layers,
             hook_directory_field,
         } = self;
 
         let mut merged_toml = TomlValue::Table(toml::map::Map::new());
-        for layer in &layers {
-            merge_toml_values(&mut merged_toml, &layer.regular_toml);
+        for layer in &mut layers {
+            // Source attribution needs only top-level presence and whether the
+            // last contributor was a table. Move the actual values into the
+            // merge instead of cloning arbitrarily deep requirements trees.
+            let layer_toml = std::mem::replace(&mut layer.regular_toml, TomlValue::Boolean(false));
+            if let Some(table) = layer_toml.as_table() {
+                layer.regular_toml = TomlValue::Table(
+                    table.iter().map(|(key, value)| {
+                        let shape = if value.is_table() {
+                            TomlValue::Table(toml::map::Map::new())
+                        } else {
+                            TomlValue::Boolean(false)
+                        };
+                        (key.clone(), shape)
+                    }).collect(),
+                );
+            }
+            merge_owned_config_values(&mut merged_toml, layer_toml);
         }
 
         let requirements: ConfigRequirementsToml =
@@ -150,7 +166,7 @@ impl RequirementsLayerStack {
             let domain_fields = layer.domain_fields;
             super::rules::merge(&mut rules, domain_fields.rules, &layer.source);
             hooks.merge(&mut hooks_output, domain_fields.hooks, &layer.source)?;
-            deny_read.merge(domain_fields.permissions, &layer.source);
+            deny_read.merge(domain_fields.deny_read, &layer.source);
         }
         output.rules = rules;
         output.hooks = hooks_output;
@@ -249,31 +265,24 @@ fn source_for_top_level_keys(
     layers: &[ComposableRequirementsLayer],
     keys: &[&str],
 ) -> RequirementSource {
-    let matching_layers = layers
-        .iter()
-        .filter_map(|layer| {
-            top_level_value_for_keys(&layer.regular_toml, keys).map(|value| (&layer.source, value))
-        })
-        .collect::<Vec<_>>();
-    let Some((winning_source, winning_value)) = matching_layers.last() else {
+    let mut matching_layers = layers.iter().rev().filter_map(|layer| {
+        top_level_value_for_keys(&layer.regular_toml, keys).map(|value| (&layer.source, value))
+    });
+    let Some((winning_source, winning_value)) = matching_layers.next() else {
         return RequirementSource::Unknown;
     };
-    let winning_source = (*winning_source).clone();
-
     if !winning_value.is_table() {
-        return winning_source;
+        return winning_source.clone();
     }
 
-    let table_sources = matching_layers
-        .into_iter()
-        .rev()
-        .filter_map(|(source, value)| value.is_table().then_some(source.clone()))
-        .collect::<Vec<_>>();
-    if table_sources.len() > 1 {
-        RequirementSource::composite(table_sources)
-    } else {
-        winning_source
-    }
+    let mut lower_tables = matching_layers
+        .filter_map(|(source, value)| value.is_table().then_some(source));
+    let Some(second) = lower_tables.next() else {
+        return winning_source.clone();
+    };
+    RequirementSource::composite(
+        [winning_source, second].into_iter().chain(lower_tables).cloned(),
+    )
 }
 
 fn top_level_value_for_keys<'a>(value: &'a TomlValue, keys: &[&str]) -> Option<&'a TomlValue> {
@@ -298,5 +307,59 @@ pub(super) fn composition_conflict(
         existing_source,
         incoming_source,
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requirements_preserve_scalar_and_additive_provenance_after_owned_merge() {
+        let layer = |id: &str| RequirementSource::EnterpriseManaged {
+            id: id.to_string(),
+            name: id.to_string(),
+        };
+        let low = layer("low");
+        let high = layer("high");
+        let output = compose_requirements([
+            RequirementsLayerEntry::from_toml(
+                low.clone(),
+                r"
+allow_remote_control = false
+[permissions.custom]
+description = 'original'
+extends = ':workspace'
+[permissions.filesystem]
+deny_read = ['C:\private\low', 'C:\private\shared']
+",
+            ),
+            RequirementsLayerEntry::from_toml(
+                high.clone(),
+                r"
+allow_remote_control = true
+[permissions.custom]
+description = 'updated'
+[permissions.filesystem]
+deny_read = ['C:\private\high', 'C:\private\shared']
+",
+            ),
+        ]).unwrap().unwrap();
+        let remote = output.allow_remote_control.unwrap();
+        assert_eq!(remote.source, high);
+        assert!(remote.value);
+        let permissions = output.permissions.unwrap();
+        let profile = &permissions.value.profiles["custom"];
+        assert_eq!(profile.description.as_deref(), Some("updated"));
+        assert_eq!(profile.extends.as_deref(), Some(":workspace"));
+        assert_eq!(
+            permissions.source,
+            RequirementSource::composite([high, low]),
+        );
+        let paths = permissions.value.filesystem.unwrap().deny_read.unwrap();
+        assert_eq!(
+            paths.iter().map(|path| path.as_str()).collect::<Vec<_>>(),
+            vec![r"C:\private\high", r"C:\private\shared", r"C:\private\low"],
+        );
     }
 }

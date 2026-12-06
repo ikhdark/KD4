@@ -101,12 +101,10 @@ impl FsRequestProcessor {
                 let mut error = invalid_request(format!(
                     "fs/readFile file exceeds maximum size of {max_bytes} bytes or changed while reading"
                 ));
-                if params.max_bytes.is_some() {
-                    error.data = Some(serde_json::json!({
-                        "reason": "fileReadLimitOrRevisionChanged",
-                        "maxBytes": max_bytes,
-                    }));
-                }
+                error.data = Some(serde_json::json!({
+                    "reason": "fileReadLimitOrRevisionChanged",
+                    "maxBytes": max_bytes,
+                }));
                 error
             })?;
         finish_fs_observation(&mut observation, "read", || serde_json::json!({"bytes":bytes.len()}));
@@ -271,6 +269,7 @@ impl FsRequestProcessor {
             });
         }
 
+        // Requests without a cursor contract must never succeed with a prefix.
         let max_entries = FsReadDirectoryResponse::MAX_ENTRIES;
         let batch = file_system
             .read_directory_bounded(&path, max_entries + 1, /*sandbox*/ None)

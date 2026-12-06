@@ -1309,16 +1309,13 @@ impl ToolHistoryMutation {
                 true
             }
             Self::RegisterCandidate { candidate } => {
-                state.register((**candidate).clone());
-                true
+                state.register_candidate((**candidate).clone(), true)
             }
             Self::RegisterWorkspaceEvidence { observation } => {
-                state.register_workspace_evidence(observation.clone());
-                true
+                state.register_workspace_evidence_if_changed(observation.clone())
             }
             Self::RegisterNonWorkspaceCodeModeCall { call_id } => {
-                state.register_non_workspace_code_mode_call(call_id.clone());
-                true
+                state.register_non_workspace_code_mode_call_if_changed(call_id.clone())
             }
             Self::RegisterCodeModeNestedEvidence {
                 parent_call_id,
@@ -2421,7 +2418,7 @@ impl ToolHistoryState {
         self.register_candidate(candidate, true);
     }
 
-    fn register_candidate(&mut self, mut candidate: ToolHistoryCandidate, derive: bool) {
+    fn register_candidate(&mut self, mut candidate: ToolHistoryCandidate, derive: bool) -> bool {
         // A settled archive can replace the original candidate after a writer
         // invalidated it. Changing its representation cannot refresh its source.
         if let Some(previous) = self.candidates.get(&candidate.call_id) {
@@ -2444,12 +2441,18 @@ impl ToolHistoryState {
         {
             self.observation_order.push(candidate.call_id.clone());
         }
-        if let Some(generation) = self.untracked_consumption.remove(&candidate.call_id)
-            && candidate.consumed_by_generation.is_none()
-        {
-            candidate.consumed_by_generation = Some(generation);
+        let untracked_consumption = self.untracked_consumption.remove(&candidate.call_id);
+        if candidate.consumed_by_generation.is_none() {
+            candidate.consumed_by_generation.clone_from(&untracked_consumption);
         }
         if derive {
+            if let Some(previous) = self.candidates.get(&candidate.call_id) {
+                // Compare the reconciled persisted inputs without deriving the receipt again.
+                candidate.derived = previous.derived.clone();
+                if candidate == *previous {
+                    return untracked_consumption.is_some();
+                }
+            }
             candidate.refresh_derived();
         }
         let call_id = candidate.call_id.clone();
@@ -2479,6 +2482,7 @@ impl ToolHistoryState {
                 })
                 .or_insert(call_id);
         }
+        true
     }
 
     pub fn reserved_call_ids(&self) -> std::collections::HashSet<String> {
@@ -2617,10 +2621,14 @@ impl ToolHistoryState {
         changed
     }
 
-    pub fn register_workspace_evidence(
+    pub fn register_workspace_evidence(&mut self, observation: WorkspaceEvidenceObservation) {
+        self.register_workspace_evidence_if_changed(observation);
+    }
+
+    fn register_workspace_evidence_if_changed(
         &mut self,
         mut observation: WorkspaceEvidenceObservation,
-    ) {
+    ) -> bool {
         if self.code_mode_nested_evidence.get(&observation.call_id).is_some_and(|children| {
             children.values().any(|child| {
                 !self.workspace_evidence.get(&child.observation.call_id)
@@ -2635,24 +2643,35 @@ impl ToolHistoryState {
             self.observation_order.push(observation.call_id.clone());
         }
         let call_id = observation.call_id.clone();
-        let registered = self.workspace_evidence
-            .entry(call_id.clone())
-            .and_modify(|existing| {
+        let (current, mut changed) = match self.workspace_evidence.entry(call_id.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
                 // Re-registering the same acquired output is not a new read.
-                existing.source_dependencies_current &= observation.source_dependencies_current;
-            })
-            .or_insert(observation);
-        if !registered.source_dependencies_current
+                let current = &mut entry.get_mut().source_dependencies_current;
+                let old = *current;
+                *current &= observation.source_dependencies_current;
+                (*current, old != *current)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                (entry.insert(observation).source_dependencies_current, true)
+            }
+        };
+        if !current
             && let Some(candidate) = self.candidates.get_mut(&call_id)
             && std::mem::replace(&mut candidate.source_dependencies_current, false)
         {
             candidate.refresh_receipt_after_source_invalidation();
+            changed = true;
         }
+        changed
     }
 
     pub fn register_non_workspace_code_mode_call(&mut self, call_id: String) {
-        self.workspace_evidence.remove(&call_id);
-        self.non_workspace_code_mode_calls.insert(call_id);
+        self.register_non_workspace_code_mode_call_if_changed(call_id);
+    }
+
+    fn register_non_workspace_code_mode_call_if_changed(&mut self, call_id: String) -> bool {
+        let removed = self.workspace_evidence.remove(&call_id).is_some();
+        self.non_workspace_code_mode_calls.insert(call_id) || removed
     }
 
     /// Records exposure-ledger entries that were created or lowered in rank by

@@ -714,7 +714,7 @@
           ]
         },
         "reloadUserConfig": {
-          "description": "When true, hot-reload the updated user config into all loaded threads after writing.",
+          "description": "Legacy compatibility field. The server refreshes the user config for loaded threads after writing, regardless of this value.",
           "type": "boolean"
         }
       },
@@ -1420,7 +1420,7 @@
     },
     "FsReadDirectoryPageParams": {
       "additionalProperties": false,
-      "description": "Options for one opt-in directory page.",
+      "description": "Options for one directory page.",
       "properties": {
         "cursor": {
           "description": "Opaque cursor from the previous page of this exact path on this server.",
@@ -1457,7 +1457,7 @@
               "type": "null"
             }
           ],
-          "description": "Set to an object (including `{}`) to opt into lexicographic pages. Omit or set to null for a non-paged listing; exceeding the response budget returns an error."
+          "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; the server returns an error if that listing cannot fit."
         },
         "path": {
           "allOf": [
@@ -1506,7 +1506,7 @@
       "description": "Read a bounded byte range without transferring the rest of a file.",
       "properties": {
         "expectedRevision": {
-          "description": "Refuse a file revision different from a preceding range response.",
+          "description": "Refuse a weak metadata revision different from a preceding range response. Matching revisions do not bind the ranges to one content version.",
           "type": [
             "string",
             "null"
@@ -1884,7 +1884,7 @@
           "type": "boolean"
         },
         "stdioReattach": {
-          "description": "Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
+          "description": "Opt into a replacement connection when the server retires this stdio connection because its input or output backlog cannot be admitted. The server writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
           "type": "boolean"
         }
       },
@@ -2327,40 +2327,6 @@
             "type"
           ],
           "title": "ChatgptDeviceCodeLoginAccountParams",
-          "type": "object"
-        },
-        {
-          "description": "[UNSTABLE] FOR OPENAI INTERNAL USE ONLY - DO NOT USE. The access token must contain the same scopes that Codex-managed ChatGPT auth tokens have.",
-          "properties": {
-            "accessToken": {
-              "description": "Access token (JWT) supplied by the client. This token is used for backend API requests and email extraction.",
-              "type": "string"
-            },
-            "chatgptAccountId": {
-              "description": "Workspace/account identifier supplied by the client.",
-              "type": "string"
-            },
-            "chatgptPlanType": {
-              "description": "Optional plan type supplied by the client.\n\nWhen `null`, Codex attempts to derive the plan type from access-token claims. If unavailable, the plan defaults to `unknown`.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "enum": [
-                "chatgptAuthTokens"
-              ],
-              "title": "ChatgptAuthTokensLoginAccountParamsType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "accessToken",
-            "chatgptAccountId",
-            "type"
-          ],
-          "title": "ChatgptAuthTokensLoginAccountParams",
           "type": "object"
         }
       ]
@@ -6284,6 +6250,26 @@
         }
       ]
     },
+    "TurnStartCancelParams": {
+      "properties": {
+        "requestId": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequestId"
+            }
+          ],
+          "description": "The same connection's original turn/start JSON-RPC ID, including its type. Do not recycle the ID until the cancellation exchange has also settled."
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "threadId"
+      ],
+      "type": "object"
+    },
     "TurnStartParams": {
       "not": {
         "anyOf": [
@@ -8652,6 +8638,30 @@
         "params"
       ],
       "title": "Turn/startRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "turn/start/cancel"
+          ],
+          "title": "Turn/start/cancelRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TurnStartCancelParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Turn/start/cancelRequest",
       "type": "object"
     },
     {

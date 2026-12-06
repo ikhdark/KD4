@@ -4,7 +4,12 @@
 import type { ThreadQueueAcceptedSubmission } from "./ThreadQueueAcceptedSubmission";
 import type { ThreadQueuePendingStart } from "./ThreadQueuePendingStart";
 
-export type ThreadQueueSnapshot = { revision: number, paused: boolean, pendingStart: ThreadQueuePendingStart | null,
+export type ThreadQueueSnapshot = { revision: number,
+/**
+ * True when update, delete, reorder, and start enforce `expectedRevision`.
+ * Do not send guarded operations to a peer that did not advertise support.
+ */
+supportsExpectedRevision?: boolean, paused: boolean, pendingStart: ThreadQueuePendingStart | null,
 /**
  * Bounded recent receipts. An absent ID is unknown/expired, never proof of
  * rejection or permission to resubmit potentially accepted input.

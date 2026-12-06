@@ -1,0 +1,38 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "RequestId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "format": "int64",
+          "maximum": 9007199254740991.0,
+          "minimum": -9007199254740991.0,
+          "type": "integer"
+        }
+      ],
+      "description": "A request identifier. Numeric IDs must be integers in the inclusive range -9007199254740991 to 9007199254740991 (JavaScript safe integers). Use a string ID outside this range to preserve identity in JavaScript clients."
+    }
+  },
+  "properties": {
+    "requestId": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RequestId"
+        }
+      ],
+      "description": "The same connection's original turn/start JSON-RPC ID, including its type. Do not recycle the ID until the cancellation exchange has also settled."
+    },
+    "threadId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "requestId",
+    "threadId"
+  ],
+  "title": "TurnStartCancelParams",
+  "type": "object"
+}

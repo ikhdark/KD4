@@ -876,7 +876,13 @@ pub struct ThreadCompactStartParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ThreadCompactStartResponse {}
+pub struct ThreadCompactStartResponse {
+    /// Accepted compaction turn ID, also used by its lifecycle notifications.
+    /// Older servers can omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_id: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

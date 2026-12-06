@@ -10,7 +10,7 @@ export type ThreadTurnsListParams = { threadId: string,
  */
 cursor?: string | null,
 /**
- * Optional turn page size.
+ * Optional turn page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.
  */
 limit?: number | null,
 /**

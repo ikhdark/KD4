@@ -74,8 +74,12 @@ switch ($Action) {
         # statistics being requested and interrupts in-flight compiles.
         $stats = @(Invoke-SccachePerfCommand -SccachePath $sccache -Arguments @("--show-stats"))
         $stats
-        if (-not (Test-CodexRustSccacheStatsCacheSize -Stats $stats)) {
-            Write-Warning ('the running sccache server reports max cache size {0}, but the configured size is {1}; run "just sccache-restart" to apply it.' -f (Get-CodexRustSccacheStatsMaxCacheSize -Stats $stats), (Get-CodexRustSccacheCacheSize))
+        $actual = Get-CodexRustSccacheStatsMaxCacheSize -Stats $stats
+        if ($null -ne $actual) {
+            $expected = Get-CodexRustSccacheCacheSize
+            if (-not (Test-CodexRustSccacheCacheSize -Actual $actual -Expected $expected)) {
+                Write-Warning ('the running sccache server reports max cache size {0}, but the configured size is {1}; run "just sccache-restart" to apply it.' -f $actual, $expected)
+            }
         }
     }
     "reset" {

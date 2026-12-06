@@ -636,11 +636,11 @@ impl EventProcessorWithJsonOutput {
             return None;
         }
         self.tracking_limit_reported = true;
-        Some(ThreadEvent::Error(ThreadErrorEvent {
-            message: "item tracking limit reached; untracked items have stable IDs but may repeat during recovery".to_owned(),
-            code: Some("item_tracking_limit".to_owned()),
-            ..Default::default()
-        }))
+        // Tracking bounds do not fail the turn; publish the same item shape
+        // used by other warnings instead of the fatal stream error envelope.
+        Some(self.warning_event(
+            "item tracking limit reached; untracked items have stable IDs but may repeat during recovery".to_owned(),
+        ))
     }
 
     pub fn thread_started_event(session_configured: &SessionConfiguredEvent) -> ThreadEvent {
@@ -651,14 +651,18 @@ impl EventProcessorWithJsonOutput {
 
     pub fn collect_warning(&mut self, message: String) -> CollectedThreadEvents {
         CollectedThreadEvents {
-            events: vec![ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                item: ExecThreadItem {
-                    id: self.next_item_id(),
-                    details: ThreadItemDetails::Error(ErrorItem { message }),
-                },
-            })],
+            events: vec![self.warning_event(message)],
             status: CodexStatus::Running,
         }
+    }
+
+    fn warning_event(&self, message: String) -> ThreadEvent {
+        ThreadEvent::ItemCompleted(ItemCompletedEvent {
+            item: ExecThreadItem {
+                id: self.next_item_id(),
+                details: ThreadItemDetails::Error(ErrorItem { message }),
+            },
+        })
     }
 
     pub fn collect_event_stream_error(&mut self, message: String) -> Vec<ThreadEvent> {
@@ -1155,3 +1159,67 @@ impl EventProcessor for EventProcessorWithJsonOutput {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_app_server_protocol::ItemStartedNotification;
+    use codex_app_server_protocol::Turn;
+    use codex_app_server_protocol::TurnCompletedNotification;
+
+    #[test]
+    fn item_tracking_limit_emits_warning_and_allows_successful_completion() {
+        let mut processor = EventProcessorWithJsonOutput::new(None);
+        let start = |id| {
+            ServerNotification::ItemStarted(ItemStartedNotification {
+                item: ThreadItem::AgentMessage {
+                    id,
+                    text: "message".to_string(),
+                    phase: None,
+                    interruption: None,
+                },
+                thread_id: "thread".to_string(),
+                turn_id: "turn".to_string(),
+                started_at_ms: 1,
+            })
+        };
+        let first = processor.collect_thread_events(start("a".repeat(513)));
+        assert_eq!(first.status, CodexStatus::Running);
+        assert_eq!(first.events.len(), 2);
+        assert!(matches!(first.events[0], ThreadEvent::ItemStarted(_)));
+        let warning = serde_json::to_value(&first.events[1]).unwrap();
+        assert_eq!(warning["type"], "item.completed");
+        assert_eq!(warning["item"]["type"], "error");
+        assert!(
+            warning["item"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("item tracking limit reached")
+        );
+
+        let second = processor.collect_thread_events(start("b".repeat(513)));
+        assert_eq!(second.status, CodexStatus::Running);
+        assert!(matches!(second.events.as_slice(), [ThreadEvent::ItemStarted(_)]));
+
+        let end = processor.collect_thread_events(ServerNotification::TurnCompleted(
+            TurnCompletedNotification {
+                thread_id: "thread".to_string(),
+                turn: Turn {
+                    id: "turn".to_string(),
+                    items: Vec::new(),
+                    items_view: Default::default(),
+                    status: TurnStatus::Completed,
+                    error: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    timing: None,
+                    surfaced_result: None,
+                },
+                timing: None,
+                surfaced_result: None,
+            },
+        ));
+        assert_eq!(end.status, CodexStatus::InitiateShutdown);
+        assert!(matches!(end.events.as_slice(), [ThreadEvent::TurnCompleted(_)]));
+    }
+}

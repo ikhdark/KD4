@@ -4,4 +4,8 @@
 import type { AccountTokenUsageDailyBucket } from "./AccountTokenUsageDailyBucket";
 import type { AccountTokenUsageSummary } from "./AccountTokenUsageSummary";
 
-export type GetAccountTokenUsageResponse = { summary: AccountTokenUsageSummary, dailyUsageBuckets: Array<AccountTokenUsageDailyBucket> | null, };
+export type GetAccountTokenUsageResponse = {
+/**
+ * Aggregate account statistics, not request-level input, cached input, or output usage.
+ */
+summary: AccountTokenUsageSummary, dailyUsageBuckets: Array<AccountTokenUsageDailyBucket> | null, };

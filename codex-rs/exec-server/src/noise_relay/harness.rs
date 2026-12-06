@@ -23,6 +23,8 @@ use crate::ExecServerError;
 use crate::connection::CHANNEL_CAPACITY;
 use crate::connection::JsonRpcConnection;
 use crate::connection::JsonRpcConnectionEvent;
+use crate::connection::JsonRpcOutbound;
+use crate::connection::RpcDispatchInterest;
 use crate::connection::JsonRpcTransport;
 use crate::connection::WEBSOCKET_KEEPALIVE_INTERVAL;
 use crate::noise_channel::InitiatorHandshake;
@@ -90,7 +92,7 @@ where
         harness_key_authorization,
     } = args;
     let stream_id = Uuid::new_v4().to_string();
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<JsonRpcOutbound>(CHANNEL_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (disconnected_tx, disconnected_rx) = watch::channel(false);
     let stream_span = tracing::debug_span!("noise_relay.stream", noise_side = "harness",);
@@ -99,6 +101,8 @@ where
         executor_registration_id, stream_id, "Noise harness relay details"
     );
 
+    let drain_requested = tokio_util::sync::CancellationToken::new();
+    let drain_websocket = drain_requested.clone();
     let websocket_task = tokio::spawn(async move {
         let mut websocket = stream;
 
@@ -312,13 +316,17 @@ where
         );
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pong_watchdog = WebSocketPongWatchdog::new(WEBSOCKET_PONG_TIMEOUT);
-        let mut pending_outbound: Option<(Vec<u8>, usize)> = None;
+        let mut pending_outbound: Option<(Vec<u8>, usize, Option<RpcDispatchInterest>)> = None;
         let mut delivery = std::collections::VecDeque::new();
         let mut delivery_deadline = None;
         let mut frames_drained_after_pong_deadline = 0usize;
         let mut reads_paused_at = None;
-        let mut write_failed = false;
+        let mut drain_received = false;
         let terminal_event = 'relay: loop {
+            if drain_websocket.is_cancelled() {
+                drain_received = true;
+                break 'relay None;
+            }
             if delivery.len() < CHANNEL_CAPACITY {
                 if let Err(error) = decode_into_delivery(&mut inbound_decoder, &[], &mut delivery) {
                     break 'relay Some(JsonRpcConnectionEvent::invalid_wire_message(error));
@@ -381,6 +389,10 @@ where
             .flatten()
             .min();
             tokio::select! {
+                _ = drain_websocket.cancelled() => {
+                    drain_received = true;
+                    break 'relay None;
+                }
                 _ = async {
                     match next_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -397,7 +409,7 @@ where
                     writing = None;
                     sink = Some(returned_sink);
                     if let Err(reason) = result {
-                        write_failed = true;
+                        drain_received = true;
                         break 'relay Some(JsonRpcConnectionEvent::Disconnected {
                             reason: Some(reason),
                         });
@@ -421,8 +433,11 @@ where
                 }
                 message = outgoing_rx.recv(), if pending_outbound.is_none() && !pong_expired => {
                     let Some(message) = message else { break 'relay None; };
-                    pending_outbound = Some(match frame_jsonrpc_message(&message) {
-                        Ok(frame) => (frame, 0),
+                    if message.abandoned() { continue; }
+                    let framed = frame_jsonrpc_message(&message.message);
+                    if message.abandoned() { continue; }
+                    pending_outbound = Some(match framed {
+                        Ok(frame) => (frame, 0, message.interest),
                         Err(error) => {
                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
                                 parse_error: false,
@@ -432,6 +447,14 @@ where
                     });
                 }
                 _ = std::future::ready(()), if pending_outbound.is_some() && sink.is_some() && !pong_expired => {
+                    // Don't consume a sequence/nonce for a discarded request,
+                    // or truncate one already split into records.
+                    if pending_outbound.as_ref().is_some_and(|(_, offset, interest)| {
+                        *offset == 0 && interest.as_ref().is_some_and(RpcDispatchInterest::abandoned)
+                    }) {
+                        pending_outbound = None;
+                        continue;
+                    }
                     let seq = match take_next_sequence(&mut next_outbound_seq) {
                         Ok(seq) => seq,
                         Err(error) => {
@@ -441,7 +464,7 @@ where
                             });
                         }
                     };
-                    let Some((frame, offset)) = pending_outbound.as_mut() else { continue; };
+                    let Some((frame, offset, _)) = pending_outbound.as_mut() else { continue; };
                     let end = (*offset + NOISE_RECORD_PLAINTEXT_LEN).min(frame.len());
                     let encrypted = match transport.encrypt(&frame[*offset..end]) {
                         Ok(encrypted) => encrypted,
@@ -547,9 +570,9 @@ where
         let deadline = delivery_deadline.unwrap_or_else(|| {
             tokio::time::Instant::now() + WEBSOCKET_PONG_TIMEOUT
         });
-        // A failed outbound write cannot invalidate already received records.
-        // Decrypt only the contiguous accepted prefix, and drain within the same
-        // delivery budget without touching the socket again.
+        // Neither outbound write failure nor local notification overload
+        // invalidates already received records. Decrypt only the contiguous
+        // accepted prefix without touching the socket again.
         loop {
             for event in delivery.drain(..) {
                 match tokio::time::timeout_at(deadline, incoming_tx.send(event)).await {
@@ -561,13 +584,13 @@ where
                     }
                 }
             }
-            if !write_failed {
+            if !drain_received {
                 break;
             }
             let buffered = decode_into_delivery(&mut inbound_decoder, &[], &mut delivery);
             if let Err(error) = buffered {
-                debug!(%error, "invalid accepted Noise relay data during write-failure drain");
-                write_failed = false;
+                debug!(%error, "invalid accepted Noise relay data during drain");
+                drain_received = false;
                 continue;
             }
             if !delivery.is_empty() {
@@ -578,8 +601,8 @@ where
                 .map_err(|error| ExecServerError::Protocol(format!("Noise relay decryption failed: {error}")))
                 .and_then(|plaintext| decode_into_delivery(&mut inbound_decoder, &plaintext, &mut delivery));
             if let Err(error) = result {
-                debug!(%error, "invalid accepted Noise relay data during write-failure drain");
-                write_failed = false;
+                debug!(%error, "invalid accepted Noise relay data during drain");
+                drain_received = false;
             }
         }
         if let Some(event) = terminal_event {
@@ -593,7 +616,7 @@ where
         incoming_rx,
         disconnected_rx,
         task_handles: vec![websocket_task],
-        transport: JsonRpcTransport::Plain,
+        transport: JsonRpcTransport::WithDrain(drain_requested),
     }
 }
 

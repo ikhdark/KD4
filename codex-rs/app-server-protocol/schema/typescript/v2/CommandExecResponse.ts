@@ -14,13 +14,15 @@ exitCode: number,
 /**
  * Buffered stdout capture.
  *
- * Empty when stdout was streamed via `command/exec/outputDelta`.
+ * When streaming, contains only the undelivered suffix, or is empty if
+ * every captured byte was sent via `command/exec/outputDelta`.
  */
 stdout: string,
 /**
  * Buffered stderr capture.
  *
- * Empty when stderr was streamed via `command/exec/outputDelta`.
+ * When streaming, contains only the undelivered suffix, or is empty if
+ * every captured byte was sent via `command/exec/outputDelta`.
  */
 stderr: string,
 /**

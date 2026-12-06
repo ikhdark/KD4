@@ -4,4 +4,21 @@
 import type { McpServerStartupFailureReason } from "./McpServerStartupFailureReason";
 import type { McpServerStartupState } from "./McpServerStartupState";
 
-export type McpServerStatusUpdatedNotification = { threadId: string | null, name: string, status: McpServerStartupState, error: string | null, failureReason: McpServerStartupFailureReason | null, };
+export type McpServerStatusUpdatedNotification = { threadId: string | null,
+/**
+ * Correlates events from one attempt. A recovered connection may emit a
+ * standalone Ready with a new attempt ID. Absent on older servers.
+ */
+startupAttemptId?: string,
+/**
+ * Explicit queued refresh that initiated this startup, when applicable.
+ */
+refreshId?: string, name: string, status: McpServerStartupState,
+/**
+ * Diagnostic for this attempt's failed state, not a previous failure.
+ */
+error: string | null,
+/**
+ * Typed reason for the failed state, when known.
+ */
+failureReason: McpServerStartupFailureReason | null, };

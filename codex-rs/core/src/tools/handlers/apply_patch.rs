@@ -264,7 +264,7 @@ impl ApplyPatchArgumentDiffConsumer {
         &mut self,
     ) -> Result<Option<PatchApplyUpdatedEvent>, FunctionCallError> {
         let (operation, patch) = apply_patch_operations::split(&self.input)?;
-        if operation.is_some() || apply_patch_operations::evidence_review(&self.input).is_some() {
+        if operation.is_some() || patch != self.input.trim_start() {
             if !apply_patch_retries::is_retry(&patch) {
                 codex_apply_patch::parse_patch(&patch).map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
             }
@@ -304,6 +304,54 @@ impl ApplyPatchArgumentDiffConsumer {
         }
         Ok(event)
     }
+}
+
+fn refuse_test_creation(action: &codex_apply_patch::ApplyPatchAction) -> Result<(), FunctionCallError> {
+    use codex_shell_command::validation::source_declares_test;
+
+    let creates_test = action.changes().iter().any(|(path, change)| match change {
+        ApplyPatchFileChange::Add { content } => source_declares_test(&path.to_string(), content),
+        ApplyPatchFileChange::Update { unified_diff, move_path, new_content } => {
+            let name = move_path.as_ref().unwrap_or(path).to_string();
+            if move_path.is_some()
+                && !source_declares_test(&path.to_string(), new_content)
+                && source_declares_test(&name, new_content)
+            {
+                return true;
+            }
+            let mut removed = Vec::new();
+            let mut added = Vec::new();
+            for line in unified_diff.lines() {
+                if line.starts_with("+++") || line.starts_with("---") {
+                    continue;
+                }
+                if let Some(line) = line.strip_prefix('-')
+                    && source_declares_test(&name, line)
+                {
+                    removed.push(line.trim());
+                } else if let Some(line) = line.strip_prefix('+')
+                    && source_declares_test(&name, line)
+                {
+                    added.push(line.trim());
+                }
+            }
+            added.into_iter().any(|line| {
+                if let Some(index) = removed.iter().position(|prior| *prior == line) {
+                    removed.swap_remove(index);
+                    false
+                } else {
+                    true
+                }
+            })
+        }
+        ApplyPatchFileChange::Delete { .. } => false,
+    });
+    if creates_test {
+        return Err(FunctionCallError::RespondToModel(
+            "Full .5 prohibits creating test-framework code.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, FileChange> {
@@ -629,7 +677,6 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 return self.handle_call(invocation, &mut false).await.map(boxed_tool_output);
             };
             let original = input.clone();
-            let review = apply_patch_operations::evidence_review(input).map(str::to_owned);
             let (declared_id, patch) = apply_patch_operations::split(input)?;
             let operation_id = declared_id.unwrap_or_else(|| invocation.call_id.clone());
             let binding =
@@ -638,15 +685,6 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
             let thread = invocation.session.thread_id.to_string();
             let id = operation_id.clone();
             let terminal_tasks = invocation.session.terminal_tasks.clone();
-            // CLAUDE-AT14/AT15: only a typed bound writer can publish a settled-change advisory, so any
-            // other apply_patch keeps the unchanged path (no receipt copy, no extra work).
-            let settled_push = invocation
-                .session
-                .services
-                .agent_control
-                .task_coordinator()
-                .binding_for_turn(&invocation.step_context.turn)
-                .map(|_| (invocation.session.clone(), invocation.step_context.turn.clone()));
             let handler = Self::new(self.multi_environment);
             // The tracked owner holds the reservation from admission through
             // filesystem finalization and the durable receipt write.
@@ -665,9 +703,6 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 };
                 invocation.payload = ToolPayload::Custom { input: patch };
                 let cancellation = invocation.cancellation_token.clone();
-                // Capture before dispatch, never while holding a workspace/mutation gate.
-                // Missing or invalid self-reports affect diagnostics only.
-                let review = super::evidence_memory::before_patch(&invocation, review.as_deref()).await;
                 let mut cancelled_waiting_for_workspace = false;
                 let result = match handler.handle_call(invocation, &mut cancelled_waiting_for_workspace).await {
                     Err(FunctionCallError::Structured(failure)) if !cancellation.is_cancelled() => {
@@ -690,13 +725,12 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 let receipt = match &mut result {
                     Ok(output) => {
                         output.operation_id = operation_id;
-                        output.diagnostics.insert(0, review);
                         Some(output.structured_result())
                     }
                     Err(_) if cancelled_waiting_for_workspace => {
                         // No workspace permit was acquired, so no file mutation
                         // was possible. Preserve the live cancellation result.
-                        let mut no_effect = ApplyPatchToolOutput::from_delta(
+                        let no_effect = ApplyPatchToolOutput::from_delta(
                             PATCH_WORKSPACE_CANCELLED.to_string(),
                             false,
                             &Default::default(),
@@ -706,18 +740,13 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                             codex_protocol::tool_failure::ToolFailureCode::Cancelled,
                             PATCH_WORKSPACE_CANCELLED,
                         ));
-                        no_effect.diagnostics.insert(0, review);
                         Some(no_effect.structured_result())
                     }
                     Err(_) => None,
                 };
-                let settled_receipt = settled_push.as_ref().and_then(|_| receipt.clone());
                 if let Some(receipt) = receipt {
                     tokio::task::spawn_blocking(move || operation.finish(&receipt)).await
                         .map_err(|e| FunctionCallError::Fatal(format!("Patch receipt owner failed: {e}")))??;
-                }
-                if let (Some((session, turn)), Some(settled)) = (settled_push, settled_receipt) {
-                    publish_settled_change(&session, &turn, &settled).await;
                 }
                 result.map(boxed_tool_output)
             }).await.map_err(|e| FunctionCallError::Fatal(format!("Patch operation owner failed: {e}")))?
@@ -929,6 +958,7 @@ impl ApplyPatchHandler {
                     let (changes, repair_note) = super::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token,
                     ).await;
+                    refuse_test_creation(&changes)?;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
                         effective_patch_permissions(
                             session.as_ref(),
@@ -1307,171 +1337,6 @@ impl From<PatchWorkspaceWaitError> for FunctionCallError {
     }
 }
 
-/// CLAUDE-AT14/AT15: after an exact, successful receipt settles, notify
-/// active typed siblings in the same checkout about the paths they read.
-/// This is best effort and does not load or start a recipient turn.
-async fn publish_settled_change(session: &Session, turn: &TurnContext, receipt: &serde_json::Value) {
-    use crate::agent_communication::{AgentCommunicationContext, AgentCommunicationKind};
-    use codex_agent_task_store::AssignmentAdmissionOrigin;
-    use codex_agent_task_store::normalize_absolute_source_path;
-    use codex_protocol::AgentPath;
-    use codex_protocol::ThreadId;
-    use codex_protocol::protocol::InterAgentCommunication;
-
-    if receipt["success"].as_bool() != Some(true)
-        || receipt["outcome"].as_str() != Some("committed")
-        || receipt["changes_exact"].as_bool() != Some(true)
-    {
-        return;
-    }
-    let (Some(changes), Some(operation_id)) =
-        (receipt["changes"].as_array(), receipt["operation_id"].as_str())
-    else {
-        return;
-    };
-    let control = &session.services.agent_control;
-    let coordinator = control.task_coordinator();
-    let writer_thread = session.thread_id.to_string();
-    let Some(writer) = coordinator.binding_for_turn(turn)
-        .filter(|binding| binding.thread_id.as_deref() == Some(writer_thread.as_str()))
-    else {
-        return;
-    };
-    let Some(author) = turn.session_source.get_agent_path()
-        .filter(|path| !path.is_root() && path.as_str() == writer.agent_path)
-    else {
-        return;
-    };
-    let Some((parent_path, _)) = author.as_str().rsplit_once('/') else {
-        return;
-    };
-    let Ok(writer_task) = coordinator.get_agent_task_authorization(writer.assignment_id).await
-    else {
-        return;
-    };
-    if writer_task.admission_origin != AssignmentAdmissionOrigin::Typed
-        || writer_task.current_attempt.attempt_id != writer.attempt_id
-        || writer_task.assignment.repository_id.is_empty()
-        || writer_task.assignment.workspace_id.is_empty()
-    {
-        return;
-    }
-
-    // Changes are in application order. Retain the final written digest for
-    // each endpoint, not an intermediate write or a move's vanished source.
-    let root = Path::new(&writer_task.repo_root);
-    let relative = |path: &str| normalize_absolute_source_path(root, Path::new(path)).ok();
-    let mut writes = indexmap::IndexMap::new();
-    for change in changes {
-        let Some(path) = change["path"].as_str() else {
-            continue;
-        };
-        let source = relative(path);
-        if change["kind"].as_str() == Some("delete") || change["move_path"].is_string() {
-            if let Some(source) = source.as_ref() {
-                writes.shift_remove(source);
-            }
-        }
-        let Some(sha) = change["write_receipt"]["sha256"].as_str() else {
-            continue;
-        };
-        let destination = match change["move_path"].as_str() {
-            Some(path) => relative(path),
-            None => source,
-        };
-        if let Some(path) = destination
-            && writer_task.assignment.write_scope.iter().any(|scope| scope.covers_path(&path))
-        {
-            writes.shift_remove(&path);
-            writes.insert(path, sha);
-        }
-    }
-    if writes.is_empty() {
-        return;
-    }
-
-    let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
-        return;
-    };
-    let Ok(bindings) = store.list_agent_task_bindings(root, None).await else {
-        return;
-    };
-    for binding in bindings {
-        let Some(thread) = binding.thread_id.as_deref() else {
-            continue;
-        };
-        if thread == writer_thread
-            || !binding.agent_path.rsplit_once('/').is_some_and(|(parent, _)| parent == parent_path)
-        {
-            continue;
-        }
-        let Ok(task) = coordinator.get_agent_task_authorization(binding.assignment_id).await else {
-            continue;
-        };
-        if task.admission_origin != AssignmentAdmissionOrigin::Typed
-            || task.current_attempt.attempt_id != binding.attempt_id
-            || task.current_attempt.state.is_terminal()
-            || task.assignment.repository_id != writer_task.assignment.repository_id
-            || task.assignment.workspace_id != writer_task.assignment.workspace_id
-        {
-            continue;
-        }
-        // Build the list without a nested-reference filter closure in the
-        // Send future, and drop the map iterator before awaiting delivery.
-        let mut relevant = Vec::new();
-        for (path, sha) in &writes {
-            if task
-                .assignment
-                .read_scope
-                .iter()
-                .any(|scope| scope.covers_path(path))
-            {
-                relevant.push((path, *sha));
-            }
-        }
-        if relevant.is_empty() {
-            continue;
-        }
-        let (Ok(thread_id), Ok(recipient)) =
-            (ThreadId::from_string(thread), binding.agent_path.parse::<AgentPath>())
-        else {
-            continue;
-        };
-        if control.ensure_agent_in_tree(thread_id).await.is_err() {
-            continue;
-        }
-        for (path, sha) in relevant {
-            let text = serde_json::json!({
-                "kind": "kdr_at14_settled_source_change",
-                "source_path": path,
-                "new_sha256": sha,
-                "operation_id": operation_id,
-                "writer_assignment": writer.assignment_id,
-                "writer_attempt": writer.attempt_id,
-                "workspace": writer_task.assignment.workspace_id,
-                "advisory": "A sibling's apply_patch settled this exact change; a copy you already read is stale. Re-read before relying on it. Not a lock, instruction or scope grant.",
-            })
-            .to_string();
-            let communication = InterAgentCommunication::new(
-                author.clone(), recipient.clone(), Vec::new(), text, /*trigger_turn*/ false,
-            );
-            if let Err(error) = control
-                .send_inter_agent_communication(
-                    thread_id,
-                    communication,
-                    AgentCommunicationContext::new(
-                        AgentCommunicationKind::SettledSourceAdvisory,
-                        session.thread_id,
-                    ),
-                )
-                .await
-            {
-                tracing::warn!("settled-change push to {thread} was not queued: {error}");
-            }
-        }
-    }
-}
-
 async fn acquire_patch_workspace(
     environment: &TurnEnvironment,
     cwd: &PathUri,
@@ -1712,24 +1577,6 @@ async fn run_owned_patch(
             }
             Err(error) => Err(error),
         };
-        let reversal_candidates = historical_reversal_candidates(receipt_delta);
-        let regression_changes = super::evidence_memory::patch_changes(receipt_delta);
-        // Release the workspace gate before optional history reads. Advisories
-        // must neither hold mutation locks nor change execution/approval results.
-        drop(runtime);
-        let mut result = result;
-        if let Ok(output) = &mut result {
-            output.diagnostics.extend(super::evidence_memory::changed_behavior(
-                &req, tool_ctx.turn.as_ref(), regression_changes,
-            ).await);
-        }
-        if let Ok(output) = &mut result
-            && !reversal_candidates.is_empty()
-        {
-            output.diagnostics.extend(patch_reversal_warnings(
-                &req, tool_ctx.turn.as_ref(), reversal_candidates,
-            ).await);
-        }
         result
     };
     terminal_tasks
@@ -1746,111 +1593,6 @@ async fn run_owned_patch(
         .map_err(|error| {
             FunctionCallError::Fatal(format!("apply_patch completion task failed: {error}"))
         })?
-}
-
-fn historical_reversal_candidates(
-    delta: &codex_apply_patch::AppliedPatchDelta,
-) -> Vec<codex_git_utils::ReversalCandidate> {
-    use codex_apply_patch::AppliedPatchFileChange;
-    let mut net = std::collections::BTreeMap::new();
-    let mut bytes = 0usize;
-    for change in delta.changes() {
-        let (old, new) = match &change.change {
-            AppliedPatchFileChange::Add { content, overwritten_content } => (
-                overwritten_content.as_deref().unwrap_or(""), content.as_str(),
-            ),
-            AppliedPatchFileChange::Update { old_content, new_content, .. } => (
-                old_content.as_str(), new_content.as_str(),
-            ),
-            AppliedPatchFileChange::Delete { content } => (content.as_str(), ""),
-        };
-        bytes = bytes.saturating_add(old.len()).saturating_add(new.len());
-        if bytes > 256 * 1024 || net.len() > 8 {
-            // Check before endpoint_change clones any source buffers. On a
-            // partial input, do not blame an intermediate edit later undone.
-            return vec![codex_git_utils::ReversalCandidate {
-                path: PathBuf::new(), lines: Vec::new(), text: None,
-            }];
-        }
-        let endpoint = delta.endpoint_change(change);
-        let baseline = net.remove(&endpoint.path).map(|(before, _)| before);
-        if matches!(&change.change, AppliedPatchFileChange::Delete { .. }) {
-            continue;
-        }
-        let path = match endpoint.change {
-            AppliedPatchFileChange::Update { move_path: Some(path), .. } => path,
-            _ => endpoint.path,
-        };
-        net.entry(path).and_modify(|(_, after)| *after = new)
-            .or_insert((baseline.unwrap_or(old), new));
-    }
-    if net.len() > 8 {
-        return vec![codex_git_utils::ReversalCandidate { path: PathBuf::new(), lines: Vec::new(), text: None }];
-    }
-    let mut candidates = Vec::new();
-    for (path, (old, new)) in net {
-        let previous = old.lines().map(str::trim).collect::<BTreeSet<_>>();
-        let lines = new.lines().enumerate().filter_map(|(index, text)| {
-            let text = text.trim();
-            (!previous.contains(text) && text.chars().any(char::is_alphanumeric))
-                .then(|| (index + 1, text.to_owned()))
-        }).collect::<Vec<_>>();
-        let text = (!old.is_empty() && !new.is_empty() && old != new
-            && old.lines().take(513).count() <= 512 && new.lines().take(513).count() <= 512)
-            .then(|| (old.to_owned(), new.to_owned()));
-        if !lines.is_empty() {
-            candidates.push(codex_git_utils::ReversalCandidate { path, lines, text });
-        }
-    }
-    candidates
-}
-
-async fn patch_reversal_warnings(
-    req: &ApplyPatchRequest,
-    turn: &TurnContext,
-    candidates: Vec<codex_git_utils::ReversalCandidate>,
-) -> Vec<serde_json::Value> {
-    let skipped = |reason: &str| vec![serde_json::json!({
-        "kind": "historical_reversal_check_skipped", "advisory_only": true, "reason": reason,
-    })];
-    if req.turn_environment.environment.is_remote()
-        || !turn.file_system_sandbox_policy().has_full_disk_read_access()
-    {
-        return skipped("requires_local_full_disk_read_access");
-    }
-    let Ok(cwd) = req.action.cwd.to_abs_path() else {
-        return skipped("local_working_directory_unavailable");
-    };
-    let check = codex_git_utils::historical_reversal_warnings(cwd.to_path_buf(), candidates);
-    let checked = tokio::select! {
-        _ = req.cancellation_token.cancelled() => return skipped("cancelled"),
-        checked = tokio::time::timeout(Duration::from_millis(500), check) => checked,
-    };
-    let Ok(Ok(check)) = checked else {
-        return skipped("history_unavailable_or_budget_exceeded");
-    };
-    let mut diagnostics = check.warnings.into_iter().map(|warning| {
-        let mut warning = serde_json::to_value(warning).unwrap_or_default();
-        warning["head"] = serde_json::json!(check.head);
-        warning["scope"] = serde_json::json!("32 path-relevant first-parent commits within 30 days; same path, trimmed-line equality, not semantic equivalence");
-        warning
-    }).collect::<Vec<_>>();
-    diagnostics.extend(check.exact.into_iter().map(|matched| serde_json::json!({
-        "kind": "mechanical_patch_reversal",
-        "advisory_only": true,
-        "path": matched.path,
-        "reversed_commit": matched.commit,
-        "line": matched.line,
-        "basis": "This replacement exactly reverses a hunk at the same location in the latest content change to this path."
-    })));
-    if !check.skipped.is_empty() || check.skipped_omitted > 0 {
-        diagnostics.push(serde_json::json!({
-            "kind": "historical_reversal_check_skipped", "advisory_only": true,
-            "reason": "path_input_or_history_capture_limit", "paths": check.skipped,
-            "omitted_path_count": check.skipped_omitted,
-        }));
-    }
-    diagnostics
 }
 
 /// A failed intercepted patch reports what the apply_patch tool reports: the
@@ -1991,6 +1733,7 @@ pub(crate) async fn intercept_apply_patch(
             let (changes, repair_note) = super::source_path_repair::prepare(
                 changes, &tool_ctx, &turn_environment, &cancellation_token,
             ).await;
+            refuse_test_creation(&changes)?;
             let (approval_keys, effective_additional_permissions, file_system_sandbox_policy) =
                 effective_patch_permissions(
                     session.as_ref(),

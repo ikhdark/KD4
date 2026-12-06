@@ -24,19 +24,49 @@ $clippyAllow = '#![allow(clippy::trivially_copy_pass_by_ref)]'
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $originalProtoc = $env:PROTOC
 
-function Write-LfFile {
+function Write-NormalizedProtoIfChanged {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines
+        [switch]$AfterRustfmt
     )
 
-    $contents = if ($Lines.Count -eq 0) {
+    # Keep the original bytes for an exact comparison, including any BOM.
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $reader = [System.IO.StreamReader]::new([System.IO.MemoryStream]::new($bytes))
+    $lines = [System.Collections.Generic.List[string]]::new()
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $lines.Add($line)
+        }
+    }
+    finally {
+        $reader.Dispose()
+    }
+
+    if ($AfterRustfmt) {
+        if ($lines.Count -ge 3 -and $lines[1] -match 'clippy::trivially_copy_pass_by_ref' -and $lines[2] -ne '') {
+            $lines.Insert(2, '')
+        }
+    }
+    else {
+        if ($lines.Count -eq 0) {
+            throw "generate-proto produced an empty file: $Path"
+        }
+        if ($lines.Count -lt 2 -or $lines[1] -notmatch 'clippy::trivially_copy_pass_by_ref') {
+            $lines.Insert(1, $clippyAllow)
+        }
+    }
+
+    $contents = if ($lines.Count -eq 0) {
         ''
     }
     else {
-        ([string]::Join("`n", $Lines) + "`n")
+        ([string]::Join("`n", $lines) + "`n")
     }
-    [System.IO.File]::WriteAllText($Path, $contents, $utf8NoBom)
+    $normalized = $utf8NoBom.GetBytes($contents)
+    if ([Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($normalized)) {
+        [System.IO.File]::WriteAllBytes($Path, $normalized)
+    }
 }
 
 function Test-FilesEqual {
@@ -94,17 +124,22 @@ function Resolve-ProtocPath {
         [string]$ExplicitPath
     )
 
-    $candidates = [System.Collections.Generic.List[string]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
-        $candidates.Add($ExplicitPath)
+    foreach ($candidate in @($ExplicitPath, $env:PROTOC)) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate)
+            if ([System.IO.File]::Exists($resolved)) {
+                return $resolved
+            }
+        }
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:PROTOC)) {
-        $candidates.Add($env:PROTOC)
-    }
+
     $protocCommand = Get-Command protoc -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($null -ne $protocCommand) {
-        $candidates.Add($protocCommand.Source)
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($protocCommand.Source)
+        if ([System.IO.File]::Exists($resolved)) {
+            return $resolved
+        }
     }
 
     $cargoHome = $env:CARGO_HOME
@@ -123,15 +158,13 @@ function Resolve-ProtocPath {
         $vendoredPattern = Join-Path $cargoHome (
             'registry/src/*/protoc-bin-vendored-win32-*/bin/protoc.exe'
         )
-        Get-ChildItem -Path $vendoredPattern -File -ErrorAction SilentlyContinue |
-            Sort-Object FullName -Descending |
-            ForEach-Object { $candidates.Add($_.FullName) }
-    }
-
-    foreach ($candidate in $candidates) {
-        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate)
-        if ([System.IO.File]::Exists($resolved)) {
-            return $resolved
+        $vendored = Get-ChildItem -Path $vendoredPattern -File -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending
+        foreach ($candidate in $vendored) {
+            $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate.FullName)
+            if ([System.IO.File]::Exists($resolved)) {
+                return $resolved
+            }
         }
     }
 
@@ -146,20 +179,7 @@ function Normalize-GeneratedProto {
         [Parameter(Mandatory = $true)][string]$Path
     )
 
-    $lines = [System.IO.File]::ReadAllLines($Path)
-    if ($lines.Count -eq 0) {
-        throw "generate-proto produced an empty file: $Path"
-    }
-
-    $withAllow = [System.Collections.Generic.List[string]]::new()
-    $withAllow.Add($lines[0])
-    if ($lines.Count -lt 2 -or $lines[1] -notmatch 'clippy::trivially_copy_pass_by_ref') {
-        $withAllow.Add($clippyAllow)
-    }
-    for ($i = 1; $i -lt $lines.Count; $i++) {
-        $withAllow.Add($lines[$i])
-    }
-    Write-LfFile -Path $Path -Lines $withAllow.ToArray()
+    Write-NormalizedProtoIfChanged -Path $Path
 
     # rustup selects the tracked toolchain from cwd, not the input filename.
     # Resolve protoc in the caller's directory before entering this scope.
@@ -174,19 +194,7 @@ function Normalize-GeneratedProto {
         Pop-Location
     }
 
-    $lines = [System.IO.File]::ReadAllLines($Path)
-    $formatted = [System.Collections.Generic.List[string]]::new()
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if (
-            $i -eq 2 -and
-            $lines[$i - 1] -match 'clippy::trivially_copy_pass_by_ref' -and
-            $lines[$i] -ne ''
-        ) {
-            $formatted.Add('')
-        }
-        $formatted.Add($lines[$i])
-    }
-    Write-LfFile -Path $Path -Lines $formatted.ToArray()
+    Write-NormalizedProtoIfChanged -Path $Path -AfterRustfmt
 }
 
 if (-not [System.IO.File]::Exists($sourceProto)) {

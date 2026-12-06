@@ -358,6 +358,7 @@ def lane_report_lines(
                 max_total_lane_bytes=max_total_lane_bytes,
                 max_total_target_bytes=max_total_target_bytes,
                 size_workers=size_workers,
+                _report_warm_protection=(stale, protected),
             )
         )
     except (

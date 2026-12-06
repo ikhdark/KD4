@@ -32,7 +32,7 @@
       "type": "integer"
     },
     "stderr": {
-      "description": "Buffered stderr capture.\n\nEmpty when stderr was streamed via `command/exec/outputDelta`.",
+      "description": "Buffered stderr capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
       "type": "string"
     },
     "stderrBase64": {
@@ -58,7 +58,7 @@
       ]
     },
     "stdout": {
-      "description": "Buffered stdout capture.\n\nEmpty when stdout was streamed via `command/exec/outputDelta`.",
+      "description": "Buffered stdout capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
       "type": "string"
     },
     "stdoutBase64": {

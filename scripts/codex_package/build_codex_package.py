@@ -10,7 +10,9 @@ import sys
 # package remains importable when this executable is launched from any cwd.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from scripts.build.rust_tool_env import lower_batch_process_priority
 from scripts.codex_package.cli import main
 
 if __name__ == "__main__":
+    lower_batch_process_priority()
     raise SystemExit(main())

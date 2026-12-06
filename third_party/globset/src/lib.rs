@@ -84,9 +84,10 @@ Standard Unix-style glob syntax is supported:
 * `{a,b}` matches `a` or `b` where `a` and `b` are arbitrary glob patterns.
   (N.B. Nesting `{...}` is allowed.)
 * `[ab]` matches `a` or `b` where `a` and `b` are characters. Use
-  `[!ab]` to match any character except for `a` and `b`. Classes containing
-  non-ASCII characters consume a Unicode scalar; ASCII-only classes still
-  match bytes. Case-insensitive matching folds ASCII letters only.
+  `[!ab]` to match any character except for `a` and `b`. `?`, negated classes
+  and classes containing non-ASCII characters consume one character of a
+  UTF-8 path; other classes match one ASCII byte. Case-insensitive matching
+  folds ASCII letters only.
 * `[[:alpha:]]`, `[[:digit:]]`, `[[:space:]]` etc. match POSIX character
   classes using ASCII-only definitions. Supported classes: `alnum`, `alpha`,
   `blank`, `cntrl`, `digit`, `graph`, `lower`, `print`, `punct`, `space`,

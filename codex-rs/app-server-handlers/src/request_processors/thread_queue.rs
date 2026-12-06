@@ -1170,6 +1170,62 @@ impl ThreadQueueRequestProcessor {
         }
     }
 
+    // SQLite is the committed source of truth both after a successful write
+    // and if the writer exits before it can publish. The first observation
+    // deliberately publishes the current revision; a concurrent edit between
+    // subscribing and reading the baseline is never silently skipped.
+    pub(crate) fn start_shared_revision_observer(&self) {
+        let Some(db) = self.state_db.clone() else {
+            return;
+        };
+        let processor = self.clone();
+        self.background_tasks.spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(1));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut gates = HashMap::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = processor.kick_shutdown.cancelled() => return,
+                    _ = timer.tick() => {}
+                }
+                let subscribed = processor.thread_state_manager.subscribed_thread_ids().await;
+                gates.retain(|id, _| subscribed.contains(id));
+                for id in subscribed {
+                    gates.entry(id).or_insert_with(|| processor.publication(id));
+                }
+                if gates.is_empty() {
+                    continue;
+                }
+                let ids: Vec<_> = gates.keys().copied().collect();
+                let poll = async {
+                    let revisions = match db.read_thread_queue_revisions(&ids).await {
+                        Ok(revisions) => revisions,
+                        Err(error) => {
+                            tracing::debug!(%error, "failed to observe shared thread queue revisions");
+                            return;
+                        }
+                    };
+                    for (id, revision) in revisions {
+                        if let Some(gate) = gates.get(&id) {
+                            // Local mutations may commit before their response is queued.
+                            // Do not publish ahead of the local admission owner.
+                            let Ok(_admission) = gate.admission.try_lock() else {
+                                continue;
+                            };
+                            processor.changed(id, revision, Arc::clone(gate)).await;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = processor.kick_shutdown.cancelled() => return,
+                    _ = poll => {}
+                }
+            }
+        });
+    }
+
     fn db(&self) -> Result<&StateDbHandle, JSONRPCErrorError> {
         self.state_db
             .as_ref()
@@ -2871,10 +2927,24 @@ impl ThreadQueueRequestProcessor {
         result
     }
 
-    pub(super) async fn pause_with_result(&self, id: ThreadId) -> Result<(), JSONRPCErrorError> {
-        if self.state_db.is_none() {
-            return Ok(());
+    pub(super) fn pause_with_result(
+        &self,
+        id: ThreadId,
+    ) -> impl std::future::Future<Output = Result<(), JSONRPCErrorError>> + use<> {
+        // Set the fence and start its owner now, not when the RPC polls the wait.
+        let pause = self.state_db.as_ref().map(|_| self.begin_pause(id));
+        async move {
+            match pause {
+                Some(pause) => pause.await,
+                None => Ok(()),
+            }
         }
+    }
+
+    fn begin_pause(
+        &self,
+        id: ThreadId,
+    ) -> impl std::future::Future<Output = Result<(), JSONRPCErrorError>> + use<> {
         // Fence automatic work before the first fallible await, without
         // retiring origins from a newer mutation outside the file lock.
         let generation = Arc::new(());
@@ -2886,20 +2956,25 @@ impl ThreadQueueRequestProcessor {
         }
         let processor = self.clone();
         let owner_generation = Arc::clone(&generation);
-        let owner = self.background_tasks.spawn(async move {
-            let result = processor.pause_owned(id).await;
-            if processor.finish_pause_fence(id, &owner_generation, result.is_ok()) {
-                // An add admitted after empty preflight may have deferred its
-                // kick to this fence. Older origins were retired under lock.
-                processor.kick(id);
+        let owner = self.background_tasks.spawn({
+            let processor = processor.clone();
+            async move {
+                let result = processor.pause_owned(id).await;
+                if processor.finish_pause_fence(id, &owner_generation, result.is_ok()) {
+                    // An add admitted after empty preflight may have deferred its
+                    // kick to this fence. Older origins were retired under lock.
+                    processor.kick(id);
+                }
+                result
             }
-            result
         });
-        match owner.await {
-            Ok(result) => result,
-            Err(error) => {
-                self.finish_pause_fence(id, &generation, false);
-                Err(queue_error(error))
+        async move {
+            match owner.await {
+                Ok(result) => result,
+                Err(error) => {
+                    processor.finish_pause_fence(id, &generation, false);
+                    Err(queue_error(error))
+                }
             }
         }
     }

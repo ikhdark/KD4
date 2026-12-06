@@ -8,4 +8,14 @@ export type ExternalAgentConfigMigrationItem = { itemType: ExternalAgentConfigMi
 /**
  * Null or empty means home-scoped migration; non-empty means repo-scoped migration.
  */
-cwd: string | null, details: MigrationDetails | null, };
+cwd: string | null,
+/**
+ * Import selection or detection metadata for this item's category. Non-empty
+ * lists for another category are rejected on import.
+ *
+ * Plugins and sessions require details and import the listed entries; a
+ * present details object with no matching entries selects none. For other
+ * categories, missing, null, or empty details are valid category-level
+ * selections. Their lists describe detected entries and do not narrow import.
+ */
+details: MigrationDetails | null, };

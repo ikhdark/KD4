@@ -99,6 +99,13 @@ impl InitializeRequestProcessor {
         let opt_out_notification_methods = capabilities
             .opt_out_notification_methods
             .unwrap_or_default();
+        let thread_settings_update_correlation = experimental_api_enabled
+            && !opt_out_notification_methods.iter().any(|method| {
+                matches!(
+                    method.as_str(),
+                    "thread/settings/updated" | "thread/settings/updateRejected"
+                )
+            });
         let ClientInfo {
             name,
             title: _title,
@@ -118,13 +125,12 @@ impl InitializeRequestProcessor {
         // canceled initializer must never expose an initialized connection with
         // stale request eligibility. Failed initialization is still not ready.
         self.outgoing
-            .set_connection_openai_form_elicitation(
+            .set_connection_capabilities(
                 connection_id,
+                experimental_api_enabled,
                 supports_openai_form_elicitation,
+                file_change_effects,
             )
-            .await;
-        self.outgoing
-            .set_connection_file_change_effects(connection_id, file_change_effects)
             .await;
         let unknown_opt_out_positions: Vec<_> = opt_out_notification_methods
             .iter()
@@ -220,6 +226,8 @@ impl InitializeRequestProcessor {
             runtime_info: Some(crate::runtime_provenance::current()),
             server_capabilities: Some(codex_app_server_protocol_types::ServerCapabilities {
                 enabled_features: enabled_features.clone(),
+                thread_settings_update_correlation: thread_settings_update_correlation.then_some(true),
+                turn_start_cancellation: Some(true),
                 diagnostics: Some(codex_app_server_protocol_types::ServerDiagnosticCapabilities {
                     schema_version: 1,
                     client_output_method: "diagnostics/clientOutput".into(),

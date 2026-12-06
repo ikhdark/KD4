@@ -13,6 +13,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use codex_app_server_protocol_types::ToolRequestUserInputAnswer;
+use codex_app_server_protocol_types::ToolRequestUserInputOption;
 use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use codex_app_server_protocol_types::ToolRequestUserInputResponse;
 use crossterm::event;
@@ -197,6 +198,42 @@ fn validate(params: &ToolRequestUserInputParams) -> Result<()> {
     Ok(())
 }
 
+fn displayed_answer(
+    options: &[ToolRequestUserInputOption],
+    selection: &str,
+    allow_other: bool,
+) -> Option<ToolRequestUserInputAnswer> {
+    if allow_other && selection.eq_ignore_ascii_case("o") {
+        return None;
+    }
+    let numbered = selection
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| options.get(index).map(|option| (index, option)));
+    let (index, option) = numbered.or_else(|| {
+        let mut matching = options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| option.label.eq_ignore_ascii_case(selection));
+        let choice = matching.next()?;
+        // Ambiguous labels do not prove which choice the user made. Ask for
+        // its number instead of silently choosing an index.
+        matching.next().is_none().then_some(choice)
+    })?;
+    Some(ToolRequestUserInputAnswer {
+        answers: vec![option.label.clone()],
+        selected_option_index: Some(u32::try_from(index).ok()?),
+    })
+}
+
+fn free_form_answer(text: &str) -> ToolRequestUserInputAnswer {
+    ToolRequestUserInputAnswer {
+        answers: vec![format!("user_note: {text}")],
+        selected_option_index: None,
+    }
+}
+
 fn prompt_for_answers(
     output: &mut impl Write,
     params: &ToolRequestUserInputParams,
@@ -216,7 +253,7 @@ fn prompt_for_answers(
             .options
             .as_deref()
             .filter(|options| !options.is_empty());
-        let answer_values = if let Some(options) = options {
+        let answer = if let Some(options) = options {
             for (index, option) in options.iter().enumerate() {
                 write!(
                     output,
@@ -242,10 +279,8 @@ fn prompt_for_answers(
                 let line = input.read_line(output).context("read request_user_input selection")?;
                 let selection = line.trim();
 
-                if let Ok(index) = selection.parse::<usize>()
-                    && let Some(option) = index.checked_sub(1).and_then(|index| options.get(index))
-                {
-                    break vec![option.label.clone()];
+                if let Some(answer) = displayed_answer(options, selection, question.is_other) {
+                    break answer;
                 }
 
                 // Reserve the advertised token only when free-form Other is
@@ -257,13 +292,8 @@ fn prompt_for_answers(
                     let note = input.read_line(output).context("read request_user_input free-form answer")?;
                     let answer = note.trim();
                     if !answer.is_empty() {
-                        break vec![format!("user_note: {answer}")];
+                        break free_form_answer(answer);
                     }
-                } else if let Some(option) = options
-                    .iter()
-                    .find(|option| option.label.eq_ignore_ascii_case(selection))
-                {
-                    break vec![option.label.clone()];
                 }
 
                 output.write_all(b"Invalid selection; try again.\r\n")?;
@@ -277,19 +307,13 @@ fn prompt_for_answers(
                 let line = input.read_line(output).context("read request_user_input answer")?;
                 let answer = line.trim();
                 if !answer.is_empty() {
-                    break vec![format!("user_note: {answer}")];
+                    break free_form_answer(answer);
                 }
                 output.write_all(b"Answer cannot be empty; try again.\r\n")?;
             }
         };
 
-        answers.insert(
-            question.id.clone(),
-            ToolRequestUserInputAnswer {
-                answers: answer_values,
-                selected_option_index: None,
-            },
-        );
+        answers.insert(question.id.clone(), answer);
     }
 
     Ok(ToolRequestUserInputResponse {
@@ -297,5 +321,52 @@ fn prompt_for_answers(
         answers,
         interrupted: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn option(label: &str) -> ToolRequestUserInputOption {
+        ToolRequestUserInputOption {
+            label: label.to_string(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn sends_displayed_choice_index_on_the_wire() {
+        let options = [option("First"), option("Second"), option("Dismiss picker")];
+        for selection in ["2", "sEcOnD"] {
+            assert_eq!(
+                serde_json::to_value(displayed_answer(&options, selection, false)).unwrap(),
+                json!({"answers": ["Second"], "selectedOptionIndex": 1}),
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(displayed_answer(&options, "3", false)).unwrap(),
+            json!({"answers": ["Dismiss picker"], "selectedOptionIndex": 2}),
+        );
+    }
+
+    #[test]
+    fn free_form_and_ambiguous_labels_do_not_claim_a_choice_index() {
+        let options = [option("Same"), option("same"), option("O")];
+        assert!(displayed_answer(&options, "same", false).is_none());
+        assert_eq!(
+            displayed_answer(&options, "2", false).unwrap().selected_option_index,
+            Some(1),
+        );
+        assert!(displayed_answer(&options, "o", true).is_none());
+        assert_eq!(
+            displayed_answer(&options, "o", false).unwrap().selected_option_index,
+            Some(2),
+        );
+        assert_eq!(
+            serde_json::to_value(free_form_answer("Same")).unwrap(),
+            json!({"answers": ["user_note: Same"]}),
+        );
+    }
 }
 

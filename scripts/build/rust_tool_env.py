@@ -23,6 +23,57 @@ _SCOOP_LLVM_LLD_LINK = Path("apps/llvm/current/bin/lld-link.exe")
 CORE_BUILD_PACKAGES = ("codex-core",)
 
 
+# CreateProcess accepts at most one process priority class. Keep an explicit caller choice.
+def batch_creation_flags(flags: int = 0) -> int:
+    if os.name != "nt":
+        return flags
+    classes = (
+        subprocess.IDLE_PRIORITY_CLASS | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        | subprocess.NORMAL_PRIORITY_CLASS | subprocess.ABOVE_NORMAL_PRIORITY_CLASS
+        | subprocess.HIGH_PRIORITY_CLASS | subprocess.REALTIME_PRIORITY_CLASS
+    )
+    return flags if flags & classes else flags | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+
+
+def lower_batch_process_priority() -> None:
+    """Set priority in the real Python entrypoint, after any venv redirector."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = ()
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.SetPriorityClass.restype = wintypes.BOOL
+    if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), subprocess.BELOW_NORMAL_PRIORITY_CLASS):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def compiler_creation_flags(
+    command: Sequence[str], cargo_subcommand_index: Callable[[Sequence[str]], int | None], flags: int = 0,
+) -> int:
+    """Apply background priority only to finite compilation, not cargo run/watch."""
+    if os.name != "nt" or not command:
+        return flags
+    tool = 0
+    if Path(command[0]).stem.casefold() == "rustup" and len(command) > 1 and command[1] == "run":
+        tool = 4 if len(command) > 2 and command[2] == "--install" else 3
+    if tool >= len(command):
+        return flags
+    program = Path(command[tool]).stem.casefold()
+    if program in {"rustc", "rustdoc"}:
+        return batch_creation_flags(flags)
+    if program == "cargo":
+        index = cargo_subcommand_index(command[tool:])
+        if index is not None and command[tool + index] in {
+            "build", "b", "check", "c", "clippy", "doc", "d", "rustc", "rustdoc",
+        }:
+            return batch_creation_flags(flags)
+    return flags
+
+
 def direct_compiler_env(env: Mapping[str, str]) -> dict[str, str]:
     """Keep managed compilation independent of the shared sccache daemon."""
     updates: dict[str, str] = {}

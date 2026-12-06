@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import importlib
 import importlib.metadata
@@ -76,14 +77,26 @@ def ensure_runtime_package_installed(
     requested_version = pinned_runtime_version()
     normalized_requested = _normalized_package_version(requested_version)
     same_interpreter = _is_current_interpreter(python_executable)
-    if install_target is None:
-        installed = _installed_runtime(python_executable, deadline, same_interpreter)
-        if installed and _normalized_package_version(installed[0]) == normalized_requested:
-            if same_interpreter:
-                _require_current_runtime_origin(installed[1])
-            return requested_version
-
     platform_tag = platform_wheel_tag(python_executable, deadline=deadline)
+    integrity = _runtime_integrity(sdk_python_dir)
+    try:
+        expected = integrity.read_pin(
+            _runtime_pin_path(sdk_python_dir, integrity.PIN_FILENAME),
+            platform_tag, version=normalized_requested,
+        )
+    except (ValueError, OSError) as exc:
+        raise RuntimeSetupError(str(exc)) from exc
+    installed = (
+        _installed_runtime(python_executable, deadline, same_interpreter)
+        if install_target is None else None
+    )
+    matches_version = (
+        installed is not None and _normalized_package_version(installed[0]) == normalized_requested
+    )
+    if installed is not None and matches_version and expected is not None:
+        _verify_installed_runtime(integrity, installed[1], expected, same_interpreter)
+        return requested_version
+
     with tempfile.TemporaryDirectory(prefix="codex-python-runtime-") as temp_root_str:
         temp_root = Path(temp_root_str)
         archive_path = _download_release_archive(
@@ -96,6 +109,16 @@ def ensure_runtime_package_installed(
             temp_root / "runtime-stage",
             platform_tag=platform_tag,
         )
+        staged_payload = staged_runtime_dir / "src" / "codex_cli_bin"
+        if expected is None:
+            # An older SDK cannot prove a same-version installation by metadata.
+            # Derive a temporary pin from the verified official release instead.
+            expected = integrity.runtime_inventory(staged_payload)
+        else:
+            _verify_installed_runtime(integrity, staged_payload / "__init__.py", expected, False)
+        if installed is not None and matches_version:
+            _verify_installed_runtime(integrity, installed[1], expected, same_interpreter)
+            return requested_version
         _install_runtime_package(
             python_executable,
             staged_runtime_dir,
@@ -106,21 +129,62 @@ def ensure_runtime_package_installed(
         )
 
     if install_target is not None:
-        return requested_version
-
-    if same_interpreter:
-        importlib.invalidate_caches()
-
-    installed = _installed_runtime(python_executable, deadline, same_interpreter)
+        distributions = tuple(
+            importlib.metadata.distributions(name=PACKAGE_NAME, path=[str(install_target)])
+        )
+        version = distributions[0].version if len(distributions) == 1 else None
+        origin = install_target / "codex_cli_bin" / "__init__.py"
+        installed = (version, origin) if version and origin.is_file() else None
+        install_location = str(install_target)
+    else:
+        if same_interpreter:
+            importlib.invalidate_caches()
+        installed = _installed_runtime(python_executable, deadline, same_interpreter)
+        install_location = str(python_executable)
     if installed is None or _normalized_package_version(installed[0]) != normalized_requested:
         installed_version = installed[0] if installed else None
         raise RuntimeSetupError(
-            f"Expected {PACKAGE_NAME} {requested_version} in {python_executable}, "
+            f"Expected {PACKAGE_NAME} {requested_version} in {install_location}, "
             f"but found {installed_version!r} after installation."
         )
-    if same_interpreter:
-        _require_current_runtime_origin(installed[1])
+    _verify_installed_runtime(
+        integrity, installed[1], expected, same_interpreter and install_target is None
+    )
     return requested_version
+
+
+def _runtime_integrity(sdk_python_dir: Path) -> ModuleType:
+    path = sdk_python_dir / "src" / "openai_codex" / "_runtime_integrity.py"
+    if not path.is_file():
+        path = Path(importlib.metadata.distribution(SDK_PACKAGE_NAME).locate_file(
+            "openai_codex/_runtime_integrity.py"
+        ))
+    spec = importlib.util.spec_from_file_location("_runtime_integrity", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeSetupError(f"Cannot load runtime digest verifier at {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _runtime_pin_path(sdk_python_dir: Path, name: str) -> Path:
+    source = sdk_python_dir / "src" / "openai_codex"
+    if source.is_dir():
+        return source / name
+    return Path(importlib.metadata.distribution(SDK_PACKAGE_NAME).locate_file(f"openai_codex/{name}"))
+
+
+def _verify_installed_runtime(
+    integrity: ModuleType, origin: Path, expected: dict[str, str], same_interpreter: bool,
+) -> None:
+    try:
+        integrity.verify_runtime(origin.parent, expected)
+    except (ValueError, OSError) as exc:
+        raise RuntimeSetupError(
+            f"{exc}. Reinstall the matching KD4 runtime in the selected environment."
+        ) from exc
+    if same_interpreter:
+        _require_current_runtime_origin(origin)
 
 
 def platform_asset_name() -> str:
@@ -182,12 +246,18 @@ def _installed_runtime(
         "try:\n"
         f"    dist = importlib.metadata.distribution({PACKAGE_NAME!r})\n"
         "    spec = importlib.util.find_spec('codex_cli_bin')\n"
-        "    origin = Path(dist.locate_file('codex_cli_bin/__init__.py')).resolve()\n"
-        "    if spec is None or spec.origin is None or Path(spec.origin).resolve() != origin:\n"
+        "    if spec is None or spec.origin is None:\n"
         "        sys.exit(1)\n"
-        "    from codex_cli_bin import bundled_codex_path\n"
-        "    bundled_codex_path()\n"
-        "    print(json.dumps({'version': dist.version, 'origin': str(origin)}))\n"
+        "    origin = Path(spec.origin).absolute()\n"
+        "    if origin.resolve() != Path(dist.locate_file('codex_cli_bin/__init__.py')).resolve():\n"
+        "        sys.exit(1)\n"
+        "    required = ('bin/codex.exe', 'codex-package.json')\n"
+        "    if not all((origin.parent / name).is_file() for name in required):\n"
+        "        sys.exit(1)\n"
+        "    version = dist.version\n"
+        "    if not version:\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps({'version': version, 'origin': str(origin)}))\n"
         "except Exception:\n"
         "    sys.exit(1)\n"
     )
@@ -216,7 +286,7 @@ def _require_current_runtime_origin(expected: Path) -> None:
         spec = importlib.util.find_spec("codex_cli_bin")
     except ValueError:
         spec = None
-    if spec is None or spec.origin is None or Path(spec.origin).resolve() != expected:
+    if spec is None or spec.origin is None or Path(spec.origin).resolve() != expected.resolve():
         raise RuntimeSetupError(
             f"This process does not resolve {PACKAGE_NAME} from {expected}. "
             "Remove the conflicting import path or restart in the selected Python environment."
@@ -246,64 +316,103 @@ def _release_metadata(version: str, destination: Path, deadline: float) -> dict[
     return metadata
 
 
+def _required_release_asset(
+    version: str, temp_root: Path, asset_name: str, deadline: float, sdk_python_dir: Path
+) -> tuple[dict[str, object], str]:
+    release_tag = _release_tag(version)
+    try:
+        metadata = _release_metadata(version, temp_root / "release.json", deadline)
+    except RuntimeSetupError:
+        gh = shutil.which("gh")
+        if gh is None:
+            raise
+        result = _run_bounded(
+            [
+                gh,
+                "api",
+                "--hostname",
+                "github.com",
+                f"repos/{REPO_SLUG}/releases/tags/{release_tag}",
+            ],
+            f"resolve release metadata for {release_tag} with gh",
+            _METADATA_TIMEOUT,
+            deadline,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+            owner=_checkout_process_owner(sdk_python_dir),
+        )
+        try:
+            metadata = json.loads(result.stdout)
+        except ValueError as exc:
+            raise RuntimeSetupError(f"gh returned unreadable metadata for {release_tag}.") from exc
+    assets = metadata.get("assets") if isinstance(metadata, dict) else None
+    if not isinstance(assets, list):
+        raise RuntimeSetupError(f"Release {release_tag} returned malformed assets metadata.")
+    candidates = [
+        asset for asset in assets if isinstance(asset, dict) and asset.get("name") == asset_name
+    ]
+    if len(candidates) != 1:
+        raise RuntimeSetupError(f"Expected one asset named {asset_name} in release {release_tag}.")
+    asset = candidates[0]
+    digest = asset.get("digest")
+    match = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest) if isinstance(digest, str) else None
+    if match is None:
+        raise RuntimeSetupError(f"Could not find SHA-256 digest for release asset {asset_name}.")
+    return asset, match[1].lower()
+
+
+def _verify_archive_digest(path: Path, expected: str) -> None:
+    try:
+        with path.open("rb") as stream:
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise RuntimeSetupError(f"Unable to read downloaded release asset {path.name}.") from exc
+    if digest.hexdigest() != expected:
+        raise RuntimeSetupError(f"SHA-256 mismatch for downloaded release asset {path.name}.")
+
+
 def _download_release_archive(
     version: str, temp_root: Path, asset_name: str, deadline: float, sdk_python_dir: Path
 ) -> Path:
     archive_path = temp_root / asset_name
     partial_path = temp_root / f"{asset_name}.part"
     release_tag = _release_tag(version)
+    asset, expected = _required_release_asset(version, temp_root, asset_name, deadline, sdk_python_dir)
     failures = []
+
+    def fetch(url: str, accept: str, token: bool, action: str) -> Path:
+        result = _fetch_release_url(
+            url, partial_path, accept, token, action, _DOWNLOAD_TIMEOUT, deadline
+        )
+        _require_command_success(result, action)
+        _verify_archive_digest(partial_path, expected)
+        partial_path.replace(archive_path)
+        return archive_path
 
     browser_download_url = (
         f"https://github.com/{REPO_SLUG}/releases/download/{release_tag}/{asset_name}"
     )
     try:
-        action = f"download {release_tag} asset {asset_name} from GitHub"
-        result = _fetch_release_url(
-            browser_download_url, partial_path, "", False, action, _DOWNLOAD_TIMEOUT, deadline
+        return fetch(
+            browser_download_url, "", False, f"download {release_tag} asset {asset_name} from GitHub"
         )
-        _require_command_success(result, action)
     except RuntimeSetupError as exc:
         failures.append(str(exc))
-    else:
-        partial_path.replace(archive_path)
-        return archive_path
 
-    try:
-        metadata = _release_metadata(version, temp_root / "release.json", deadline)
-        assets = metadata.get("assets")
-        if not isinstance(assets, list):
-            raise RuntimeSetupError(f"Release {release_tag} returned malformed assets metadata.")
-        asset = next(
-            (item for item in assets if isinstance(item, dict) and item.get("name") == asset_name),
-            None,
-        )
-        if asset is None:
-            raise RuntimeSetupError(
-                f"Release {release_tag} does not contain asset {asset_name} for this platform."
-            )
-
-        if _github_token() is not None:
+    if _github_token() is not None:
+        try:
             asset_id = asset.get("id")
             if type(asset_id) is not int or asset_id <= 0:
                 raise RuntimeSetupError(f"Release {release_tag} returned an invalid asset ID.")
             # Construct the API URL; never send a token to a URL from metadata.
             api_url = f"https://api.github.com/repos/{REPO_SLUG}/releases/assets/{asset_id}"
-            action = f"download {release_tag} asset {asset_name} through the GitHub API"
-            result = _fetch_release_url(
-                api_url,
-                partial_path,
-                "application/octet-stream",
-                True,
-                action,
-                _DOWNLOAD_TIMEOUT,
-                deadline,
+            return fetch(
+                api_url, "application/octet-stream", True,
+                f"download {release_tag} asset {asset_name} through the GitHub API",
             )
-            _require_command_success(result, action)
-            partial_path.replace(archive_path)
-            return archive_path
-    except RuntimeSetupError as exc:
-        failures.append(str(exc))
+        except RuntimeSetupError as exc:
+            failures.append(str(exc))
 
     gh = shutil.which("gh")
     if gh is None:
@@ -329,8 +438,7 @@ def _download_release_archive(
                 env={**os.environ, "GH_PROMPT_DISABLED": "1"},
                 owner=_checkout_process_owner(sdk_python_dir),
             )
-            if not archive_path.is_file():
-                raise RuntimeSetupError(f"gh did not produce the expected {asset_name}.")
+            _verify_archive_digest(archive_path, expected)
             return archive_path
         except RuntimeSetupError as exc:
             failures.append(str(exc))

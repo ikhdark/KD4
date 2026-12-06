@@ -1,7 +1,10 @@
 //! JSON schema normalization, experimental filtering, and canonical serialization.
 
+use super::EXPERIMENTAL_LOGIN_ACCOUNT_TAGS;
 use super::GeneratedSchema;
 use super::JSON_V1_ALLOWLIST;
+use super::LOGIN_ACCOUNT_PARAMS;
+use super::LOGIN_ACCOUNT_TAG;
 use super::ensure_dir;
 use super::generate_json_schema;
 use anyhow::Context;
@@ -171,7 +174,24 @@ fn filter_experimental_fields_in_root(
         }
         remove_property_from_schema(schema, field.field_name);
     }
+    filter_experimental_login_variants(&title, schema);
     describe_stable_sandbox(&title, schema);
+}
+
+fn filter_experimental_login_variants(name: &str, schema: &mut Value) {
+    if !definition_matches_type(name, LOGIN_ACCOUNT_PARAMS) {
+        return;
+    }
+    for keyword in ["oneOf", "anyOf"] {
+        if let Some(arms) = schema.get_mut(keyword).and_then(Value::as_array_mut) {
+            retain_method_union_arms(arms, |arm| {
+                arm.get("properties")
+                    .and_then(|properties| properties.get(LOGIN_ACCOUNT_TAG))
+                    .and_then(string_literal)
+                    .is_none_or(|tag| !EXPERIMENTAL_LOGIN_ACCOUNT_TAGS.contains(&tag))
+            });
+        }
+    }
 }
 
 fn describe_stable_sandbox(name: &str, schema: &mut Value) {
@@ -213,6 +233,7 @@ fn filter_experimental_fields_in_definitions_map(
             }
             remove_property_from_schema(def_schema, field.field_name);
         }
+        filter_experimental_login_variants(def_name, def_schema);
         describe_stable_sandbox(def_name, def_schema);
     }
 }

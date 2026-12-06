@@ -95,6 +95,11 @@ export class CodexExec {
 
   async *run(args: CodexExecArgs): AsyncGenerator<string> {
     throwIfAborted(args.signal);
+    if (args.approvalPolicy !== undefined && args.approvalPolicy !== "never") {
+      throw new Error(
+        'KD4 headless exec does not support interactive approvals; use approvalPolicy: "never" or omit it.',
+      );
+    }
     // thread.ts consumes item.progress for streaming and for partial text on failure.
     const commandArgs: string[] = ["exec", "--experimental-json", "--json-progress"];
 
@@ -112,7 +117,7 @@ export class CodexExec {
     }
 
     if (args.model) {
-      commandArgs.push("--model", args.model);
+      appendCliValue(commandArgs, "--model", args.model);
     }
 
     if (args.sandboxMode) {
@@ -120,12 +125,12 @@ export class CodexExec {
     }
 
     if (args.workingDirectory) {
-      commandArgs.push("--cd", args.workingDirectory);
+      appendCliValue(commandArgs, "--cd", args.workingDirectory);
     }
 
     if (args.additionalDirectories?.length) {
       for (const dir of args.additionalDirectories) {
-        commandArgs.push("--add-dir", dir);
+        appendCliValue(commandArgs, "--add-dir", dir);
       }
     }
 
@@ -134,7 +139,7 @@ export class CodexExec {
     }
 
     if (args.outputSchemaFile) {
-      commandArgs.push("--output-schema", args.outputSchemaFile);
+      appendCliValue(commandArgs, "--output-schema", args.outputSchemaFile);
     }
     if (args.allowNoProse === true) {
       commandArgs.push("--allow-no-prose");
@@ -173,14 +178,18 @@ export class CodexExec {
       if (typeof args.threadId !== "string" || args.threadId.trim().length === 0) {
         throw new Error("A nonblank thread ID is required to resume a conversation");
       }
-      commandArgs.push("resume", args.threadId);
+      commandArgs.push("resume");
     }
 
     if (args.images?.length) {
       for (const image of args.images) {
-        commandArgs.push("--image-path", image);
+        appendCliValue(commandArgs, "--image-path", image);
       }
     }
+
+    // Resume accepts an opaque name as well as a UUID. Keep names such as
+    // "--last" positional so they cannot select a different session.
+    if (args.threadId != null) commandArgs.push("--", args.threadId);
 
     const env: Record<string, string> = {};
     if (this.envOverride) {
@@ -192,8 +201,9 @@ export class CodexExec {
         }
       }
     }
-    if (!env[INTERNAL_ORIGINATOR_ENV]) {
-      env[INTERNAL_ORIGINATOR_ENV] = TYPESCRIPT_SDK_ORIGINATOR;
+    const originatorKey = childEnvKey(env, INTERNAL_ORIGINATOR_ENV);
+    if (!env[originatorKey]) {
+      env[originatorKey] = TYPESCRIPT_SDK_ORIGINATOR;
     }
     if (args.apiKey) {
       env.CODEX_API_KEY = args.apiKey;
@@ -219,26 +229,42 @@ export class CodexExec {
     const rl = readline.createInterface({ input: stdout, crlfDelay: Infinity });
     let stdoutClosed = false;
     let stdoutDrainStopped = false;
+    let waitingForStdout = false;
+    let stdoutDrainRemaining = STDOUT_DRAIN_GRACE_MS;
+    let stdoutDrainStarted = 0;
     let stdoutDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    const pauseStdoutDrain = () => {
+      if (stdoutDrainTimer === undefined) return;
+      clearTimeout(stdoutDrainTimer);
+      stdoutDrainTimer = undefined;
+      stdoutDrainRemaining -= performance.now() - stdoutDrainStarted;
+    };
+    const startStdoutDrain = () => {
+      // Readline may pause the pipe at its high-water mark while the consumer
+      // holds a yielded event. That pause is not an inherited/stalled pipe.
+      if (!processExited || !waitingForStdout || stdoutClosed || stdoutDrainTimer !== undefined) {
+        return;
+      }
+      stdoutDrainStarted = performance.now();
+      stdoutDrainTimer = setTimeout(() => {
+        stdoutDrainStopped = true;
+        closeReader();
+      }, Math.max(stdoutDrainRemaining, 0));
+    };
     const closeReader = () => {
       if (!stdoutClosed) rl.close();
       stdout.destroy();
     };
     rl.once("close", () => {
       stdoutClosed = true;
-      clearTimeout(stdoutDrainTimer);
+      pauseStdoutDrain();
     });
 
     const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolve) => {
         child.once("exit", (code, signal) => {
           processExited = true;
-          if (!stdoutClosed) {
-            stdoutDrainTimer = setTimeout(() => {
-              stdoutDrainStopped = true;
-              closeReader();
-            }, STDOUT_DRAIN_GRACE_MS);
-          }
+          startStdoutDrain();
           resolve({ code, signal });
         });
       },
@@ -249,7 +275,7 @@ export class CodexExec {
     });
     const stop = () => {
       interruptWait();
-      clearTimeout(stdoutDrainTimer);
+      pauseStdoutDrain();
       closeReader();
       // Start independently of iteration, including when the consumer is paused
       // at yield. Defer the body so a synchronous kill error cannot reenter it.
@@ -310,10 +336,26 @@ export class CodexExec {
       throwIfStopped();
       stdin.end(args.input);
       if (!stdoutClosed) {
-        for await (const line of rl) {
-          throwIfStopped();
-          yield line as string;
-          throwIfStopped();
+        const lines = rl[Symbol.asyncIterator]();
+        try {
+          while (true) {
+            waitingForStdout = true;
+            startStdoutDrain();
+            const line = await lines.next();
+            pauseStdoutDrain();
+            waitingForStdout = false;
+            throwIfStopped();
+            if (line.done) break;
+            yield line.value as string;
+            throwIfStopped();
+          }
+        } finally {
+          try {
+            await lines.return?.();
+          } finally {
+            pauseStdoutDrain();
+            waitingForStdout = false;
+          }
         }
       }
 
@@ -345,6 +387,12 @@ export class CodexExec {
     }
     throwIfAborted(args.signal);
   }
+}
+
+function appendCliValue(args: string[], flag: string, value: string): void {
+  // A separate dash-leading value would be parsed as another option.
+  if (value.startsWith("-")) args.push(`${flag}=${value}`);
+  else args.push(flag, value);
 }
 
 function abortError(signal?: AbortSignal): Error {
@@ -634,7 +682,7 @@ function existingDirs(...dirs: string[]): string[] {
 
 export function prependPathDirs(env: Record<string, string>, pathDirs: string[]): void {
   const windows = process.platform === "win32";
-  const pathKey = windows ? pathEnvKey(env) : "PATH";
+  const pathKey = childEnvKey(env, "PATH");
   if (windows) {
     for (const key of Object.keys(env)) {
       if (key.toLowerCase() === "path" && key !== pathKey) delete env[key];
@@ -648,9 +696,11 @@ export function prependPathDirs(env: Record<string, string>, pathDirs: string[])
   env[pathKey] = [...prepend, ...existingEntries].join(path.delimiter);
 }
 
-function pathEnvKey(env: Record<string, string>): string {
-  const matchingKeys = Object.keys(env).filter((key) => key.toLowerCase() === "path");
-  return matchingKeys.includes("Path") ? "Path" : (matchingKeys.at(-1) ?? "PATH");
+function childEnvKey(env: Record<string, string>, name: string): string {
+  // Match Node's Windows child-process environment deduplication. Updating a
+  // different spelling may leave a caller override shadowed by an earlier key.
+  if (process.platform !== "win32") return name;
+  return Object.keys(env).sort().find((key) => key.toUpperCase() === name) ?? name;
 }
 
 function isFile(filePath: string): boolean {

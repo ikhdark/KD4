@@ -20,6 +20,7 @@ start: number,
  */
 len: number,
 /**
- * Refuse a file revision different from a preceding range response.
+ * Refuse a weak metadata revision different from a preceding range response.
+ * Matching revisions do not bind the ranges to one content version.
  */
 expectedRevision?: string, };

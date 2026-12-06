@@ -3226,7 +3226,7 @@
       ]
     },
     "ValidationMode": {
-      "description": "Serialized identity of the fixed Full .5 validation policy, which permits correctness verification, including tests and controlled fault injection.",
+      "description": "Serialized identity of the fixed Full .5 validation policy.",
       "enum": [
         "full.5"
       ],

@@ -26,10 +26,35 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct PlanHandler;
 
+#[derive(Default)]
+struct DirectInventorySelection {
+    required: BTreeSet<String>,
+    dispositions: BTreeSet<String>,
+}
+
+impl DirectInventorySelection {
+    fn from_request(inventory: &serde_json::Map<String, JsonValue>) -> Self {
+        let ids = |key: &str| {
+            inventory
+                .get(key)
+                .and_then(JsonValue::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get("id").and_then(JsonValue::as_str))
+                .map(str::to_owned)
+                .collect()
+        };
+        Self {
+            required: ids("required"),
+            dispositions: ids("dispositions"),
+        }
+    }
+}
+
 pub struct PlanToolOutput {
     status_receipt: Option<JsonValue>,
     full_v1: bool,
-    direct_inventory_summary: Option<BTreeSet<String>>,
+    direct_inventory_summary: Option<DirectInventorySelection>,
     current_plan: UpdatePlanArgs,
     effect: PlanUpdateEffect,
     revision: String,
@@ -43,7 +68,7 @@ const MAX_WORKER_PROOFS: usize = codex_agent_task_store::LocalAgentTaskStore::MA
 const VALIDATION_RECEIPT_CONCURRENCY: usize = 2;
 
 impl PlanToolOutput {
-    fn response_result(&self, direct_inventory_summary: Option<&BTreeSet<String>>) -> JsonValue {
+    fn response_result(&self, direct_inventory_summary: Option<&DirectInventorySelection>) -> JsonValue {
         if let Some(receipt) = &self.status_receipt {
             return receipt.clone();
         }
@@ -62,20 +87,14 @@ impl PlanToolOutput {
                 fields.insert("step_revisions".into(), serde_json::json!(step_revisions));
             }
             fields.insert("pinned_requirements".into(), serde_json::json!(self.lineage.pinned_requirements()));
-            let mut inventory = self.lineage.inventory();
-            if let Some(requested_ids) = direct_inventory_summary {
-                // Status updates are also used to recover coverage added by
-                // host delegation since the caller's last observed revision.
-                // Preserve that path's complete inventory, not just its IDs.
-                let delegation_status = requested_ids.is_empty()
-                    && inventory.keys().any(|id| id.starts_with("host-delegation-"));
-                if !delegation_status {
-                    let full_len = inventory.len();
-                    inventory.retain(|id, _| requested_ids.contains(*id));
-                    if inventory.len() != full_len {
-                        fields.insert("receipt".into(), serde_json::json!("summary_v1"));
-                    }
-                }
+            let (inventory, omitted) = match direct_inventory_summary {
+                Some(requested) => self
+                    .lineage
+                    .direct_inventory(&requested.required, &requested.dispositions),
+                None => (self.lineage.inventory(), false),
+            };
+            if omitted {
+                fields.insert("receipt".into(), serde_json::json!("summary_v1"));
             }
             if !inventory.is_empty() {
                 fields.insert("inventory".into(), serde_json::json!(inventory));
@@ -249,17 +268,9 @@ impl PlanHandler {
         // These IDs only select output after the store validates and stages it.
         let direct_inventory_summary = if receipt.is_none() && source == ToolCallSource::Direct {
             if let Some(inventory) = arguments.get("inventory").and_then(JsonValue::as_object) {
-                Some(
-                    ["required", "dispositions"]
-                        .into_iter()
-                        .filter_map(|key| inventory.get(key).and_then(JsonValue::as_array))
-                        .flatten()
-                        .filter_map(|row| row.get("id").and_then(JsonValue::as_str))
-                        .map(str::to_owned)
-                        .collect(),
-                )
+                Some(DirectInventorySelection::from_request(inventory))
             } else if arguments.get("set").is_some_and(JsonValue::is_array) {
-                Some(BTreeSet::new())
+                Some(DirectInventorySelection::default())
             } else {
                 None
             }
@@ -582,3 +593,189 @@ impl CoreToolRuntime for PlanHandler {
     }
 }
 
+
+#[cfg(test)]
+mod audit_plan_projection_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn inventory_fixture(ids: &[&str]) -> PlanToolOutput {
+        // Use the durable representation so legacy external IDs and native
+        // delegation rows cannot accidentally be registered by a model write.
+        let mut requirements = ids
+            .iter()
+            .map(|id| {
+                let item = if *id == "active" {
+                    serde_json::json!({"validation_argv": ["inspect", "π.rs"]})
+                } else {
+                    serde_json::json!({
+                        "disposition": {"status": "no_defect", "evidence": "exact \"evidence\""}
+                    })
+                };
+                (
+                    format!("inventory:{id}"),
+                    serde_json::json!({
+                        "text": format!("exact text for {id}"),
+                        "status": if *id == "active" { "pending" } else { "completed" },
+                        "inventory": item,
+                    }),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for key in ["inventory:legacy", "inventory:host-delegation-not-inventory"] {
+            requirements.insert(
+                key.into(),
+                serde_json::json!({
+                    "text": "a non-inventory legacy row under the qualified key",
+                    "status": "completed",
+                }),
+            );
+        }
+        let lineage =
+            serde_json::from_value(serde_json::json!({"requirements": requirements})).unwrap();
+        PlanToolOutput {
+            status_receipt: None,
+            full_v1: false,
+            direct_inventory_summary: None,
+            current_plan: UpdatePlanArgs {
+                explanation: None,
+                plan: Vec::new(),
+            },
+            effect: PlanUpdateEffect::StatusOnly,
+            revision: "fixture-revision".into(),
+            lineage: Arc::new(lineage),
+        }
+    }
+
+    fn assert_direct_receipt(
+        output: &mut PlanToolOutput,
+        selection: DirectInventorySelection,
+        expected_ids: &[&str],
+    ) -> JsonValue {
+        let payload = ToolPayload::Function {
+            arguments: "{}".into(),
+        };
+        let full_host = output.code_mode_result(&payload);
+        let full_inventory = full_host.get("inventory").and_then(JsonValue::as_object);
+
+        // Build the expected wire payload by filtering the full view, using
+        // the IDs resolved by the inventory write contract.
+        let mut expected = serde_json::json!(output.response_view());
+        expected["pinned_requirements"] = full_host["pinned_requirements"].clone();
+        if full_inventory.map_or(0, serde_json::Map::len) != expected_ids.len() {
+            expected["receipt"] = serde_json::json!("summary_v1");
+        }
+        if !expected_ids.is_empty() {
+            let inventory = expected_ids
+                .iter()
+                .map(|id| (*id, full_inventory.unwrap()[*id].clone()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            expected["inventory"] = serde_json::json!(inventory);
+        }
+        if let Some(remaining) = full_host.get("remaining_requirements") {
+            expected["remaining_requirements"] = remaining.clone();
+        }
+
+        output.direct_inventory_summary = Some(selection);
+        let ResponseInputItem::FunctionCallOutput { output: wire, .. } =
+            output.to_response_item("plan", &payload)
+        else {
+            panic!("update_plan must return a function output");
+        };
+        assert_eq!(wire.success, Some(true));
+        assert_eq!(
+            wire.body.to_text().as_deref(),
+            Some(expected.to_string().as_str())
+        );
+        assert_eq!(
+            output.code_mode_result(&payload).to_string(),
+            full_host.to_string()
+        );
+        expected
+    }
+
+    #[test]
+    fn targeted_receipt_preserves_exact_qualified_and_legacy_rows() {
+        let mut output = inventory_fixture(&[
+            "active",
+            "existing",
+            "inventory:existing",
+            "inventory:legacy",
+            "inventory:declared",
+        ]);
+        let request = serde_json::json!({
+            "required": [{"id":"active"}, {"id":"existing"}, {"id":"inventory:declared"}],
+            "dispositions": [{"id":"inventory:existing"},{"id":"inventory:legacy"}]
+        });
+        let result = assert_direct_receipt(
+            &mut output,
+            DirectInventorySelection::from_request(request.as_object().unwrap()),
+            &[
+                "active",
+                "existing",
+                "inventory:declared",
+                "inventory:legacy",
+            ],
+        );
+        assert_eq!(
+            result["inventory"]["active"]["validation_argv"],
+            serde_json::json!(["inspect", "π.rs"])
+        );
+        assert_eq!(
+            result["obligations"]["unresolved"],
+            serde_json::json!(["inventory:active"])
+        );
+
+        // With both rows present, a declaration still uses the literal
+        // external ID, unlike a disposition's exact qualified ID.
+        assert_direct_receipt(
+            &mut output,
+            DirectInventorySelection {
+                required: ["inventory:existing".into()].into(),
+                ..Default::default()
+            },
+            &["inventory:existing"],
+        );
+    }
+
+    #[test]
+    fn empty_full_and_delegation_receipts_keep_their_existing_shapes() {
+        let mut empty = inventory_fixture(&[]);
+        assert_direct_receipt(&mut empty, DirectInventorySelection::default(), &[]);
+        let mut ordinary = inventory_fixture(&["one"]);
+        let full = ordinary.response_result(None);
+        assert_eq!(full["inventory"]["one"]["requirement"], "exact text for one");
+        assert!(full.get("receipt").is_none());
+        assert_direct_receipt(&mut ordinary, DirectInventorySelection::default(), &[]);
+        let mut delegated = inventory_fixture(&["host-delegation-ticket", "one"]);
+        assert_direct_receipt(
+            &mut delegated,
+            DirectInventorySelection::default(),
+            &["host-delegation-ticket", "one"],
+        );
+        assert_direct_receipt(
+            &mut delegated,
+            DirectInventorySelection {
+                required: ["one".into()].into(),
+                ..Default::default()
+            },
+            &["one"],
+        );
+        assert_direct_receipt(
+            &mut ordinary,
+            DirectInventorySelection {
+                required: ["one".into()].into(),
+                ..Default::default()
+            },
+            &["one"],
+        );
+
+        ordinary.direct_inventory_summary = None;
+        ordinary.full_v1 = true;
+        let full_v1 = ordinary.response_result(None);
+        assert_eq!(full_v1["receipt"], "full_v1");
+        assert_eq!(full_v1["inventory"], full["inventory"]);
+        assert!(full_v1["step_revisions"].is_object());
+    }
+}

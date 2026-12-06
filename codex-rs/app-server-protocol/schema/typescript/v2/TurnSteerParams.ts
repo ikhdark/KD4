@@ -4,7 +4,15 @@
 import type { AdditionalContextEntry } from "./AdditionalContextEntry";
 import type { UserInput } from "./UserInput";
 
-export type TurnSteerParams = { threadId: string, clientUserMessageId?: string | null, input: Array<UserInput>,
+export type TurnSteerParams = { threadId: string,
+/**
+ * Optional retry identity scoped to this thread and `expectedTurnId`.
+ * While an acceptance receipt is retained, retrying the same steering
+ * contents returns the original turn ID without appending input again.
+ * Reusing the identity with different contents is rejected. Requests
+ * without an identity are not deduplicated.
+ */
+clientUserMessageId?: string | null, input: Array<UserInput>,
 /**
  * Optional metadata to enrich Codex's ResponsesAPI turn metadata.
  *
@@ -20,7 +28,8 @@ responsesapiClientMetadata?: { [key in string]: string } | null,
  */
 additionalContext?: { [key in string]: AdditionalContextEntry } | null,
 /**
- * Required active turn id precondition. The request fails when it does not
- * match the currently active turn.
+ * Required turn ID. New steering requires this to match the active turn.
+ * A retry with a retained acceptance receipt can return that turn's ID
+ * even if it is no longer active.
  */
 expectedTurnId: string, };

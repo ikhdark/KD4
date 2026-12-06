@@ -313,9 +313,15 @@ fn forward_prepared_rpc(
 ) -> bool {
     match prepared {
         Ok((message, bytes)) => enqueue_incoming_message_with_prepared_size(
-            transport_event_tx, writer, connection_id, message, bytes,
+            transport_event_tx,
+            writer,
+            connection_id,
+            message,
+            bytes,
         ),
-        Err(malformed) => reject_malformed_rpc(transport_event_tx, connection_id, malformed),
+        Err(malformed) => {
+            reject_malformed_rpc(transport_event_tx, connection_id, malformed).is_ok()
+        }
     }
 }
 
@@ -361,24 +367,29 @@ fn inspect_malformed_rpc(payload: &str, error: &serde_json::Error) -> MalformedR
     }
 }
 
+enum IngressFailure {
+    Saturated,
+    Closed,
+    InvalidFrame,
+}
+
 fn reject_malformed_rpc(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     connection_id: ConnectionId,
     malformed: MalformedRpc,
-) -> bool {
+) -> Result<(), IngressFailure> {
     warn!(?connection_id, category = ?malformed.category, "malformed inbound RPC frame");
-    malformed.request_id.is_some_and(|request_id| {
-        enqueue_request_rejection(
-            transport_event_tx,
-            connection_id,
-            request_id,
-            JSONRPCErrorError {
-                code: -32600,
-                message: "Invalid request envelope".to_string(),
-                data: None,
-            },
-        )
-    })
+    let request_id = malformed.request_id.ok_or(IngressFailure::InvalidFrame)?;
+    enqueue_request_rejection(
+        transport_event_tx,
+        connection_id,
+        request_id,
+        JSONRPCErrorError {
+            code: -32600,
+            message: "Invalid request envelope".to_string(),
+            data: None,
+        },
+    )
 }
 
 const INGRESS_BYTE_BUDGET: usize = 128 * 1024 * 1024;
@@ -401,16 +412,17 @@ fn enqueue_incoming_message_with_prepared_size(
         message,
         bytes,
     )
-    .0
+    .is_ok()
 }
 
+/// Returns whether a frame was admitted (as opposed to receiving a rejection).
 fn enqueue_incoming_message_with_admission(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     _writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     message: JSONRPCMessage,
     bytes: usize,
-) -> (bool, bool) {
+) -> Result<bool, IngressFailure> {
     use std::sync::LazyLock;
     use tokio::sync::Semaphore;
     // Shared by every external connection; ordinary traffic cannot borrow the
@@ -441,31 +453,29 @@ fn enqueue_incoming_message_with_admission(
         Err(mpsc::error::TrySendError::Full(event))
     };
     match result {
-        Ok(()) => (true, true),
-        Err(mpsc::error::TrySendError::Closed(_)) => (false, false),
+        Ok(()) => Ok(true),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(IngressFailure::Closed),
         Err(mpsc::error::TrySendError::Full(TransportEvent::IncomingMessage {
             connection_id,
             message: JSONRPCMessage::Request(request),
             ..
-        })) => (
-            enqueue_request_rejection(
-                transport_event_tx,
-                connection_id,
-                request.id,
-                overloaded_error(
-                    OverloadReason::TransportIngress,
-                    "Server overloaded; retry later.",
-                ),
+        })) => enqueue_request_rejection(
+            transport_event_tx,
+            connection_id,
+            request.id,
+            overloaded_error(
+                OverloadReason::TransportIngress,
+                "Server overloaded; retry later.",
             ),
-            false,
-        ),
+        )
+        .map(|()| false),
         Err(mpsc::error::TrySendError::Full(_)) => {
             // Notifications cannot be rejected with an RPC error, and replies
             // must never be silently discarded. Explicitly retire this overloaded
             // connection rather than borrowing the interrupt reserve or blocking
             // the reader behind an unreserved send.
             warn!("closing connection {connection_id:?}: ingress cannot accept required message");
-            (false, false)
+            Err(IngressFailure::Saturated)
         }
     }
 }
@@ -475,7 +485,7 @@ fn enqueue_request_rejection(
     connection_id: ConnectionId,
     request_id: RequestId,
     error: JSONRPCErrorError,
-) -> bool {
+) -> Result<(), IngressFailure> {
     // Only the RPC owner can claim the ID, including collisions with live
     // requests. Rejections may consume their own reserve, never control cells.
     // JSON quoting/escaping cannot make a UTF-8 string shorter. Skip a full
@@ -487,7 +497,7 @@ fn enqueue_request_rejection(
             ?connection_id,
             "closing connection: RPC rejection ID exceeds the ingress bound"
         );
-        return false;
+        return Err(IngressFailure::InvalidFrame);
     }
     let reserve = if transport_event_tx.max_capacity() >= INGRESS_CAPACITY {
         CONTROL_INGRESS_RESERVE
@@ -503,14 +513,14 @@ fn enqueue_request_rejection(
         false,
         reserve,
     ) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(IngressFailure::Closed),
         Err(mpsc::error::TrySendError::Full(_)) => {
             warn!(
                 ?connection_id,
                 "closing connection: ingress cannot accept RPC rejection"
             );
-            false
+            Err(IngressFailure::Saturated)
         }
     }
 }

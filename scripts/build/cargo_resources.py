@@ -2,11 +2,12 @@
 
 Cargo jobs are selected once. Named owning jobs enforce a shared, adaptive CPU
 ceiling for whole trees; physical/commit admission is predictive, not an OOM
-guarantee. No daemon, priority changes, machine setup, or hard memory limits.
+guarantee. No daemon, machine setup, or hard memory limits.
 Refused requests that fit are admitted in arrival order (see _waiters).
 """
 from __future__ import annotations
 
+from collections import deque
 import contextlib
 import ctypes
 from ctypes import wintypes as w
@@ -16,8 +17,10 @@ from pathlib import Path
 import re
 import sys
 import time
+import tomllib
 import uuid
 
+from scripts.build.rust_tool_env import compiler_creation_flags
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.process_owner import CleanupFailed, check_operation, run_owned
 
@@ -32,38 +35,84 @@ def _integer(env, name, default, minimum=1, maximum=None):
     return value
 
 
+def _main_checkout(checkout):
+    """The checkout that owns a linked Git worktree's repository, else `checkout`.
+
+    Admission is for the whole machine. A build started in a worktree joins the
+    pool of the checkout it belongs to and reads that checkout's settings; the
+    worktree has neither an untracked settings file nor a pool of its own.
+    """
+    try:
+        pointer = (checkout / ".git").read_text(encoding="utf-8")
+        if not pointer.startswith("gitdir:"):
+            return checkout
+        linked = checkout / pointer.removeprefix("gitdir:").strip()
+        common = Path(os.path.abspath(linked / (linked / "commondir").read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return checkout  # An ordinary checkout: .git is a directory.
+    return common.parent if common.name == ".git" else checkout
+
+
 def resource_root(env):
-    owner = Path(__file__).resolve().parents[2]
+    owner = _main_checkout(Path(__file__).resolve().parents[2])
     if PREFIX + "RESOURCE_ROOT" in env:
         return Path(env[PREFIX + "RESOURCE_ROOT"]).absolute()
-    if (owner.parent.name == "workspaces" and owner.parent.parent.name == ".builds"
-            and owner.parent.parent.parent.name.casefold() == "kdr"):
-        # KDR-managed snapshots must share the main resource pool.
-        kdr = owner.parent.parent.parent
-    else:
-        kdr = owner if owner.name.lower() == "kdr" else owner.parent / "KDR"
-    legacy = kdr / ".local/benchmarks/builds"
-    if legacy.exists():
-        raise ValueError(f"managed build storage must be moved from {legacy} to {kdr / '.builds'}; refusing a second resource pool")
-    return (kdr / ".builds/resources").absolute()
+    kdr = owner if owner.name.casefold() == "kdr" else owner.parent / "KDR"
+    if owner.parent.name.casefold() == "workspaces":
+        for ancestor in (owner.parent.parent, owner.parent.parent.parent):
+            if ancestor.name.casefold() in {".builds", ".local"} and ancestor.parent.name.casefold() == "kdr":
+                kdr = ancestor.parent
+                break
+    current = kdr / ".local/builds/resources"
+    previous = kdr / ".builds/resources"
+    obsolete = kdr / ".local/benchmarks/builds"
+    if obsolete.exists():
+        raise ValueError(f"managed build storage must be moved from {obsolete} to {current.parent}; refusing a second resource pool")
+    if previous.exists():
+        if not current.exists():
+            return previous.absolute()  # Existing pool is authoritative until relocation.
+        if not previous.samefile(current):
+            raise ValueError("separate legacy and current Cargo resource pools exist; refusing split admission")
+    return current.absolute()
+
+
+def shared_defaults():
+    """Pool defaults for KD4, KDR and KDA: KD4's scripts/build/build-resources.toml."""
+    owner = _main_checkout(Path(__file__).resolve().parents[2])
+    for root in (owner, owner.parent / "kd4"):
+        try:
+            return tomllib.loads(
+                (root / "scripts/build/build-resources.toml").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return {}
 
 
 def policy(env):
-    max_active = _integer(env, "MAX_ACTIVE", 6)
+    shared = shared_defaults()
+
+    def setting(name, fallback, **limits):
+        # The literal applies only where no KD4 checkout supplies the shared
+        # file. Keep it equal to that file's value: admission applies the
+        # strictest policy among the active builds, so one build that falls
+        # back to a tighter literal queues every other build with it.
+        return _integer(env, name, shared.get(name, fallback), **limits)
+
+    max_active = setting("MAX_ACTIVE", 10)
     return {
         "maxActive": max_active,
-        "maxCold": _integer(env, "MAX_COLD", max_active),
-        "cpuPercent": _integer(env, "CPU_PERCENT", 100, maximum=100),
-        "memoryPerJobBytes": _integer(env, "MEMORY_PER_JOB_MIB", 512) * 1024 ** 2,
-        "coldBaseBytes": _integer(env, "COLD_BASE_MIB", 4096) * 1024 ** 2,
-        "warmBaseBytes": _integer(env, "WARM_BASE_MIB", 2048) * 1024 ** 2,
-        "physicalReserveBytes": _integer(env, "PHYSICAL_RESERVE_MIB", 2048) * 1024 ** 2,
-        "commitReserveBytes": _integer(env, "COMMIT_RESERVE_MIB", 2048) * 1024 ** 2,
+        "maxCold": setting("MAX_COLD", max_active),
+        "cpuPercent": setting("CPU_PERCENT", 100, maximum=100),
+        "memoryPerJobBytes": setting("MEMORY_PER_JOB_MIB", 256) * 1024 ** 2,
+        "coldBaseBytes": setting("COLD_BASE_MIB", 4096) * 1024 ** 2,
+        "warmBaseBytes": setting("WARM_BASE_MIB", 2048) * 1024 ** 2,
+        "physicalReserveBytes": setting("PHYSICAL_RESERVE_MIB", 2048) * 1024 ** 2,
+        "commitReserveBytes": setting("COMMIT_RESERVE_MIB", 2048) * 1024 ** 2,
     }
 
 
 class ResourceCoordinationTimeout(TimeoutError):
-    """Another process kept coordination.lock past one 10s acquisition grace."""
+    """Another process kept coordination.lock past the caller's grace."""
 
 
 def host_logical_processor_count(kernel32=None) -> int | None:
@@ -78,6 +127,17 @@ def host_logical_processor_count(kernel32=None) -> int | None:
     except (AttributeError, OSError, ValueError):
         return None
     return count if count > 0 else None
+
+
+class _PerformanceInfo(ctypes.Structure):
+    _fields_ = [("cb", w.DWORD)] + [(name, ctypes.c_size_t) for name in (
+        "commit", "limit", "peak", "physical", "available", "cache",
+        "kernel", "paged", "nonpaged", "page",
+    )] + [(name, w.DWORD) for name in ("handles", "processes", "threads")]
+
+
+class _PdhValue(ctypes.Structure):
+    _fields_ = [("status", w.DWORD), ("value", ctypes.c_double)]
 
 
 class WindowsResources:
@@ -102,6 +162,9 @@ class WindowsResources:
             function.argtypes, function.restype = args, result
         self.host_processor_count = host_logical_processor_count(self.api)
         self.processor_groups = self.api.GetActiveProcessorGroupCount()
+        self.performance_query = ctypes.WinDLL("psapi", use_last_error=True).GetPerformanceInfo
+        self.performance_query.argtypes = [ctypes.POINTER(_PerformanceInfo), w.DWORD]
+        self.performance_query.restype = w.BOOL
 
     def exclusive(self, path):
         handle = self.api.CreateFileW(str(path), 0xC0000000, 0, None, 4, 0x80, None)
@@ -113,17 +176,23 @@ class WindowsResources:
         return handle
 
     @contextlib.contextmanager
-    def coordination(self, root, *, cancellable=True):
-        deadline = time.monotonic() + 10
-        handle = None
-        while handle is None:
+    def coordination(self, root, *, cancellable=True, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        path = root / "coordination.lock"
+        # Stagger processes that begin retrying together, without a random
+        # source in the critical path. Cancellation is checked on each attempt.
+        delay = 0.018 + (os.getpid() % 17) * 0.00025
+        while True:
             if cancellable:
                 check_operation()
-            handle = self.exclusive(root / "coordination.lock")
-            if handle is None:
-                if time.monotonic() >= deadline:
-                    raise ResourceCoordinationTimeout("build resource coordination lock did not become free")
-                time.sleep(0.02)
+            handle = self.exclusive(path)
+            if handle is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ResourceCoordinationTimeout("build resource coordination lock did not become free")
+            time.sleep(min(delay, remaining))
+            delay = min(0.10, delay * 1.5)
         try:
             yield
         finally:
@@ -161,19 +230,12 @@ class WindowsResources:
         value = (w.DWORD * 2)()
         if not self.api.QueryInformationJobObject(handle, 15, ctypes.byref(value), ctypes.sizeof(value), None):
             raise ctypes.WinError(ctypes.get_last_error())
-        return value[1]
+        return value[1] if value[0] == 5 else None
 
     def snapshot(self):
-        class Performance(ctypes.Structure):
-            _fields_ = [("cb", w.DWORD)] + [(name, ctypes.c_size_t) for name in (
-                "commit", "limit", "peak", "physical", "available", "cache",
-                "kernel", "paged", "nonpaged", "page",
-            )] + [(name, w.DWORD) for name in ("handles", "processes", "threads")]
-        info = Performance()
+        info = _PerformanceInfo()
         info.cb = ctypes.sizeof(info)
-        query = ctypes.WinDLL("psapi", use_last_error=True).GetPerformanceInfo
-        query.argtypes, query.restype = [ctypes.POINTER(Performance), w.DWORD], w.BOOL
-        if not query(ctypes.byref(info), info.cb):
+        if not self.performance_query(ctypes.byref(info), info.cb):
             raise ctypes.WinError(ctypes.get_last_error())
         snapshot = {
             "commitBytes": info.commit * info.page, "commitLimitBytes": info.limit * info.page,
@@ -227,13 +289,11 @@ class PdhCounters:
     def sample(self):
         if self.error:
             return {"error": self.error}
-        class Value(ctypes.Structure):
-            _fields_ = [("status", w.DWORD), ("value", ctypes.c_double)]
         try:
             self._ok(self.api.PdhCollectQueryData(self.handle))
             result = {}
             for name, counter in self.counters.items():
-                value = Value()
+                value = _PdhValue()
                 self._ok(self.api.PdhGetFormattedCounterValue(counter, 0x200, None, ctypes.byref(value)))
                 if value.status not in (0, 1):
                     raise OSError(f"PDH counter status 0x{value.status:08x}")
@@ -306,10 +366,21 @@ def _safe_directory(root):
     root.mkdir(parents=True, exist_ok=True)
 
 
-def _active(api, root):
-    rows = []
+def _active(api, root, *, cache=None):
+    """Read live leases, optionally reusing immutable JSON for telemetry."""
+    rows, live_cache = [], {}
+    reclaimed = False
     for path in sorted(root.glob("*.json")):
-        row = json.loads(path.read_text(encoding="utf-8"))
+        stamp = None
+        cached = None
+        if cache is not None:
+            # Protocol writers publish by atomic replacement, including the
+            # emergency quarantine path. No stable file ID means no cache hit.
+            info = path.stat()
+            if info.st_ino:
+                stamp = info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+                cached = cache.get(path)
+        row = cached[1] if cached and cached[0] == stamp else json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(row, dict)
                 or len(path.stem) != 32 or any(c not in "0123456789abcdef" for c in path.stem)
                 or row.get("schemaVersion") != 1
@@ -321,39 +392,109 @@ def _active(api, root):
         lease_path = path.with_suffix(".lock")
         handle = api.exclusive(lease_path)
         if handle is None:
-            rows.append(row)
-            continue
-        try:
-            with api.job(row["jobName"]) as job:
-                if job and api.job_active(job):
-                    rows.append(row)  # Owner died; retain custody until its tree is gone.
-                    continue
-            path.unlink()
-            # Close before unlinking on Windows, still under coordination.
-        finally:
-            api.api.CloseHandle(handle)
-        lease_path.unlink(missing_ok=True)
-    return rows
+            live = True
+        else:
+            try:
+                with api.job(row["jobName"]) as job:
+                    live = bool(job and api.job_active(job))
+                if not live:
+                    path.unlink()
+                    reclaimed = True
+            finally:
+                # Close before unlinking on Windows, still under coordination.
+                api.api.CloseHandle(handle)
+            if not live:
+                lease_path.unlink(missing_ok=True)
+        if live:
+            rows.append(row)  # Includes an ownerless lease while its tree is alive.
+            if stamp is not None:
+                live_cache[path] = stamp, row
+    if cache is not None:
+        cache.clear()
+        cache.update(live_cache)
+    return rows, reclaimed
 
 
-def _rebalance(api, rows):
+def cpu_ceiling(percent, active):
+    """One build's CPU ceiling, in 1/100 percent of the host, in a pool of `active` builds.
+
+    The ceiling belongs to the pool. At 100 percent the builds share the whole
+    host and the scheduler divides it, so a build that is only running tests does
+    not strand its share. A lower pool percentage is still split evenly, which
+    keeps the pool as a whole under it.
+    """
+    return 10000 if percent >= 100 else max(1, percent * 100 // active)
+
+
+def idle_processors(before, after, logical):
+    """Logical processors left idle between two (idle, total) system-time readings."""
+    if before is None or after is None or after[1] <= before[1]:
+        return None
+    return max(0, min(logical, int(logical * (after[0] - before[0]) / (after[1] - before[1]))))
+
+
+def _pool_rate(rows):
+    return cpu_ceiling(min(row["policy"]["cpuPercent"] for row in rows), len(rows))
+
+
+def _ensure_cpu_rate(api, handle, rate):
+    current = None
+    with contextlib.suppress(OSError):
+        current = api.cpu_rate(handle)
+    if current != rate:
+        api.set_cpu(handle, rate)
+
+
+def _rebalance(api, rows, *, observed_job=None):
     if not rows:
         return
-    rate = max(1, min(row["policy"]["cpuPercent"] for row in rows) * 100 // len(rows))
+    rate = _pool_rate(rows)
     for row in rows:
-        with api.job(row["jobName"]) as handle:
-            if handle:
-                api.set_cpu(handle, rate)
+        name = row["jobName"]
+        if observed_job is not None and name == observed_job[0]:
+            _ensure_cpu_rate(api, observed_job[1], rate)
+        else:
+            with api.job(name) as handle:
+                if handle:
+                    _ensure_cpu_rate(api, handle, rate)
 
 
-def _admission(own, cold, rows, memory, future):
-    """The admission formula for one request against active rows (policy, cold)."""
+# Measured over 208 builds: a build reaches 80% of its peak commit within 145 s
+# in 95% of cases, and afterwards uses a median 34% of its reservation. Holding
+# that unused remainder against physical memory kept a mostly idle host queued.
+RAMP_SECONDS = 180.0
+
+
+def _settled(unclaimed, row, now):
+    """The part of an unclaimed reservation that live physical memory already reflects.
+
+    A reservation covers the ramp after admission. It fades linearly over
+    RAMP_SECONDS; from then on the memory snapshot speaks for that build.
+    """
+    admitted = row.get("admittedAt")
+    if type(admitted) not in (int, float):
+        return 0  # A row from an older participant keeps its whole claim.
+    return int(unclaimed * min(1.0, max(0.0, (now - admitted) / RAMP_SECONDS)))
+
+
+def _admission(own, cold, rows, memory, future, settled=0, idle=None):
+    """The admission formula for one request against active rows (policy, cold).
+
+    Commit is a hard limit, so every unclaimed reservation (`future`) is held
+    against it. Physical memory is reclaimable, so only the unsettled part is.
+    """
     policies = [own] + [row["policy"] for row in rows]
     available = min(
-        memory["availablePhysicalBytes"] - max(p["physicalReserveBytes"] for p in policies),
+        memory["availablePhysicalBytes"] - max(p["physicalReserveBytes"] for p in policies) + settled,
         memory["commitLimitBytes"] - memory["commitBytes"] - max(p["commitReserveBytes"] for p in policies),
     ) - future
-    jobs = max(1, (os.cpu_count() or 1) * min(p["cpuPercent"] for p in policies) // (100 * (len(rows) + 1)))
+    percent = min(p["cpuPercent"] for p in policies)
+    share = (os.cpu_count() or 1) * percent // 100
+    jobs = max(1, share // (len(rows) + 1))
+    if idle is not None and percent >= 100:
+        # The even split assumes every active build is compiling. Builds averaged
+        # 0.7 of 32 processors, so also grant what is measurably idle, up to half.
+        jobs = max(jobs, min(idle, share // 2))
     base = own["coldBaseBytes" if cold else "warmBaseBytes"]
     jobs = min(jobs, (available - base) // own["memoryPerJobBytes"])
     reason = (
@@ -375,6 +516,28 @@ _POLICY_FIELDS = ("maxActive", "maxCold", "cpuPercent", "memoryPerJobBytes", "co
                   "warmBaseBytes", "physicalReserveBytes", "commitReserveBytes")
 
 
+def _arrival_ticket(folder, token):
+    """Allocate a monotone arrival ticket under coordination, using KDR's sequence."""
+    _safe_directory(folder)
+    sequence_path = folder / "sequence"
+    try:
+        previous = json.loads(sequence_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        previous = 0
+    if type(previous) is not int or not 0 <= previous < 10**20 - 1:
+        raise ValueError(f"invalid Cargo waiter sequence: {sequence_path}")
+    # Older participants only write wall-clock tickets. Respect those arrivals
+    # even when the sequence already exists, including after a clock step.
+    with os.scandir(folder) as entries:
+        previous = max(previous, max((int(entry.name[:20]) for entry in entries
+                                      if _WAITER_NAME.fullmatch(entry.name)), default=0))
+    order = max(time.time_ns(), previous + 1)
+    if order >= 10**20:
+        raise ValueError(f"Cargo waiter sequence exhausted: {sequence_path}")
+    write_json_atomic(sequence_path, order)
+    return folder / f"{order:020d}-{token}.json"
+
+
 def _waiter(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -382,13 +545,14 @@ def _waiter(path):
         return None
     if (not isinstance(data, dict) or data.get("schemaVersion") != 1 or type(data.get("cold")) is not bool
             or not isinstance(data.get("policy"), dict)
-            or any(type(data["policy"].get(key)) is not int or data["policy"][key] < 1 for key in _POLICY_FIELDS)):
+            or any(type(data["policy"].get(key)) is not int or data["policy"][key] < 1 for key in _POLICY_FIELDS)
+            or ("jobLimit" in data and (type(data["jobLimit"]) is not int or data["jobLimit"] < 1))):
         return None  # Unrecognized or partially written: never holds anyone back.
     return data
 
 
-def _waiters(root, own_name):
-    """Live waiters that arrived before own_name, oldest first.
+def _waiters(root, own_name, *, prune_only=False):
+    """Live waiters older than own_name (all for a new request), oldest first.
 
     A refused request yields only to older waiters that the unchanged formula
     would admit (simulated in arrival order); an older waiter refused by a cap or
@@ -397,13 +561,14 @@ def _waiters(root, own_name):
     """
     folder = root / "waiters"
     try:
-        names = sorted(entry.name for entry in os.scandir(folder))
+        with os.scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries if _WAITER_NAME.fullmatch(entry.name))
     except FileNotFoundError:
         return []
     now = time.time()
     older = []
     for name in names:
-        if name == own_name or not _WAITER_NAME.fullmatch(name):
+        if name == own_name:
             continue
         path = folder / name
         try:
@@ -414,7 +579,7 @@ def _waiters(root, own_name):
         if age > WAITER_PRUNE_SECONDS:
             with contextlib.suppress(OSError):
                 path.unlink()
-        elif age <= WAITER_ACTIVE_SECONDS and name < own_name:
+        elif not prune_only and age <= WAITER_ACTIVE_SECONDS and (own_name is None or name < own_name):
             waiter = _waiter(path)
             if waiter is not None:
                 older.append(waiter)
@@ -458,7 +623,9 @@ def _jobs_option_edits(command, start, jobs, logical, *, option="--jobs", short_
         else:
             i += 1
             continue
-        jobs = min(jobs, _jobs_value(count, logical))
+        # The pool sets build parallelism. A caller's flag is validated and dropped;
+        # measured workloads cap it with CODEX_CARGO_BUILD_MAX_JOBS.
+        _jobs_value(count, logical)
         prefix = ("-" + cluster[1],) if cluster and cluster[1] else ()
         i += 1
         edits.append((first, i, prefix))
@@ -467,7 +634,7 @@ def _jobs_option_edits(command, start, jobs, logical, *, option="--jobs", short_
 
 
 def budget_command(command, jobs, env):
-    """Clamp explicit CLI jobs on known Cargo builds; opaque wrappers get the env cap."""
+    """Apply the admitted job count to known Cargo builds; opaque wrappers get the env cap."""
     from scripts.build.rust_build_status import (
         CARGO_COMPILING_COMMANDS,
         CARGO_NEXTEST_COMMANDS,
@@ -481,8 +648,9 @@ def budget_command(command, jobs, env):
 
     result = list(command)
     logical = os.cpu_count() or 1
-    if env.get("CARGO_BUILD_JOBS"):
-        jobs = min(jobs, _jobs_value(env["CARGO_BUILD_JOBS"], logical))
+    # A caller's CARGO_BUILD_JOBS is not a cap either: the pool overwrites it.
+    if env.get(PREFIX + "MAX_JOBS"):
+        jobs = min(jobs, _jobs_value(env[PREFIX + "MAX_JOBS"], logical))
     cargo_index = _cargo_program_index(result)
     if cargo_index is None:
         return result, jobs
@@ -544,12 +712,232 @@ def budget_command(command, jobs, env):
     return result, jobs
 
 
+def _direct_cargo_subcommand_index(command) -> int | None:
+    index = 2 if len(command) > 1 and command[1].startswith("+") else 1
+    global_options_with_values = {"--color", "--config", "-C", "-Z"}
+    while index < len(command):
+        argument = command[index]
+        if argument == "--":
+            return None
+        if not argument.startswith("-"):
+            return index
+        if argument in global_options_with_values:
+            if index + 1 >= len(command):
+                raise ValueError(f"Cargo global option {argument} requires a value")
+            index += 2
+            continue
+        if not argument.startswith("--"):
+            for offset, short in enumerate(argument[1:], start=1):
+                if f"-{short}" in global_options_with_values:
+                    if offset == len(argument) - 1:
+                        if index + 1 >= len(command):
+                            raise ValueError(f"Cargo global option -{short} requires a value")
+                        index += 1
+                    break
+                if short not in "qv":
+                    break
+        index += 1
+    return None
+
+
+
+def _config_jobs(value, cwd, *, reject_clippy_alias=False):
+    """Read jobs from CLI config and optionally reject aliases that intercept Clippy."""
+    def check_alias(data, source):
+        aliases = data.get("alias", {})
+        if not isinstance(aliases, dict):
+            raise ValueError(f"invalid Cargo alias table in {source}")
+        if "clippy" in aliases:
+            raise ValueError(f"Cargo alias 'clippy' in {source} shadows the managed plugin; remove the alias")
+
+    def from_file(path, parents, *, optional=False):
+        check_operation()
+        identity = path.resolve()
+        if identity in parents:
+            raise ValueError(f"Cargo config include cycle at {path}")
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (FileNotFoundError, NotADirectoryError):
+            if optional:
+                return None
+            raise
+        if reject_clippy_alias:
+            check_alias(data, path)
+        included_jobs = None
+        include = data.get("include", [])
+        if isinstance(include, str):  # Older Cargo's unstable config-include accepted a single path.
+            include = [include]
+        if not isinstance(include, list):
+            raise ValueError(f"Cargo config include must be an array: {path}")
+        for entry in include:
+            if isinstance(entry, str):
+                other, allow_missing = entry, False
+            elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                other, allow_missing = entry["path"], entry.get("optional", False)
+            else:
+                raise ValueError(f"invalid Cargo config include entry in {path}")
+            jobs = from_file(path.parent / other, (*parents, identity), optional=allow_missing)
+            if jobs is not None:
+                included_jobs = jobs
+        build = data.get("build", {})
+        return build.get("jobs", included_jobs) if isinstance(build, dict) else included_jobs
+
+    if isinstance(value, Path) or "=" not in value:
+        return from_file(cwd / value, ())
+    data = tomllib.loads(value)
+    if reject_clippy_alias:
+        check_alias(data, "--config")
+        if data.get("include"):
+            raise ValueError("cannot verify a Cargo include override before managed Clippy")
+    build = data.get("build", {})
+    return build.get("jobs") if isinstance(build, dict) else None
+
+
+_DIRECT_CARGO_SHORTHANDS = {"b": "build", "c": "check", "d": "doc"}
+_DIRECT_CARGO_BUILDS = {"build", "check", "rustc", "clippy", "doc"}
+
+
+def _check_clippy_alias(env, cwd):
+    # Clippy is an external Cargo subcommand, unlike build/check/etc. Cargo
+    # may let an alias shadow it, including injecting jobs or a -- separator
+    # ahead of the options we budgeted. Inspect the original dispatcher config.
+    if any(key.upper() == "CARGO_ALIAS_CLIPPY" for key in env):
+        raise ValueError("CARGO_ALIAS_CLIPPY shadows the managed plugin; remove the alias")
+    if os.name == "nt":
+        env = {key.upper(): value for key, value in env.items()}
+    home = Path(env.get("USERPROFILE") or Path.home())
+    cargo_home = Path(env.get("CARGO_HOME") or home / ".cargo")
+    directories = [folder / ".cargo" for folder in (cwd, *cwd.parents)]
+    directories.append(cwd / cargo_home)
+    for folder in dict.fromkeys(directories):
+        legacy = folder / "config"
+        config = legacy if legacy.is_file() else folder / "config.toml"
+        if config.is_file():
+            _config_jobs(config, cwd, reject_clippy_alias=True)
+
+
+def _cargo_budget_request(command, env, cwd):
+    """Collect requested limits and locate the Cargo option insertion point."""
+    result = list(command)
+    logical = os.cpu_count() or 1
+    # A caller's CARGO_BUILD_JOBS is not a cap: the pool overwrites it.
+    requested = _jobs_value(env[PREFIX + "MAX_JOBS"], logical) if env.get(PREFIX + "MAX_JOBS") else None
+
+    if not result or Path(result[0]).stem.casefold() != "cargo":
+        raise ValueError("managed direct compilation requires a Cargo executable")
+    index = _direct_cargo_subcommand_index(result)
+    if index is None:
+        raise ValueError("managed Cargo resources require an explicit compilation subcommand")
+    # The shorthand spellings themselves may be redefined by Cargo aliases.
+    subcommand = _DIRECT_CARGO_SHORTHANDS.get(result[index], result[index])
+    if subcommand not in _DIRECT_CARGO_BUILDS:
+        raise ValueError(f"managed Cargo resources cannot bound {result[index]!r}; select a direct Cargo compilation")
+
+    rebuilt = result[:1]
+    configs = []
+    if result[1].startswith("+"):
+        rebuilt.append(result[1])
+    cargo_cwd = Path.cwd() / cwd
+
+    def collect(first, end, *, global_options):
+        nonlocal cargo_cwd
+        i = first
+        while i < end:
+            option_start = i
+            token = result[i]
+            if token == "--":
+                rebuilt.extend(result[i:end])
+                break
+            i += 1
+            if token.startswith("--"):
+                flag, equals, value = token.partition("=")
+                if flag in {"--color", "--config", "--jobs", "--package", "--features",
+                            "--target", "--profile", "--target-dir", "--message-format",
+                            "--manifest-path", "--bin", "--example", "--test", "--bench",
+                            "--exclude", "--crate-type", "--print", "--artifact-dir", "--out-dir"}:
+                    if not equals:
+                        if i == end or result[i] == "--":
+                            raise ValueError(f"{flag} requires a Cargo option value")
+                        value = result[i]
+                        i += 1
+                    if flag == "--jobs" and not global_options:
+                        # The pool sets build parallelism. A caller's flag is validated and dropped;
+                        # measured workloads cap it with CODEX_CARGO_BUILD_MAX_JOBS.
+                        _jobs_value(value, logical)
+                        continue
+                    if flag == "--config":
+                        configs.append((value, global_options))
+                    rebuilt.extend(result[option_start:i])
+                    continue
+            elif token.startswith("-"):
+                for j, short in enumerate(token[1:], start=1):
+                    if short in "CFjpZ":
+                        attached = token[j + 1:]
+                        if not attached and (i == end or result[i] == "--"):
+                            raise ValueError(f"-{short} requires a Cargo option value")
+                        value = attached.removeprefix("=") if attached else result[i]
+                        if not attached:
+                            i += 1
+                        if short == "j" and not global_options:
+                            _jobs_value(value, logical)
+                            if j > 1:
+                                rebuilt.append(token[:j])  # Keep switches before j, e.g. -qj2.
+                        else:
+                            if short == "C" and global_options:
+                                cargo_cwd /= value
+                            rebuilt.extend(result[option_start:i])
+                        break
+                    if short not in "hqrvV":
+                        rebuilt.append(token)  # Unknown option: leave validation to Cargo.
+                        break
+                else:
+                    rebuilt.append(token)
+                continue
+            rebuilt.append(token)
+
+    collect(len(rebuilt), index, global_options=True)
+    rebuilt.append(subcommand)
+    insert_at = len(rebuilt)
+    collect(index + 1, len(result), global_options=False)
+    if subcommand == "clippy":
+        _check_clippy_alias(env, Path(os.path.abspath(cargo_cwd)))
+    configured = None
+    for config, before_subcommand in configs:  # Cargo merges overrides left to right.
+        value = _config_jobs(config, cargo_cwd, reject_clippy_alias=subcommand == "clippy" and before_subcommand)
+        if value is not None:
+            configured = value
+    if configured is not None:
+        if type(configured) not in (int, str):
+            raise ValueError("Cargo jobs must be an integer or 'default'")
+        limit = _jobs_value(configured, logical)
+        requested = limit if requested is None else min(requested, limit)
+    return rebuilt, insert_at, requested
+
+
+def _apply_job_budget(request, jobs):
+    command, insert_at, requested = request
+    if requested is not None:
+        jobs = min(jobs, requested)
+    # --jobs outranks even --config. Keep config tokens for their other
+    # settings and never touch Cargo's forwarded arguments after --.
+    command = [*command[:insert_at], f"--jobs={jobs}", *command[insert_at:]]
+    return command, jobs
+
+
 class BuildResourcesBusy(RuntimeError):
     pass
 
 
+def _publication_error(record, label, path, error):
+    detail = f"{type(error).__name__}: {error}"
+    record["publicationError"] = detail
+    with contextlib.suppress(Exception):  # Even broken stderr is secondary.
+        print(f"could not publish {label} to {path}: {detail}", file=sys.stderr)
+
+
 class BuildLease:
     PROGRESS_SECONDS = 60.0
+    RETAINED_SAMPLES = 240  # Two minutes at the normal 0.5 s sampling cadence.
 
     def __init__(self, env, cold, record):
         self.api = WindowsResources()
@@ -564,9 +952,13 @@ class BuildLease:
         self.job = None
         self.paging = None
         self.system_cpu = None
-        self.last_poll = 0.0
+        self.last_poll = float("-inf")
         self.started_at = None
-        self.rows = []
+        self.rows = deque(maxlen=self.RETAINED_SAMPLES)
+        self.sample_count = 0
+        self.first_sample = self.cap_violation = None
+        self.peak_commit = self.minimum_physical = None
+        self.active_cache = {}
         self.wait_started = None
         self.wait_reasons = set()
         self.progress_reported_at = None
@@ -574,14 +966,39 @@ class BuildLease:
         self.finished = False
         self.receipt_path = self.root / "receipts" / (self.token + ".json")
         self.record["receiptPath"] = str(self.receipt_path)
-        self.waiter_path = None  # Named at the first coordinated pass; a pruned ticket keeps its place.
+        self.waiter_path = None  # Named on first refusal; a pruned ticket keeps its place.
         self.waiter_cold = None  # The registered ticket's cold value; None while no ticket exists.
+        self.waiter_cleanup_at = float("-inf")
+        self.input_command = None
+        self.input_env_jobs = None
+        self.waiter_job_limit = None
+        self.retry_blockers = ()
+        self.cpu_reading = None
 
-    def acquire(self, *, wait=True):
+    def _idle_processors(self, memory):
+        """Idle logical processors since this lease's previous memory snapshot."""
+        reading = (memory.get("systemCpuIdle100ns"), memory.get("systemCpuTotal100ns"))
+        if None in reading:
+            return None  # Not host-wide on this machine: keep the even split.
+        idle = idle_processors(self.cpu_reading, reading, os.cpu_count() or 1)
+        if self.cpu_reading is None or reading[1] > self.cpu_reading[1]:
+            self.cpu_reading = reading
+        return idle
+
+    def acquire(self, *, wait=True, direct_request=None):
         if self.wait_started is None:
             self.wait_started = time.perf_counter()
+            # One short interval gives the first pass a host CPU reading.
+            with contextlib.suppress(OSError):
+                self._idle_processors(self.api.snapshot())
+            time.sleep(0.1)
         started = self.wait_started
         reasons = self.wait_reasons
+        # KDA's existing explicit opt-out only applies to its direct adapter;
+        # managed KD4 lanes still always honor earlier admissible waiters.
+        ordered = direct_request is None or self.env.get(PREFIX + "FIFO", "on").strip().casefold() not in {
+            "off", "0", "false", "no",
+        }
         while True:
             check_operation()
             coordination = contextlib.ExitStack()
@@ -591,6 +1008,7 @@ class BuildLease:
                 # A holder stalled past the grace: a refused pass, retried like
                 # the others (bounded by check_operation or the caller).
                 reasons.add("coordination_lock_busy")
+                self.retry_blockers = ()
                 now = time.perf_counter()
                 if now - self.coordination_reported_at >= 60:
                     self.coordination_reported_at = now
@@ -602,36 +1020,52 @@ class BuildLease:
                 time.sleep(0.25)
                 continue
             with coordination:
-                rows = _active(self.api, self.root)
+                rows, reclaimed = _active(self.api, self.root)
                 memory = self.api.snapshot()
-                future = 0
+                idle = self._idle_processors(memory)
+                future = settled = 0
+                wall = time.time()
                 for row in rows:
                     with self.api.job(row["jobName"]) as job:
                         used = self.api.job_memory(job) if job else 0
-                    future += max(0, row["reservedBytes"] - used)
-                reason, jobs, base, available = _admission(self.policy, self.cold, rows, memory, future)
+                    unclaimed = max(0, row["reservedBytes"] - used)
+                    future += unclaimed
+                    settled += _settled(unclaimed, row, wall)
+                reason, jobs, base, available = _admission(self.policy, self.cold, rows, memory, future, settled, idle)
                 ahead = []
-                if self.waiter_path is None:
-                    self.waiter_path = self.root / "waiters" / f"{time.time_ns():020d}-{self.token}.json"
+                own_name = self.waiter_path.name if self.waiter_path is not None else None
                 reserved = 0
-                for waiter in _waiters(self.root, self.waiter_path.name):
-                    verdict, granted, start, _ = _admission(
-                        waiter["policy"], waiter["cold"], rows + ahead, memory, future + reserved)
-                    if verdict is None:
-                        ahead.append(waiter)
-                        reserved += start + granted * waiter["policy"]["memoryPerJobBytes"]
+                if ordered and reason is None:
+                    for waiter in _waiters(self.root, own_name):
+                        verdict, granted, start, _ = _admission(
+                            waiter["policy"], waiter["cold"], rows + ahead, memory, future + reserved, settled, idle)
+                        if verdict is None:
+                            ahead.append(waiter)
+                            granted = min(granted, waiter.get("jobLimit", granted))
+                            reserved += start + granted * waiter["policy"]["memoryPerJobBytes"]
+                elif time.perf_counter() - self.waiter_cleanup_at >= WAITER_PRUNE_SECONDS:
+                    # Adding older contenders cannot lift an existing refusal.
+                    # Keep stale-ticket reclamation without simulating admissions.
+                    _waiters(self.root, own_name, prune_only=True)
+                    self.waiter_cleanup_at = time.perf_counter()
                 if ahead and reason is None:
                     queued, granted, _, _ = _admission(
-                        self.policy, self.cold, rows + ahead, memory, future + reserved)
+                        self.policy, self.cold, rows + ahead, memory, future + reserved, settled, idle)
                     if queued is None:
                         jobs = granted  # Leave the admissible older waiters their reservations.
                     else:
                         reason = "earlier_waiter"
                 if reason is None:
-                    self.command, jobs = budget_command(self.record["command"], jobs, self.env)
+                    self.input_command = tuple(self.record["command"])
+                    self.input_env_jobs = self.env.get(PREFIX + "MAX_JOBS")
+                    if direct_request is not None:
+                        self.command, jobs = _apply_job_budget(direct_request, jobs)
+                    else:
+                        self.command, jobs = budget_command(self.input_command, jobs, self.env)
                     self.row = {"schemaVersion": 1, "jobName": self.job_name, "pid": os.getpid(),
                                 "cold": self.cold, "jobs": jobs, "policy": self.policy,
-                                "reservedBytes": base + jobs * self.policy["memoryPerJobBytes"]}
+                                "reservedBytes": base + jobs * self.policy["memoryPerJobBytes"],
+                                "admittedAt": wall}
                     self.handle = self.api.exclusive(self.path.with_suffix(".lock"))
                     if self.handle is None:
                         raise RuntimeError("new resource lease unexpectedly exists")
@@ -643,7 +1077,12 @@ class BuildLease:
                         resourceWaitMs=(time.perf_counter() - started) * 1000,
                         waitReasons=sorted(reasons), activeAtAdmission=len(rows) + 1)
                     return True
-                self._enqueue()
+                if reclaimed:
+                    _rebalance(self.api, rows)
+                if ordered:
+                    self._enqueue(direct_request)
+                self.retry_blockers = tuple(self.root / (row["jobName"].rsplit("-", 1)[1] + ".json")
+                                            for row in rows)
                 now = time.perf_counter()
                 if reason not in reasons:
                     print(f"waiting for global Cargo resources: {reason}", file=sys.stderr)
@@ -663,11 +1102,39 @@ class BuildLease:
                                    resourceWaitMs=(time.perf_counter() - started) * 1000)
             if not wait:
                 return False
-            # Never hold coordination while sleeping or waiting on a lane/tree.
-            time.sleep(0.25)
+            self.wait_for_retry()
 
-    def _enqueue(self):
+    def wait_for_retry(self):
+        """Notice a release cheaply; take a fresh admission pass on wake."""
+        # No lane or pool lock is held here. The existence check is only a
+        # wake-up hint, not admission; missing/deferred notification and memory
+        # pressure changes still get a fresh pass at the bounded fallback.
+        if not self.retry_blockers:
+            time.sleep(0.25)
+            return
+        deadline = time.monotonic() + 0.25
+        while True:
+            check_operation()
+            for path in self.retry_blockers:
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    return
+                except OSError:
+                    pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.02, remaining))
+
+    def _enqueue(self, direct_request=None):
         """Register or refresh this request's arrival ticket; under coordination."""
+        if self.waiter_path is None:
+            try:
+                self.waiter_path = _arrival_ticket(self.root / "waiters", self.token)
+            except (OSError, ValueError) as error:
+                self.record["waiterError"] = f"{type(error).__name__}: {error}"
+                return
         cold = bool(self.cold)
         if self.waiter_cold == cold:
             try:
@@ -679,10 +1146,15 @@ class BuildLease:
                 self.record["waiterError"] = f"{type(error).__name__}: {error}"
                 return
         try:
-            if self.waiter_cold is None:
-                _safe_directory(self.waiter_path.parent)
+            if self.waiter_job_limit is None:
+                logical = os.cpu_count() or 1
+                if direct_request is not None:
+                    _, self.waiter_job_limit = _apply_job_budget(direct_request, logical)
+                else:
+                    _, self.waiter_job_limit = budget_command(self.record["command"], logical, self.env)
             self.waiter_path.write_text(json.dumps({"schemaVersion": 1, "pid": os.getpid(), "cold": cold,
-                                                    "policy": self.policy}), encoding="utf-8")
+                                                    "policy": self.policy, "jobLimit": self.waiter_job_limit}),
+                                        encoding="utf-8")
             self.waiter_cold = cold
         except (OSError, ValueError) as error:
             # Without a ticket this request is simply unordered, as before.
@@ -712,67 +1184,88 @@ class BuildLease:
     def ready(self, job):
         self.job = job
         self.started_at = time.perf_counter()
-        try:
-            with self.api.coordination(self.root):
-                _rebalance(self.api, _active(self.api, self.root))
-        except ResourceCoordinationTimeout:
-            # A stalled holder must not stop the build; later polls rebalance.
-            self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
-        self.paging = PagingCounters()
-        self.system_cpu = SystemCpuCounters(self.api)
+        # The process is still suspended. A coordination timeout is not
+        # permission to run a job that never received its CPU ceiling.
+        with self.api.coordination(self.root):
+            rows, _ = _active(self.api, self.root)
+            if not any(row["jobName"] == self.job_name for row in rows):
+                raise RuntimeError("admitted Cargo resource lease disappeared before job resume")
+            _rebalance(self.api, rows, observed_job=(self.job_name, job.handle))
+            rate = _pool_rate(rows)
         self.record["hostLogicalProcessorCount"] = self.api.host_processor_count
-        self.poll()
+        self.last_poll = time.perf_counter()
+        try:
+            self.paging = PagingCounters()
+            self.system_cpu = SystemCpuCounters(self.api)
+        except OSError as error:
+            self.record["measurementError"] = f"{type(error).__name__}: {error}"
+        self._measure(rows, rate)
 
-    def poll(self, force=False):
+    def poll(self, *, terminal=None, stopped_at=None):
         scheduled_at = time.perf_counter()
-        if not self.job or (not force and scheduled_at - self.last_poll < 0.5):
+        if not self.job or (terminal is None and scheduled_at - self.last_poll < 0.5):
             return
         self.last_poll = scheduled_at
         try:
-            with self.api.coordination(self.root):
-                rows = _active(self.api, self.root)
-                _rebalance(self.api, rows)
-                rate = self.api.cpu_rate(self.job.handle)
+            # Lifecycle updates have priority over diagnostic observations.
+            with self.api.coordination(self.root, timeout=0):
+                rows, reclaimed = _active(self.api, self.root, cache=self.active_cache)
+                rate = None
+                with contextlib.suppress(OSError):
+                    rate = self.api.cpu_rate(self.job.handle)
+                if rows and (reclaimed or rate != _pool_rate(rows)):
+                    _rebalance(self.api, rows, observed_job=(self.job_name, self.job.handle))
+                    rate = self.api.cpu_rate(self.job.handle)
         except ResourceCoordinationTimeout:
-            # A stalled holder must not kill the running build: skip this sample.
             self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
             return
-        job = self.job.build_resource_receipt()
-        observed_at = time.perf_counter()  # Timestamp the CPU observation, not the earlier lock attempt.
-        system = self.api.snapshot()
-        previous = self.rows[-1] if self.rows else None
-        system_percent = self.system_cpu.sample(system, previous["system"] if previous else None) if self.system_cpu else None
-        sample = {"elapsedSeconds": observed_at - self.started_at, "activeBuilds": len(rows),
-                  "cpuRate": rate, "job": job, "system": system,
-                  "paging": self.paging.sample() if self.paging else {"error": "not initialized"}}
-        if previous is not None:
-            elapsed = sample["elapsedSeconds"] - previous["elapsedSeconds"]
-            host_count = self.api.host_processor_count
-            sample["buildCpuPercentOfHost"] = 100 * (
-                job["totalCpuSeconds"] - previous["job"]["totalCpuSeconds"]
-            ) / (elapsed * host_count) if elapsed > 0 and host_count else None
-            sample["systemCpuPercent"] = system_percent
-        self.rows.append(sample)
+        self._measure(rows, rate, job=terminal, observed_at=stopped_at)
+
+    def _measure(self, rows, rate, *, job=None, observed_at=None):
+        try:
+            if job is None:
+                job = self.job.build_resource_receipt()
+                observed_at = time.perf_counter()
+            system = self.api.snapshot()
+            previous = self.rows[-1] if self.rows else None
+            percent = self.system_cpu.sample(system, previous["system"] if previous else None) if self.system_cpu else None
+            sample = {"elapsedSeconds": observed_at - self.started_at, "activeBuilds": len(rows),
+                      "cpuRate": rate, "job": job, "system": system,
+                      "paging": self.paging.sample() if self.paging else {"error": "not initialized"}}
+            if previous is not None:
+                elapsed = sample["elapsedSeconds"] - previous["elapsedSeconds"]
+                host_count = self.api.host_processor_count
+                sample["buildCpuPercentOfHost"] = 100 * (
+                    job["totalCpuSeconds"] - previous["job"]["totalCpuSeconds"]
+                ) / (elapsed * host_count) if elapsed > 0 and host_count else None
+                sample["systemCpuPercent"] = percent
+            else:
+                self.first_sample = sample
+            if rows and rate is not None and rate > _pool_rate(rows) and self.cap_violation is None:
+                self.cap_violation = self.sample_count, sample
+            self.rows.append(sample)
+            self.sample_count += 1
+            commit, physical = system["commitBytes"], system["availablePhysicalBytes"]
+            self.peak_commit = commit if self.peak_commit is None else max(self.peak_commit, commit)
+            self.minimum_physical = physical if self.minimum_physical is None else min(self.minimum_physical, physical)
+        except OSError as error:
+            self.record.setdefault("measurementError", f"{type(error).__name__}: {error}")
 
     def stopped(self, job):
-        # The tree has stopped (or cleanup failed); a final poll may still wait for coordination.
-        stopped_at = time.perf_counter()
+        # Preserve tree accounting even if the optional final system sample
+        # cannot get coordination. Don't query the same counters twice.
         try:
-            try:
-                terminal = job.build_resource_receipt()
-                elapsed = stopped_at - self.started_at if self.started_at is not None else 0
-                host_count = self.api.host_processor_count
-                self.record.update(terminal=terminal, compileTreeMs=elapsed * 1000,
-                    averageCpuPercentOfHost=100 * terminal["totalCpuSeconds"] / (elapsed * host_count)
-                    if elapsed > 0 and host_count else None)
-            finally:
-                try:
-                    self.poll(force=True)
-                except Exception as error:
-                    self.record["measurementError"] = f"{type(error).__name__}: {error}"
+            terminal = job.build_resource_receipt()
+            observed_at = time.perf_counter()
+            elapsed = observed_at - self.started_at if self.started_at is not None else 0
+            host_count = self.api.host_processor_count
+            self.record.update(terminal=terminal, compileTreeMs=elapsed * 1000,
+                averageCpuPercentOfHost=100 * terminal["totalCpuSeconds"] / (elapsed * host_count)
+                if elapsed > 0 and host_count else None)
+            if self.started_at is not None:
+                self.poll(terminal=terminal, stopped_at=observed_at)
         except Exception as error:
-            # Telemetry failure must not mask the command or cleanup failure.
-            self.record["measurementError"] = f"{type(error).__name__}: {error}"
+            self.record.setdefault("measurementError", f"{type(error).__name__}: {error}")
         finally:
             if self.paging:
                 self.paging.close()
@@ -793,7 +1286,8 @@ class BuildLease:
                 self.handle = None
                 if not quarantined:
                     self.path.with_suffix(".lock").unlink(missing_ok=True)
-                    _rebalance(self.api, _active(self.api, self.root))
+                    rows, _ = _active(self.api, self.root)
+                    _rebalance(self.api, rows)
         except ResourceCoordinationTimeout:
             if quarantined:
                 # Runs while CleanupFailed propagates: raising would replace it
@@ -825,10 +1319,17 @@ class BuildLease:
                 self.release(quarantined=quarantined)
         finally:
             record = self.record
-            record["samples"] = self.rows
+            recent_start = self.sample_count - len(self.rows)
+            samples = [self.first_sample] if recent_start else []
+            if self.cap_violation is not None and 0 < self.cap_violation[0] < recent_start:
+                samples.append(self.cap_violation[1])
+            samples.extend(self.rows)
+            record.update(samples=samples, sampleCount=self.sample_count,
+                          samplesOmitted=self.sample_count - len(samples))
             record["measurementScope"] = {
                 "jobPeaks": "kernel lifetime committed-memory peaks; not resident working set or pagefile I/O",
-                "systemMemory": "0.5s samples; observed peak is not a lifetime system peak",
+                "systemMemory": "0.5s samples; aggregates use all observations, not lifetime peaks",
+                "samples": "recent observations plus first and first shared CPU cap violation, if any",
                 "buildCpu": "owning job lifetime CPU time divided by elapsed time and active host logical processor count",
                 "systemCpu": "whole-host interval utilization; unavailable when host-wide counters cannot be read",
                 "paging": "PDH system-wide physical page input/output rates; not attributable to this build",
@@ -836,9 +1337,17 @@ class BuildLease:
                 "resourceWait": "elapsed resource admission interval, including retried lane probes",
             }
             if self.rows:
-                record["sampledPeakSystemCommitBytes"] = max(row["system"]["commitBytes"] for row in self.rows)
-                record["sampledMinimumAvailablePhysicalBytes"] = min(row["system"]["availablePhysicalBytes"] for row in self.rows)
-            write_json_atomic(self.receipt_path, record, exclusive=True)
+                record["sampledPeakSystemCommitBytes"] = self.peak_commit
+                record["sampledMinimumAvailablePhysicalBytes"] = self.minimum_physical
+            try:
+                record["receiptStatus"] = "published"
+                write_json_atomic(self.receipt_path, record, exclusive=True)
+            except OSError as error:
+                # Publication is distinct from process exit and lease cleanup.
+                record.update(receiptStatus="failed", receiptError=f"{type(error).__name__}: {error}")
+                with contextlib.suppress(OSError):
+                    print(f"warning: Cargo resource receipt could not be saved: {self.receipt_path}: {error}",
+                          file=sys.stderr)
 
 
 def _inherited_lease(env):
@@ -858,8 +1367,13 @@ def _inherited_lease(env):
     return row
 
 
-def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lease=None, wait=True, **kwargs):
-    """One owned compilation; nested managed wrappers share their owning lease."""
+def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lease=None, wait=True,
+              direct_cargo=False, observe_output=None, after_output=None, **kwargs):
+    """Own one compilation; nested wrappers share the owning lease.
+
+    The direct adapter supplies Cargo's strict argv and CLI-config contract.
+    Output observers run in the owner; terminal observation precedes lease release.
+    """
     if os.name != "nt":
         raise ValueError("adaptive build resources require Windows")
     inherited_env = kwargs.pop("env", None)
@@ -867,25 +1381,67 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
     record = resource_record if resource_record is not None else {}
     record.update(schemaVersion=1, command=list(command), laneWaitMs=lane_wait_ms,
                   status="pending", samples=[], startedUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    cwd = kwargs.get("cwd") or Path.cwd()
+
+    def direct_request():
+        # Resolve user config outside the shared coordination lock.
+        return _cargo_budget_request(command, env, cwd)
+
+    def apply_priority(adjusted):
+        if not direct_cargo:
+            from scripts.build.rust_build_status import _cargo_subcommand_index
+
+            kwargs["creationflags"] = compiler_creation_flags(
+                adjusted, _cargo_subcommand_index, kwargs.get("creationflags", 0),
+            )
+
     inherited = _inherited_lease(env) if lease is None else None
     if inherited is not None:
-        adjusted, jobs = budget_command(command, inherited["jobs"], env)
+        if direct_cargo:
+            adjusted, jobs = _apply_job_budget(direct_request(), inherited["jobs"])
+            record["executedJobs"] = jobs
+        else:
+            adjusted, jobs = budget_command(command, inherited["jobs"], env)
         record.update(status="inherited", jobs=jobs, parentJob=inherited["jobName"], executedCommand=adjusted)
-        return run_owned(adjusted, env={**env, "CARGO_BUILD_JOBS": str(jobs)}, **kwargs)
+        apply_priority(adjusted)
+        if observe_output is not None:
+            kwargs["on_poll"] = observe_output
+        result = run_owned(adjusted, env={**env, "CARGO_BUILD_JOBS": str(jobs)}, **kwargs)
+        if after_output is not None:
+            after_output(result)
+        return result
     lease = lease if lease is not None else BuildLease(env, cold, record)
 
     try:
-        if lease.handle is None and not lease.acquire(wait=wait):
-            raise BuildResourcesBusy("global Cargo resources are busy; command was not executed")
+        if lease.handle is None:
+            acquire_options = {"direct_request": direct_request()} if direct_cargo else {}
+            if not lease.acquire(wait=wait, **acquire_options):
+                raise BuildResourcesBusy("global Cargo resources are busy; command was not executed")
         # Admission may precede target-dir/message-format insertion by the lane
         # owner. Reapply the selected job cap to the final, owned command.
-        lease.command, _ = budget_command(command, record["jobs"], env)
+        jobs = record["jobs"]
+        if direct_cargo:
+            # Config can change while queued. Tighten execution without changing
+            # the admitted reservation and retain both counts in the receipt.
+            lease.command, jobs = _apply_job_budget(direct_request(), jobs)
+            record["executedJobs"] = jobs
+        elif tuple(command) != lease.input_command or env.get(PREFIX + "MAX_JOBS") != lease.input_env_jobs:
+            lease.command, _ = budget_command(command, jobs, env)
         env.update({PREFIX + "LEASE": lease.token, PREFIX + "RESOURCE_ROOT": str(lease.root),
-                    "CARGO_BUILD_JOBS": str(record["jobs"])})
+                    "CARGO_BUILD_JOBS": str(jobs)})
         record["executedCommand"] = lease.command
-        print(f"Cargo resource budget: jobs={record['jobs']}, cold={lease.cold}; {lease.receipt_path}", file=sys.stderr)
+        print(f"Cargo resource budget: jobs={jobs}, cold={lease.cold}; {lease.receipt_path}", file=sys.stderr)
+        apply_priority(lease.command)
+
+        def poll():
+            lease.poll()
+            observe_output()
+
         result = run_owned(lease.command, env=env, job_name=lease.job_name,
-                           on_job_ready=lease.ready, on_job_stopped=lease.stopped, on_poll=lease.poll, **kwargs)
+                           on_job_ready=lease.ready, on_job_stopped=lease.stopped,
+                           on_poll=lease.poll if observe_output is None else poll, **kwargs)
+        if after_output is not None:
+            after_output(result)
         record.update(status="complete" if result.returncode == 0 else "failed", exitCode=result.returncode)
     except BaseException as error:
         quarantine = isinstance(error, CleanupFailed)

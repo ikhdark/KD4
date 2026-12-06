@@ -529,6 +529,9 @@ impl FullSuiteBudget {
     }
 
     pub fn restore_policy_attempts(&self, attempts: &[ValidationAttempt]) {
+        if attempts.is_empty() {
+            return;
+        }
         // Seed the exact-edit clock before any new repair. Restored paths are
         // fingerprint candidates, never fresh change events by themselves.
         let mut restored_revision = 0;
@@ -545,16 +548,40 @@ impl FullSuiteBudget {
             changes.revision = changes.revision.max(restored_revision);
         }
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Index the exact checkpoint identity. Borrow the revision strings and
+        // finish duplicate detection before mutating the reservation map.
+        // Hashing long revisions costs more than a short scan. The product
+        // bounds scan work (including newly inserted reservations); only pay
+        // for the index when that bound is large.
+        let compare_bound = attempts.len().saturating_mul(state.len().saturating_add(attempts.len()));
+        let unique = (attempts.len() > 1 && compare_bound > 512 * 512).then(|| {
+            let mut seen: HashSet<_> = state.values().filter_map(|entry| {
+                let policy = entry.policy.as_ref()?;
+                policy.context_network_selection.is_none().then_some((
+                    entry.compilation_only, policy.selection.as_str(), policy.source_revision.as_str(),
+                ))
+            }).collect();
+            parsed_attempts.iter().map(|(attempt, compilation, _)| {
+                let selection = compilation.as_ref().map_or(attempt.0.as_str(), |value| {
+                    value.compilation_selection_v1.as_str()
+                });
+                seen.insert((compilation.is_some(), selection, attempt.1.as_str()))
+            }).collect::<Vec<_>>()
+        });
         let mut recovered_index = state.len();
-        for (attempt, compilation, mut inputs) in parsed_attempts {
+        for (index, (attempt, compilation, mut inputs)) in parsed_attempts.into_iter().enumerate() {
             let compilation_only = compilation.is_some();
             let selection = compilation.map(|value| value.compilation_selection_v1)
                 .unwrap_or_else(|| attempt.0.clone());
-            if state.values().any(|entry| entry.compilation_only == compilation_only
-                && entry.policy.as_ref().is_some_and(|policy|
-                    policy.selection == selection && policy.source_revision == attempt.1
-                        && policy.context_network_selection.is_none()))
-            { continue; }
+            let duplicate = unique.as_ref().map_or_else(|| {
+                state.values().any(|entry| entry.compilation_only == compilation_only
+                    && entry.policy.as_ref().is_some_and(|policy|
+                        policy.selection == selection && policy.source_revision == attempt.1
+                            && policy.context_network_selection.is_none()))
+            }, |unique| !unique[index]);
+            if duplicate {
+                continue;
+            }
             let retry = match inputs.as_mut().and_then(|inputs| inputs.retry_checkpoint.take()) {
                 Some(CompilationRetryCheckpoint::ConfirmedInterruption { command })
                     if compilation_only && !command.is_empty() => {
@@ -652,4 +679,60 @@ impl Drop for FullSuitePermit {
     }
 }
 
+#[cfg(test)]
+mod audit_command_tests {
+    use super::*;
 
+    #[test]
+    fn restore_preserves_exact_checkpoint_identity() {
+        // Exercise both the bounded small-batch path and the identity index.
+        for padding in [0, 512] {
+            assert_exact_restoration(padding);
+        }
+    }
+
+    fn assert_exact_restoration(padding: usize) {
+        let budget = Arc::new(FullSuiteBudget::default());
+        let scoped = |argv: &[&str]| {
+            serde_json::to_string(&("local", serde_json::to_string(&[argv]).unwrap())).unwrap()
+        };
+        let first = scoped(&["cargo", "test", "-p", "one", "-p", "two"]);
+        let equivalent = scoped(&["cargo", "test", "--package=two", "-p", "one"]);
+        let legacy = Arc::new("legacy".to_owned());
+        let different = Arc::new("different".to_owned());
+        let compilation = serde_json::json!({"compilation_selection_v1": first}).to_string();
+
+        // An unstarted reservation suppresses an exact restore but is not
+        // itself checkpointed. An occupied recovery key cannot be replaced.
+        let live = budget.reserve_policy(
+            "recovered-policy:2".into(), first.clone(), (*legacy).clone(), false, None,
+        ).unwrap();
+        let coarse = serde_json::json!(["local", KDR_CONTEXT_NETWORK_COARSE_SELECTION]).to_string();
+        let refined = budget.reserve_policy(
+            "refined".into(), coarse.clone(), (*legacy).clone(), false, None,
+        ).unwrap();
+        budget.0.lock().unwrap().get_mut("refined").unwrap().policy.as_mut().unwrap()
+            .context_network_selection = Some(KdrContextNetworkSelection::Context(1));
+        let distinct = [
+            (coarse, Arc::clone(&legacy)),
+            (first.clone(), different),
+            (compilation, Arc::clone(&legacy)),
+            (equivalent, Arc::clone(&legacy)),
+        ];
+        let mut batch = vec![(first, Arc::clone(&legacy))];
+        batch.extend(distinct.iter().cloned());
+        batch.extend(distinct.iter().cloned());
+        let filler = (0..padding).map(|i| (format!("filler {i}"), Arc::clone(&legacy)));
+        batch.extend(filler.clone());
+        budget.restore_policy_attempts(&batch);
+        budget.restore_policy_attempts(&batch);
+
+        let mut expected = distinct.to_vec();
+        expected.extend(filler);
+        expected.sort();
+        assert_eq!(budget.persisted_attempts(), expected);
+        assert!(budget.reserved_for("recovered-policy:2"));
+        assert!(budget.reserved_for("refined"));
+        drop((live, refined));
+    }
+}

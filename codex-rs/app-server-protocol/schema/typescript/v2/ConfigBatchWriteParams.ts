@@ -9,6 +9,7 @@ export type ConfigBatchWriteParams = { edits: Array<ConfigEdit>,
  */
 filePath?: string | null, expectedVersion?: string | null,
 /**
- * When true, hot-reload the updated user config into all loaded threads after writing.
+ * Legacy compatibility field. The server refreshes the user config for loaded threads
+ * after writing, regardless of this value.
  */
 reloadUserConfig?: boolean, };

@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::argv_commands;
 use super::infer_direct_shell_type;
@@ -107,10 +108,23 @@ pub async fn check_managed_cargo_admission(
         return Ok(());
     }
     let (command, cwd, env) = (command.to_vec(), cwd.to_path_buf(), env.clone());
-    crate::run_blocking_command_analysis(move || check(&command, &cwd, &env, 0, allow_native_filesystem_reads))
+    crate::run_blocking_command_analysis(move || {
+        check(&command, &cwd, &env, 0, allow_native_filesystem_reads, &mut AdmissionConfig::default(), None)
+    })
         .await
         .map_err(|error| CargoAdmissionError::Worker(rejected(&format!("Target admission worker failed: {error}"))))?
         .map_err(CargoAdmissionError::Refused)
+}
+
+#[derive(Default)]
+struct AdmissionConfig {
+    budget: ConfigReadBudget,
+    discovered: HashMap<(PathBuf, Option<PathBuf>), (CargoDirectories, ConfigWalk)>,
+}
+
+struct AliasExpansion<'a> {
+    command: &'a [String],
+    parent: Option<&'a Self>,
 }
 
 fn check(
@@ -119,6 +133,8 @@ fn check(
     env: &HashMap<String, String>,
     depth: usize,
     allow_native_filesystem_reads: bool,
+    config: &mut AdmissionConfig,
+    aliases: Option<&AliasExpansion<'_>>,
 ) -> Result<(), String> {
     if depth > 8 {
         return Err(rejected(
@@ -168,7 +184,7 @@ fn check(
                 .map_err(|_| rejected("PowerShell EncodedCommand is not UTF-16LE."))?;
             let mut decoded = command[..index + 1].to_vec();
             decoded.extend(["-Command".into(), script]);
-            return check(&decoded, cwd, env, depth + 1, allow_native_filesystem_reads);
+            return check(&decoded, cwd, env, depth + 1, allow_native_filesystem_reads, config, aliases);
         }
         let parsed = std::cell::OnceCell::new();
         let parsed = || parsed.get_or_init(|| argv_commands(command, Some(shell)));
@@ -195,7 +211,7 @@ fn check(
                 .filter(|stage| !stage.iter().any(|arg| arg.contains(['%', '!']))),
         };
         if let Some(argv) = standalone {
-            return check(&argv, cwd, env, depth + 1, allow_native_filesystem_reads);
+            return check(&argv, cwd, env, depth + 1, allow_native_filesystem_reads, config, aliases);
         }
         // Flattening cannot prove the effective cwd/environment of a build.
         // A failed precise lowering must not turn a visible build into admission.
@@ -213,7 +229,7 @@ fn check(
         // Read-only commands remain admissible.
         if let Some(stages) = parsed() {
             for stage in stages {
-                check(stage, cwd, env, depth + 1, allow_native_filesystem_reads)?;
+                check(stage, cwd, env, depth + 1, allow_native_filesystem_reads, config, aliases)?;
             }
         }
         return Ok(());
@@ -310,7 +326,7 @@ fn check(
                 break;
             }
         }
-        return check(&args[start..], &child_cwd, &child, depth + 1, allow_native_filesystem_reads);
+        return check(&args[start..], &child_cwd, &child, depth + 1, allow_native_filesystem_reads, config, aliases);
     }
     if program_name(program).eq_ignore_ascii_case("call") {
         return check(
@@ -319,6 +335,8 @@ fn check(
             env,
             depth + 1,
             allow_native_filesystem_reads,
+            config,
+            aliases,
         );
     }
     if !program_name(program).eq_ignore_ascii_case("cargo") {
@@ -370,13 +388,19 @@ fn check(
     // Even an explicit final-artifact directory does not override build-dir.
     // Unknown plugins use the same directory admission, not a name allowlist.
     let home = cargo_home(&cwd, env);
-    let mut budget = ConfigReadBudget::default();
-    let mut configured = CargoDirectories::default();
-    for dir in config_directories(&cwd, home.as_deref()) {
-        if let Some(layer) = read_discovered_config(&dir, &mut budget)? {
-            configured.merge(layer);
+    let (configured, walk) = match config.discovered.entry((cwd.clone(), home.clone())) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let mut configured = CargoDirectories::default();
+            let mut walk = ConfigWalk::default();
+            for dir in config_directories(&cwd, home.as_deref()) {
+                if let Some(layer) = read_discovered_config(&dir, &mut config.budget, &mut walk)? {
+                    configured.merge(layer);
+                }
+            }
+            entry.insert((configured, walk))
         }
-    }
+    };
     // Cargo expands file/environment aliases before applying CLI --config.
     // Metadata probes also confirm that aliases can shadow external plugins.
     if !cargo_builtin(subcommand) {
@@ -386,7 +410,7 @@ fn check(
         );
         let alias = env_value(env, &environment_key)
             .map(|value| toml::Value::String(value.to_string()))
-            .or_else(|| configured.aliases.remove(subcommand));
+            .or_else(|| configured.aliases.get(subcommand).cloned());
         if let Some(alias) = alias {
             let words = match alias {
                 // Cargo strings split on whitespace, not shell quoting. Arrays
@@ -412,12 +436,30 @@ fn check(
             let mut expanded = command[..subcommand_index + 1].to_vec();
             expanded.extend(words);
             expanded.extend_from_slice(&args[subcommand_index + 1..]);
-            return check(&expanded, original_cwd, env, depth + 1, allow_native_filesystem_reads);
+            // A repeated argv under the unchanged incoming cwd/env is a
+            // cycle. A repeated name alone may refer to a different alias
+            // after expansion inserts target-affecting options such as -C.
+            let active = AliasExpansion { command, parent: aliases };
+            if std::iter::successors(Some(&active), |entry| entry.parent)
+                .any(|entry| entry.command == expanded.as_slice())
+            {
+                return Err(rejected("Cargo alias expansion cycle."));
+            }
+            return check(
+                &expanded, original_cwd, env, depth + 1, allow_native_filesystem_reads,
+                config, Some(&active),
+            );
         }
     }
     if !raw_build(command) {
         return Ok(());
     }
+    let mut walk = *walk;
+    let mut configured = CargoDirectories {
+        target: configured.target.clone(),
+        build: configured.build.clone(),
+        ..Default::default()
+    };
     for (key, destination) in [
         ("CARGO_BUILD_TARGET_DIR", &mut configured.target),
         ("CARGO_BUILD_BUILD_DIR", &mut configured.build),
@@ -427,7 +469,7 @@ fn check(
         }
     }
     for value in overrides {
-        configured.merge(read_config_override(&value, &cwd, &mut budget)?);
+        configured.merge(read_config_override(&value, &cwd, &mut config.budget, &mut walk)?);
     }
     // Independently verified with Cargo 1.98.1 metadata: the dedicated variable
     // beats --config build.target-dir, unlike CARGO_BUILD_TARGET_DIR.
@@ -444,7 +486,9 @@ fn check(
             .is_some_and(|value| value.value.contains("{workspace-root}"));
     let workspace = if needs_workspace {
         let manifest = cargo_manifest(&cwd, manifest.as_deref());
-        workspace_root(&cwd, manifest.as_deref(), &mut budget)?
+        workspace_root(&cwd, manifest.as_deref(), &mut |path| {
+            read_admission_toml(path, &mut config.budget, &mut walk)
+        })?
     } else {
         cwd.clone()
     };
@@ -511,6 +555,7 @@ impl CargoDirectories {
     }
 }
 
+#[derive(Clone)]
 struct ConfigDirectory {
     value: String,
     base: PathBuf,
@@ -565,6 +610,38 @@ struct ConfigReadBudget {
     files: usize,
     bytes: usize,
     inputs: Option<ConfigInputs>,
+    documents: HashMap<PathBuf, (Arc<toml::Value>, usize)>,
+}
+
+const CONFIG_MAX_FILES: usize = 64;
+const CONFIG_MAX_BYTES: usize = 1024 * 1024;
+
+// A document can be applied repeatedly (e.g. includes or Cargo home layering).
+// Preserve the old per-resolution work bounds even on cache hits, independently
+// of the admission-wide budget on physical reads.
+#[derive(Clone, Copy, Default)]
+struct ConfigWalk {
+    files: usize,
+    bytes: usize,
+}
+
+impl ConfigWalk {
+    fn check_limit(self) -> Result<(), String> {
+        if self.files >= CONFIG_MAX_FILES || self.bytes >= CONFIG_MAX_BYTES {
+            return Err(rejected("Cargo configuration exceeds the bounded admission read."));
+        }
+        Ok(())
+    }
+
+    fn cached_application(&mut self, bytes: usize) -> Result<(), String> {
+        self.check_limit()?;
+        self.files += 1;
+        self.bytes += bytes;
+        if self.bytes > CONFIG_MAX_BYTES {
+            return Err(rejected("Cargo configuration exceeds the bounded admission read."));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -596,6 +673,7 @@ impl ConfigReadBudget {
 fn read_discovered_config(
     directory: &Path,
     budget: &mut ConfigReadBudget,
+    walk: &mut ConfigWalk,
 ) -> Result<Option<CargoDirectories>, String> {
     let legacy = directory.join("config");
     let modern = directory.join("config.toml");
@@ -604,10 +682,10 @@ fn read_discovered_config(
     budget.note_config(&legacy)?;
     budget.note_config(&modern)?;
     if config_exists(&legacy)? {
-        return read_config(&legacy, budget, &mut Vec::new()).map(Some);
+        return read_config(&legacy, budget, walk, &mut Vec::new()).map(Some);
     }
     if config_exists(&modern)? {
-        return read_config(&modern, budget, &mut Vec::new()).map(Some);
+        return read_config(&modern, budget, walk, &mut Vec::new()).map(Some);
     }
     Ok(None)
 }
@@ -616,13 +694,14 @@ fn read_config_override(
     value: &str,
     cwd: &Path,
     budget: &mut ConfigReadBudget,
+    walk: &mut ConfigWalk,
 ) -> Result<CargoDirectories, String> {
     if value.contains('=') {
         let value = toml::from_str::<toml::Value>(value)
             .map_err(|_| rejected("Cannot parse Cargo --config override."))?;
-        config_values(&value, cwd, cwd, budget, &mut Vec::new())
+        config_values(&value, cwd, cwd, budget, walk, &mut Vec::new())
     } else {
-        read_config(&cwd.join(value), budget, &mut Vec::new())
+        read_config(&cwd.join(value), budget, walk, &mut Vec::new())
     }
 }
 
@@ -634,8 +713,18 @@ fn config_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn read_toml(path: &Path, budget: &mut ConfigReadBudget) -> Result<toml::Value, String> {
-    read_toml_with_limits(path, budget, 64, 1024 * 1024)
+fn read_admission_toml(
+    path: &Path,
+    budget: &mut ConfigReadBudget,
+    walk: &mut ConfigWalk,
+) -> Result<toml::Value, String> {
+    walk.check_limit()?;
+    let (files, bytes) = (budget.files, budget.bytes);
+    let max_bytes = CONFIG_MAX_BYTES.min(bytes + (CONFIG_MAX_BYTES - walk.bytes));
+    let result = read_toml_with_limits(path, budget, CONFIG_MAX_FILES, max_bytes);
+    walk.files += budget.files - files;
+    walk.bytes += budget.bytes - bytes;
+    result
 }
 
 fn read_toml_with_limits(
@@ -674,6 +763,7 @@ fn read_toml_with_limits(
 fn read_config(
     path: &Path,
     budget: &mut ConfigReadBudget,
+    walk: &mut ConfigWalk,
     active: &mut Vec<PathBuf>,
 ) -> Result<CargoDirectories, String> {
     budget.note_config(path)?;
@@ -684,9 +774,17 @@ fn read_config(
             "Cargo configuration include cycle or depth limit.",
         ));
     }
-    active.push(identity);
+    active.push(identity.clone());
     let result = (|| {
-        let config = read_toml(path, budget)?;
+        let config = if let Some((config, bytes)) = budget.documents.get(&identity) {
+            walk.cached_application(*bytes)?;
+            Arc::clone(config)
+        } else {
+            let previous = budget.bytes;
+            let config = Arc::new(read_admission_toml(path, budget, walk)?);
+            budget.documents.insert(identity, (Arc::clone(&config), budget.bytes - previous));
+            config
+        };
         let directory = path
             .parent()
             .ok_or_else(|| rejected("Cargo config has no parent directory."))?;
@@ -697,6 +795,7 @@ fn read_config(
             directory.parent().unwrap_or(directory),
             directory,
             budget,
+            walk,
             active,
         )
     })();
@@ -709,6 +808,7 @@ fn config_values(
     base: &Path,
     include_dir: &Path,
     budget: &mut ConfigReadBudget,
+    walk: &mut ConfigWalk,
     active: &mut Vec<PathBuf>,
 ) -> Result<CargoDirectories, String> {
     let mut result = CargoDirectories::default();
@@ -742,7 +842,7 @@ fn config_values(
                     continue;
                 }
             }
-            result.merge(read_config(&path, budget, active)?);
+            result.merge(read_config(&path, budget, walk, active)?);
         }
     }
     // Later includes override earlier includes; the including file wins last.
@@ -777,15 +877,16 @@ fn cargo_manifest(cwd: &Path, explicit: Option<&str>) -> Option<PathBuf> {
     })
 }
 
-fn workspace_root(
+fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
     cwd: &Path,
     manifest: Option<&Path>,
-    budget: &mut ConfigReadBudget,
+    read_manifest: &mut impl FnMut(&Path) -> Result<D, String>,
 ) -> Result<PathBuf, String> {
     let Some(manifest) = manifest else {
         return Ok(cwd.to_path_buf());
     };
-    let package = read_toml(manifest, budget)?;
+    let package = read_manifest(manifest)?;
+    let package = package.borrow();
     let directory = manifest
         .parent()
         .ok_or_else(|| rejected("Cargo manifest has no parent directory."))?;
@@ -801,7 +902,7 @@ fn workspace_root(
     for parent in directory.ancestors().skip(1) {
         let manifest = parent.join("Cargo.toml");
         if config_exists(&manifest)?
-            && let Some(workspace) = read_toml(&manifest, budget)?.get("workspace")
+            && let Some(workspace) = read_manifest(&manifest)?.borrow().get("workspace")
         {
             let parent = resolved(parent)?;
             let directory = resolved(directory)?;
@@ -914,7 +1015,10 @@ pub fn compilation_sources(
         index += 1;
     }
     let direct_manifest = cargo_manifest(&cwd, manifest)?;
-    let workspace = workspace_root(&cwd, Some(&direct_manifest), &mut ConfigReadBudget::default()).ok()?;
+    let mut workspace_reads = ConfigReadBudget::default();
+    let workspace = workspace_root(&cwd, Some(&direct_manifest), &mut |path| {
+        read_toml_with_limits(path, &mut workspace_reads, CONFIG_MAX_FILES, CONFIG_MAX_BYTES)
+    }).ok()?;
     let workspace_manifest = workspace.join("Cargo.toml");
     let mut graph_reads = ConfigReadBudget::default();
     let mut read_manifest = |path: &Path| {
@@ -1030,11 +1134,12 @@ pub fn compilation_sources(
     // Traverse the same configuration layer/file selection as admission, but
     // retain positive path observations if a config needs repair.
     let home = cargo_home(&cwd, environment);
+    let mut walk = ConfigWalk::default();
     for directory in config_directories(&cwd, home.as_deref()) {
-        let _ = read_discovered_config(&directory, &mut config_reads);
+        let _ = read_discovered_config(&directory, &mut config_reads, &mut walk);
     }
     for value in config_overrides {
-        let _ = read_config_override(value, &cwd, &mut config_reads);
+        let _ = read_config_override(value, &cwd, &mut config_reads, &mut walk);
     }
     let config_inputs = config_reads.inputs?;
     if config_inputs.exhausted { return None; }
@@ -1569,5 +1674,147 @@ fn visibly_builds_argv(argv: &[String], depth: usize) -> bool {
             .any(|source| visibly_builds_at_depth(source, depth + 1))
 }
 
+#[cfg(test)]
+mod audit_command_tests {
+    use super::*;
+    use crate::command_search::audit_command_tests::TempDir;
 
+    fn cargo_check_fixture(
+        root: &Path,
+        args: &[&str],
+        env: &HashMap<String, String>,
+        config: &mut AdmissionConfig,
+    ) -> Result<(), String> {
+        let command: Vec<_> = std::iter::once("cargo").chain(args.iter().copied())
+            .map(str::to_owned).collect();
+        check(&command, root, env, 0, true, config, None)
+    }
 
+    #[test]
+    fn alias_reuses_discovery_without_skipping_ordered_config_applications() {
+        let temp = TempDir::new();
+        let dir = temp.0.join(".cargo");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "not TOML").unwrap();
+        std::fs::write(dir.join("layer.toml"), "[alias]\nordered = ['--flag']\n").unwrap();
+        std::fs::write(dir.join("config"), concat!(
+            "include = ['layer.toml', 'layer.toml', {path = 'absent.toml', optional = true}]\n",
+            "[alias]\nfirst = 'second'\nsecond = 'check'\nordered = ['--last']\n",
+            "[build]\ntarget-dir = 'managed'\n",
+        )).unwrap();
+        let managed = temp.0.join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        std::fs::write(managed.join(".codex-cargo-lanes-root"), "").unwrap();
+        let mut env = HashMap::from([("CARGO_HOME".into(), dir.to_string_lossy().into_owned())]);
+
+        let mut config = AdmissionConfig::default();
+        let error = cargo_check_fixture(&temp.0, &["first"], &env, &mut config).unwrap_err();
+        assert!(error.contains("Effective target directory"), "{error}");
+        assert_eq!(config.budget.files, 2);
+        assert_eq!(config.discovered.len(), 1);
+        let (configured, walk) = config.discovered.values().next().unwrap();
+        assert_eq!(walk.files, 6);
+        let order: Vec<_> = configured.aliases["ordered"].as_array().unwrap()
+            .iter().map(|value| value.as_str().unwrap()).collect();
+        assert_eq!(order, ["--flag", "--flag", "--last", "--flag", "--flag", "--last"]);
+
+        let cargo_check = |args| cargo_check_fixture(&temp.0, args, &env, &mut AdmissionConfig::default());
+        assert!(cargo_check(&["first", "--config", "build.target-dir='ordinary'"]).is_ok());
+
+        // The public async entry point must enforce the same decisions as the
+        // instrumented resolver and must not carry the first decision forward.
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let command = ["cargo".to_owned(), "first".to_owned()];
+        let load = || runtime.block_on(check_managed_cargo_admission(&command, &temp.0, &env, true));
+        assert!(matches!(load(), Err(CargoAdmissionError::Refused(ref reason))
+            if reason.contains("Effective target directory")));
+        let ordinary = temp.0.join("ordinary");
+        std::fs::create_dir(&ordinary).unwrap();
+        std::fs::write(dir.join("config"), "[alias]\nfirst = 'check'\n[build]\ntarget-dir = 'ordinary'\n").unwrap();
+        assert!(load().is_ok());
+        // Environment alias wins over a file alias. CLI config still cannot
+        // alter alias resolution itself, even when the file target is managed.
+        std::fs::write(dir.join("config"), "[alias]\nfirst = 'check'\n[build]\ntarget-dir = 'managed'\n").unwrap();
+        env.insert("CARGO_ALIAS_FIRST".into(), "metadata".into());
+        assert!(cargo_check_fixture(&temp.0, &["first", "--config", "alias.first='check'"], &env,
+            &mut AdmissionConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn alias_cycle_refuses_without_rereading_and_different_directories_can_resolve_same_name() {
+        let temp = TempDir::new();
+        let dir = temp.0.join(".cargo");
+        let child = temp.0.join("child/.cargo");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(dir.join("config.toml"), concat!(
+            "[alias]\nfirst = 'second'\nsecond = 'first'\nself_cycle = 'self_cycle'\n",
+            "enter = ['-C', 'child', 'enter']\n",
+        )).unwrap();
+        std::fs::write(child.join("config.toml"), "[alias]\nenter = 'metadata'\n").unwrap();
+
+        let env = HashMap::new();
+        for alias in ["first", "self_cycle"] {
+            let mut config = AdmissionConfig::default();
+            let error = cargo_check_fixture(&temp.0, &[alias], &env, &mut config).unwrap_err();
+            assert!(error.contains("Cargo alias expansion cycle"), "{error}");
+            assert_eq!(config.budget.files, 1);
+        }
+        let mut config = AdmissionConfig::default();
+        cargo_check_fixture(&temp.0, &["enter"], &env, &mut config).unwrap();
+        assert_eq!(config.budget.files, 2);
+        assert_eq!(config.discovered.len(), 2);
+    }
+
+    #[test]
+    fn cargo_config_cache_cannot_bypass_include_or_admission_limits() {
+        let temp = TempDir::new();
+        let dir = temp.0.join(".cargo");
+        std::fs::create_dir(&dir).unwrap();
+        let main = dir.join("config.toml");
+        let layer = dir.join("layer.toml");
+        let env = HashMap::new();
+        std::fs::write(&main, format!("include = {:?}\n", vec!["layer.toml"; 64])).unwrap();
+        std::fs::write(&layer, "").unwrap();
+        let mut config = AdmissionConfig::default();
+        let error = cargo_check_fixture(&temp.0, &["check"], &env, &mut config).unwrap_err();
+        assert!(error.contains("bounded admission read"), "{error}");
+        assert_eq!(config.budget.files, 2);
+
+        // Cached documents still consume the logical byte limit on each
+        // include application; the second copy must not permit the command.
+        std::fs::write(&main, "include = ['layer.toml', 'layer.toml']\n").unwrap();
+        std::fs::write(&layer, "# padded Cargo config\n".repeat(26_000)).unwrap();
+        let mut config = AdmissionConfig::default();
+        let error = cargo_check_fixture(&temp.0, &["check"], &env, &mut config).unwrap_err();
+        assert!(error.contains("bounded admission read"), "{error}");
+        assert_eq!(config.budget.files, 2);
+
+        std::fs::write(&main, "include = ['layer.toml']\n").unwrap();
+        std::fs::write(&layer, "include = ['config.toml']\n").unwrap();
+        let error = cargo_check_fixture(&temp.0, &["check"], &env, &mut AdmissionConfig::default())
+            .unwrap_err();
+        assert!(error.contains("include cycle or depth limit"), "{error}");
+
+        let left = temp.0.join("left");
+        let right = temp.0.join("right");
+        std::fs::remove_file(&main).unwrap();
+        for directory in [&left, &right] {
+            let dir = directory.join(".cargo");
+            std::fs::create_dir_all(&dir).unwrap();
+            let includes: Vec<_> = (0..32).map(|index| format!("layer{index}.toml")).collect();
+            let mut config = format!("include = {includes:?}\n");
+            if directory == &left {
+                config.push_str(&format!("[alias]\nenter = ['-C', '{}', 'check']\n", right.display()));
+            }
+            std::fs::write(dir.join("config.toml"), config).unwrap();
+            for file in includes {
+                std::fs::write(dir.join(file), "").unwrap();
+            }
+        }
+        let mut config = AdmissionConfig::default();
+        let error = cargo_check_fixture(&left, &["enter"], &env, &mut config).unwrap_err();
+        assert!(error.contains("bounded admission read"), "{error}");
+        assert_eq!(config.budget.files, 64);
+    }
+}

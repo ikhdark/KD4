@@ -4,7 +4,9 @@ use codex_prompts::SUMMARY_PREFIX;
 pub const COMPACTION_SUMMARY_ITEM_ID_PREFIX: &str = "msg_compaction_summary_";
 
 pub fn is_summary_message(message: &str) -> bool {
-    message.starts_with(format!("{SUMMARY_PREFIX}\n").as_str())
+    message
+        .strip_prefix(SUMMARY_PREFIX)
+        .is_some_and(|suffix| suffix.starts_with('\n'))
 }
 
 pub fn compaction_summary_text(item: &ResponseItem) -> Option<&str> {
@@ -28,4 +30,20 @@ pub fn compaction_summary_text(item: &ResponseItem) -> Option<&str> {
 
 pub fn is_compaction_summary_item(item: &ResponseItem) -> bool {
     compaction_summary_text(item).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SUMMARY_PREFIX;
+    use super::is_summary_message;
+
+    #[test]
+    fn summary_prefix_requires_the_literal_lf_separator() {
+        assert!(is_summary_message(&format!("{SUMMARY_PREFIX}\n")));
+        assert!(is_summary_message(&format!("{SUMMARY_PREFIX}\ncheckpoint")));
+        assert!(!is_summary_message(SUMMARY_PREFIX));
+        assert!(!is_summary_message(&format!("{SUMMARY_PREFIX}\r\n")));
+        assert!(!is_summary_message(&format!("{SUMMARY_PREFIX}suffix")));
+        assert!(!is_summary_message(&format!("other\n{SUMMARY_PREFIX}\n")));
+    }
 }

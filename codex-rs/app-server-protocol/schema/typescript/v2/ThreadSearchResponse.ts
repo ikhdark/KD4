@@ -5,8 +5,8 @@ import type { ThreadSearchResult } from "./ThreadSearchResult";
 
 export type ThreadSearchResponse = { data: Array<ThreadSearchResult>,
 /**
- * Opaque cursor to pass to the next call to continue after the last item.
- * if None, there are no more items to return.
+ * Opaque cursor for continuing the search. Follow a non-null cursor even
+ * when a filtered page is short or empty; null means the search is exhausted.
  */
 nextCursor: string | null,
 /**

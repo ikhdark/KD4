@@ -63,6 +63,8 @@ use super::invalid_request;
 use super::resolve_request_cwd;
 use super::resolve_runtime_workspace_roots;
 use super::resolve_turn_environment_selections;
+use crate::thread_state::DirectTurnStartRegistration;
+use crate::thread_state::PendingDirectTurnStart;
 use codex_app_server_protocol_types::BugCreateStatus;
 use codex_core::CodexResponsesMetadata;
 use codex_core::ModelClient;
@@ -206,6 +208,7 @@ impl std::io::Write for Sha256Writer {
     }
 }
 
+#[cfg(test)]
 fn task_fingerprint_envelope(
     request: Value,
     workspace_identity: &str,
@@ -268,9 +271,72 @@ fn normalized_task_fingerprint(
     settings_identity: &str,
 ) -> Option<(String, String)> {
     let request = canonical_turn_request(params);
-    let request_identity = sha256_json(&request)?;
-    let identity = task_fingerprint_envelope(request, workspace_identity, settings_identity);
-    Some((sha256_json(&identity)?, request_identity))
+    normalized_task_fingerprint_pair(&request, workspace_identity, settings_identity)
+}
+
+fn normalized_task_fingerprint_pair(
+    request: &Value,
+    workspace: &str,
+    settings: &str,
+) -> Option<(String, String)> {
+    use std::io::Write;
+
+    struct Both<'a> {
+        request: Sha256,
+        envelope: &'a mut Sha256Writer,
+    }
+    impl Write for Both<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Digest::update(&mut self.request, bytes);
+            self.envelope.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut envelope = Sha256Writer(Sha256::new());
+    // This order is part of the existing task fingerprint encoding.
+    envelope.write_all(b"{\"request\":").ok()?;
+    let mut both = Both {
+        request: Sha256::new(),
+        envelope: &mut envelope,
+    };
+    serde_json::to_writer(&mut both, request).ok()?;
+    let request_hash = both.request.finalize();
+    envelope.write_all(b",\"workspace\":").ok()?;
+    serde_json::to_writer(&mut envelope, workspace).ok()?;
+    envelope.write_all(b",\"settings\":").ok()?;
+    serde_json::to_writer(&mut envelope, settings).ok()?;
+    envelope.write_all(b"}").ok()?;
+    Some((hex::encode(envelope.0.finalize()), hex::encode(request_hash)))
+}
+
+#[cfg(test)]
+mod fingerprint_audit_tests {
+    use super::*;
+
+    #[test]
+    fn turn_fingerprint_tee_matches_legacy_request_and_envelope_bytes() {
+        let workspace = "C:\\test\\workspace\n☃";
+        let settings = "settings\t\0";
+        for request in [
+            Value::Null,
+            serde_json::json!({"threadId": "a", "input": [{"text": "ordinary"}]}),
+            serde_json::json!({"input": [{"text": "literal \0 and Unicode 🦀"}],
+                "outputSchema": {"properties": {"z": {"type": "number"}, "a": {"type": "object"}}}}),
+        ] {
+            let request_hash = sha256_json(&request).unwrap();
+            let task_hash = sha256_json(&task_fingerprint_envelope(
+                request.clone(), workspace, settings,
+            )).unwrap();
+            assert_eq!(
+                normalized_task_fingerprint_pair(&request, workspace, settings),
+                Some((task_hash, request_hash)),
+            );
+        }
+    }
 }
 
 fn task_workspace_identity(
@@ -350,6 +416,7 @@ async fn claim_turn_start_before_connection_updates<F, Fut>(
     turn_id: &str,
     client_submission: Option<(&str, &str)>,
     request_identity: Option<&str>,
+    pending_direct: Option<&PendingDirectTurnStart>,
     apply_connection_updates: F,
 ) -> Result<TurnStartAdmission, JSONRPCErrorError>
 where
@@ -357,10 +424,11 @@ where
     Fut: std::future::Future<Output = Result<(), JSONRPCErrorError>>,
 {
     match thread_state_manager
-        .claim_turn_start(task_fingerprint, thread_id, turn_id, client_submission, request_identity)
+        .claim_turn_start(task_fingerprint, thread_id, turn_id, client_submission, request_identity, pending_direct)
         .await
     {
         crate::thread_state::TurnStartClaim::Claimed => {}
+        crate::thread_state::TurnStartClaim::Cancelled => return Err(direct_turn_start_cancelled_error()),
         crate::thread_state::TurnStartClaim::Replay(original) => return Ok(TurnStartAdmission::Replay(original)),
         crate::thread_state::TurnStartClaim::SubmissionConflict => {
             return Err(invalid_request("clientUserMessageId was already used with different turn/start contents"));
@@ -395,6 +463,12 @@ where
     }
 
     Ok(TurnStartAdmission::Claimed(preparation))
+}
+
+fn direct_turn_start_cancelled_error() -> JSONRPCErrorError {
+    let mut error = invalid_request("turn start was cancelled before dispatch");
+    error.data = Some(serde_json::json!({"reason": "turnStartCancelled"}));
+    error
 }
 
 pub(super) enum QueuedTurnStartError {
@@ -749,28 +823,38 @@ impl TurnRequestProcessor {
         app_server_client_version: Option<String>,
         supports_openai_form_elicitation: bool,
         cancellation: Option<CancellationToken>,
+        direct_start: DirectTurnStartRegistration,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        if params
-            .output_schema
-            .as_ref()
-            .is_some_and(|schema| !schema.is_object())
-        {
-            return Err(invalid_request("outputSchema must be a JSON Schema object"));
+        // The original queue/handler retains the registration. Only a winning
+        // exact cancellation can wake this branch; it cannot win after claim.
+        let result = tokio::select! {
+            biased;
+            _ = direct_start.pending.cancelled() => Err(direct_turn_start_cancelled_error()),
+            result = async {
+                if params.output_schema.as_ref().is_some_and(|schema| !schema.is_object()) {
+                    return Err(invalid_request("outputSchema must be a JSON Schema object"));
+                }
+                validate_user_input_image_urls(&params.input)?;
+                let additional_context = map_additional_context(params.additional_context.take())?;
+                self.turn_start_inner(
+                    request_id,
+                    params,
+                    additional_context,
+                    (app_server_client_name, app_server_client_version),
+                    supports_openai_form_elicitation,
+                    /*reserved_turn_id*/ None,
+                    cancellation,
+                    Some(Arc::clone(&direct_start.pending)),
+                )
+                .await
+                .map(|response| Some(response.into()))
+                .map_err(QueuedTurnStartError::into_rpc_error)
+            } => result,
+        };
+        if !direct_start.pending.finish_without_cancellation() {
+            return Err(direct_turn_start_cancelled_error());
         }
-        validate_user_input_image_urls(&params.input)?;
-        let additional_context = map_additional_context(params.additional_context.take())?;
-        self.turn_start_inner(
-            request_id,
-            params,
-            additional_context,
-            (app_server_client_name, app_server_client_version),
-            /*supports_openai_form_elicitation*/ supports_openai_form_elicitation,
-            None,
-            cancellation,
-        )
-        .await
-        .map(|response| Some(response.into()))
-        .map_err(QueuedTurnStartError::into_rpc_error)
+        result
     }
 
     pub(super) fn validate_queue_input(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
@@ -801,6 +885,7 @@ impl TurnRequestProcessor {
             supports_openai_form_elicitation,
             Some(turn_id),
             cancellation,
+            /*pending_direct*/ None,
         )
         .await
     }
@@ -1303,6 +1388,7 @@ impl TurnRequestProcessor {
         supports_openai_form_elicitation: bool,
         reserved_turn_id: Option<String>,
         cancellation: Option<CancellationToken>,
+        pending_direct: Option<Arc<PendingDirectTurnStart>>,
     ) -> Result<TurnStartResponse, QueuedTurnStartError> {
         let cancellation = match cancellation {
             Some(token) => token,
@@ -1337,6 +1423,9 @@ impl TurnRequestProcessor {
             && let Some(original) = thread.find_start_input_receipt(client_id, fingerprint).await
                 .map_err(|error| match error { CodexErr::InvalidRequest(message) => invalid_request(message), error => internal_error(error.to_string()) })?
         {
+            if pending_direct.as_ref().is_some_and(|pending| !pending.try_claim()) {
+                return Err(direct_turn_start_cancelled_error().into());
+            }
             return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original)
                 .await
                 .map_err(QueuedTurnStartError::OutcomeUnknown);
@@ -1345,6 +1434,9 @@ impl TurnRequestProcessor {
             && let Some(original) = self.thread_state_manager.pending_client_submission(thread_id, client_id, fingerprint).await
                 .map_err(|()| invalid_request("clientUserMessageId was already used with different turn/start contents"))?
         {
+            if pending_direct.as_ref().is_some_and(|pending| !pending.try_claim()) {
+                return Err(direct_turn_start_cancelled_error().into());
+            }
             return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original)
                 .await
                 .map_err(QueuedTurnStartError::OutcomeUnknown);
@@ -1361,6 +1453,9 @@ impl TurnRequestProcessor {
                 .as_deref()
                 == Some(identity.as_str())
         {
+            if pending_direct.as_ref().is_some_and(|pending| !pending.try_claim()) {
+                return Err(direct_turn_start_cancelled_error().into());
+            }
             tracing::info!(target: "codex_task_observation", %thread_id, turn_id = %original,
                 has_client_user_message_id = params.client_user_message_id.is_some(),
                 "turn/start repeats the in-flight start; attached to its turn");
@@ -1521,6 +1616,7 @@ impl TurnRequestProcessor {
                         &turn_id,
                         client_user_message_id.as_deref().zip(submission_fingerprint.as_deref()),
                         request_identity.as_deref(),
+                        pending_direct.as_deref(),
                         || async {
                             Self::set_app_server_client_info(
                                 thread.as_ref(),
@@ -2120,11 +2216,16 @@ impl TurnRequestProcessor {
                             state.lock().await.in_progress_turn_id().map(str::to_owned)
                         };
                         let pending_turn = thread_state_manager.cancel_pending_turn_starts(thread_uuid).await;
-                        let target = pending_turn.or(active_turn);
-                        if let Some(target) = target.as_deref() {
+                        let (_, claimed_compact) = thread.cancel_pending_manual_compacts(None);
+                        // A stale app-server startup claim must not hide a
+                        // different turn already installed in core.
+                        let target = thread.active_turn_id().await.or_else(|| pending_turn.clone()).or(active_turn);
+                        for revoked in pending_turn.as_deref().into_iter().chain(
+                            target.as_deref().filter(|id| Some(*id) != pending_turn.as_deref()),
+                        ) {
                             // Co-record revocation before reporting Stop. Recovery must not
-                            // resurrect accepted initial input from this cancelled start.
-                            thread.cancel_start_input_receipts(target).await.map_err(|error| {
+                            // resurrect accepted initial input from either cancelled owner.
+                            thread.cancel_start_input_receipts(revoked).await.map_err(|error| {
                                 internal_error(format!("failed to persist startup cancellation: {error}"))
                             })?;
                         }
@@ -2133,6 +2234,16 @@ impl TurnRequestProcessor {
                         thread.wait_for_startup_cancellation().await.map_err(|error| {
                             internal_error(format!("failed to fence startup interrupt: {error}"))
                         })?;
+                        // A compaction that claimed dispatch could have been
+                        // replacing the earlier active turn at the first snapshot.
+                        // Recheck only this previously identified successor.
+                        let target = if let Some(claimed) = claimed_compact
+                            && thread.active_turn_id().await.as_deref() == Some(claimed.as_str())
+                        {
+                            Some(claimed)
+                        } else {
+                            target
+                        };
                         if let Some(target) = target {
                             let interrupted = thread.interrupt_turn_if_active(&target).await.map_err(|error| {
                                 internal_error(format!("failed to interrupt startup turn: {error}"))
@@ -2155,6 +2266,21 @@ impl TurnRequestProcessor {
                 )
                 .await
                 .map_err(|error| internal_error(format!("startup interrupt task failed: {error}")))?;
+        }
+
+        let (cancelled_compact, claimed_compact) = thread.cancel_pending_manual_compacts(Some(&turn_id));
+        if cancelled_compact {
+            // Once revocation wins, its queue pause belongs to the runtime,
+            // even if the connection drops before request bookkeeping or ACK.
+            let pause = queue.pause_with_result(thread_uuid);
+            self.outgoing.record_request_turn_id(request_id, &turn_id).await;
+            pause.await?;
+            return Ok(Some(TurnInterruptResponse {}));
+        }
+        if claimed_compact.is_some() {
+            thread.wait_for_startup_cancellation().await.map_err(|error| {
+                internal_error(format!("compaction dispatch is still pending: {error}"))
+            })?;
         }
 
         // Record active-turn interrupts so we can reply when the terminal event arrives.

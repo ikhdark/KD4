@@ -1448,8 +1448,7 @@ impl ApplyPatchToolOutput {
             match diagnostic["kind"].as_str() {
                 Some(
                     kind @ ("trailing_whitespace" | "space_before_tab" | "conflict_marker"
-                    | "syntax_regression" | "syntax_check_skipped"
-                    | "historical_reversal" | "historical_reversal_check_skipped"),
+                    | "syntax_regression" | "syntax_check_skipped"),
                 ) => {
                     *counts.entry(kind).or_default() += 1;
                     if sample.len() < 8 && sample_bytes < 2048 {
@@ -1579,25 +1578,7 @@ impl ToolOutput for ApplyPatchToolOutput {
     }
 
     fn requires_canonical_artifact(&self) -> bool {
-        // Successful, exact patches already inline these bounded status rows.
-        // Requiring a second, durable copy forces synchronous retention even
-        // for small Code Mode receipts. Real findings and failed or uncertain
-        // edits retain the existing canonical recovery path.
-        let diagnostics_need_retention = !self.diagnostics.is_empty()
-            && (!self.success
-                || !self.changes_exact
-                || self.diagnostics.len() > 2
-                || self.diagnostics.iter().any(|diagnostic| {
-                    let inline_status = match diagnostic["kind"].as_str() {
-                        Some("prior_evidence_review") => diagnostic["status"] == "not_reported",
-                        Some("historical_reversal_check_skipped") => {
-                            diagnostic["reason"] == "history_unavailable_or_budget_exceeded"
-                        }
-                        _ => false,
-                    };
-                    !inline_status || diagnostic.to_string().len() > 512
-                }));
-        diagnostics_need_retention
+        !self.diagnostics.is_empty()
             || self
                 .changes
                 .iter()

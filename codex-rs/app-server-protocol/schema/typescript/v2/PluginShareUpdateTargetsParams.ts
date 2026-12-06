@@ -4,4 +4,12 @@
 import type { PluginShareTarget } from "./PluginShareTarget";
 import type { PluginShareUpdateDiscoverability } from "./PluginShareUpdateDiscoverability";
 
-export type PluginShareUpdateTargetsParams = { remotePluginId: string, discoverability: PluginShareUpdateDiscoverability, shareTargets: Array<PluginShareTarget>, };
+export type PluginShareUpdateTargetsParams = { remotePluginId: string,
+/**
+ * Supply visibility and targets together; omission does not preserve either value.
+ */
+discoverability: PluginShareUpdateDiscoverability,
+/**
+ * Identical entries are collapsed; conflicting roles for one principal are rejected.
+ */
+shareTargets: Array<PluginShareTarget>, };

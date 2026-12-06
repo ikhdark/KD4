@@ -94,6 +94,8 @@ pub struct Thread {
     pub id: String,
     /// Optional implementation-specific thread data.
     #[experimental("thread.extra")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub extra: Option<ThreadExtra>,
     /// Session id shared by threads that belong to the same session tree.
     pub session_id: String,

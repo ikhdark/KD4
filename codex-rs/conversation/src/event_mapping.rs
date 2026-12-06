@@ -135,7 +135,10 @@ pub(crate) fn parse_user_message_content(message: &[ContentItem]) -> UserMessage
                 });
             }
             ContentItem::OutputText { text } | ContentItem::Refusal { refusal: text } => {
-                warn!(target: "codex_core::event_mapping", "Output text in user message: {}", text);
+                warn!(target: "codex_core::event_mapping",
+                    payload_bytes = text.len(),
+                    "Unexpected output content in user message",
+                );
             }
         }
     }
@@ -156,10 +159,10 @@ fn parse_agent_message(
             | ContentItem::Refusal { refusal: text } => {
                 content.push(AgentMessageContent::Text { text: text.clone() });
             }
-            _ => {
+            ContentItem::InputImage { image_url, .. } => {
                 warn!(target: "codex_core::event_mapping",
-                    "Unexpected content item in agent message: {:?}",
-                    content_item
+                    payload_bytes = image_url.len(),
+                    "Unexpected input image in agent message",
                 );
             }
         }

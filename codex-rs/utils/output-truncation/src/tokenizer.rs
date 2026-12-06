@@ -19,7 +19,7 @@ pub fn model_token_count_capped(text: &str, limit: usize) -> usize {
     if text.len() > limit.saturating_mul(MAX_ORDINARY_TOKEN_BYTES) {
         overflow
     } else {
-        model_token_count(text).min(overflow)
+        tiktoken_rs::o200k_base_singleton().ordinary_token_count_capped(text, limit)
     }
 }
 
@@ -319,3 +319,45 @@ fn count_newlines(text: &str) -> usize {
     text.bytes().filter(|&byte| byte == b'\n').count()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_model_count_matches_complete_ordinary_encoding() {
+        let bpe = tiktoken_rs::o200k_base_singleton();
+        let fragments = [
+            "plain prose", "'s", "  ", "\r\n\t", "\u{3000}\u{00a0}X", "世界💡",
+            "012345", "<|endoftext|>", "<|endofprompt|>", "é", "\n", "!",
+        ];
+        let mut texts = vec![String::new(), "z".repeat(32_768), "\r\n\t".repeat(4_096)];
+        for seed in 0_u32..32 {
+            let mut state = seed;
+            texts.push((0..48).map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                fragments[((state >> 16) as usize) % fragments.len()]
+            }).collect());
+        }
+        for text in texts {
+            let tokens = bpe.encode_ordinary(&text);
+            let count = tokens.len();
+            assert_eq!(model_token_count(&text), count);
+            assert_eq!(bpe.decode_bytes(&tokens).unwrap(), text.as_bytes());
+            let first_nonshortcut = text.len().div_ceil(MAX_ORDINARY_TOKEN_BYTES);
+            for limit in [
+                0, 1, first_nonshortcut, count / 2, count.saturating_sub(1), count,
+                count.saturating_add(1), usize::MAX,
+            ] {
+                let expected = count.min(limit.saturating_add(1));
+                assert_eq!(model_token_count_capped(&text, limit), expected, "bytes={}, limit={limit}", text.len());
+            }
+        }
+        let marker = "<|endoftext|>";
+        assert_eq!(bpe.encode_with_special_tokens(marker).len(), 1);
+        assert!(model_token_count(marker) > 1);
+        assert_eq!(model_token_count_capped(marker, 1), 2);
+        let giant = "a".repeat(16 * MAX_ORDINARY_TOKEN_BYTES + 1);
+        assert_eq!(model_token_count_capped(&giant, 16), 17);
+    }
+}

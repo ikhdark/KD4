@@ -17,6 +17,7 @@ REPO_ROOT = CODEX_CLI_ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.build.rust_tool_env import lower_batch_process_priority  # noqa: E402
 from scripts.codex_package.layout import validate_package_dir  # noqa: E402
 from scripts.codex_package.targets import NPM_TARGETS  # noqa: E402
 from scripts.codex_package.targets import PACKAGE_VARIANTS  # noqa: E402
@@ -691,4 +692,5 @@ def smoke_test_npm_tarball(
 if __name__ == "__main__":
     import sys
 
+    lower_batch_process_priority()
     sys.exit(main())

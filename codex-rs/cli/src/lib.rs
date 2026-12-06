@@ -52,7 +52,10 @@ pub struct WindowsCommand {
     #[command(flatten)]
     pub sandbox_state: SandboxStateArgs,
 
-    /// Named permissions profile to apply from the active configuration stack.
+    /// Resolve a named permissions profile for configuration only.
+    ///
+    /// This command runs directly with full access; it does not enforce the
+    /// profile's filesystem or network restrictions.
     #[arg(
         long = "permission-profile",
         alias = "permissions-profile",

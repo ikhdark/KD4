@@ -42,10 +42,11 @@ impl OrderedCiphertextFrames {
         &mut self,
         seq: u32,
         payload: Vec<u8>,
-    ) -> Result<Vec<Vec<u8>>, ExecServerError> {
+    ) -> Result<impl Iterator<Item = Vec<u8>> + use<>, ExecServerError> {
+        let ready = |first: Option<Vec<u8>>, tail: Vec<Vec<u8>>| first.into_iter().chain(tail);
         // Keep the first ciphertext for a sequence. Later copies are duplicates.
         if seq < self.next_seq || self.pending.contains_key(&seq) {
-            return Ok(Vec::new());
+            return Ok(ready(None, Vec::new()));
         }
         if seq > self.next_seq {
             // Bound both the sequence gap and buffered bytes.
@@ -71,20 +72,22 @@ impl OrderedCiphertextFrames {
                 },
             );
             self.pending_bytes = pending_bytes;
-            return Ok(Vec::new());
+            return Ok(ready(None, Vec::new()));
         }
 
         // Release the expected record and anything now contiguous behind it.
-        let mut ready = vec![payload];
+        // Keep the ordinary in-order record inline; only a reordered tail needs
+        // an allocation. Finish sequence checks before returning any ciphertext.
+        let mut tail = Vec::new();
         self.advance()?;
         while let Some(pending) = self.pending.remove(&self.next_seq) {
             self.pending_bytes -= pending.payload.len();
-            ready.push(pending.payload);
+            tail.push(pending.payload);
             self.advance()?;
         }
         // Only records still ahead of the new head can be evidence of this gap.
         self.refresh_gap_deadline();
-        Ok(ready)
+        Ok(ready(Some(payload), tail))
     }
 
     fn refresh_gap_deadline(&mut self) {
@@ -101,3 +104,33 @@ impl OrderedCiphertextFrames {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releases_in_order_and_ignores_duplicate_ciphertext() {
+        let mut frames = OrderedCiphertextFrames::default();
+        assert!(frames.push(2, vec![2]).unwrap().next().is_none());
+        assert!(frames.push(2, vec![9]).unwrap().next().is_none());
+        let gap_deadline = frames.gap_deadline();
+        assert!(gap_deadline.is_some());
+
+        assert!(frames.push(0, vec![0]).unwrap().eq([vec![0]]));
+        assert_eq!(frames.gap_deadline(), gap_deadline);
+        assert!(frames.push(0, vec![9]).unwrap().next().is_none());
+        assert!(frames.push(1, vec![1]).unwrap().eq([vec![1], vec![2]]));
+        assert_eq!(frames.gap_deadline(), None);
+        assert!(frames.push(3, vec![3]).unwrap().eq([vec![3]]));
+    }
+
+    #[test]
+    fn exhausted_sequence_refuses_the_entire_contiguous_run() {
+        let mut frames = OrderedCiphertextFrames {
+            next_seq: u32::MAX - 1,
+            ..Default::default()
+        };
+        assert!(frames.push(u32::MAX, vec![1]).unwrap().next().is_none());
+        assert!(frames.push(u32::MAX - 1, vec![0]).is_err());
+    }
+}

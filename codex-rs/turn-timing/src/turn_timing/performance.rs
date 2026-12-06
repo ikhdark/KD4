@@ -138,8 +138,7 @@ impl TurnTimingState {
         let journal_enabled = observations::enabled();
         let mut state = self.state();
         let after_terminal = state.completed_snapshot.is_some();
-        let scope = (journal_enabled && !state.measurements.observation_scope.is_empty())
-            .then(|| state.measurements.observation_scope.clone());
+        let scope = if journal_enabled { self.observation_scope.get() } else { None };
         let mut journal_row = None;
         if !after_terminal {
             let capture = &mut state.measurements.performance;
@@ -157,7 +156,7 @@ impl TurnTimingState {
         drop(state);
         if let Some(scope) = scope {
             let row = journal_row.unwrap_or_else(make_row);
-            let _ = observations::record("transport_interval", "", &scope, identity.1,
+            let _ = observations::record("transport_interval", "", scope, identity.1,
                 json!({"interval":row, "after_terminal":after_terminal}));
         }
     }

@@ -344,10 +344,21 @@ impl ReqwestHttpRequestRunner {
             request_id,
             response,
         } = pending_stream;
+        Self::forward_body(request_id, response.bytes_stream(), notifications).await;
+    }
+
+    async fn forward_body(
+        request_id: String,
+        body: impl futures::Stream<Item = Result<bytes::Bytes, impl std::fmt::Display>>,
+        notifications: RpcNotificationSender,
+    ) {
         let mut seq = 1;
-        let mut body = response.bytes_stream();
+        futures::pin_mut!(body);
         while let Some(chunk) = body.next().await {
             match chunk {
+                // No bytes means no wire delta. Still cooperate with cancellation
+                // if the peer keeps supplying ready empty frames.
+                Ok(bytes) if bytes.is_empty() => tokio::task::consume_budget().await,
                 Ok(mut bytes) => loop {
                     // HTTP body frames are not a JSON-RPC size contract. Bound the base64
                     // expansion of each fragment well below the transport message limit.
@@ -486,3 +497,120 @@ fn error_source_chain(error: &HttpError) -> Option<String> {
     (!sources.is_empty()).then(|| sources.join(": "))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::HTTP_BODY_FRAGMENT_BYTES;
+    use super::HttpRequestBodyDeltaNotification;
+    use super::ReqwestHttpRequestRunner;
+    use super::RpcNotificationSender;
+    use crate::protocol::HTTP_REQUEST_BODY_DELTA_METHOD;
+    use crate::rpc::RpcServerOutboundMessage;
+    use bytes::Bytes;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    async fn collect_notifications(
+        chunks: impl IntoIterator<Item = Result<Bytes, &'static str>>,
+    ) -> Vec<HttpRequestBodyDeltaNotification> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let notifications = RpcNotificationSender::new(tx, CancellationToken::new());
+        let (_, deltas) = tokio::join!(
+            ReqwestHttpRequestRunner::forward_body(
+                "http-test".into(),
+                futures::stream::iter(chunks),
+                notifications,
+            ),
+            async {
+                let mut deltas = Vec::new();
+                while let Some(RpcServerOutboundMessage::Notification(notification)) =
+                    rx.recv().await
+                {
+                    assert_eq!(notification.method, HTTP_REQUEST_BODY_DELTA_METHOD);
+                    let delta: HttpRequestBodyDeltaNotification =
+                        serde_json::from_value(notification.params.unwrap()).unwrap();
+                    assert_eq!(delta.request_id, "http-test");
+                    deltas.push(delta);
+                }
+                deltas
+            },
+        );
+        deltas
+    }
+
+    #[tokio::test]
+    async fn empty_body_chunks_do_not_create_notifications_or_sequence_gaps() {
+        let chunk = Bytes::from(vec![42; HTTP_BODY_FRAGMENT_BYTES + 1]);
+        let deltas = collect_notifications([
+            Ok(Bytes::new()),
+            Ok(chunk.clone()),
+            Ok(Bytes::new()),
+        ])
+        .await;
+
+        assert_eq!(deltas.len(), 3);
+        for (index, (delta, expected)) in deltas[..2]
+            .iter()
+            .zip([&chunk[..HTTP_BODY_FRAGMENT_BYTES], &chunk[HTTP_BODY_FRAGMENT_BYTES..]])
+            .enumerate()
+        {
+            assert_eq!(delta.seq, index as u64 + 1);
+            assert_eq!(delta.delta.0.as_slice(), expected);
+            assert!(!delta.done);
+            assert_eq!(delta.error, None);
+        }
+        assert_eq!(deltas[2].seq, 3);
+        assert!(deltas[2].done);
+        assert!(deltas[2].delta.0.is_empty());
+        assert_eq!(deltas[2].error, None);
+    }
+
+    #[tokio::test]
+    async fn empty_body_chunks_preserve_the_terminal_error() {
+        let deltas = collect_notifications([
+            Ok(Bytes::new()),
+            Err("upstream test error"),
+            Ok(Bytes::from_static(b"not delivered after error")),
+        ])
+        .await;
+
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].seq, 1);
+        assert!(deltas[0].done);
+        assert_eq!(deltas[0].error.as_deref(), Some("upstream test error"));
+    }
+
+    #[tokio::test]
+    async fn continuous_empty_frames_cooperate_with_cancellation() {
+        let (tx, _rx) = mpsc::channel(1);
+        let cancellation = CancellationToken::new();
+        let notifications = RpcNotificationSender::new(tx, cancellation.clone());
+        let cancel = cancellation.clone();
+        let cancelling = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        });
+        let body = futures::stream::repeat(Ok::<_, &'static str>(Bytes::new()));
+        tokio::select! {
+            _ = cancellation.cancelled() => {}
+            _ = ReqwestHttpRequestRunner::forward_body("http-test".into(), body, notifications) => {
+                panic!("endless body unexpectedly finished");
+            }
+        }
+        cancelling.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn notification_channel_close_stops_upstream_polling() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let notifications = RpcNotificationSender::new(tx, CancellationToken::new());
+        let mut polls = 0;
+        let body = futures::stream::poll_fn(|_| {
+            polls += 1;
+            std::task::Poll::Ready(Some(Ok::<_, &'static str>(Bytes::from_static(b"body"))))
+        });
+
+        ReqwestHttpRequestRunner::forward_body("http-test".into(), body, notifications).await;
+        assert_eq!(polls, 1);
+    }
+}

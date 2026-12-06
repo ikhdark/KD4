@@ -1162,6 +1162,9 @@ impl ClientBuilder {
         builder.pool_max_idle_origins(config.pool_max_idle_origins);
         if let Some(budget) = &config.connect_budget {
             builder.connect_budget(Arc::clone(budget));
+            if let Some(timeout) = config.connect_timeout.filter(|_| !local_transport) {
+                builder.connection_acquisition_timeout(timeout);
+            }
         }
 
         if config.http09_responses {
@@ -1659,6 +1662,9 @@ impl ClientBuilder {
     }
 
     /// Set a timeout for only the connect phase of a `Client`.
+    ///
+    /// For TCP connections with a shared connection budget, waiting for a usable
+    /// connection also counts toward this timeout.
     ///
     /// Default is `None`.
     ///

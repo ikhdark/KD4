@@ -388,12 +388,22 @@ fn build_available_models_for_auth(
     if !uses_codex_backend {
         remote_models.retain(|model| model.supported_in_api);
     }
-    finalize_available_models(remote_models.into_iter().map(Into::into).collect())
+    finalize_available_models(remote_models.iter().map(|model| {
+        (ModelPreset::from(model), !model.used_fallback_model_metadata)
+    }).collect())
 }
 
-fn finalize_available_models(mut presets: Vec<ModelPreset>) -> Vec<ModelPreset> {
-    ModelPreset::mark_default_by_picker_visibility(&mut presets);
-    presets
+fn finalize_available_models(mut presets: Vec<(ModelPreset, bool)>) -> Vec<ModelPreset> {
+    // A public ID listing is still useful for explicit selection, but neither
+    // membership nor fallback metadata is proof of automatic-selection eligibility.
+    let default = presets
+        .iter()
+        .position(|(preset, known)| *known && preset.show_in_picker)
+        .or_else(|| presets.iter().position(|(_, known)| *known));
+    presets.iter_mut().enumerate().for_each(|(index, (preset, _))| {
+        preset.is_default = default == Some(index);
+    });
+    presets.into_iter().map(|(preset, _)| preset).collect()
 }
 
 #[derive(Debug)]
@@ -416,7 +426,7 @@ impl AvailableModelPresets {
         let mut codex = Vec::with_capacity(sorted_models.len());
         for model in sorted_models {
             let supported_in_api = model.supported_in_api;
-            let preset = ModelPreset::from(model);
+            let preset = (ModelPreset::from(model), !model.used_fallback_model_metadata);
             if supported_in_api {
                 api.push(preset.clone());
             }
@@ -2351,9 +2361,10 @@ fn default_model_from_available(available: impl AsRef<[ModelPreset]>) -> CoreRes
     available
         .iter()
         .find(|model| model.is_default)
-        .or_else(|| available.first())
         .map(|model| model.model.clone())
-        .ok_or_else(|| CodexErr::Fatal("model catalog does not contain a usable model".to_string()))
+        .ok_or_else(|| CodexErr::Fatal(
+            "model catalog does not establish a Codex-compatible default; set an explicit model or model_catalog_json".to_string()
+        ))
 }
 
 fn requested_model_is_available(
@@ -2442,3 +2453,29 @@ async fn construct_model_info_from_selected(
     model_info::with_config_overrides(info, config)
 }
 
+
+#[cfg(test)]
+mod discovery_default_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_models_are_listed_but_never_selected_automatically() -> CoreResult<()> {
+        let unknown = ModelInfo::from_public_model_id("gpt-audio".to_owned());
+        let mut verified = unknown.clone();
+        verified.slug = "verified-fixture".to_owned();
+        verified.used_fallback_model_metadata = false;
+
+        let models = [unknown.clone(), verified];
+        let via_snapshot = AvailableModelPresets::from_normalized(&models).for_auth(false);
+        let via_list = build_available_models_for_auth(models.into(), false);
+        for presets in [via_snapshot.as_slice(), via_list.as_slice()] {
+            assert!(requested_model_is_available(Some("gpt-audio"), presets));
+            assert_eq!(default_model_from_available(presets)?, "verified-fixture");
+        }
+
+        let only_unknown = AvailableModelPresets::from_normalized(&[unknown]).for_auth(false);
+        assert!(default_model_from_available(only_unknown.as_slice()).is_err());
+        assert!(requested_model_is_available(Some("gpt-audio"), only_unknown.as_slice()));
+        Ok(())
+    }
+}

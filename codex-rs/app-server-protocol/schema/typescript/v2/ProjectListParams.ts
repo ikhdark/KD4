@@ -4,12 +4,17 @@
 import type { ProjectSortKey } from "./ProjectSortKey";
 import type { SortDirection } from "./SortDirection";
 
-export type ProjectListParams = { cursor?: string | null, limit?: number | null,
+export type ProjectListParams = { cursor?: string | null,
+/**
+ * Defaults to 25 when omitted or null. The server clamps provided values to 1–100.
+ */
+limit?: number | null,
 /**
  * Defaults to position. Recency sorting always places empty projects last.
  */
 sortKey?: ProjectSortKey | null,
 /**
- * Requires sortKey. Defaults to asc for position and desc for recencyAt.
+ * A non-null direction requires a non-null sortKey.
+ * Defaults to asc for position and desc for recencyAt.
  */
 sortDirection?: SortDirection | null, };

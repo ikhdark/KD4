@@ -5,5 +5,10 @@
 export type ThreadQueueReorderParams = { threadId: string,
 /**
  * Listed entries move to the front; omitted entries retain their relative order.
+ * Listed IDs must be nonempty and unique.
  */
-queuedSubmissionIds: Array<string>, };
+queuedSubmissionIds: Array<string>,
+/**
+ * When present, require this snapshot revision before making a new change.
+ */
+expectedRevision?: number, };

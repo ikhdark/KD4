@@ -69,34 +69,13 @@ impl Session {
                 None
             };
         let mut world_state = WorldState::default();
-        if let Some(section) =
-            crate::tools::handlers::evidence_memory::ledger_context(step_context).await
+        // Withdraw a ledger notice restored from an older session.
+        const RETIRED_LEDGER: &str = "verification_ledger";
+        if let Some(rendering) = previous_world_state
+            .as_ref()
+            .and_then(|previous| previous.rendered_extension(RETIRED_LEDGER))
         {
-            let id = section.id();
-            let previous = previous_world_state.as_ref();
-            let rendering = previous.and_then(|state| state.rendered_extension(id));
-            if section.is_unavailable() {
-                if let Some(snapshot) = previous.and_then(|state| state.section(id)) {
-                    world_state.add_preserved_extension_section(
-                        id,
-                        snapshot.clone(),
-                        rendering.cloned(),
-                    );
-                }
-            } else {
-                world_state.add_extension_section_with_previous(section, rendering);
-            }
-        } else if let Some(rendering) = previous_world_state.as_ref().and_then(|previous| {
-            previous.rendered_extension(
-                crate::tools::handlers::evidence_memory::VERIFICATION_LEDGER_SECTION_ID,
-            )
-        }) {
-            // Confirmed absence withdraws the old queue; an unavailable capture above
-            // continues to preserve it instead.
-            world_state.add_removed_extension_section(
-                crate::tools::handlers::evidence_memory::VERIFICATION_LEDGER_SECTION_ID,
-                rendering,
-            );
+            world_state.add_removed_extension_section(RETIRED_LEDGER, rendering);
         }
         world_state.add_section(
             agents_md_state(

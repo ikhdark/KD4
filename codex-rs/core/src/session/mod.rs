@@ -222,6 +222,7 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 
+mod approved_plan;
 mod code_mode_warning;
 mod config_lock;
 pub(crate) mod context_window;
@@ -584,10 +585,75 @@ pub(crate) struct MailboxAdmission {
     task_message: Option<crate::agent::control::MailboxTaskMessage>,
 }
 
+/// Queued until dispatch commits to replacement under the task-start gate.
+#[derive(Debug, Default)]
+pub(crate) struct ManualCompactAdmission(std::sync::atomic::AtomicU8);
+
+impl ManualCompactAdmission {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const DISPATCH_CLAIMED: u8 = 2;
+
+    fn cancel(&self) -> bool {
+        let state = self.0.compare_exchange(
+            Self::PENDING, Self::CANCELLED, std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+        !matches!(state, Err(Self::DISPATCH_CLAIMED))
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CANCELLED
+    }
+
+    pub(crate) fn install(&self) -> bool {
+        self.0.compare_exchange(
+            Self::PENDING, Self::DISPATCH_CLAIMED, std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod manual_compaction_admission_tests {
+    use super::ManualCompactAdmission;
+    use std::sync::Barrier;
+
+    #[test]
+    fn cancelled_compaction_cannot_install() {
+        let admission = ManualCompactAdmission::default();
+        assert!(admission.cancel());
+        assert!(admission.is_cancelled());
+        assert!(!admission.install());
+        assert!(admission.cancel());
+    }
+
+    #[test]
+    fn installation_and_stop_have_exactly_one_winner() {
+        for _ in 0..32 {
+            let admission = ManualCompactAdmission::default();
+            let barrier = Barrier::new(2);
+            let (cancelled, installed) = std::thread::scope(|scope| {
+                let cancel = scope.spawn(|| {
+                    barrier.wait();
+                    admission.cancel()
+                });
+                barrier.wait();
+                let installed = admission.install();
+                (cancel.join().unwrap(), installed)
+            });
+            assert_ne!(cancelled, installed);
+            assert_eq!(admission.is_cancelled(), cancelled);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct QueuedSubmission {
     pub(crate) submission: Submission,
     pub(crate) mailbox_admission: Option<MailboxAdmission>,
+    pub(crate) terminal_cleanup: Option<oneshot::Sender<Result<(), String>>>,
+    pub(crate) manual_compact: Option<Arc<ManualCompactAdmission>>,
     // Held through forwarding, deferred preparation, and dispatch. Dropping any
     // cancelled or rejected submission releases its admission automatically.
     pub(crate) preparation_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -1137,9 +1203,46 @@ impl Codex {
 
     pub(crate) async fn enqueue_submission(
         &self,
+        sub: Submission,
+        validation_origin: Option<(String, String)>,
+        task_message: Option<crate::agent::control::MailboxTaskMessage>,
+    ) -> CodexResult<Option<oneshot::Receiver<CodexResult<()>>>> {
+        self.enqueue_submission_with_completion(
+            sub,
+            validation_origin,
+            task_message,
+            /*terminal_cleanup*/ None,
+        )
+        .await
+    }
+
+    pub(crate) async fn clean_background_terminals(
+        &self,
+        trace: Option<W3cTraceContext>,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue_submission_with_completion(
+            Submission {
+                id: new_submission_id(),
+                op: Op::CleanBackgroundTerminals,
+                client_user_message_id: None,
+                trace,
+            },
+            /*validation_origin*/ None,
+            /*task_message*/ None,
+            Some(tx),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        rx.await.map_err(|_| "thread closed before background terminal cleanup was confirmed".to_string())?
+    }
+
+    async fn enqueue_submission_with_completion(
+        &self,
         mut sub: Submission,
         validation_origin: Option<(String, String)>,
         task_message: Option<crate::agent::control::MailboxTaskMessage>,
+        terminal_cleanup: Option<oneshot::Sender<Result<(), String>>>,
     ) -> CodexResult<Option<oneshot::Receiver<CodexResult<()>>>> {
         if self.rx_event.is_closed() {
             // Required stream failure is fatal to this runtime. Closing intake
@@ -1175,15 +1278,53 @@ impl Codex {
             } else {
                 (None, None)
             };
+        let manual_compact = if matches!(&sub.op, Op::Compact) {
+            let mut pending = self.session.manual_compactions.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.retain(|_, admission| admission.strong_count() != 0);
+            if pending.contains_key(&sub.id) {
+                return Err(CodexErr::InvalidRequest("manual compaction ID is already in use".into()));
+            }
+            let admission = Arc::new(ManualCompactAdmission::default());
+            pending.insert(sub.id.clone(), Arc::downgrade(&admission));
+            Some(admission)
+        } else {
+            None
+        };
         self.tx_sub
             .send(QueuedSubmission {
                 submission: sub,
                 mailbox_admission,
+                terminal_cleanup,
+                manual_compact,
                 preparation_permit,
             })
             .await
             .map_err(|_| CodexErr::InternalAgentDied)?;
         Ok(admission_rx)
+    }
+
+    pub(crate) fn cancel_pending_manual_compacts(
+        &self,
+        turn_id: Option<&str>,
+    ) -> (bool, Option<String>) {
+        let pending = self.session.manual_compactions.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cancelled = false;
+        let mut claimed = None;
+        for (id, admission) in pending.iter() {
+            if turn_id.is_none_or(|target| target == id)
+                && let Some(admission) = admission.upgrade()
+            {
+                if admission.cancel() {
+                    cancelled = true;
+                } else {
+                    // Only one dispatch can hold the task-start gate.
+                    claimed = Some(id.clone());
+                }
+            }
+        }
+        (cancelled, claimed)
     }
 
     pub(crate) async fn await_mailbox_admission(
@@ -3140,6 +3281,42 @@ impl Session {
         // process clock. Close/export that inventory before the same ordered
         // terminal append; never synthesize unsupported AS capabilities.
         if persist {
+            let tracker = if turn_context.collaboration_mode.mode
+                == codex_protocol::config_types::ModeKind::Default {
+                self.services.plan_store.approved_plan_tracker().await
+            } else {
+                None
+            };
+            if crate::tools::handlers::source_path_repair::benchmark_session_results().is_some()
+                && tracker.as_ref().is_some_and(|state| state["state"] == "incomplete")
+                && let EventMsg::TurnComplete(event) = &mut msg
+                && event.error.is_none()
+            {
+                event.error = Some(ErrorEvent {
+                    message: "Benchmark incomplete: the user-approved implementation checklist is unfinished.".into(),
+                    codex_error_info: None,
+                });
+            }
+            let diagnostic_work = if turn_context.collaboration_mode.mode
+                == codex_protocol::config_types::ModeKind::Default
+            {
+                crate::tools::handlers::source_path_repair::pending_kdr_diagnostics(
+                    turn_context.cwd().as_path(), &self.thread_id.to_string(),
+                )
+            } else {
+                None
+            };
+            if let Some(work) = diagnostic_work.as_ref()
+                && let EventMsg::TurnComplete(event) = &mut msg
+                && event.error.is_none()
+            {
+                let next = work["receipts"].get(0).and_then(serde_json::Value::as_str)
+                    .or_else(|| work["workspace"].as_str()).unwrap_or("KDR verification receipts");
+                event.error = Some(ErrorEvent {
+                    message: format!("Verification incomplete: run the pending KDR diagnostic ({next}) and continue verification."),
+                    codex_error_info: None,
+                });
+            }
             let timing = match &mut msg {
                 EventMsg::TurnComplete(event) => event.timing.as_mut().map(|timing| {
                     let outcome = if event.error.is_some() { "failed" } else { "completed" };
@@ -3152,6 +3329,12 @@ impl Session {
                 let evidence = timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}));
                 if evidence.is_object() {
                     evidence["causalIdentity"] = serde_json::json!({"session":self.thread_id.to_string(), "turn":turn_context.sub_id});
+                    if let Some(tracker) = tracker {
+                        evidence["approvedPlanTracker"] = tracker;
+                    }
+                    if let Some(diagnostic_work) = diagnostic_work {
+                        evidence["kdrDiagnosticWork"] = diagnostic_work;
+                    }
                     if let Some(trace) = turn_context.turn_timing_state.close_native_app_server_trace(
                         &self.thread_id.to_string(), &turn_context.sub_id, outcome) {
                         evidence["appServerTrace"] = trace;
@@ -5478,6 +5661,9 @@ impl Session {
                         && matches!(status.as_str(), "completed" | "incomplete")
             )
         });
+        let track_approved_plan = turn_context.collaboration_mode.mode
+            == codex_protocol::config_types::ModeKind::Default
+            && approved_plan::is_candidate(items);
         let mut raw_items = items.to_vec();
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
@@ -5492,8 +5678,8 @@ impl Session {
             let _in_flight = in_flight;
             let result = async {
                 // Match update_plan's lock order: plan publication, history,
-                // then plan state. Steering and its obligation publish together.
-                let plan_publication = if anchor_steering {
+                // then plan state. Accepted input and its checklist changes publish together.
+                let plan_publication = if anchor_steering || track_approved_plan {
                     Some(session.services.plan_store.publication_guard().await)
                 } else {
                     None
@@ -5532,7 +5718,7 @@ impl Session {
                         session.services.code_mode_service
                             .acknowledge_owner_drained_continuations(&ack.owner_key, &ack.receipts);
                     }
-                    if wait_for_durability {
+                    if wait_for_durability || track_approved_plan {
                         let queued = turn_context
                             .turn_timing_state
                             .queued_tool_result_executions();
@@ -5566,7 +5752,7 @@ impl Session {
                 if session.live_thread().is_some() && post_tool_context_call_id.is_some() {
                     codex_rollout::RolloutRecorder::validate_response_items(&raw_items)?;
                 }
-                let items = if prepared {
+                let mut items = if prepared {
                     raw_items
                 } else if conversation_items_need_blocking_history_identity(&raw_items) {
                     tokio::task::spawn_blocking(move || {
@@ -5582,7 +5768,18 @@ impl Session {
                 let persistence_timing_guard = turn_context
                     .turn_timing_state
                     .begin_local_phase(TurnLocalPhase::Persistence);
-                let steering = if anchor_steering {
+                let approval = if track_approved_plan {
+                    let state = session.state.lock().await;
+                    approved_plan::match_approval(&items, state.history.raw_items())
+                } else {
+                    None
+                };
+                let recognized_approval = approval.is_some();
+                let staged = if let Some(approval) = approval {
+                    session.services.plan_store.stage_approved_plan(
+                        approval.input_id, approval.exact_input, approval.rows,
+                    ).await.map_err(std::io::Error::other)?
+                } else if anchor_steering {
                     let inputs = {
                         let state = session.state.lock().await;
                         crate::plan_store::PlanScopeInputs::for_turn(
@@ -5595,21 +5792,29 @@ impl Session {
                 } else {
                     None
                 };
+                let approved_checklist = staged.as_ref().filter(|_| recognized_approval)
+                    .map(|staged| {
+                        items.push(approved_plan::checklist_context(staged));
+                        staged.update.current.clone()
+                    });
+                if let Some(context) = approved_plan::benchmark_evidence_context(&items) {
+                    items.push(context);
+                }
                 let mut rollout_items = items
                     .iter()
                     .cloned()
                     .map(RolloutItem::ResponseItem)
                     .collect::<Vec<_>>();
-                if let Some(steering) = &steering {
-                    rollout_items.push(RolloutItem::ResponseItem(steering.snapshot_item()));
+                if let Some(staged) = &staged {
+                    rollout_items.push(RolloutItem::ResponseItem(staged.snapshot_item()));
                 }
                 // Record append acceptance before a separate flush can fail. A retry
                 // can then retry durability without appending the same batch again.
                 session
                     .persist_rollout_items_ordered(&rollout_items)
                     .await?;
-                if let Some(steering) = steering {
-                    steering.commit_published();
+                if let Some(staged) = staged {
+                    staged.commit_published();
                 }
                 {
                     let mut state = session.state.lock().await;
@@ -5640,12 +5845,16 @@ impl Session {
                         turn_context.commit_tool_search_activations(context);
                     }
                 }
+                let wait_for_durability = wait_for_durability || approved_checklist.is_some();
                 let durability_result = if wait_for_durability {
                     session.flush_rollout().await
                 } else {
                     Ok(())
                 };
                 drop(commit_permit);
+                if let Some(checklist) = approved_checklist.filter(|_| durability_result.is_ok()) {
+                    session.send_event(&turn_context, EventMsg::PlanUpdate(checklist)).await;
+                }
                 drop(plan_publication);
                 turn_context
                     .turn_timing_state
@@ -6332,7 +6541,6 @@ impl Session {
                 .map_err(|error| {
                     CodexErr::Fatal(format!("failed to commit compacted history: {error}"))
                 })?;
-            crate::tools::handlers::evidence_memory::history_replaced(&turn_context, &items).await;
             {
                 let mut state = session.state.lock().await;
                 state.replace_history(items, None);
@@ -7152,10 +7360,8 @@ impl Session {
             AgentsMdState, AppsInstructionsState, EnvironmentTimeState, PluginsInstructionsState,
             WorldStateSection,
         };
-        use crate::tools::handlers::evidence_memory::VERIFICATION_LEDGER_SECTION_ID;
         let mut world_state_items = Vec::new();
         let mut environment_time = Vec::new();
-        let mut verification_ledger_sections = Vec::new();
         for (section, fragment) in world_state_fragments {
             // Only known guidance belongs in the reusable startup messages.
             // The AGENTS.md producer can also emit live developer observations,
@@ -7166,7 +7372,6 @@ impl Session {
                     &mut developer_sections
                 }
                 (EnvironmentTimeState::ID, "user") => &mut environment_time,
-                (VERIFICATION_LEDGER_SECTION_ID, "developer") => &mut verification_ledger_sections,
                 _ => {
                     // Preserve the order and authority of admitted observations,
                     // including extension withdrawals before lower-role replacements.
@@ -7224,15 +7429,6 @@ impl Session {
             environment_time,
         ) {
             items.push(message);
-        }
-
-        // Ledger revisions should not split the reusable startup guidance.
-        // Keep the exact developer notice before the task and leave world-state
-        // admission, retained evidence identity, and incremental updates alone.
-        if let Some(ledger) =
-            crate::context_manager::updates::build_developer_update_item(verification_ledger_sections)
-        {
-            items.push(ledger);
         }
 
         // Preserve live delta ordering: a repository observation follows the
@@ -7519,12 +7715,6 @@ impl Session {
 
     pub(crate) async fn clone_history(&self) -> ContextManager {
         self.state.lock().await.clone_history()
-    }
-
-        /// Snapshot retained advice from the accepted-history index.
-    pub(crate) async fn retained_evidence_advisories(&self) -> Vec<String> {
-        let state = self.state.lock().await;
-        state.history.retained_evidence_advisories().map(str::to_owned).collect()
     }
 
     pub(crate) async fn tool_history_recovery_context(&self, artifact_id: &str) -> serde_json::Value {

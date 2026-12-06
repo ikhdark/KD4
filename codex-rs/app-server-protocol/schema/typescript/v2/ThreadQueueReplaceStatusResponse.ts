@@ -5,6 +5,9 @@ import type { ThreadQueueReplaceReceipt } from "./ThreadQueueReplaceReceipt";
 
 export type ThreadQueueReplaceStatusResponse = {
 /**
- * A committed operation's disposition, or null for unknown/expired.
+ * A committed operation's disposition, or null if no receipt is retained.
+ * At most 100 receipts per thread are kept, further bounded by the queue's
+ * storage budget. A null receipt is not proof of rejection: refresh
+ * `thread/queue/list` to reconcile current state; do not blindly resubmit.
  */
 receipt: ThreadQueueReplaceReceipt | null, };

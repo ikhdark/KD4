@@ -25,8 +25,8 @@ mcpServerOpenaiFormElicitation?: boolean,
 fileChangeEffects?: boolean,
 /**
  * Opt into a replacement connection when the server retires this stdio
- * connection because its output backlog cannot be admitted. The server then
- * writes one `transport/stdioConnectionRetired` control frame (see
+ * connection because its input or output backlog cannot be admitted. The
+ * server writes one `transport/stdioConnectionRetired` control frame (see
  * `StdioConnectionRetiredNotification`). Parse it before application
  * notifications, discard any interrupted line, and `initialize` again on
  * the same pipes. Without opt-in the connection only closes. Ignored on
@@ -34,7 +34,9 @@ fileChangeEffects?: boolean,
  */
 stdioReattach?: boolean,
 /**
- * Exact notification method names that should be suppressed for this
- * connection (for example `thread/started`).
+ * App-server notification method names to suppress for this connection
+ * (for example `thread/started`). Matching is exact and case-sensitive.
+ * Unrecognized names do not suppress any notification; the server logs
+ * their positions. Transport control frames are negotiated separately.
  */
 optOutNotificationMethods?: Array<string> | null, };

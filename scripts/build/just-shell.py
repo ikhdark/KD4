@@ -83,8 +83,10 @@ def main() -> int:
 
 def prepare_recipe_environment(
     command: str,
+    *,
+    needs_rust: bool | None = None,
 ) -> Callable[[str], str | None]:
-    """Apply the same defaults to shell and explicitly structured recipes."""
+    """Set up Python and, for Rust recipes, the compiler environment."""
     repo_root = Path(__file__).resolve().parents[2]
     cache_dir = probe_cache_dir(repo_root)
     os.environ.update(python_cpu_env(os.environ))
@@ -97,7 +99,9 @@ def prepare_recipe_environment(
         os.environ.update(python_updates)
         os.environ.pop("PYTHONHOME", None)
     which = memoized_which(shutil.which)
-    if command_needs_rust_tooling(command):
+    if needs_rust is None:
+        needs_rust = command_needs_rust_tooling(command)
+    if needs_rust:
         os.environ.update(
             shared_rust_tool_env.local_rust_env(
                 os.environ,
@@ -116,7 +120,11 @@ def run_python(script: str, arguments: list[str], *, program: str = "python") ->
     caller's active venv must be used just as it is by the PowerShell adapter.
     Inherit streams and process ownership; do not buffer, retry, or detach.
     """
-    which = prepare_recipe_environment(f"{program} {script}")
+    # Structured actions are disk/maintenance only. Preserve heuristic setup
+    # for an explicitly overridden shell expression, whose work is unknown.
+    which = prepare_recipe_environment(
+        f"{program} {script}", needs_rust=False if program == "python" else None
+    )
     if program != "python":
         # The Just `python` variable historically accepts a shell expression
         # (for example `python -I`). Preserve explicit overrides unchanged;

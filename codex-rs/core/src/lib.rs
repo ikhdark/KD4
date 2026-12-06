@@ -151,6 +151,7 @@ mod turn_metadata;
 #[path = "turn_timing_metrics.rs"]
 mod turn_timing;
 use codex_command_analysis::validation;
+pub use codex_command_analysis::validation::full_dot_five_argv_refusal;
 mod validation_resources;
 mod validation_task;
 mod workspace_operation_gate;

@@ -2407,10 +2407,13 @@ impl ThreadRequestProcessor {
         let ThreadCompactStartParams { thread_id } = params;
 
         let (_, thread) = self.load_thread(&thread_id).await?;
-        self.submit_core_op(request_id, thread.as_ref(), Op::Compact)
+        let turn_id = self
+            .submit_core_op(request_id, thread.as_ref(), Op::Compact)
             .await
             .map_err(|err| internal_error(format!("failed to start compaction: {err}")))?;
-        Ok(ThreadCompactStartResponse {})
+        Ok(ThreadCompactStartResponse {
+            turn_id: Some(turn_id),
+        })
     }
 
     pub(crate) async fn thread_background_terminals_clean(
@@ -2421,7 +2424,8 @@ impl ThreadRequestProcessor {
         let ThreadBackgroundTerminalsCleanParams { thread_id } = params;
 
         let (_, thread) = self.load_thread(&thread_id).await?;
-        self.submit_core_op(request_id, thread.as_ref(), Op::CleanBackgroundTerminals)
+        thread
+            .clean_background_terminals(self.request_trace_context(request_id).await)
             .await
             .map_err(|err| {
                 internal_error(format!("failed to clean background terminals: {err}"))

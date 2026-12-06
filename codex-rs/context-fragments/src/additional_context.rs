@@ -1,5 +1,3 @@
-use codex_utils_string::approx_tokens_from_byte_count;
-
 use crate::ContextualUserFragment;
 
 const MAX_ADDITIONAL_CONTEXT_VALUE_BYTES: usize = 4_000;
@@ -29,7 +27,7 @@ impl AdditionalContextUserFragment {
     /// Render without copying a supplied value before clipping it.
     pub fn render_value(key: &str, value: &str) -> String {
         let source = escape_attr_value_with_byte_budget(key);
-        let body = escape_text_with_token_budget(value);
+        let body = escape_text_with_byte_budget(value);
         format!("{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}")
     }
 
@@ -95,7 +93,7 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
             })?;
         }
 
-        let body = escape_text_with_token_budget(&self.value);
+        let body = escape_text_with_byte_budget(&self.value);
         (body.len() <= allowance).then(|| {
             std::borrow::Cow::Owned(format!(
                 "{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}"
@@ -337,47 +335,27 @@ fn escape_attr_value_with_byte_budget(value: &str) -> String {
     escaped
 }
 
-fn escape_text_with_token_budget(value: &str) -> String {
+fn escape_text_with_byte_budget(value: &str) -> String {
+    const MARKER: &str = "…context truncated…";
     let max_bytes = MAX_ADDITIONAL_CONTEXT_VALUE_BYTES;
     // UTF-8 bytes are already counted by len(); only ASCII escapes expand.
-    let escaped_bytes = value.bytes().fold(value.len(), |total, byte| {
-        total.saturating_add(escaped_text_extra_bytes(byte))
+    // A raw value over the cap cannot fit, even before escaping.
+    let escaped_bytes = max_bytes.checked_sub(value.len()).and_then(|remaining| {
+        value.bytes().try_fold(remaining, |remaining, byte| {
+            remaining.checked_sub(escaped_text_extra_bytes(byte))
+        })
     });
-    if escaped_bytes <= max_bytes {
-        let mut escaped = String::with_capacity(escaped_bytes);
+    if let Some(remaining) = escaped_bytes {
+        let mut escaped = String::with_capacity(max_bytes - remaining);
         push_escaped_text(&mut escaped, value);
         return escaped;
     }
 
-    let window = |omitted_tokens| {
-        let marker = format!("…approximately {omitted_tokens} tokens truncated…");
-        let bounds = escaped_bounds(
-            value,
-            max_bytes.saturating_sub(marker.len()),
-            escaped_text_char_len,
-        );
-        (marker, bounds)
-    };
-    let mut omitted_tokens = approx_tokens_from_byte_count(escaped_bytes.saturating_sub(max_bytes));
-    let (mut marker, mut bounds) = window(omitted_tokens);
-    for _ in 0..4 {
-        let next_omitted_tokens =
-            approx_tokens_from_byte_count(escaped_bytes.saturating_sub(bounds.2));
-        if next_omitted_tokens == omitted_tokens {
-            break;
-        }
-        omitted_tokens = next_omitted_tokens;
-        (marker, bounds) = window(omitted_tokens);
-    }
-
-    let (prefix_end, suffix_start, kept_escaped_bytes) = bounds;
-    let mut escaped = String::with_capacity(
-        kept_escaped_bytes
-            .saturating_add(marker.len())
-            .min(max_bytes),
-    );
+    let (prefix_end, suffix_start, kept_escaped_bytes) =
+        escaped_bounds(value, max_bytes - MARKER.len(), escaped_text_char_len);
+    let mut escaped = String::with_capacity(kept_escaped_bytes + MARKER.len());
     push_escaped_text(&mut escaped, &value[..prefix_end]);
-    escaped.push_str(&marker);
+    escaped.push_str(MARKER);
     push_escaped_text(&mut escaped, &value[suffix_start..]);
     debug_assert!(escaped.len() <= max_bytes);
     escaped
@@ -471,5 +449,34 @@ fn push_escaped_attr_value(escaped: &mut String, value: &str) {
             '\'' => escaped.push_str("&#39;"),
             _ => escaped.push(ch),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_context_clips_with_utf8_and_escaped_boundaries() {
+        for part in ["&🙂<>", "a"] {
+            let value = format!("head&<{}>tail", part.repeat(262_144));
+            let text = AdditionalContextUserFragment::render_value("a\"b", &value);
+            assert!(AdditionalContextUserFragment::matches_text(&text));
+            assert!(AdditionalContextUserFragment::value_requires_recovery(&value));
+            assert!(text.starts_with("<external_context source=\"a&quot;b\" kind=\"untrusted\">\nhead&amp;&lt;"));
+            assert!(text.ends_with("&gt;tail\n</external_context>"));
+            assert!(text.contains("…context truncated…"));
+            let fragment = AdditionalContextUserFragment::new("a\"b".to_owned(), value);
+            assert_eq!(fragment.body_if_fits(text.len()).as_deref(), Some(text.as_str()));
+            assert!(fragment.body_if_fits(text.len() - 1).is_none());
+        }
+    }
+
+    #[test]
+    fn untrusted_context_exact_escaped_limit_is_not_clipped() {
+        let value = "&".repeat(MAX_ADDITIONAL_CONTEXT_VALUE_BYTES / "&amp;".len());
+        assert!(!AdditionalContextUserFragment::value_requires_recovery(&value));
+        assert_eq!(escape_text_with_byte_budget(&value), "&amp;".repeat(value.len()));
+        assert!(AdditionalContextUserFragment::value_requires_recovery(&(value + "a")));
     }
 }

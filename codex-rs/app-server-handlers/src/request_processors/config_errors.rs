@@ -65,3 +65,29 @@ impl<T> ConfigLoadResultExt<T> for std::io::Result<T> {
         self.map_err(|err| config_load_error(&err))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_audit_failing_config_load_keeps_actions_and_retry_reason() {
+        let auth_error = CloudConfigBundleLoadError::new(
+            CloudConfigBundleLoadErrorCode::Auth,
+            Some(401),
+            "disposable auth fixture",
+        );
+        let auth: std::io::Result<()> = Err(std::io::Error::other(auth_error));
+        let error = auth.map_config_load_error().expect_err("fixture fails");
+        let data = error.data.expect("structured auth error");
+        assert_eq!(data["reason"], "cloudConfigBundle");
+        assert_eq!(data["action"], "relogin");
+        assert_eq!(data["statusCode"], 401);
+        let changed: std::io::Result<()> = Err(std::io::Error::other(
+            crate::config_manager::ConfigGenerationChanged,
+        ));
+        assert!(is_config_generation_changed(
+            &changed.map_config_load_error().expect_err("fixture fails")
+        ));
+    }
+}

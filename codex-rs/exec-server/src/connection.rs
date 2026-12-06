@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -16,9 +17,11 @@ use tokio::io::AsyncWrite;
 use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::warn;
 
@@ -109,33 +112,43 @@ impl JsonRpcConnectionEvent {
 
 #[derive(Clone)]
 pub(crate) enum JsonRpcTransport {
-    // Plain means no child process; transport bytes may still be encrypted.
+    // A transport without private receive buffering to drain.
     Plain,
-    Stdio { transport: StdioTransport },
+    WithDrain(CancellationToken),
+    Stdio {
+        transport: StdioTransport,
+        drain_requested: Option<CancellationToken>,
+    },
 }
 
 impl JsonRpcTransport {
 
-    fn from_managed_child_process(
-        child_process: Child,
-        managed_root: ManagedRootProcess,
-    ) -> Self {
-        Self::Stdio {
-            transport: StdioTransport::spawn(child_process, managed_root),
-        }
+    /// Stop reading and writing the transport, but release its accepted
+    /// messages to the RPC reader in wire order before reporting disconnect.
+    pub(crate) fn request_accepted_drain(&self) -> bool {
+        let token = match self {
+            Self::WithDrain(token)
+            | Self::Stdio {
+                drain_requested: Some(token),
+                ..
+            } => token,
+            Self::Plain | Self::Stdio { drain_requested: None, .. } => return false,
+        };
+        token.cancel();
+        true
     }
 
     pub(crate) fn terminate(&self) {
         match self {
-            Self::Plain => {}
-            Self::Stdio { transport } => transport.terminate(),
+            Self::Plain | Self::WithDrain(_) => {}
+            Self::Stdio { transport, .. } => transport.terminate(),
         }
     }
 
     pub(crate) async fn terminate_and_wait(&self) -> bool {
         match self {
-            Self::Plain => true,
-            Self::Stdio { transport } => transport.terminate_and_wait().await,
+            Self::Plain | Self::WithDrain(_) => true,
+            Self::Stdio { transport, .. } => transport.terminate_and_wait().await,
         }
     }
 
@@ -316,8 +329,52 @@ async fn terminate_stdio_child(
     }
 }
 
+/// Only calls whose lifetime is owned by an ordinary waiter carry this cutoff.
+pub(crate) struct RpcDispatchInterest {
+    deadline: Option<Instant>,
+    waiter: Weak<()>,
+}
+
+impl RpcDispatchInterest {
+    pub(crate) fn abandoned(&self) -> bool {
+        self.waiter.strong_count() == 0
+            || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
+pub(crate) struct JsonRpcOutbound {
+    pub(crate) message: JSONRPCMessage,
+    pub(crate) interest: Option<RpcDispatchInterest>,
+}
+
+impl JsonRpcOutbound {
+    pub(crate) fn caller_bound(
+        message: JSONRPCMessage,
+        deadline: Option<Instant>,
+        waiter: &Arc<()>,
+    ) -> Self {
+        Self {
+            message,
+            interest: Some(RpcDispatchInterest {
+                deadline,
+                waiter: Arc::downgrade(waiter),
+            }),
+        }
+    }
+
+    pub(crate) fn abandoned(&self) -> bool {
+        self.interest.as_ref().is_some_and(RpcDispatchInterest::abandoned)
+    }
+}
+
+impl From<JSONRPCMessage> for JsonRpcOutbound {
+    fn from(message: JSONRPCMessage) -> Self {
+        Self { message, interest: None }
+    }
+}
+
 pub(crate) struct JsonRpcConnection {
-    pub(crate) outgoing_tx: mpsc::Sender<JSONRPCMessage>,
+    pub(crate) outgoing_tx: mpsc::Sender<JsonRpcOutbound>,
     pub(crate) incoming_rx: mpsc::Receiver<JsonRpcConnectionEvent>,
     pub(crate) disconnected_rx: watch::Receiver<bool>,
     pub(crate) task_handles: Vec<tokio::task::JoinHandle<()>>,
@@ -352,6 +409,9 @@ impl JsonRpcConnection {
         let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (disconnected_tx, disconnected_rx) = watch::channel(false);
 
+        let drain_requested = CancellationToken::new();
+        let drain_reader = drain_requested.clone();
+        let drain_writer = drain_requested.clone();
         let reader_label = connection_label.clone();
         let incoming_tx_for_reader = incoming_tx.clone();
         let disconnected_tx_for_reader = disconnected_tx.clone();
@@ -368,7 +428,21 @@ impl JsonRpcConnection {
                 } else {
                     line.clear();
                 }
-                let read_result = (&mut reader).take(read_limit).read_line(&mut line).await;
+                let read_result = {
+                    let mut limited = (&mut reader).take(read_limit);
+                    tokio::select! {
+                        biased;
+                        _ = drain_reader.cancelled() => {
+                            send_disconnected(
+                                &incoming_tx_for_reader,
+                                &disconnected_tx_for_reader,
+                                /*reason*/ None,
+                            ).await;
+                            break;
+                        }
+                        result = limited.read_line(&mut line) => result,
+                    }
+                };
                 match read_result {
                     Ok(0) => {
                         send_disconnected(
@@ -457,7 +531,13 @@ impl JsonRpcConnection {
 
         let writer_task = tokio::spawn(async move {
             let mut writer = BufWriter::new(writer);
-            while let Some(message) = outgoing_rx.recv().await {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    _ = drain_writer.cancelled() => break,
+                    message = outgoing_rx.recv() => message,
+                };
+                let Some(message) = message else { break; };
                 if let Err(err) = write_jsonrpc_line_message(&mut writer, &message).await {
                     send_disconnected(
                         &incoming_tx,
@@ -477,7 +557,7 @@ impl JsonRpcConnection {
             incoming_rx,
             disconnected_rx,
             task_handles: vec![reader_task, writer_task],
-            transport: JsonRpcTransport::Plain,
+            transport: JsonRpcTransport::WithDrain(drain_requested),
         }
     }
 
@@ -506,6 +586,8 @@ impl JsonRpcConnection {
         let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (disconnected_tx, disconnected_rx) = watch::channel(false);
 
+        let drain_requested = CancellationToken::new();
+        let drain_websocket = drain_requested.clone();
         let websocket_task = tokio::spawn(async move {
             let (mut writer, mut reader) = websocket.split();
             let liveness =
@@ -590,6 +672,7 @@ impl JsonRpcConnection {
             // cancel a pending send, and a full inbound queue must not stop writes.
             let reason = tokio::select! {
                 biased;
+                _ = drain_websocket.cancelled() => None,
                 reason = read => reason,
                 reason = write => reason,
                 _ = liveness.expired() => Some("websocket Pong deadline expired".into()),
@@ -597,6 +680,8 @@ impl JsonRpcConnection {
             // Publish the disconnect before waiting on a possibly stalled consumer,
             // then deliver received frames in order ahead of the terminal event.
             let _ = disconnected_tx.send(true);
+            drop(reader);
+            drop(writer);
             for event in pending.drain(..) {
                 if incoming_tx.send(event).await.is_err() {
                     break;
@@ -610,7 +695,7 @@ impl JsonRpcConnection {
             incoming_rx,
             disconnected_rx,
             task_handles: vec![websocket_task],
-            transport: JsonRpcTransport::Plain,
+            transport: JsonRpcTransport::WithDrain(drain_requested),
         }
     }
 
@@ -620,7 +705,14 @@ impl JsonRpcConnection {
         child_process: Child,
         managed_root: ManagedRootProcess,
     ) -> Self {
-        self.transport = JsonRpcTransport::from_managed_child_process(child_process, managed_root);
+        let drain_requested = match &self.transport {
+            JsonRpcTransport::WithDrain(token) => Some(token.clone()),
+            _ => None,
+        };
+        self.transport = JsonRpcTransport::Stdio {
+            transport: StdioTransport::spawn(child_process, managed_root),
+            drain_requested,
+        };
         self
     }
 }
@@ -699,13 +791,20 @@ async fn send_disconnected(
 
 async fn write_jsonrpc_line_message<W>(
     writer: &mut BufWriter<W>,
-    message: &JSONRPCMessage,
+    message: &JsonRpcOutbound,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let encoded =
-        serialize_jsonrpc_message(message).map_err(|err| std::io::Error::other(err.to_string()))?;
+    if message.abandoned() {
+        return Ok(());
+    }
+    let encoded = serialize_jsonrpc_message(&message.message);
+    if message.abandoned() {
+        return Ok(());
+    }
+    let encoded = encoded.map_err(|err| std::io::Error::other(err.to_string()))?;
+    // Once any bytes may have been accepted, finish the frame or close.
     let deadline = stdio_message_write_timeout(encoded.len());
     timeout(deadline, async {
         writer.write_all(encoded.as_bytes()).await?;
@@ -724,14 +823,21 @@ where
 async fn send_websocket_jsonrpc_message<W, M, E>(
     websocket_writer: &mut W,
     connection_label: &str,
-    message: &JSONRPCMessage,
+    message: &JsonRpcOutbound,
 ) -> Result<(), String>
 where
     W: Sink<M, Error = E> + Unpin,
     M: JsonRpcWebSocketMessage,
     E: std::fmt::Display,
 {
-    match serialize_jsonrpc_message(message) {
+    if message.abandoned() {
+        return Ok(());
+    }
+    let encoded = serialize_jsonrpc_message(&message.message);
+    if message.abandoned() {
+        return Ok(());
+    }
+    match encoded {
         Ok(encoded) => websocket_writer
             .send(M::from_text(encoded))
             .await

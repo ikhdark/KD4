@@ -32,6 +32,91 @@ async fn shared_connect_budget_queues_and_cancels_without_contacting_tcp_origin(
 }
 
 #[tokio::test]
+async fn tcp_connect_timeout_covers_the_budget_queue() {
+    use std::{sync::Arc, time::Duration};
+    use tokio::{net::TcpListener, sync::Semaphore, time};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let budget = Arc::new(Semaphore::new(1));
+    let permit = budget.acquire().await.unwrap();
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .no_proxy()
+        .connect_budget(Arc::clone(&budget))
+        .connect_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+
+    let result = time::timeout(Duration::from_secs(2), client.post(url).body("payload").send())
+        .await
+        .expect("connection timeout should expire while the permit is still held");
+    let err = result.unwrap_err();
+    assert!(err.is_timeout(), "{err:?}");
+    assert!(err.is_connect(), "{err:?}");
+    drop(permit);
+    assert_eq!(budget.available_permits(), 1);
+    assert!(time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn tcp_connect_timeout_does_not_limit_a_reused_connection_response() {
+    use std::{sync::Arc, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::Semaphore,
+        time,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let connect_timeout = Duration::from_millis(300);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        for path in ["/first", "/second"] {
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buffer[..n]);
+            }
+            assert!(request.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+            if path == "/second" {
+                time::sleep(connect_timeout + Duration::from_millis(50)).await;
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes")
+                .await
+                .unwrap();
+        }
+    });
+
+    let budget = Arc::new(Semaphore::new(1));
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .no_proxy()
+        .connect_budget(Arc::clone(&budget))
+        .connect_timeout(connect_timeout)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(
+        client.get(format!("{url}/first")).send().await.unwrap().bytes().await.unwrap(),
+        "yes",
+    );
+    let permit = budget.try_acquire().expect("idle sockets do not hold the permit");
+    assert_eq!(
+        client.get(format!("{url}/second")).send().await.unwrap().bytes().await.unwrap(),
+        "yes",
+    );
+    server.await.unwrap();
+    drop(permit);
+    assert_eq!(budget.available_permits(), 1);
+}
+
+#[tokio::test]
 async fn budgeted_tcp_connect_uses_the_next_same_family_address() {
     use std::sync::Arc;
     use std::time::Duration;

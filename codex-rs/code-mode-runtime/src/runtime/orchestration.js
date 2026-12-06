@@ -2113,7 +2113,23 @@
           streamsExact = false;
         }
         if (current?.execution_state === "exited" && current?.process_exited === true && current.session_id == null) {
-          if (current.output_drained === true && streamsExact && streamsObserved) {
+          if (current.completion_recovered === true) {
+            // After a handle retires, the command ledger may still own both
+            // whole streams. They replace the earlier observations; they
+            // cannot be appended as a delta or inferred from durable history.
+            if (current.output_drained === true && current.streams_complete === true &&
+                current.stream_chunks_complete === true && Array.isArray(current.stream_ranges) &&
+                current.stream_ranges.length === 2 &&
+                arrayEvery(["stdout", "stderr"], (field, index) =>
+                  typeof current[field] === "string" && current.stream_ranges[index]?.start === 0 &&
+                  current.stream_ranges[index]?.end === bytes(current[field]))) {
+              evidence.stdout = current.stdout;
+              evidence.stderr = current.stderr;
+              evidence.streams_complete = true;
+              evidence.stream_chunks_complete = true;
+              evidence.stream_ranges = current.stream_ranges;
+            }
+          } else if (current.output_drained === true && streamsExact && streamsObserved) {
             evidence.stdout = streamParts[0].join("");
             evidence.stderr = streamParts[1].join("");
             evidence.streams_complete = true;
@@ -2193,7 +2209,7 @@
                 current.status_only !== true && current.completion_recovered !== true &&
                 current.tool_failure == null && !shutdownConfirmed;
             if (accepted) {
-              if (recover_streams && (current.status_only === true || current.completion_recovered === true ||
+              if (recover_streams && (current.status_only === true ||
                   shutdownConfirmed || current.output_drained !== true || evidence.streams_complete !== true))
                 reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
               if (retainedBytes > max_bytes)

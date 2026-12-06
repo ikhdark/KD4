@@ -331,9 +331,20 @@ impl ToolHistoryPersistenceQueue {
                             description = request.description;
                             match request.command {
                                 ToolHistoryPersistenceCommand::Mutation(mutation) => {
-                                    mutation.apply(&mut mirror);
-                                    mutations.push(*mutation);
-                                    mirror_checkpointed = false;
+                                    let changed = mutation.apply(&mut mirror);
+                                    use crate::tool_history::ToolHistoryMutation;
+                                    // The persistence mirror has seen every earlier
+                                    // queued mutation, including any awaiting a retry.
+                                    // A duplicate registration cannot make it dirty.
+                                    if changed || !matches!(
+                                        *mutation,
+                                        ToolHistoryMutation::RegisterCandidate { .. }
+                                            | ToolHistoryMutation::RegisterWorkspaceEvidence { .. }
+                                            | ToolHistoryMutation::RegisterNonWorkspaceCodeModeCall { .. }
+                                    ) {
+                                        mutations.push(*mutation);
+                                        mirror_checkpointed = false;
+                                    }
                                 }
                                 ToolHistoryPersistenceCommand::Checkpoint => {
                                     // Every turn terminal checkpoints; rewriting and
@@ -743,6 +754,168 @@ pub(super) fn next_tool_history_persistence_sequence(current: u64) -> Option<u64
     current.checked_add(1)
 }
 
+#[cfg(test)]
+mod audit_registration_persistence {
+    use super::*;
+    use crate::tool_history::ToolHistoryCandidate;
+    use crate::tool_history::ToolHistoryLoadOutcome;
+    use crate::tool_history::ToolHistoryMutation;
+    use crate::tool_history::ToolHistoryState;
+    use crate::tool_history::WorkspaceEvidenceObservation;
+    use codex_protocol::models::FunctionCallOutputPayload;
+
+    fn classification() -> ToolHistoryMutation {
+        ToolHistoryMutation::RegisterNonWorkspaceCodeModeCall {
+            call_id: "non-workspace".into(),
+        }
+    }
+
+    async fn enqueue(queue: &ToolHistoryPersistenceQueue, mutation: ToolHistoryMutation) {
+        let (command, bytes) = ToolHistoryPersistenceCommand::charge_mutation(mutation);
+        queue
+            .writer()
+            .await
+            .enqueue_prepared_mutation(command, bytes, "registration")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_registrations_preserve_exact_journal_and_cold_replay() {
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId::new();
+        let id = thread.to_string();
+        let queue = ToolHistoryPersistenceQueue::new_with_owner(
+            Arc::new(Semaphore::new(1)),
+            home.path().to_path_buf(),
+            thread,
+            ToolHistoryState::default(),
+            None,
+            false,
+        );
+        let body = "candidate data";
+        let canonical = codex_tools::CanonicalToolResult::text(body);
+        let artifact = crate::tools::command_output_artifact::create_tool_history_output_artifact(
+            home.path(),
+            &id,
+            &canonical,
+        )
+        .await;
+        assert!(artifact.complete);
+        let candidate = ToolHistoryMutation::RegisterCandidate {
+            candidate: Box::new(ToolHistoryCandidate {
+                call_id: "observation".into(),
+                tool_identity: "read_file".into(),
+                semantic_class: "source".into(),
+                successful: true,
+                source_dependencies: Default::default(),
+                source_dependencies_current: true,
+                artifact_id: artifact.artifact_id().unwrap(),
+                artifact_bytes: canonical.exact_bytes,
+                artifact_sha256: canonical.sha256.clone(),
+                original_output_sha256: canonical.sha256,
+                original_tokens: canonical.approximate_tokens,
+                preserved_non_text_tokens: None,
+                bounded_model_output: Arc::new(body.to_owned()),
+                complete: true,
+                projection_eligible: true,
+                proof_identity: None,
+                supersession_identity: None,
+                consumed_by_generation: None,
+                derived: Default::default(),
+            }),
+        };
+        let output = ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: "observation".into(),
+            output: FunctionCallOutputPayload::from_text(body.to_owned()),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let evidence = |fresh| ToolHistoryMutation::RegisterWorkspaceEvidence {
+            observation: WorkspaceEvidenceObservation::from_response_item_with_freshness(
+                None,
+                &output,
+                Default::default(),
+                fresh,
+            )
+            .unwrap(),
+        };
+        for mutation in [candidate.clone(), evidence(true), classification()] {
+            enqueue(&queue, mutation).await;
+        }
+        queue.drain().await.unwrap();
+        let journal = home.path().join("tool-history").join(format!("{id}.journal.jsonl"));
+        let initial = std::fs::read(&journal).unwrap();
+        assert_eq!(initial.iter().filter(|&&b| b == b'\n').count(), 3);
+
+        for _ in 0..25 {
+            for mutation in [candidate.clone(), evidence(true), classification()] {
+                enqueue(&queue, mutation).await;
+            }
+            queue.drain().await.unwrap();
+        }
+        let after = std::fs::read(&journal).unwrap();
+        assert_eq!(after, initial, "identical retry must not append");
+
+        enqueue(&queue, evidence(false)).await;
+        enqueue(&queue, candidate).await;
+        queue.drain().await.unwrap();
+        let changed = std::fs::read(&journal).unwrap();
+        assert!(changed.starts_with(&initial));
+        assert_eq!(changed.iter().filter(|&&b| b == b'\n').count(), 4);
+        queue.checkpoint().await.unwrap();
+        enqueue(&queue, classification()).await;
+        queue.drain().await.unwrap();
+        assert!(!journal.exists(), "duplicate must not recreate the journal");
+        queue.checkpoint().await.unwrap();
+        assert!(!journal.exists());
+
+        let expected = serde_json::to_value(&*queue.mirror.lock().await).unwrap();
+        queue.shutdown().await.unwrap();
+        let outcome =
+            crate::tool_history::load_tool_history_state_for_initialization(home.path(), &id).await;
+        let ToolHistoryLoadOutcome::Loaded(state) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(serde_json::to_value(state).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn unchanged_registration_retries_failed_durability() {
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId::new();
+        let directory = home.path().join("tool-history");
+        std::fs::write(&directory, b"block only this disposable ledger").unwrap();
+        let queue = ToolHistoryPersistenceQueue::new_with_owner(
+            Arc::new(Semaphore::new(1)),
+            home.path().to_path_buf(),
+            thread,
+            ToolHistoryState::default(),
+            None,
+            false,
+        );
+        enqueue(&queue, classification()).await;
+        assert!(queue.drain().await.is_err());
+        std::fs::remove_file(&directory).unwrap();
+        enqueue(&queue, classification()).await;
+        queue.drain().await.unwrap();
+        enqueue(&queue, classification()).await;
+        queue.drain().await.unwrap();
+        let id = thread.to_string();
+        assert!(!directory.join(format!("{id}.journal.jsonl")).exists());
+        queue.shutdown().await.unwrap();
+
+        let (mut restored, warning) =
+            crate::tool_history::load_tool_history_state_for_initialization(home.path(), &id)
+                .await
+                .into_state_and_warning();
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(
+            !classification().apply(&mut restored),
+            "failed prefix must be recovered"
+        );
+    }
+}
+
 /// Context for an initialized model agent
 ///
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
@@ -792,6 +965,9 @@ pub(crate) struct Session {
     pub(crate) submission_preparation_slots: Arc<Semaphore>,
     /// Stores reserved-ID admissions without keeping a mutex guard across startup awaits.
     pub(crate) task_start_state: Mutex<TaskStartState>,
+    // A queued submission owns its admission; the index never keeps dropped work alive.
+    pub(super) manual_compactions:
+        std::sync::Mutex<HashMap<String, std::sync::Weak<super::ManualCompactAdmission>>>,
     pub(crate) input_receipt_gate: Mutex<()>,
     pub(super) volatile_input_receipts: super::input_receipts::VolatileInputReceipts,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
@@ -1574,23 +1750,20 @@ impl Session {
         }
         let mut runtime_init = SessionRuntimeInitGuard::default();
         let session_result: anyhow::Result<Arc<Self>> = async {
-            let mut coordination_ready = true;
             if !config.ephemeral
                 && initial_multi_agent_version == Some(MultiAgentVersion::V2)
                 && let Some(state_runtime) = state_db_ctx.as_ref()
             {
-                coordination_ready = coordination_startup_result(
+                // This initializes the same coordinator used by workspace
+                // coordination, including its durable terminal recovery pass.
+                coordination_startup_result(
                     &session_configuration.session_source,
                     agent_control
                         .task_coordinator()
                         .initialize(Arc::clone(state_runtime), session_id.to_string())
                         .await,
                 )?;
-            }
-            if !config.ephemeral
-                && config.features.enabled(Feature::Kd4Runtime)
-                && coordination_ready
-            {
+            } else if !config.ephemeral && config.features.enabled(Feature::Kd4Runtime) {
                 let coordinator = agent_control.task_coordinator();
                 coordination_startup_result(
                     &session_configuration.session_source,
@@ -2060,6 +2233,7 @@ impl Session {
                 pending_work_retry: Default::default(),
                 submission_preparation_slots: Arc::new(Semaphore::new(SUBMISSION_CHANNEL_CAPACITY)),
                 task_start_state: Mutex::new(TaskStartState::default()),
+                manual_compactions: Default::default(),
                 input_receipt_gate: Mutex::new(()),
                 volatile_input_receipts: Default::default(),
                 active_turn: Mutex::new(None),

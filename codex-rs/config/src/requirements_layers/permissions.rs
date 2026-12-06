@@ -20,14 +20,10 @@ pub(super) struct DenyReadMergeState {
 impl DenyReadMergeState {
     pub(super) fn merge(
         &mut self,
-        incoming: Option<PermissionsRequirementsToml>,
+        incoming: Option<Vec<FilesystemDenyReadPattern>>,
         source: &RequirementSource,
     ) {
-        let Some(incoming_deny_read) = incoming
-            .and_then(|permissions| permissions.filesystem)
-            .and_then(|filesystem| filesystem.deny_read)
-            .filter(|deny_read| !deny_read.is_empty())
-        else {
+        let Some(incoming_deny_read) = incoming.filter(|deny_read| !deny_read.is_empty()) else {
             return;
         };
 

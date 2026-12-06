@@ -166,6 +166,26 @@
       "title": "ThreadProjectUpdatedNotification",
       "type": "object"
     },
+    "ThreadSettingsUpdateRejectedNotification": {
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "updateId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId",
+        "updateId",
+        "message"
+      ],
+      "title": "ThreadSettingsUpdateRejectedNotification",
+      "type": "object"
+    },
     "ThreadSettingsUpdatedNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -358,11 +378,32 @@
         ],
         "title": "Thread/settings/updatedNotification",
         "type": "object"
+      },
+      {
+        "properties": {
+          "method": {
+            "enum": [
+              "thread/settings/updateRejected"
+            ],
+            "title": "Thread/settings/updateRejectedNotificationMethod",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/definitions/ThreadSettingsUpdateRejectedNotification"
+          }
+        },
+        "required": [
+          "method",
+          "params"
+        ],
+        "title": "Thread/settings/updateRejectedNotification",
+        "type": "object"
       }
     ]
   },
   "provenance": {
     "experimental_bundle_sha256": "e7bd7ccad0f5d076a92ac4e8013f372edbc206099b8e1c526b56b951a945edf1",
-    "stable_bundle_sha256": "1e495640ac1e0e33290bc0d0af7a575a6d8e93072caf2990dc279fa9d985dc5a"
+    "stable_bundle_sha256": "1e495640ac1e0e33290bc0d0af7a575a6d8e93072caf2990dc279fa9d985dc5a",
+    "thread_settings_update_rejected_source": "codex-rs/app-server-protocol-types/src/protocol/v2/thread.rs::ThreadSettingsUpdateRejectedNotification (df464caf5957)"
   }
 }

@@ -1136,7 +1136,7 @@ mod tests {
                 post(|| async {
                     (
                         [(http::header::CONTENT_TYPE, "text/event-stream")],
-                        "data: this event is too large\n",
+                        "\u{feff}: ping\r\ndata: ready\r\n\r\ndata: this event is too large\n",
                     )
                 }),
             );
@@ -1161,7 +1161,10 @@ mod tests {
         let StreamableHttpPostResponse::Sse(mut stream, _) = response else {
             anyhow::bail!("expected SSE response");
         };
+        let first = stream.next().await.unwrap()?;
+        assert_eq!(first.data.as_deref(), Some("ready"));
         let error = stream.next().await.unwrap().unwrap_err();
+        assert!(stream.next().await.is_none());
 
         server.abort();
         assert!(error.to_string().contains("maximum size of 16 bytes"));

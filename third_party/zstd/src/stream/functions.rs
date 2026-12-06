@@ -188,6 +188,21 @@ pub fn encode_all<R: io::Read>(source: R, level: i32) -> io::Result<Vec<u8>> {
     Ok(result.0)
 }
 
+/// Compress in-memory data directly when it is shorter than 128 KiB.
+///
+/// Like [`encode_all()`], this writes a single frame and supplies the size
+/// hint for short inputs. Larger inputs use the regular streaming path; use
+/// [`compress_sized()`] if those frames also need to carry a size hint.
+pub fn encode_slice(data: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    if data.len() >= MAX_BUFFERED {
+        return encode_all(io::Cursor::new(data), level);
+    }
+    let mut encoder = Encoder::new(BufferedOutput(Vec::new()), level)?;
+    encoder.set_pledged_src_size(Some(data.len() as u64))?;
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?.0)
+}
+
 /// Compress everything from `source`, whose length you already know.
 ///
 /// The length is recorded in the frame header as a hint for the decoder.

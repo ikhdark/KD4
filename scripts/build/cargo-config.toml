@@ -1,0 +1,40 @@
+# Cargo target rustflags and dev profile shared by KD4, KDR, and KDA.
+# Keep repository-specific settings in each repository's Cargo files.
+
+# Use Cargo's profile defaults for incremental compilation: dev/test enable it,
+# release disables it. CARGO_INCREMENTAL remains an explicit per-run override.
+
+# Shared by x64 and ARM64. KD4 tooling links both with lld-link when installed
+# (scripts/build/rust_tool_env.py), and lld-link rejects link.exe-only arguments such
+# as upstream's ARM64 /arm64hazardfree warning suppressor, so add none here.
+# Setting RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, even to an empty value, replaces
+# these tables outright and silently drops the 8 MiB stack and static CRT. Add
+# flags with CARGO_TARGET_<TRIPLE>_RUSTFLAGS instead; Cargo joins it with them.
+# Native CPU tuning is detected at build time and applies to all Windows profiles.
+# These builds target this machine, not portable distribution or cross-compilation.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static", "-C", "target-cpu=native"]
+
+# rustc 1.99.1 (LLVM 23.1.1) can crash compiling p256/p384 with native
+# AVX-512 enabled (observed on Zen 5). Keep native tuning without AVX-512.
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=-avx512f"]
+
+[target.'cfg(all(windows, target_env = "gnu"))']
+rustflags = ["-C", "link-arg=-Wl,--stack,8388608", "-C", "target-cpu=native"]
+
+[profile.dev]
+# Minimize local build work; optimized runtime builds use release profiles.
+opt-level = 0
+debug = "none"
+lto = "off"
+codegen-units = 256
+incremental = true
+debug-assertions = false
+overflow-checks = false
+
+# The first rollout write hashes the whole running executable. Unoptimized
+# SHA-256 (~86 MB/s) held every dev-profile session's first turn ~3.5 s on a
+# 300 MB binary; this small crate costs little to optimize.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -193,8 +194,10 @@ pub struct TurnTimingState {
     live_phase: StdMutex<LiveTurnPhase>,
     clock: SystemTurnClock,
     state: StdMutex<TurnTimingStateInner>,
-    /// The existing observation scope, published at binding for queued producers.
-    queued_observation_scope: OnceLock<String>,
+    // The same immutable identity is used by every producer. Terminal events
+    // must be able to use it even before runtime binding and under contention.
+    observation_scope: OnceLock<String>,
+    runtime_observation_bound: AtomicBool,
     // Immutable origin for observation on deadline-sensitive tool paths.
     tool_deadline_origin_ns: OnceLock<u128>,
     missed_process_wait_attributions: AtomicU32,
@@ -2464,7 +2467,8 @@ impl TurnTimingState {
             live_phase: Default::default(),
             clock,
             state: StdMutex::new(TurnTimingStateInner::default()),
-            queued_observation_scope: OnceLock::new(),
+            observation_scope: OnceLock::new(),
+            runtime_observation_bound: AtomicBool::new(false),
             tool_deadline_origin_ns: OnceLock::new(),
             missed_process_wait_attributions: AtomicU32::new(0),
             relay_queue_depth: AtomicU32::new(0),
@@ -2621,7 +2625,7 @@ impl TurnTimingState {
         state.activity_timeline.clock_domain_id = self.clock.domain_id().map(str::to_owned);
         if first_start {
             if codex_protocol::timing::observations::enabled() {
-                state.measurements.observation_scope = uuid::Uuid::new_v4().to_string();
+                self.observation_scope.get_or_init(|| uuid::Uuid::new_v4().to_string());
             }
             state.measurements.performance.start();
             state.measurements.app_server.start(sample.time.monotonic_ns, self.clock.domain_id());

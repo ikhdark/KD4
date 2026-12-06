@@ -10,4 +10,19 @@ import type { HookRunStatus } from "./HookRunStatus";
 import type { HookScope } from "./HookScope";
 import type { HookSource } from "./HookSource";
 
-export type HookRunSummary = { id: string, eventName: HookEventName, handlerType: HookHandlerType, executionMode: HookExecutionMode, scope: HookScope, sourcePath: AbsolutePathBuf, source: HookSource, displayOrder: number, status: HookRunStatus, statusMessage: string | null, startedAt: number, completedAt: number | null, durationMs: number | null, entries: Array<HookOutputEntry>, };
+export type HookRunSummary = { id: string, eventName: HookEventName, handlerType: HookHandlerType, executionMode: HookExecutionMode, scope: HookScope, sourcePath: AbsolutePathBuf, source: HookSource, displayOrder: number, status: HookRunStatus, statusMessage: string | null,
+/**
+ * Unix wall-clock timestamp in seconds. In a start report this is the
+ * preview time; a measured completion reports when the runner began.
+ */
+startedAt: number,
+/**
+ * Unix wall-clock timestamp in seconds, or null if unknown.
+ * Use durationMs for elapsed time; the system clock may change.
+ */
+completedAt: number | null,
+/**
+ * Nonnegative elapsed milliseconds measured with a monotonic clock,
+ * zero for a pre-execution serialization failure, or null if unknown.
+ */
+durationMs: number | null, entries: Array<HookOutputEntry>, };

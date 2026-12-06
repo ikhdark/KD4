@@ -1,6 +1,7 @@
 use super::CHANNEL_CAPACITY;
 use super::ConnectionOrigin;
 use super::ControlReserveSender;
+use super::IngressFailure;
 use super::MalformedRpc;
 use super::TransportEvent;
 use super::count_ingress_message_bytes;
@@ -57,9 +58,8 @@ const STDIO_CONNECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const STDIO_REATTACH_NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // The outbound router retires a connection by cancelling a token that the
-// processor and shutdown cancel too. Only an output-backlog retirement keeps the
-// pipes for a reattaching client, so the router names that connection here
-// before it cancels.
+// processor and shutdown cancel too. The router names its backlog retirement
+// here before it cancels, so the transport can distinguish it from shutdown.
 static OUTPUT_RETIRED_CONNECTION: AtomicU64 = AtomicU64::new(u64::MAX);
 
 // Only live native stdio generations register here. The request handler knows
@@ -406,6 +406,7 @@ async fn open_stdio_connection<T>(
 /// Reattachment state shared by the two halves of one stdio connection.
 struct StdioConnectionState {
     connection_id: ConnectionId,
+    ingress_saturated: AtomicBool,
     // The peer or the processor is gone, or a frame failed; the pipes are not reused.
     transport_ended: AtomicBool,
 }
@@ -418,19 +419,38 @@ impl StdioConnectionState {
             .insert(connection_id, false);
         Self {
             connection_id,
+            ingress_saturated: AtomicBool::new(false),
             transport_ended: AtomicBool::new(false),
         }
     }
 
-    fn keeps_pipes(&self) -> bool {
-        !self.transport_ended.load(Ordering::Acquire)
-            && OUTPUT_RETIRED_CONNECTION.load(Ordering::Acquire) == self.connection_id.0
-            && STDIO_REATTACH
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&self.connection_id)
-                .copied()
-                .unwrap_or_default()
+    fn end_ingress(&self, failure: IngressFailure) {
+        match failure {
+            IngressFailure::Saturated => self.ingress_saturated.store(true, Ordering::Release),
+            IngressFailure::Closed | IngressFailure::InvalidFrame => {
+                self.transport_ended.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn retirement_reason(&self) -> Option<StdioConnectionRetiredReason> {
+        if self.transport_ended.load(Ordering::Acquire) {
+            return None;
+        }
+        let reason = if self.ingress_saturated.load(Ordering::Acquire) {
+            StdioConnectionRetiredReason::IngressSaturation
+        } else if OUTPUT_RETIRED_CONNECTION.load(Ordering::Acquire) == self.connection_id.0 {
+            StdioConnectionRetiredReason::OutputBacklog
+        } else {
+            return None;
+        };
+        STDIO_REATTACH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.connection_id)
+            .copied()
+            .unwrap_or_default()
+            .then_some(reason)
     }
 }
 
@@ -456,8 +476,8 @@ struct StdioWriterEnd<W> {
 }
 
 /// Serves one connection at a time on the process's stdio. A connection that the
-/// server retired for output backlog is replaced on the same pipes when its
-/// client asked for that; every other end closes the transport as before.
+/// server retired for overload is replaced on the same pipes when its client
+/// negotiated recovery; every other end closes the transport as before.
 async fn serve_stdio_connections<W>(
     transport_event_tx: ControlReserveSender<TransportEvent>,
     initialize_client_name_tx: oneshot::Sender<String>,
@@ -471,6 +491,7 @@ async fn serve_stdio_connections<W>(
 {
     let mut initialize_client_name_tx = Some(initialize_client_name_tx);
     let mut reattached = false;
+    let mut discard_until_initialize = false;
     loop {
         let OpenStdioConnection {
             connection_id,
@@ -485,9 +506,9 @@ async fn serve_stdio_connections<W>(
             initialize_client_name_tx,
             transport_event_tx.clone(),
             writer_tx_for_reader,
-            connection_id,
             cancellation.clone(),
             Arc::clone(&state),
+            discard_until_initialize,
         ));
         let mut writer = AbortOnDropHandle::new(spawn_stdio_writer(
             stdout,
@@ -530,9 +551,11 @@ async fn serve_stdio_connections<W>(
             }
         };
         initialize_client_name_tx = reader_end.initialize_client_name_tx;
-        let (Some(kept_stdin_lines), Some((kept_stdout, frame_interrupted))) =
-            (reader_end.stdin_lines, writer_end.kept_stdout)
-        else {
+        let (Some(kept_stdin_lines), Some((kept_stdout, frame_interrupted)), Some(reason)) = (
+            reader_end.stdin_lines,
+            writer_end.kept_stdout,
+            state.retirement_reason(),
+        ) else {
             close_stdio_connection(
                 &transport_event_tx,
                 connection_id,
@@ -549,9 +572,10 @@ async fn serve_stdio_connections<W>(
             }
             return;
         };
-        // Backlog retirement can discard output. A later clean generation
+        // Overload retirement can discard output. A later clean generation
         // cannot retroactively certify the entire lifetime of these pipes.
         reattached = true;
+        discard_until_initialize = reason == StdioConnectionRetiredReason::IngressSaturation;
         stdin_lines = kept_stdin_lines;
         stdout = kept_stdout;
         // Register the replacement before the retired connection closes, so a
@@ -586,7 +610,7 @@ async fn serve_stdio_connections<W>(
             )
             .await;
             retired_close_finished = true;
-            write_stdio_retired_notice(&mut stdout, frame_interrupted).await
+            write_stdio_retired_notice(&mut stdout, frame_interrupted, reason).await
         };
         let notice = tokio::select! {
             biased;
@@ -625,10 +649,19 @@ async fn serve_stdio_connections<W>(
             .await;
             return;
         }
+        let retirement_message = match reason {
+            StdioConnectionRetiredReason::OutputBacklog => {
+                "stdio connection replaced on the same pipes after output retirement"
+            }
+            StdioConnectionRetiredReason::IngressSaturation => {
+                "stdio connection replaced on the same pipes after ingress retirement"
+            }
+        };
         info!(
             retired = ?connection_id,
             replacement = ?replacement.connection_id,
-            "stdio connection replaced on the same pipes after output retirement"
+            ?reason,
+            "{retirement_message}"
         );
         connection = replacement;
     }
@@ -637,6 +670,7 @@ async fn serve_stdio_connections<W>(
 async fn write_stdio_retired_notice<W: AsyncWrite + Unpin>(
     stdout: &mut W,
     frame_interrupted: bool,
+    reason: StdioConnectionRetiredReason,
 ) -> IoResult<()> {
     // A cancelled write can still be completing on the native worker. Wait for
     // it first, so this notice is not taken for that write's completion.
@@ -648,9 +682,7 @@ async fn write_stdio_retired_notice<W: AsyncWrite + Unpin>(
     }
     serde_json::to_writer(
         &mut notice,
-        &StdioConnectionRetiredNotification::Retired {
-            reason: StdioConnectionRetiredReason::OutputBacklog,
-        },
+        &StdioConnectionRetiredNotification::Retired { reason },
     )
     .map_err(std::io::Error::other)?;
     notice.push(b'\n');
@@ -663,11 +695,12 @@ fn spawn_stdio_reader(
     mut initialize_client_name_tx: Option<oneshot::Sender<String>>,
     transport_event_tx_for_reader: ControlReserveSender<TransportEvent>,
     writer_tx_for_reader: mpsc::Sender<QueuedOutgoingMessage>,
-    connection_id: crate::outgoing_message::ConnectionId,
     cancellation_for_reader: CancellationToken,
     state: Arc<StdioConnectionState>,
+    mut discard_until_initialize: bool,
 ) -> JoinHandle<StdioReaderEnd> {
     tokio::spawn(async move {
+        let connection_id = state.connection_id;
         let mut faulted = false;
         let mut normal_eof = false;
         loop {
@@ -686,6 +719,20 @@ fn spawn_stdio_reader(
                         break;
                     }
                     let (message, bytes, client_name) = match prepared {
+                        // Old frames can still be buffered in the native pipe after
+                        // ingress saturation. Only a new initialize starts a generation.
+                        Ok(ref frame)
+                            if discard_until_initialize
+                                && !matches!(
+                                    frame,
+                                    PreparedStdioFrame::Message {
+                                        message: JSONRPCMessage::Request(request),
+                                        ..
+                                    } if request.method == "initialize"
+                                ) =>
+                        {
+                            continue;
+                        }
                         Ok(PreparedStdioFrame::Message {
                             message,
                             bytes,
@@ -698,15 +745,17 @@ fn spawn_stdio_reader(
                         }
                         Ok(PreparedStdioFrame::Malformed(malformed)) => {
                             faulted = true;
-                            if reject_malformed_rpc(
+                            match reject_malformed_rpc(
                                 &transport_event_tx_for_reader,
                                 connection_id,
                                 malformed,
                             ) {
-                                continue;
+                                Ok(()) => continue,
+                                Err(failure) => {
+                                    state.end_ingress(failure);
+                                    break;
+                                }
                             }
-                            state.transport_ended.store(true, Ordering::Release);
-                            break;
                         }
                         Err(err) => {
                             warn!(?connection_id, %err, "stdio JSON preparation failed");
@@ -714,22 +763,28 @@ fn spawn_stdio_reader(
                             break;
                         }
                     };
-                    let (forwarded, admitted) = enqueue_incoming_message_with_admission(
+                    match enqueue_incoming_message_with_admission(
                         &transport_event_tx_for_reader,
                         &writer_tx_for_reader,
                         connection_id,
                         message,
                         bytes,
-                    );
-                    if admitted
-                        && let Some(client_name) = client_name
-                        && let Some(sender) = initialize_client_name_tx.take()
-                    {
-                        let _ = sender.send(client_name);
-                    }
-                    if !forwarded {
-                        state.transport_ended.store(true, Ordering::Release);
-                        break;
+                    ) {
+                        Ok(true) => {
+                            if let Some(client_name) = client_name {
+                                // Invalid initialize params still go through RPC validation, but
+                                // cannot admit buffered requests to the replacement generation.
+                                discard_until_initialize = false;
+                                if let Some(sender) = initialize_client_name_tx.take() {
+                                    let _ = sender.send(client_name);
+                                }
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(failure) => {
+                            state.end_ingress(failure);
+                            break;
+                        }
                     }
                 }
                 Some(Err(err)) => {
@@ -749,7 +804,7 @@ fn spawn_stdio_reader(
         }
 
         cancellation_for_reader.cancel();
-        if state.keeps_pipes() {
+        if state.retirement_reason().is_some() {
             // The owner publishes this close once the replacement is registered.
             return StdioReaderEnd {
                 stdin_lines: Some(stdin_lines),
@@ -975,7 +1030,7 @@ where
         // The processor may itself be waiting for that router to consume output.
         drop(writer_rx);
         cancellation_for_writer.cancel();
-        if state.keeps_pipes() {
+        if state.retirement_reason().is_some() {
             // The owner publishes this close once the replacement is registered.
             return StdioWriterEnd {
                 kept_stdout: Some((stdout, frame_interrupted)),

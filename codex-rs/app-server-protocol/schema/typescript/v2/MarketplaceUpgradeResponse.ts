@@ -4,4 +4,19 @@
 import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 import type { MarketplaceUpgradeErrorInfo } from "./MarketplaceUpgradeErrorInfo";
 
-export type MarketplaceUpgradeResponse = { selectedMarketplaces: Array<string>, upgradedRoots: Array<AbsolutePathBuf>, errors: Array<MarketplaceUpgradeErrorInfo>, };
+export type MarketplaceUpgradeResponse = {
+/**
+ * Selected configured Git marketplace names, including selections that failed.
+ */
+selectedMarketplaces: Array<string>,
+/**
+ * Activated marketplace roots. The final path component is the marketplace name;
+ * this array is not positionally aligned with `selectedMarketplaces`.
+ * Marketplaces that were already current have no entry here.
+ */
+upgradedRoots: Array<AbsolutePathBuf>,
+/**
+ * Upgrade and subsequent plugin cache refresh errors. A refresh error does not undo
+ * a reported activation; it can identify a marketplace, a path, or the whole selection.
+ */
+errors: Array<MarketplaceUpgradeErrorInfo>, };

@@ -353,6 +353,33 @@ where
         pending_delivery.push_back(event);
         return ForwardEventResult::Continue;
     }
+    if !matches!(&event.event, InProcessServerEvent::ServerRequest(_)) {
+        // A lag marker is advisory. Reserve the usable best-effort event first
+        // so the marker cannot displace it when there is only one free slot.
+        let permit = match event_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if *skipped_events == 0 {
+                    warn!("dropping in-process app-server event because consumer queue is full");
+                }
+                *skipped_events = skipped_events.saturating_add(skipped_event_count(&event.event));
+                return ForwardEventResult::Continue;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return ForwardEventResult::DisableStream,
+        };
+        if *skipped_events > 0 {
+            match event_tx.try_send(QueuedClientEvent::new(InProcessServerEvent::Lagged {
+                skipped: *skipped_events,
+            })) {
+                Ok(()) => *skipped_events = 0,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return ForwardEventResult::DisableStream,
+            }
+        }
+        permit.send(event);
+        return ForwardEventResult::Continue;
+    }
+
     let mut sent_lagged = false;
     if *skipped_events > 0 {
         match event_tx.try_send(QueuedClientEvent::new(InProcessServerEvent::Lagged {
@@ -400,6 +427,48 @@ where
                 reject_server_request(request);
             }
             ForwardEventResult::DisableStream
+        }
+    }
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::*;
+    use codex_app_server_protocol_types::TurnDiffUpdatedNotification;
+
+    #[test]
+    fn lag_marker_does_not_displace_the_best_effort_update() {
+        for capacity in [1, 2] {
+            let (tx, mut rx) = mpsc::channel(capacity);
+            let mut pending = std::collections::VecDeque::new();
+            let mut skipped = 1;
+            let event = InProcessServerEvent::ServerNotification(ServerNotification::TurnDiffUpdated(
+                TurnDiffUpdatedNotification {
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    diff: "newest".into(),
+                },
+            ));
+            assert_eq!(
+                forward_in_process_event(&tx, &mut pending, &mut skipped, event, |_| {
+                    panic!("a notification cannot be rejected as a server request");
+                }),
+                ForwardEventResult::Continue
+            );
+            if capacity == 2 {
+                assert!(matches!(
+                    rx.try_recv().unwrap().event,
+                    InProcessServerEvent::Lagged { skipped: 1 }
+                ));
+            }
+            assert!(matches!(
+                rx.try_recv().unwrap().event,
+                InProcessServerEvent::ServerNotification(ServerNotification::TurnDiffUpdated(diff))
+                    if diff.diff == "newest"
+            ));
+            assert_eq!(skipped, usize::from(capacity == 1));
+            assert!(pending.is_empty());
+            assert!(rx.try_recv().is_err());
         }
     }
 }

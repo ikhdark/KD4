@@ -45,6 +45,27 @@ fn assert_frame(encoded: &[u8], expected: &[u8]) {
 }
 
 #[test]
+fn slice_encoding_keeps_cursor_frames_and_size_hints() {
+    let input: Vec<_> = (0..=300_000u64)
+        .scan(123u64, |state, index| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            Some(if index % 127 < 64 { b'x' } else { *state as u8 })
+        })
+        .collect();
+    for size in [0, 1, 63, 64, 65, 131_071, 131_072, 131_073, 262_144, input.len()] {
+        let bytes = &input[..size];
+        for level in [-1, 0, 3, 7] {
+            let candidate = zstd::stream::encode_slice(bytes, level).unwrap();
+            let original = zstd::stream::encode_all(io::Cursor::new(bytes), level).unwrap();
+            assert_eq!(candidate, original, "{size} bytes at level {level}");
+            assert_frame(&candidate, bytes);
+        }
+    }
+}
+
+#[test]
 fn pull_flush_reports_written_bytes_while_reading() {
     for chunk_size in [128, 1] {
         let source = Chunks {

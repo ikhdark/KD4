@@ -3,7 +3,8 @@
   "definitions": {
     "StdioConnectionRetiredReason": {
       "enum": [
-        "outputBacklog"
+        "outputBacklog",
+        "ingressSaturation"
       ],
       "type": "string"
     }

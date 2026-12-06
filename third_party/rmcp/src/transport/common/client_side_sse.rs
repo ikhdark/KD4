@@ -16,6 +16,8 @@ pub type BoxedSseResponse = BoxStream<'static, Result<Sse, SseError>>;
 
 /// Maximum raw size of one SSE event accepted from a remote server.
 pub(crate) const DEFAULT_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum ignored events or retry transitions to process in one consumer poll.
+pub(in crate::transport) const SSE_POLL_BUDGET: usize = 64;
 
 /// An SSE body error from a local event-size guard. Use this as the body error
 /// (or as the payload of a body `std::io::Error`) in custom adapters to signal
@@ -41,6 +43,7 @@ struct SseEventSizeLimiter {
     line_size: usize,
     line_is_comment: bool,
     previous_was_cr: bool,
+    first_line_prefix: Option<[u8; 4]>,
 }
 
 impl SseEventSizeLimiter {
@@ -51,6 +54,7 @@ impl SseEventSizeLimiter {
             line_size: 0,
             line_is_comment: false,
             previous_was_cr: false,
+            first_line_prefix: Some([0; 4]),
         }
     }
 
@@ -67,15 +71,19 @@ impl SseEventSizeLimiter {
 
             match byte {
                 b'\r' | b'\n' => {
-                    if self.line_size == 0 {
+                    if self.finish_line().map_err(|()| completed)? {
                         completed = index + 1;
                     }
-                    self.finish_line().map_err(|()| completed)?;
                     self.previous_was_cr = byte == b'\r';
                 }
                 _ => {
                     if self.line_size == 0 {
                         self.line_is_comment = byte == b':';
+                    }
+                    if let Some(prefix) = &mut self.first_line_prefix
+                        && let Some(slot) = prefix.get_mut(self.line_size)
+                    {
+                        *slot = byte;
                     }
                     self.line_size = self.line_size.saturating_add(1);
                     self.check_limit().map_err(|()| completed)?;
@@ -85,10 +93,19 @@ impl SseEventSizeLimiter {
         Ok(())
     }
 
-    fn finish_line(&mut self) -> Result<(), ()> {
-        if self.line_size == 0 {
+    fn finish_line(&mut self) -> Result<bool, ()> {
+        // The parser strips the UTF-8 BOM only on the first line. Use the same
+        // line classification, while still bounding the raw first-line bytes.
+        let (blank, comment) = if let Some(prefix) = self.first_line_prefix.take() {
+            let prefix = &prefix[..self.line_size.min(prefix.len())];
+            let content = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
+            (content.is_empty(), content.first() == Some(&b':'))
+        } else {
+            (self.line_size == 0, self.line_is_comment)
+        };
+        if blank {
             self.retained_size = 0;
-        } else if !self.line_is_comment {
+        } else if !comment {
             // The SSE parser inserts a newline when joining multiple data fields.
             self.retained_size = self
                 .retained_size
@@ -97,7 +114,7 @@ impl SseEventSizeLimiter {
         }
         self.line_size = 0;
         self.line_is_comment = false;
-        self.check_limit()
+        self.check_limit().map(|()| blank)
     }
 
     fn check_limit(&self) -> Result<(), ()> {
@@ -455,8 +472,7 @@ where
     ) -> Poll<Option<Self::Item>> {
         // Skipped frames and immediately ready reconnections must not
         // monopolize the executor while looking for the next message.
-        const POLL_BUDGET: usize = 64;
-        for _ in 0..POLL_BUDGET {
+        for _ in 0..SSE_POLL_BUDGET {
             let mut this = self.as_mut().project();
             let next_retry_delay = || {
                 this.retry_policy.retry(*this.retry_times).map(|interval| {
@@ -724,6 +740,34 @@ mod tests {
         let mut stream = bounded_sse_stream(source, 6);
 
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_sse_stream_treats_utf8_bom_as_part_of_neither_comment_nor_event() {
+        // A BOM-prefixed comment or blank line does not consume the following
+        // event's budget. Exercise the prefix and both line endings at every split.
+        for bytes in [
+            b"\xef\xbb\xbf: ping\r\ndata: ab\r\n\r\n".as_slice(),
+            b"\xef\xbb\xbf\r\ndata: ab\r\n\r\n".as_slice(),
+        ] {
+            let input = Bytes::from_static(bytes);
+            for split in 0..=input.len() {
+                let source = futures::stream::iter([
+                    Ok::<_, std::io::Error>(input.slice(..split)),
+                    Ok(input.slice(split..)),
+                ]);
+                let mut stream = bounded_sse_stream(source, 9);
+                let item = stream.next().await;
+                assert_eq!(
+                    item.as_ref()
+                        .and_then(|item| item.as_ref().ok())
+                        .and_then(|event| event.data.as_deref()),
+                    Some("ab"),
+                    "split={split}: {item:?}",
+                );
+                assert!(stream.next().await.is_none(), "split={split}");
+            }
+        }
     }
 
     #[tokio::test]

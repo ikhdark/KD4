@@ -94,17 +94,14 @@ function Get-CodexRustSccacheStatsMaxCacheSize {
     return $null
 }
 
-function Test-CodexRustSccacheStatsCacheSize {
+function Test-CodexRustSccacheCacheSize {
     param(
-        [string[]]$Stats
+        [string]$Actual,
+        [string]$Expected
     )
 
-    $actual = Get-CodexRustSccacheStatsMaxCacheSize -Stats $Stats
-    if ($null -eq $actual) {
-        return $true
-    }
-    $expectedBytes = ConvertTo-CodexRustByteSize -Value (Get-CodexRustSccacheCacheSize)
-    $actualBytes = ConvertTo-CodexRustByteSize -Value $actual
+    $expectedBytes = ConvertTo-CodexRustByteSize -Value $Expected
+    $actualBytes = ConvertTo-CodexRustByteSize -Value $Actual
     if ($null -eq $expectedBytes -or $null -eq $actualBytes) {
         # Unknown formats should not bounce a shared server on every lane run.
         return $true

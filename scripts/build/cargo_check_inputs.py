@@ -12,6 +12,7 @@ from scripts.build.cargo_check_events import ControlPathWatch
 _MAX_UNITS = 256
 _MAX_DEP_INFO_BYTES = 256 * 1024
 _MAX_INPUTS_PER_UNIT = 4096
+_MAX_RETAINED_UNIT_BYTES = 8 * 1024 * 1024
 _MAX_CONTROL_PATHS = 128
 _MAX_CONTROL_FILE_BYTES = 2 * 1024 * 1024
 _MAX_CONTROL_TOTAL_BYTES = 8 * 1024 * 1024
@@ -182,9 +183,10 @@ class CheckInputTracker:
         self.units = []
         self.gaps = set()
         self.artifact_count = 0
+        self.unit_evidence_bytes = 0
+        self.unit_evidence_omitted = 0
         self.terminal_success = False
-        # These are the values supplied to the process owner, not a claim about
-        # extra environment changes made by wrappers or build scripts.
+        # The resource owner still rewrites jobs and environment before launch.
         self.launch_env_sha256 = hashlib.sha256(
             json.dumps(env, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -250,10 +252,14 @@ class CheckInputTracker:
             self.gaps.add("build-script inputs are not certified")
         elif reason == "compiler-artifact":
             self.artifact_count += 1
-            if self.artifact_count <= _MAX_UNITS:
-                self._observe_unit(message)
-            else:
+            if self.artifact_count > _MAX_UNITS:
+                self.unit_evidence_omitted += 1
                 self.gaps.add("compiler-artifact observation limit exceeded")
+            elif self.unit_evidence_bytes >= _MAX_RETAINED_UNIT_BYTES:
+                self.unit_evidence_omitted += 1
+                self.gaps.add("compiler-artifact evidence byte limit exceeded")
+            else:
+                self._observe_unit(message)
 
     def _observe_unit(self, message):
         try:
@@ -278,7 +284,7 @@ class CheckInputTracker:
             if not source.is_absolute() or not manifest.is_absolute():
                 raise ValueError("Cargo unit source or manifest is not absolute")
             sidecar, digest, inputs = _dep_inputs(artifact, source, {self.cwd, manifest.parent})
-            self.units.append({
+            unit = {
                 "packageId": package,
                 "manifestPath": str(manifest),
                 "target": target.get("name"),
@@ -289,7 +295,14 @@ class CheckInputTracker:
                 "depInfoPath": str(sidecar),
                 "depInfoSha256": digest,
                 "observedInputs": inputs,
-            })
+            }
+            size = len(json.dumps(unit, separators=(",", ":")).encode("ascii"))
+            if self.unit_evidence_bytes + size > _MAX_RETAINED_UNIT_BYTES:
+                self.unit_evidence_omitted += 1
+                self.gaps.add("compiler-artifact evidence byte limit exceeded")
+                return
+            self.units.append(unit)
+            self.unit_evidence_bytes += size
         except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
             self.gaps.add(str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError)
                           else "unit dep-info could not be read or matched")
@@ -305,6 +318,7 @@ class CheckInputTracker:
             "cwd": str(self.cwd),
             "targetDir": str(self.target_dir),
             "buildContextSha256": self.build_context_sha256,
+            "invocationIdentityScope": "runner_inputs_before_resource_and_process_owner_rewrites",
             "invocationSha256": self.invocation_sha256,
             "runnerEnvironmentSha256": self.launch_env_sha256,
             "controlInputs": self.controls_summary,
@@ -312,6 +326,7 @@ class CheckInputTracker:
             "selectedManifest": self.selected_manifest,
             "cargoTerminalSuccess": exit_code == 0 and self.terminal_success,
             "compilerArtifacts": self.artifact_count,
+            "artifactEvidenceOmittedByLimit": self.unit_evidence_omitted,
             "observedUnits": self.units,
             "gaps": sorted(self.gaps),
             # Control directory notifications do not cover all source inputs

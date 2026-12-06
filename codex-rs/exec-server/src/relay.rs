@@ -21,6 +21,7 @@ use crate::ExecServerError;
 use crate::connection::CHANNEL_CAPACITY;
 use crate::connection::JsonRpcConnection;
 use crate::connection::JsonRpcConnectionEvent;
+use crate::connection::JsonRpcOutbound;
 use crate::connection::JsonRpcTransport;
 use crate::connection::WEBSOCKET_KEEPALIVE_INTERVAL;
 use crate::noise_channel::NoiseChannelIdentity;
@@ -247,9 +248,11 @@ where
     E: std::fmt::Display + Send + 'static,
 {
     let stream_id = Uuid::new_v4().to_string();
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<JsonRpcOutbound>(CHANNEL_CAPACITY);
     let (incoming_tx, incoming_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (disconnected_tx, disconnected_rx) = watch::channel(false);
+    let drain_requested = tokio_util::sync::CancellationToken::new();
+    let drain_websocket = drain_requested.clone();
     let websocket_task = tokio::spawn(async move {
         let budget = crate::connection::WEBSOCKET_MESSAGE_TIMEOUT;
         let (mut writer, mut reader) = stream.split();
@@ -343,7 +346,10 @@ where
                 tokio::select! {
                     message = outgoing_rx.recv() => {
                         let message = message?;
-                        let payload = match jsonrpc_payload(&message) {
+                        if message.abandoned() { continue; }
+                        let payload = jsonrpc_payload(&message.message);
+                        if message.abandoned() { continue; }
+                        let payload = match payload {
                             Ok(payload) => payload,
                             Err(error) => return Some(error.to_string()),
                         };
@@ -370,6 +376,7 @@ where
         // application delivery. A stopped consumer is bounded by the watchdog.
         let reason = tokio::select! {
             biased;
+            _ = drain_websocket.cancelled() => None,
             reason = read => reason,
             reason = write => reason,
             _ = liveness.expired() => Some("relay websocket Pong deadline expired".into()),
@@ -395,7 +402,7 @@ where
         incoming_rx,
         disconnected_rx,
         task_handles: vec![websocket_task],
-        transport: JsonRpcTransport::Plain,
+        transport: JsonRpcTransport::WithDrain(drain_requested),
     }
 }
 
@@ -688,10 +695,12 @@ where
                     }
                     Some(Err(error)) => {
                         warn!("Noise relay harness key validation task failed: {error}");
-                        let stream_ids = pending_handshakes.keys().cloned().collect::<Vec<_>>();
-                        pending_handshakes.clear();
-                        for stream_id in stream_ids {
-                            send_reset(&physical_outgoing_tx, stream_id);
+                        // Only a current pending entry owns this task ID. A
+                        // failed stale task cannot reset a later generation.
+                        if let Some((stream_id, pending)) =
+                            remove_failed_validation(&mut pending_handshakes, error.id(), |p| p.task_id)
+                        {
+                            pending.reply_permit.send(encoded_reset(stream_id));
                         }
                     }
                     None => {}
@@ -825,20 +834,13 @@ where
                 let validation_id = next_validation_id;
                 next_validation_id += 1;
                 let validation_cancelled = tokio_util::sync::CancellationToken::new();
-                pending_handshakes.insert(
-                    stream_id.clone(),
-                    PendingHandshake {
-                        validation_id,
-                        handshake: pending,
-                        reply_permit,
-                        _cancel_validation_on_drop: validation_cancelled.clone().drop_guard(),
-                    },
-                );
+                let pending_stream_id = stream_id.clone();
+                let cancel_validation_on_drop = validation_cancelled.clone().drop_guard();
                 let validator = validator.clone();
 
                 // Failed validation leaves no transport state and sends only a
                 // generic reset.
-                validation_tasks.spawn(async move {
+                let task = validation_tasks.spawn(async move {
                     let result = tokio::select! {
                         biased;
                         _ = validation_cancelled.cancelled() => Err(ExecServerError::Protocol(
@@ -858,6 +860,16 @@ where
                         result,
                     }
                 });
+                pending_handshakes.insert(
+                    pending_stream_id,
+                    PendingHandshake {
+                        task_id: task.id(),
+                        validation_id,
+                        handshake: pending,
+                        reply_permit,
+                        _cancel_validation_on_drop: cancel_validation_on_drop,
+                    },
+                );
             }
             RelayFrameBodyKind::Data => {
                 // Removing pending state also makes any in-flight validation stale.
@@ -929,10 +941,23 @@ fn failed_handshake_budget_exhausted(failed_handshakes: &mut usize) -> bool {
 
 /// Responder state held while registry authorization is pending.
 struct PendingHandshake {
+    task_id: tokio::task::Id,
     validation_id: u64,
     handshake: PendingResponderHandshake,
     reply_permit: mpsc::OwnedPermit<Vec<u8>>,
     _cancel_validation_on_drop: tokio_util::sync::DropGuard,
+}
+
+// Validation failure is uncommon and admission caps this scan at 32 entries.
+fn remove_failed_validation<T>(
+    pending: &mut HashMap<String, T>,
+    task_id: tokio::task::Id,
+    validation_task_id: impl Fn(&T) -> tokio::task::Id,
+) -> Option<(String, T)> {
+    let stream_id = pending
+        .iter()
+        .find_map(|(stream_id, entry)| (validation_task_id(entry) == task_id).then(|| stream_id.clone()))?;
+    pending.remove_entry(&stream_id)
 }
 
 /// `validation_id` prevents an old check from completing a reused `stream_id`.
@@ -953,4 +978,46 @@ fn encoded_reset(stream_id: String) -> Vec<u8> {
     encode_relay_message_frame(&reset)
 }
 
+#[cfg(test)]
+mod validation_failure_tests {
+    use super::*;
 
+    #[tokio::test]
+    async fn failed_validation_removes_only_its_pending_generation() {
+        let mut tasks = JoinSet::new();
+        let healthy = tasks.spawn(std::future::pending::<()>());
+        let reused = tasks.spawn(std::future::pending::<()>());
+        let failed = tasks.spawn(async { panic!("synthetic validator fault") });
+        let stale = tasks.spawn(std::future::pending::<()>());
+        stale.abort();
+        let mut pending = HashMap::from([
+            ("healthy".to_string(), healthy.id()),
+            ("failed".to_string(), failed.id()),
+            ("reused".to_string(), reused.id()),
+        ]);
+        for _ in 0..2 {
+            let error = tasks
+                .join_next()
+                .await
+                .expect("validation task")
+                .expect_err("fault");
+            let removed = remove_failed_validation(&mut pending, error.id(), |id| *id);
+            if error.id() == failed.id() {
+                assert_eq!(
+                    removed.map(|(stream, _)| stream),
+                    Some("failed".to_string())
+                );
+            } else {
+                assert_eq!(error.id(), stale.id());
+                assert!(removed.is_none());
+            }
+        }
+        assert_eq!(
+            pending,
+            HashMap::from([
+                ("healthy".to_string(), healthy.id()),
+                ("reused".to_string(), reused.id())
+            ]),
+        );
+    }
+}

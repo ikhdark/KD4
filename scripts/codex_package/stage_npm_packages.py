@@ -37,6 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.build.rust_tool_env import batch_creation_flags, lower_batch_process_priority  # noqa: E402
 from scripts.common.atomic_json import write_json_atomic  # noqa: E402
 from scripts.common.generated_output_lock import exclusive_file_lock  # noqa: E402
 from scripts.common.process_owner import (  # noqa: E402
@@ -888,14 +889,17 @@ def format_command(cmd: list[str]) -> str:
 
 def run_command(cmd: list[str]) -> None:
     print(format_command(cmd), flush=True)
-    run_owned(cmd, cwd=REPO_ROOT, check=True)
+    run_owned(cmd, cwd=REPO_ROOT, check=True, creationflags=batch_creation_flags())
 
 
 def run_command_capture(cmd: list[str]) -> str:
     with tempfile.NamedTemporaryFile(
         prefix="npm-stage-", suffix=".log", delete=False
     ) as output:
-        result = run_owned(cmd, cwd=REPO_ROOT, stdout=output, stderr=subprocess.STDOUT)
+        result = run_owned(
+            cmd, cwd=REPO_ROOT, stdout=output, stderr=subprocess.STDOUT,
+            creationflags=batch_creation_flags(),
+        )
         size = output.tell()
         output.seek(0)
         if size <= MAX_CAPTURED_LOG_CHARS:
@@ -1552,4 +1556,5 @@ def _main() -> int:
 
 
 if __name__ == "__main__":
+    lower_batch_process_priority()
     raise SystemExit(main())

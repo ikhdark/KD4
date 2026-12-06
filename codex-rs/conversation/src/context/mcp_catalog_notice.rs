@@ -25,19 +25,26 @@ pub fn mcp_catalog_incomplete_notice<'a>(
     })
 }
 
-fn normalize_incomplete_notice(body: &str) -> Option<String> {
+#[derive(PartialEq, Eq)]
+enum Availability {
+    Complete,
+    Incomplete { pending: Vec<String>, failed: Vec<String> },
+}
+
+fn normalize_incomplete_notice(body: &str) -> Option<Availability> {
     let lists = body
         .strip_prefix(LEGACY_PREFIX)?
         .strip_suffix(LEGACY_SUFFIX)?;
-    let (pending, rest) = decode_debug_names(lists)?;
-    let (failed, rest) = decode_debug_names(rest.strip_prefix(LEGACY_SEPARATOR)?)?;
-    if !rest.is_empty() {
+    let (mut pending, rest) = decode_debug_names(lists)?;
+    let (mut failed, rest) = decode_debug_names(rest.strip_prefix(LEGACY_SEPARATOR)?)?;
+    if !rest.is_empty() || (pending.is_empty() && failed.is_empty()) {
         return None;
     }
-    mcp_catalog_incomplete_notice(
-        pending.iter().map(String::as_str),
-        failed.iter().map(String::as_str),
-    )
+    pending.sort_unstable();
+    pending.dedup();
+    failed.sort_unstable();
+    failed.dedup();
+    Some(Availability::Incomplete { pending, failed })
 }
 
 /// Consume a Rust debug array without treating punctuation inside a quoted
@@ -98,12 +105,12 @@ fn availability_text(item: &ResponseItem) -> Option<&str> {
         .then_some(text.as_str())
 }
 
-fn normalized_body(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+fn normalized_body(text: &str) -> Option<Availability> {
     let body = text.strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
     if body == MCP_DISCOVERY_COMPLETE_NOTICE {
-        return Some(std::borrow::Cow::Borrowed(body));
+        return Some(Availability::Complete);
     }
-    normalize_incomplete_notice(body).map(std::borrow::Cow::Owned)
+    normalize_incomplete_notice(body)
 }
 
 /// Compare recognized notices without rewriting either message.
@@ -119,16 +126,26 @@ pub fn same_mcp_catalog_availability(previous: &str, next: &str) -> bool {
 /// explicit reset, older snapshots are superseded by the latest recognized
 /// state; unknown notices and canonical history stay intact.
 pub(crate) fn project_mcp_catalog_notices(items: &mut Vec<ResponseItem>, reset: bool) {
-    let baseline = if reset {
-        items.iter().rposition(|item| availability_text(item).and_then(normalized_body).is_some())
-    } else {
-        None
-    };
-    let mut index = 0;
+    if reset {
+        let Some(baseline) = items
+            .iter()
+            .rposition(|item| availability_text(item).and_then(normalized_body).is_some())
+        else {
+            return;
+        };
+        let mut index = 0;
+        items.retain(|item| {
+            let position = index;
+            index += 1;
+            // The baseline was recognized above; anything later is unknown or
+            // not a notice. Keep both without decoding their bodies again.
+            position >= baseline || availability_text(item).and_then(normalized_body).is_none()
+        });
+        return;
+    }
+
     let mut previous = None;
     items.retain(|item| {
-        let position = index;
-        index += 1;
         let Some(text) = availability_text(item) else {
             return true;
         };
@@ -137,12 +154,54 @@ pub(crate) fn project_mcp_catalog_notices(items: &mut Vec<ResponseItem>, reset: 
             previous = None;
             return true;
         };
-        if baseline.is_some_and(|baseline| position < baseline)
-            || previous.as_deref() == Some(body.as_ref())
-        {
+        if previous.as_ref() == Some(&body) {
             return false;
         }
-        previous = Some(body.into_owned());
+        previous = Some(body);
         true
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(body: &str) -> ResponseItem {
+        ResponseItem::Message {
+            id: None,
+            role: "developer".into(),
+            content: vec![ContentItem::InputText { text: format!("{OPEN}{body}{CLOSE}") }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }
+    }
+
+    #[test]
+    fn availability_projects_recognized_states_without_rewriting_notices() {
+        let a = "quoted \"name\" with separator . Failed or cancelled servers: ";
+        let b = "control \u{1b}";
+        let repeated = vec![b, a, b];
+        let original = notice(&format!("{LEGACY_PREFIX}{repeated:?}{LEGACY_SEPARATOR}[]{LEGACY_SUFFIX}"));
+        let same = notice(&mcp_catalog_incomplete_notice([a, b], []).unwrap());
+        let complete = notice(MCP_DISCOVERY_COMPLETE_NOTICE);
+        let unknown = notice("Unknown status");
+        assert!(same_mcp_catalog_availability(
+            availability_text(&original).unwrap(),
+            availability_text(&same).unwrap(),
+        ));
+        assert!(!same_mcp_catalog_availability(
+            availability_text(&complete).unwrap(),
+            availability_text(&same).unwrap(),
+        ));
+        let mut items = vec![original.clone(), same.clone(), complete.clone(), unknown.clone()];
+        project_mcp_catalog_notices(&mut items, false);
+        assert_eq!(items, vec![original.clone(), complete, unknown.clone()]);
+        let mut items = vec![original, unknown.clone(), same.clone(), unknown.clone()];
+        project_mcp_catalog_notices(&mut items, true);
+        assert_eq!(items, vec![unknown.clone(), same, unknown]);
+        let mut items = vec![notice("unrecognized")];
+        let expected = items.clone();
+        project_mcp_catalog_notices(&mut items, true);
+        assert_eq!(items, expected);
+    }
 }

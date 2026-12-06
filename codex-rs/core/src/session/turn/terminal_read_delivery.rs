@@ -70,7 +70,6 @@ pub(crate) fn is_clipped_selection(packet: &Value) -> bool {
             "selector_bindings_omitted",
             "snapshot_error",
             "inspection_proof_error",
-            "evidence_advisory",
         ]
         .iter()
         .all(|key| packet.get(*key).is_none())

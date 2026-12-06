@@ -325,7 +325,8 @@ struct SharedContextState<'a, F: Json = SerdeJson> {
     location_nodes: SharedCache<NodeCacheKey, CachedNode<F>>,
     alias_nodes: SharedCache<AliasCacheKey, CachedNode<F>>,
     alias_placeholders: RefCell<AliasPlaceholders<F>>,
-    pending_coverage: RefCell<AHashMap<PendingCoverageKey, PendingSchemaNode<F>>>,
+    /// Coverage subschemas being compiled, each with the node its back edges refer to, if any.
+    pending_coverage: RefCell<AHashMap<PendingCoverageKey, Option<PendingSchemaNode<F>>>>,
     /// Deferred targets whose round has not started, one per dynamic scope.
     deferred_placeholders: SharedCache<AliasCacheKey, PendingSchemaNode<F>>,
     pattern_cache: SharedCache<Arc<str>, PatternCacheEntry>,
@@ -1539,15 +1540,8 @@ pub(crate) fn compile<'a, F: Json>(
     compile_with_internal(&ctx, resource, None).map(TargetNode::into_node)
 }
 
-/// Compile the full branch needed for an unevaluated coverage decision. The
-/// coverage graph can reach the same branch while its validator is being
-/// built (for example, branch -> reference to parent -> the same branch).
-/// A back edge borrows its validator; the containing graph owns the node.
-pub(crate) fn compile_coverage_branch<'a, F: Json>(
-    ctx: &Context<F>,
-    resource: ResourceRef<'a>,
-) -> Result<Box<dyn Validate<F>>, ValidationError<'a>> {
-    let ctx = ctx.in_subresource(resource)?;
+/// Identifies a coverage subschema while it is being compiled.
+fn coverage_key<F: Json>(ctx: &Context<F>, resource: ResourceRef<'_>) -> PendingCoverageKey {
     let scope = ctx.resolver().dynamic_scope();
     let scope = scope.iter().collect::<Vec<_>>();
     // Dynamic references prefer the outermost occurrence of an anchor.
@@ -1560,7 +1554,7 @@ pub(crate) fn compile_coverage_branch<'a, F: Json>(
     } else {
         None
     };
-    let key = PendingCoverageKey {
+    PendingCoverageKey {
         schema: std::ptr::from_ref(resource.contents()) as usize,
         base: ctx.resolver().base_uri(),
         draft: ctx.draft(),
@@ -1571,23 +1565,74 @@ pub(crate) fn compile_coverage_branch<'a, F: Json>(
             .cloned()
             .collect(),
         recursive_target,
-    };
-    let existing = ctx.shared.pending_coverage.borrow().get(&key).cloned();
-    if let Some(existing) = existing {
+    }
+}
+
+/// Compile the full branch needed for an unevaluated coverage decision. The
+/// coverage graph can reach the same branch while its validator is being
+/// built (for example, branch -> reference to parent -> the same branch).
+/// A back edge borrows its validator; the containing graph owns the node.
+pub(crate) fn compile_coverage_branch<'a, F: Json>(
+    ctx: &Context<F>,
+    resource: ResourceRef<'a>,
+) -> Result<Box<dyn Validate<F>>, ValidationError<'a>> {
+    let ctx = ctx.in_subresource(resource)?;
+    let key = coverage_key(&ctx, resource);
+    if let Some(existing) = pending_coverage_target(&ctx, &key) {
         ctx.reach_unsettled();
         return Ok(Box::new(existing));
     }
+    Ok(Box::new(compile_pending_coverage(&ctx, resource, key)?))
+}
 
-    let pending = PendingSchemaNode::new();
+/// The node a back edge to `key` refers to, if `key` is being compiled.
+fn pending_coverage_target<F: Json>(
+    ctx: &Context<F>,
+    key: &PendingCoverageKey,
+) -> Option<PendingSchemaNode<F>> {
+    let mut pending = ctx.shared.pending_coverage.borrow_mut();
+    let target = pending.get_mut(key)?;
+    // Few coverage subschemas are reached again, so the node is made for the first back edge.
+    Some(target.get_or_insert_with(PendingSchemaNode::new).clone())
+}
+
+/// Compile `resource` with `key` marked as being compiled, then point its back edges at the node.
+fn compile_pending_coverage<'a, F: Json>(
+    ctx: &Context<F>,
+    resource: ResourceRef<'a>,
+    key: PendingCoverageKey,
+) -> Result<SchemaNode<F>, ValidationError<'a>> {
     ctx.shared
         .pending_coverage
         .borrow_mut()
-        .insert(key.clone(), pending.clone());
-    let node = compile_with_internal(&ctx, resource, None);
-    ctx.shared.pending_coverage.borrow_mut().remove(&key);
+        .insert(key.clone(), None);
+    let node = compile_with_internal(ctx, resource, None);
+    let back_edges = ctx.shared.pending_coverage.borrow_mut().remove(&key).flatten();
     let node = node?.into_node();
-    pending.initialize(&node);
-    Ok(Box::new(node))
+    if let Some(back_edges) = back_edges {
+        back_edges.initialize(&node);
+    }
+    Ok(node)
+}
+
+/// Compile a non-branch subschema of an unevaluated coverage graph: `additionalProperties`,
+/// `patternProperties`, `if`, `dependentSchemas`, `contains`, and the keyword's own schema.
+/// Coverage can reach the subschema again while it is being built (subschema -> reference to
+/// an ancestor -> the same subschema). A back edge then refers to the pending node; compiling
+/// the subschema again would never end.
+pub(crate) fn compile_coverage_node<'a, F: Json>(
+    ctx: &Context<F>,
+    resource: ResourceRef<'a>,
+) -> Result<SchemaNode<F>, ValidationError<'a>> {
+    let ctx = ctx.in_subresource(resource)?;
+    let key = coverage_key(&ctx, resource);
+    if let Some(existing) = pending_coverage_target(&ctx, &key) {
+        ctx.reach_unsettled();
+        let back_edge: BoxedValidator<F> = Box::new(existing);
+        let validators = vec![(BuiltinKeyword::Ref.into(), back_edge)];
+        return Ok(SchemaNode::from_keywords(&ctx, validators, None, None));
+    }
+    compile_pending_coverage(&ctx, resource, key)
 }
 
 /// Compile the target of `alias`, or reuse the compiled one.

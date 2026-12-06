@@ -14,9 +14,23 @@ pub(crate) struct Utf8Decoder {
 }
 
 impl Utf8Decoder {
-    /// Append decoded text from this bounded fragment. On a permanent error,
-    /// leave the valid prefix in `text` so preceding events can still be read.
-    pub(crate) fn decode(
+    /// Borrow a complete fragment when possible. If split scalars need
+    /// assembling, or a permanent error follows valid text, append the valid
+    /// text to scratch instead.
+    pub(crate) fn decode_borrowed<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        text: &mut String,
+    ) -> Result<Option<&'a str>, FromUtf8Error> {
+        if self.len == 0 {
+            self.decode_at_boundary(bytes, text)
+        } else {
+            self.decode(bytes, text)?;
+            Ok(None)
+        }
+    }
+
+    fn decode(
         &mut self,
         mut bytes: &[u8],
         text: &mut String,
@@ -37,11 +51,19 @@ impl Utf8Decoder {
             }
         }
 
-        if bytes.is_empty() {
-            return Ok(());
+        if let Some(valid) = self.decode_at_boundary(bytes, text)? {
+            text.push_str(valid);
         }
+        Ok(())
+    }
+
+    fn decode_at_boundary<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        text: &mut String,
+    ) -> Result<Option<&'a str>, FromUtf8Error> {
         match str::from_utf8(bytes) {
-            Ok(valid) => text.push_str(valid),
+            Ok(valid) => Ok(Some(valid)),
             Err(err) => {
                 let (valid, suffix) = bytes.split_at(err.valid_up_to());
                 // SAFETY: valid_up_to explicitly identifies a valid UTF-8 prefix.
@@ -53,9 +75,9 @@ impl Utf8Decoder {
                 }
                 self.prefix[..suffix.len()].copy_from_slice(suffix);
                 self.len = suffix.len();
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     pub(crate) fn finish(&self) -> Result<(), FromUtf8Error> {

@@ -352,7 +352,7 @@ impl Request {
             let (compressed, content_encoding) = match self.compression {
                 RequestCompression::None => unreachable!("guarded by compression != None"),
                 RequestCompression::Zstd => (
-                    zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3)
+                    zstd::stream::encode_slice(body.as_bytes(), 3)
                         .map_err(|err| err.to_string())?,
                     HeaderValue::from_static("zstd"),
                 ),
@@ -400,4 +400,41 @@ pub struct Response {
     pub status: http::StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compressed_request_keeps_wire_frame_and_content_length() {
+        for repetitions in [20, 7000] {
+            let json = serde_json::json!({
+                "model": "local-fixture",
+                "input": [{"role":"user", "content":"Stream the diagnostics 🦀\n".repeat(repetitions)}]
+            });
+            let body = serde_json::to_vec(&json).expect("fixture JSON");
+            let baseline =
+                zstd::stream::encode_all(std::io::Cursor::new(&body), 3).expect("baseline frame");
+            let mut request = Request::new(Method::POST, "http://127.0.0.1:1".into())
+                .with_json(&json)
+                .with_compression(RequestCompression::Zstd);
+            request
+                .headers
+                .insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+            let prepared = request.prepare_body_for_send().expect("zstd preparation");
+            assert_eq!(prepared.headers[http::header::CONTENT_ENCODING], "zstd");
+            assert_eq!(
+                prepared.headers[http::header::CONTENT_LENGTH],
+                HeaderValue::from(baseline.len())
+            );
+            assert_eq!(prepared.body.as_deref(), Some(baseline.as_slice()));
+            assert_eq!(zstd::decode_all(baseline.as_slice()).unwrap(), body);
+            let (_, _, consumed) = request
+                .prepare_for_send_async()
+                .await
+                .expect("send preparation");
+            assert_eq!(consumed, prepared);
+        }
+    }
 }

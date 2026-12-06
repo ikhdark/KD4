@@ -1,5 +1,14 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "turnId": {
+      "description": "Accepted compaction turn ID, also used by its lifecycle notifications. Older servers can omit it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
   "title": "ThreadCompactStartResponse",
   "type": "object"
 }

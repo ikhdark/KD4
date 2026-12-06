@@ -121,6 +121,16 @@ where
 #[cfg(feature = "std")]
 impl<E> std::error::Error for EventStreamError<E> where E: fmt::Display + fmt::Debug + Send + Sync {}
 
+// Slice at a UTF-8 boundary when this poll's parse budget is smaller than
+// the decoded fragment. The next poll resumes at that boundary.
+fn consume_fragment(parser: &mut Parser, text: &str, budget: usize) -> (usize, Option<Event>) {
+    let mut end = budget.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    parser.consume(&text[..end])
+}
+
 impl<S, B, E> Stream for EventStream<S>
 where
     S: Stream<Item = Result<B, E>>,
@@ -139,15 +149,14 @@ where
             (POLL_CHUNKS, POLL_BYTES, POLL_BYTES);
         loop {
             if state.decoded_pos < state.decoded.len() {
-                let mut end =
-                    state.decoded_pos + parse_bytes.min(state.decoded.len() - state.decoded_pos);
-                while !state.decoded.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end == state.decoded_pos {
+                let (n, event) = consume_fragment(
+                    &mut state.parser,
+                    &state.decoded[state.decoded_pos..],
+                    parse_bytes,
+                );
+                if n == 0 {
                     break;
                 }
-                let (n, event) = state.parser.consume(&state.decoded[state.decoded_pos..end]);
                 state.decoded_pos += n;
                 parse_bytes -= n;
                 if let Some(event) = event {
@@ -170,15 +179,31 @@ where
                 let end = state.input_pos + decode_bytes.min(bytes.len() - state.input_pos);
                 state.decoded.clear();
                 state.decoded_pos = 0;
-                state.decode_error = state
-                    .decoder
-                    .decode(&bytes[state.input_pos..end], &mut state.decoded)
-                    .err();
-                decode_bytes -= end - state.input_pos;
+                let fragment = &bytes[state.input_pos..end];
+                let decoded = state.decoder.decode_borrowed(fragment, &mut state.decoded);
+                let first_event = match decoded {
+                    Ok(Some(text)) => {
+                        // The Responses client usually supplies one complete event
+                        // per chunk. Only copy text that must outlive this borrow.
+                        let (n, event) = consume_fragment(&mut state.parser, text, parse_bytes);
+                        parse_bytes -= n;
+                        state.decoded.push_str(&text[n..]);
+                        event
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        state.decode_error = Some(error);
+                        None
+                    }
+                };
+                decode_bytes -= fragment.len();
                 if end == bytes.len() || state.decode_error.is_some() {
                     state.input = None;
                 } else {
                     state.input_pos = end;
+                }
+                if let Some(event) = first_event {
+                    return Poll::Ready(Some(Ok(event)));
                 }
                 continue;
             }
@@ -281,6 +306,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events[0].data, "x");
+    }
+
+    #[test]
+    fn one_complete_event_per_chunk_uses_no_decoded_scratch() {
+        let frames = [
+            b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"👍\"}\n\n".as_bytes(),
+            b"data: {\"type\":\"response.completed\"}\n\n",
+        ];
+        let mut stream = EventStream::new(futures::stream::iter(frames.map(Ok::<_, ()>)));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        for frame in frames {
+            let expected = core::str::from_utf8(&frame[6..frame.len() - 2]).unwrap();
+            assert_eq!(event(stream.poll_next_unpin(&mut cx)).data, expected);
+            assert_eq!(stream.state.decoded.capacity(), 0);
+            assert!(stream.state.input.is_none());
+        }
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Ready(None)));
     }
 
     #[test]

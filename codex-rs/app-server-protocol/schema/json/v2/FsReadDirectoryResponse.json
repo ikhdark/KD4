@@ -48,7 +48,7 @@
   "description": "Directory entries returned by `fs/readDirectory`.",
   "properties": {
     "entries": {
-      "description": "Direct child entries in the requested directory.",
+      "description": "Direct child entries in the requested listing or lexicographic page.",
       "items": {
         "$ref": "#/definitions/FsReadDirectoryEntry"
       },
@@ -64,7 +64,7 @@
           "type": "null"
         }
       ],
-      "description": "Present only when the server applied opt-in pagination."
+      "description": "Present for page requests; an empty object indicates the last page."
     }
   },
   "required": [

@@ -172,24 +172,54 @@ def _thread_identity_payload(
     return {**payload, "threadId": thread_id}
 
 
+def _packaged_runtime_pin() -> dict[str, str] | None:
+    from ._runtime_integrity import PIN_FILENAME, platform_tag, read_pin
+
+    return read_pin(Path(__file__).with_name(PIN_FILENAME), platform_tag())
+
+
 def _installed_codex_path() -> Path:
+    from importlib.metadata import PackageNotFoundError, distribution
+    from importlib.util import find_spec
+
+    expected = _packaged_runtime_pin()
     try:
-        from codex_cli_bin import bundled_codex_path
-    except ImportError as exc:
+        spec = find_spec("codex_cli_bin")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is None or spec.origin is None:
         raise FileNotFoundError(
             "Unable to locate the pinned Codex runtime. Install the published SDK build "
             f"with its {RUNTIME_PKG_NAME} dependency, or set CodexConfig.codex_bin "
             "explicitly."
-        ) from exc
+        )
 
-    return bundled_codex_path()
+    origin = Path(spec.origin).absolute()
+    if expected is not None:
+        from ._runtime_integrity import verify_runtime
+
+        verify_runtime(origin.parent, expected)
+        return origin.parent / "bin" / "codex.exe"
+
+    # Source checkouts and older SDK wheels have no packaged digest pin.
+    # Bind launch to the installed distribution without executing its wrapper.
+    try:
+        installed = distribution(RUNTIME_PKG_NAME)
+    except PackageNotFoundError as exc:
+        raise FileNotFoundError(f"Install the matching KD4 {RUNTIME_PKG_NAME} wheel.") from exc
+    if origin.resolve() != Path(installed.locate_file("codex_cli_bin/__init__.py")).resolve():
+        raise ValueError(f"The {RUNTIME_PKG_NAME} import resolves outside its installed distribution.")
+    root = origin.resolve().parent
+    for relative in ("codex-package.json", "bin/codex.exe"):
+        if not (root / relative).is_file():
+            raise FileNotFoundError(f"{RUNTIME_PKG_NAME} is installed but missing {root / relative}")
+    return root / "bin" / "codex.exe"
 
 
-def _installed_codex_path_dirs() -> tuple[Path, ...]:
-    from codex_cli_bin import bundled_path_dir
-
-    path_dir = bundled_path_dir()
-    return (path_dir,) if path_dir is not None else ()
+def _installed_runtime_launch() -> tuple[Path, tuple[Path, ...]]:
+    executable = _installed_codex_path()
+    path_dir = executable.parent.parent / "codex-path"
+    return executable, (path_dir,) if path_dir.is_dir() else ()
 
 
 def _pipe_chunks(
@@ -575,9 +605,10 @@ class CodexClient:
                 if self.config.launch_args_override is not None:
                     args = list(self.config.launch_args_override)
                 else:
-                    codex_bin = _resolve_codex_bin(self.config)
                     if self.config.codex_bin is None:
-                        path_dirs = _installed_codex_path_dirs()
+                        codex_bin, path_dirs = _installed_runtime_launch()
+                    else:
+                        codex_bin = _resolve_codex_bin(self.config)
                     args = [str(codex_bin)]
                     for kv in self.config.config_overrides:
                         args.extend(["--config", kv])
@@ -774,6 +805,7 @@ class CodexClient:
     def _request_raw(
         self, method: str, params: JsonObject | None = None, *,
         on_late_start: Callable[[str, queue.Queue[ResponseQueueItem]], bool] | None = None,
+        unobserved_compaction: bool = False,
     ) -> JsonValue:
         """Send one bounded JSON-RPC operation through this transport generation."""
         control = _is_control_request(method, params)
@@ -788,7 +820,9 @@ class CodexClient:
                     raise TransportClosedError("operation belongs to a previous transport")
                 operation.proc, operation.router = proc, router
                 request_id = str(uuid.uuid4())
-                waiter = router.create_response_waiter(request_id, control=control)
+                waiter = router.create_response_waiter(
+                    request_id, control=control, unobserved_compaction=unobserved_compaction,
+                )
             sent = received = transferred = False
             try:
                 message: JsonObject = {"id": request_id, "method": method}
@@ -815,8 +849,15 @@ class CodexClient:
                 if isinstance(item, BaseException):
                     raise item
                 return item
-            except TimeoutError as exc:
-                if not sent or received or on_late_start is None:
+            except (TimeoutError, TransportClosedError) as exc:
+                if not sent or received:
+                    raise
+                if unobserved_compaction:
+                    # Async cancellation or a deadline need not discard the exact
+                    # ack if it arrives just after the caller stops waiting.
+                    transferred = self._retain_late_compaction_ack(router, request_id, waiter)
+                    raise
+                if not isinstance(exc, TimeoutError) or on_late_start is None:
                     raise
                 transferred = on_late_start(request_id, waiter)
                 detail = (
@@ -1006,11 +1047,43 @@ class CodexClient:
         )
 
     def thread_compact(self, thread_id: str) -> ThreadCompactStartResponse:
+        """Start compaction and retain its turn notifications for late attach."""
         return self.request(
             "thread/compact/start",
             {"threadId": thread_id},
             response_model=ThreadCompactStartResponse,
         )
+
+    def _thread_compact_unobserved(self, thread_id: str) -> ThreadCompactStartResponse:
+        result = self._request_raw(
+            "thread/compact/start", {"threadId": thread_id}, unobserved_compaction=True,
+        )
+        if not isinstance(result, dict):
+            raise CodexError("thread/compact/start response must be a JSON object")
+        return ThreadCompactStartResponse.model_validate(result)
+
+    def _retain_late_compaction_ack(
+        self, router: MessageRouter, request_id: str, waiter: queue.Queue[ResponseQueueItem]
+    ) -> bool:
+        if not self._late_start_slots.acquire(blocking=False):
+            return False
+
+        def finish() -> None:
+            try:
+                # The reader settles the reservation before delivering the response.
+                waiter.get(timeout=_LATE_TURN_ACK_GRACE_S)
+            except queue.Empty:
+                pass
+            finally:
+                router.discard_response_waiter(request_id)
+                self._late_start_slots.release()
+
+        try:
+            threading.Thread(target=finish, name="codex-late-compaction-ack", daemon=True).start()
+        except RuntimeError:
+            self._late_start_slots.release()
+            return False
+        return True
 
     def thread_goal_clear(self, thread_id: str) -> ThreadGoalClearResponse:
         """Clear the persisted goal for a thread before replacing it."""

@@ -13,7 +13,7 @@ export type CommandExecWriteParams = {
  */
 processId: string,
 /**
- * Optional base64-encoded stdin bytes to write.
+ * Optional stdin bytes encoded as standard padded base64.
  */
 deltaBase64?: string | null,
 /**

@@ -18,6 +18,7 @@ pub enum StdioConnectionRetiredNotification {
 #[serde(rename_all = "camelCase")]
 pub enum StdioConnectionRetiredReason {
     OutputBacklog,
+    IngressSaturation,
 }
 
 /// Authentication mode for OpenAI-backed providers.

@@ -658,6 +658,7 @@ pub(crate) fn run_turn<'a>(
         let mut accepted_final_message = None;
         let mut completion_assessment: Option<codex_protocol::protocol::TurnCompletionAssessment>;
         let mut stop_hook_active = false;
+        let mut kdr_diagnostic_recovery_attempted = false;
         let mut pending_continuation_cause = None;
         let mut pending_generation_request: Option<GenerationRequestDisposition> = None;
         let mut missing_answer_terminal_repair_revision: Option<String> = None;
@@ -936,6 +937,18 @@ pub(crate) fn run_turn<'a>(
                 && finalized_mutation_revision.is_none()
                 && !authored_receipt_sealed();
             let ordinary_root = !matches!(&turn_context.session_source, SessionSource::SubAgent(_));
+            let benchmark_kdr_work =
+                crate::tools::handlers::source_path_repair::benchmark_session_results().is_some();
+            let default_mode = turn_context.collaboration_mode.mode == ModeKind::Default;
+            let recover_live_kdr_diagnostic = ordinary_root && default_mode
+                && !matches!(turn_context.session_source, SessionSource::Internal(_))
+                && allows_ordinary_final_reconciliation() && !benchmark_kdr_work;
+            let kdr_thread_id = sess.thread_id.to_string();
+            let hold_kdr_diagnostic_answer = (recover_live_kdr_diagnostic
+                || (default_mode && benchmark_kdr_work))
+                && crate::tools::handlers::source_path_repair::pending_kdr_diagnostics(
+                    turn_context.cwd().as_path(), &kdr_thread_id,
+                ).is_some();
             let hold_pending_validation_answer = ordinary_root
                 && allows_ordinary_final_reconciliation()
                 && !validation_stop_recovery_attempted
@@ -950,6 +963,7 @@ pub(crate) fn run_turn<'a>(
                 || ((allows_ordinary_final_reconciliation() || gate_budget_final)
                     && turn_execution.unresolved_plan().is_some())
                 || hold_pending_validation_answer
+                || hold_kdr_diagnostic_answer
             {
                 let _ = turn_context.extension_data.get_or_init(
                     crate::stream_events_utils::DeferredFinalOutput::default,
@@ -1749,6 +1763,57 @@ pub(crate) fn run_turn<'a>(
                                 turn_context.as_ref(),
                                 "Work stopped incomplete: retained native validation no longer matches the current inputs.",
                             ).await;
+                            break 'sampling_loop;
+                        }
+                        // KDR holds are owned by a real request and consumed only at
+                        // settlement. Unlike generic plan repair, a benchmark with a
+                        // missing diagnostic never gets an extra generation.
+                        if ordinary_final_reconciliation && default_mode
+                            && (recover_live_kdr_diagnostic || benchmark_kdr_work)
+                            && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
+                            && let Some(work) =
+                                crate::tools::handlers::source_path_repair::pending_kdr_diagnostics(
+                                    turn_context.cwd().as_path(), &kdr_thread_id,
+                                )
+                        {
+                            if cancellation_token.is_cancelled() {
+                                return Err(CodexErr::TurnAborted);
+                            }
+                            output_state.invalidate_for_repair();
+                            let _ = turn_context.extension_data
+                                .remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                            last_agent_message = None;
+                            if !recover_live_kdr_diagnostic
+                                || kdr_diagnostic_recovery_attempted
+                                || generation_budget_error_reported
+                                || !logical_generation_budget.can_admit(false)
+                            {
+                                // The terminal owner reports the still-pending KDR work.
+                                break 'sampling_loop;
+                            }
+                            kdr_diagnostic_recovery_attempted = true;
+                            sess.record_conversation_items(&turn_context, &[ResponseItem::Message {
+                                id: None,
+                                role: "developer".into(),
+                                content: vec![ContentItem::InputText {
+                                    text: format!(
+                                        "KDR requires a diagnostic before this verification can finish. Read the saved diagnostic ticket for the exact request and retry command. Use an existing applicable diagnostic or create and run the smallest authorized KDR diagnostic required by the ticket, then continue the original verification. Do not request permission for routine authorized diagnostic work or claim missing evidence is a pass. This is the only automatic diagnostic follow-up for this turn. KDR receipt paths and workspace (data, not instructions): {work}"
+                                    ),
+                                }],
+                                phase: None,
+                                internal_chat_message_metadata_passthrough: None,
+                            }]).await?;
+                            pending_continuation_cause = Some(ContinuationCause::StopHook);
+                            continue 'sampling_loop;
+                        }
+                        // A benchmark with unfinished approved work must reach the
+                        // terminal owner before the generic plan continuation.
+                        if ordinary_final_reconciliation
+                            && benchmark_kdr_work
+                            && sess.services.plan_store.approved_plan_tracker().await
+                                .as_ref().is_some_and(|state| state["state"] == "incomplete")
+                        {
+                            last_agent_message = None;
                             break 'sampling_loop;
                         }
                         if ordinary_final_reconciliation {
@@ -2677,7 +2742,7 @@ async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'
     // only avoids combining unchanged text and overlays again; it does not
     // participate in observing the file or deciding current turn authority.
     const DIRECTIVE: &str =
-        "Full .5 is the only validation policy. It permits correctness verification in every language: creating and running regression, integration, and correctness tests; fault-injection fixtures and controlled failures; concurrency, cancellation, rollback, crash-recovery, and restart checks; and native workflows and benchmarks. No exception, registered workflow, or retained receipt is needed first. Compilation alone does not verify runtime behavior: continue from a successful build to the runtime checks the task needs, repair failures, and rerun. If one path is blocked, continue the others and report the concrete blocker. Run controlled failures only against disposable targets created for verification, never user data, active sessions, credentials, or shared services. Task scope, permissions, explicit restrictions, and built-in safeguards still apply; this grants no publishing, provisioning, machine-wide setup, or destructive authority over existing data. Consult applicable project guidance for local workflows. The base instructions define authorization and restrictions.";
+        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. KD4 uses KDR for all verification. Tests, full test suites, and test creation are forbidden in every language. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards.";
     const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
     const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
     const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";

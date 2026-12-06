@@ -6,7 +6,12 @@ import type { Config } from "./Config";
 import type { ConfigLayer } from "./ConfigLayer";
 import type { ConfigLayerMetadata } from "./ConfigLayerMetadata";
 
-export type ConfigReadResponse = { config: Config, origins: { [key in string]: ConfigLayerMetadata }, layers?: Array<ConfigLayer>,
+export type ConfigReadResponse = { config: Config,
+/**
+ * Origin metadata for each effective configuration path. Entries can share
+ * the same layer. For selected-path diagnostics, request `explainPaths` instead.
+ */
+origins: { [key in string]: ConfigLayerMetadata }, layers?: Array<ConfigLayer>,
 /**
  * Present only for an explainPaths request. Keys are the requested paths.
  */

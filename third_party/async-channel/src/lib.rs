@@ -89,6 +89,16 @@ struct Channel<T> {
 }
 
 impl<T> Channel<T> {
+    /// Notifies one additional receive future and all waiting streams after a send.
+    #[inline]
+    fn notify_receivers(&self) {
+        // If canceled, the receive future passes its wake to another waiter.
+        // Its notification issues the SeqCst fence for both events: the queue
+        // write must precede either event's check for registered listeners.
+        self.recv_ops.notify_additional(1);
+        self.stream_ops.notify_relaxed(usize::MAX);
+    }
+
     /// Closes the channel and notifies all blocked operations.
     ///
     /// Returns `true` if this call has closed the channel and it was not closed already.
@@ -230,12 +240,7 @@ impl<T> Sender<T> {
     pub fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
         match self.channel.queue.push(msg) {
             Ok(()) => {
-                // Notify a blocked receive operation. If the notified operation gets canceled,
-                // it will notify another blocked receive operation.
-                self.channel.recv_ops.notify_additional(1);
-
-                // Notify all blocked streams.
-                self.channel.stream_ops.notify(usize::MAX);
+                self.channel.notify_receivers();
 
                 Ok(())
             }
@@ -354,12 +359,7 @@ impl<T> Sender<T> {
     pub fn force_send(&self, msg: T) -> Result<Option<T>, SendError<T>> {
         match self.channel.queue.force_push(msg) {
             Ok(backlog) => {
-                // Notify a blocked receive operation. If the notified operation gets canceled,
-                // it will notify another blocked receive operation.
-                self.channel.recv_ops.notify_additional(1);
-
-                // Notify all blocked streams.
-                self.channel.stream_ops.notify(usize::MAX);
+                self.channel.notify_receivers();
 
                 Ok(backlog)
             }

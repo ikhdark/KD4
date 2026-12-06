@@ -8,6 +8,6 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsWatchResponse = {
 /**
- * Canonicalized path associated with the watch.
+ * Canonicalized path associated with the watch. Non-Unicode paths use `file:` URIs.
  */
 path: AbsolutePathBuf, };

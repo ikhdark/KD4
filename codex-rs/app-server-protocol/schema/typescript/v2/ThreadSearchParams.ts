@@ -11,7 +11,7 @@ export type ThreadSearchParams = {
  */
 cursor?: string | null,
 /**
- * Optional page size; defaults to a reasonable server-side value.
+ * Optional page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.
  */
 limit?: number | null,
 /**

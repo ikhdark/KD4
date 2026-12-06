@@ -111,7 +111,7 @@ function validItem(value: unknown): boolean | "unknown" {
         identity(value.parent_cell_id) &&
         identity(value.runtime_tool_call_id) &&
         identity(value.tool) &&
-        oneOf(value.status, ["in_progress", "completed", "failed"]) &&
+        oneOf(value.status, ["in_progress", "inProgress", "completed", "failed"]) &&
         (value.success === null || typeof value.success === "boolean") &&
         (value.error === null || text(value.error)) &&
         (value.duration_ms === null || count(value.duration_ms)) &&
@@ -254,6 +254,15 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
             };
           }
           valid = verdict;
+          // DynamicToolCallStatus is imported from app-server v2 by exec and
+          // uses camelCase on the wire. Keep the SDK's established spelling.
+          if (valid && item.type === "code_mode_tool_call" && item.status === "inProgress") {
+            return {
+              ...value,
+              type: value.type,
+              item: { ...item, status: "in_progress" },
+            } as ThreadEvent;
+          }
           // A new nested action must not escape as one of the known action variants.
           if (
             valid &&

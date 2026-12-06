@@ -278,7 +278,7 @@ pub struct Nucleo<T: Sync + Send + 'static> {
     // the way the API is build we totally don't actually need these to be Arcs
     // but this lets us avoid some unsafe
     canceled: Arc<AtomicBool>,
-    should_notify: Arc<AtomicBool>,
+    should_notify: Arc<Mutex<bool>>,
     worker: Arc<Mutex<Worker<T>>>,
     pool: ThreadPool,
     state: State,
@@ -312,10 +312,10 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
         num_threads: Option<usize>,
         columns: u32,
     ) -> Self {
-        let (pool, worker) = Worker::new(num_threads, config, notify.clone(), columns);
+        let (pool, worker) = Worker::new(num_threads, config, columns);
         Self {
             canceled: worker.canceled.clone(),
-            should_notify: worker.should_notify.clone(),
+            should_notify: Arc::new(Mutex::new(false)),
             items: worker.items.clone(),
             pool,
             pattern: MultiPattern::new(columns as usize),
@@ -393,7 +393,7 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
     /// excessive redraws this method will wait `timeout` milliseconds for the
     /// worker thread to finish. It is recommend to set the timeout to 10ms.
     pub fn tick(&mut self, timeout: u64) -> Status {
-        self.should_notify.store(false, atomic::Ordering::Relaxed);
+        *self.should_notify.lock() = false;
         let status = self.pattern.status();
         let canceled = status != pattern::Status::Unchanged || self.state.canceled();
         let mut res = self.tick_inner(timeout, canceled, status);
@@ -413,14 +413,23 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
             self.canceled.store(true, atomic::Ordering::Relaxed);
             self.worker.lock_arc()
         } else {
-            let Some(worker) = self.worker.try_lock_arc_for(Duration::from_millis(timeout)) else {
-                self.should_notify.store(true, Ordering::Release);
-                return Status {
-                    changed: false,
-                    running: true,
+            if let Some(worker) = self.worker.try_lock_arc_for(Duration::from_millis(timeout)) {
+                worker
+            } else {
+                // The worker may have finished just as the timed lock expired.
+                // Request a wake and recheck while holding the same lock used to
+                // release the worker guard. Either we observe completion here,
+                // or the worker sees the request when it releases that guard.
+                let mut should_notify = self.should_notify.lock();
+                *should_notify = true;
+                let Some(worker) = self.worker.try_lock_arc() else {
+                    return Status {
+                        changed: false,
+                        running: true,
+                    };
                 };
-            };
-            worker
+                worker
+            }
         };
 
         let changed = inner.running;
@@ -436,14 +445,27 @@ impl<T: Sync + Send + 'static> Nucleo<T> {
             inner.pattern.clone_from(&self.pattern);
             self.canceled.store(false, atomic::Ordering::Relaxed);
             if !canceled {
-                self.should_notify.store(true, atomic::Ordering::Release);
+                *self.should_notify.lock() = true;
             }
             let cleared = self.state.cleared();
             if cleared {
                 inner.items = self.items.clone();
             }
-            self.pool
-                .spawn(move || unsafe { inner.run(status, cleared) })
+            let should_notify = Arc::clone(&self.should_notify);
+            let notify = Arc::clone(&self.notify);
+            self.pool.spawn(move || {
+                unsafe { inner.run(status, cleared) };
+                let notify_complete = {
+                    let should_notify = should_notify.lock();
+                    let completed = !inner.was_canceled;
+                    drop(inner);
+                    completed && *should_notify
+                };
+                // A receiver can tick as soon as it gets the notification.
+                if notify_complete {
+                    notify();
+                }
+            });
         }
         Status { changed, running }
     }
@@ -460,3 +482,6 @@ impl<T: Sync + Send> Drop for Nucleo<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod notification_tests;

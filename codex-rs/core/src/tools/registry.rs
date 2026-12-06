@@ -520,7 +520,7 @@ fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> Option<(Stri
         || packet["source_sha256"] != receipt["contentSha256"]
         || receipt["contentBytes"] != bytes
         || ["recovery", "continuation", "delivery_note", "selector_errors",
-            "selector_bindings", "inspection_proof_error", "snapshot_error", "evidence_advisory"]
+            "selector_bindings", "inspection_proof_error", "snapshot_error"]
             .iter().any(|key| packet.get(*key).is_some())
     {
         return None;

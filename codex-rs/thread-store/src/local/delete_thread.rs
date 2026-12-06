@@ -29,11 +29,12 @@ pub fn thread_mailbox_path(home: &Path, id: codex_protocol::ThreadId) -> PathBuf
     home.join("agent-mailbox").join(format!("{id}.json"))
 }
 
-fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 6] {
+fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 7] {
     [
         PathBuf::from("tool-history").join(format!("{id}.json")),
         PathBuf::from("tool-history").join(format!("{id}.journal.jsonl")),
         PathBuf::from("tool-history").join(format!("{id}.attempts")),
+        PathBuf::from("tool-history").join(format!("{id}.attempts-migration")),
         PathBuf::from("command-execution-cache").join(format!("{id}.json")),
         PathBuf::from("code-mode-state").join(format!("{id}.json")),
         thread_mailbox_path(Path::new(""), id),
@@ -1659,3 +1660,44 @@ fn checked_rollout_path(
     Ok(canonical_rollout_path)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_migration_sidecar_follows_committed_retirement_not_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let id = codex_protocol::ThreadId::new();
+        let sibling = codex_protocol::ThreadId::new();
+        let tool_history = home.join("tool-history");
+        std::fs::create_dir_all(&tool_history).unwrap();
+        let path = tool_history.join(format!("{id}.attempts-migration"));
+        let unrelated = tool_history.join(format!("{sibling}.attempts-migration"));
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::write(&unrelated, "{}").unwrap();
+
+        for restore in [true, false] {
+            let root = home.join(id.to_string());
+            std::fs::create_dir(&root).unwrap();
+            std::fs::File::create(root.join(AUXILIARY_RETIREMENT_PENDING)).unwrap().sync_all().unwrap();
+            assert!(recover_staged_thread(
+                &home,
+                root,
+                id,
+                restore,
+                &mut 10,
+                &mut std::collections::BTreeMap::new(),
+            ).unwrap());
+            assert_eq!(path.try_exists().unwrap(), restore);
+            assert!(unrelated.try_exists().unwrap());
+        }
+
+        // Permanent deletion's direct path uses the same owner and is idempotent.
+        std::fs::write(&path, "{}").unwrap();
+        retire_auxiliary_storage(&home, id).unwrap();
+        retire_auxiliary_storage(&home, id).unwrap();
+        assert!(!path.try_exists().unwrap());
+        assert!(unrelated.try_exists().unwrap());
+    }
+}

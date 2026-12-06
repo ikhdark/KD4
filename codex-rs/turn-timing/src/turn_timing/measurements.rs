@@ -16,7 +16,6 @@ const REQUEST_ANNOTATION_FIELDS: &[&str] = &[
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Capture {
-    pub(super) observation_scope: String,
     pub(super) app_server: super::app_server::Capture,
     pub(super) performance: super::performance::Capture,
     pub(super) operations: super::operations::Capture,
@@ -693,19 +692,26 @@ impl TurnTimingState {
 
     pub fn observe_runtime(&self, kind: &str, operation: &str, data: Value) {
         if !codex_protocol::timing::observations::enabled() { return; }
-        let scope = self.state().measurements.observation_scope.clone();
-        if !scope.is_empty() {
-            let _ = codex_protocol::timing::observations::record(kind, "", &scope, operation, data);
+        if let Some(scope) = self.observation_scope.get() {
+            let _ = codex_protocol::timing::observations::record(kind, "", scope, operation, data);
+        }
+    }
+
+    fn bound_runtime_observation_scope(&self) -> Option<&str> {
+        if self.runtime_observation_bound.load(std::sync::atomic::Ordering::Acquire) {
+            self.observation_scope.get().map(String::as_str)
+        } else {
+            None
         }
     }
 
     pub fn runtime_async_observations_enabled(&self) -> bool {
-        self.queued_observation_scope.get().is_some()
+        self.bound_runtime_observation_scope().is_some()
             && codex_protocol::timing::observations::runtime_async_enabled()
     }
 
     pub fn observe_runtime_queued(&self, kind: &str, operation: &str, data: Value) {
-        if let Some(scope) = self.queued_observation_scope.get() {
+        if let Some(scope) = self.bound_runtime_observation_scope() {
             let _ = codex_protocol::timing::observations::enqueue_runtime(
                 kind, "", scope, operation, data,
             );
@@ -720,8 +726,8 @@ impl TurnTimingState {
         outcome: codex_protocol::timing::observations::CoreTerminalOutcome,
         persist: bool,
     ) {
-        if let Some(scope) = self.terminal_observation_scope() {
-            codex_protocol::timing::observations::record_core_terminal(&scope, turn, outcome, persist);
+        if let Some(scope) = self.observation_scope.get() {
+            codex_protocol::timing::observations::record_core_terminal(scope, turn, outcome, persist);
         }
     }
 
@@ -730,38 +736,15 @@ impl TurnTimingState {
         operation: &str,
         join: codex_protocol::timing::observations::AgentJoinObservation,
     ) {
-        if let Some(scope) = self.terminal_observation_scope() {
-            codex_protocol::timing::observations::record_agent_joined(&scope, operation, join);
+        if let Some(scope) = self.observation_scope.get() {
+            codex_protocol::timing::observations::record_agent_joined(scope, operation, join);
         }
-    }
-
-    fn terminal_observation_scope(&self) -> Option<std::borrow::Cow<'_, str>> {
-        use codex_protocol::timing::observations;
-        use std::borrow::Cow;
-        use std::sync::TryLockError;
-
-        if !observations::terminal_enabled() {
-            return None;
-        }
-        if let Some(scope) = self.queued_observation_scope.get() {
-            return Some(Cow::Borrowed(scope.as_str()));
-        }
-        let state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                observations::note_terminal_scope_loss();
-                return None;
-            }
-        };
-        let scope = &state.measurements.observation_scope;
-        (!scope.is_empty()).then(|| Cow::Owned(scope.clone()))
     }
 
     pub fn bind_runtime_observations(&self, thread: &str, turn: &str) {
         if !codex_protocol::timing::observations::enabled() { return; }
         let state = self.state();
-        let scope = state.measurements.observation_scope.clone();
+        let scope = self.observation_scope.get();
         let origin = state.started_sample.map(|sample| sample.time.monotonic_ns);
         drop(state);
         let terminal_journal = if codex_protocol::timing::observations::prepare_terminal_lane() {
@@ -775,11 +758,12 @@ impl TurnTimingState {
             } else {
                 "unavailable"
             };
-        let _ = codex_protocol::timing::observations::record("scope_bound", thread, turn, &scope,
+        let _ = codex_protocol::timing::observations::record(
+            "scope_bound", thread, turn, scope.map_or("", String::as_str),
             json!({"origin_ns":origin, "terminal_journal":terminal_journal,
                 "runtime_async_journal":runtime_async_journal}));
-        if !scope.is_empty() {
-            let _ = self.queued_observation_scope.set(scope);
+        if scope.is_some() {
+            self.runtime_observation_bound.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1190,6 +1174,79 @@ impl TurnTimingState {
         row["callId"] = json!(call_id);
         row["ordinal"] = json!(0);
         state.measurements.output(execution_id, row);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_observation_survives_prebind_timing_lock() {
+    use codex_protocol::timing::observations;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    // The journal and writer are process singletons. Keep the regression's
+    // journal in its own process and never alter the test runner's environment.
+    const CHILD: &str = "CODEX_TEST_TERMINAL_SCOPE_JOURNAL";
+    let Some(directory) = std::env::var_os(CHILD) else {
+        let directory = std::env::temp_dir().join(format!("codex-terminal-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::terminal_observation_survives_prebind_timing_lock")])
+            .env(CHILD, &directory)
+            .env("CODEX_RUNTIME_OBSERVATIONS", "1")
+            .env("CODEX_RUNTIME_OBSERVATIONS_DIR", &directory)
+            .status()
+            .unwrap();
+        let mut retained_terminal = false;
+        for entry in fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            retained_terminal |= entry.file_name().to_string_lossy().ends_with("-terminal.jsonl");
+            fs::remove_file(entry.path()).unwrap();
+        }
+        fs::remove_dir(&directory).unwrap();
+        assert!(status.success() && retained_terminal, "terminal journal child did not pass");
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    assert!(observations::prepare_terminal_lane());
+    let timing = TurnTimingState::default();
+    timing.mark_turn_started();
+    assert!(!timing.runtime_async_observations_enabled());
+    // The pre-bind path must use the same scope as the later binding even
+    // when it cannot acquire the timing mutex.
+    {
+        let _state = timing.state();
+        timing.observe_core_terminal("before-bind", observations::CoreTerminalOutcome::Success, true);
+    }
+    timing.bind_runtime_observations("thread", "turn");
+    assert!(timing.runtime_async_observations_enabled());
+    timing.observe_core_terminal("after-bind", observations::CoreTerminalOutcome::Success, true);
+
+    let expires = Instant::now() + Duration::from_secs(5);
+    loop {
+        let terminal_rows: Vec<Value> = fs::read_dir(&directory).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with("-terminal.jsonl"))
+            .flat_map(|path| {
+                fs::read_to_string(path).unwrap().split_inclusive('\n')
+                    .filter(|line| line.ends_with('\n'))
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect::<Vec<Value>>()
+            })
+            .collect();
+        assert!(!terminal_rows.iter().any(|row| row["kind"] == "capture_overflow"));
+        if let [before, after] = terminal_rows.as_slice() {
+            assert_eq!(before["kind"], "core_terminal");
+            assert_eq!(after["kind"], "core_terminal");
+            assert_eq!(before["operation_id"], "before-bind");
+            assert_eq!(after["operation_id"], "after-bind");
+            assert_eq!(before["turn_id"], after["turn_id"]);
+            assert!(before["turn_id"].as_str().is_some_and(|scope| !scope.is_empty()));
+            break;
+        }
+        assert!(Instant::now() < expires, "terminal rows not retained: {terminal_rows:?}");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

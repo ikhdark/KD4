@@ -33,11 +33,10 @@ use std::path::PathBuf;
 
 const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &["auth_elicitation", "remote_plugin"];
 
-fn runtime_refreshable_features_for_batch(params: &ConfigBatchWriteParams) -> Vec<Feature> {
-    let paths = params
-        .edits
-        .iter()
-        .filter_map(|edit| crate::config_manager_service::parse_key_path(&edit.key_path).ok())
+fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>) -> Vec<Feature> {
+    let paths = key_paths
+        .into_iter()
+        .filter_map(|key_path| crate::config_manager_service::parse_key_path(key_path).ok())
         .collect::<Vec<_>>();
     let refresh_all = paths.iter().any(|path| path.as_slice() == ["features"]);
     SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT
@@ -210,6 +209,7 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigValueWriteParams,
     ) -> Result<ConfigWriteResponse, JSONRPCErrorError> {
+        let refreshed_features = runtime_refreshable_features([params.key_path.as_str()]);
         let pending_changes = codex_core_plugins::toggles::collect_plugin_enabled_candidates_from_segments(
             crate::config_manager_service::parse_key_path(&params.key_path)
                 .ok().into_iter().map(|segments| (segments, &params.value)),
@@ -221,6 +221,7 @@ impl ConfigRequestProcessor {
             .map_err(map_error)?;
         self.handle_config_mutation();
         self.emit_plugin_toggle_events(pending_changes).await;
+        self.reload_user_config(&refreshed_features).await?;
         Ok(response)
     }
 
@@ -228,8 +229,8 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigBatchWriteParams,
     ) -> Result<ConfigWriteResponse, JSONRPCErrorError> {
-        let reload_user_config = params.reload_user_config;
-        let refreshed_features = runtime_refreshable_features_for_batch(&params);
+        let refreshed_features =
+            runtime_refreshable_features(params.edits.iter().map(|edit| edit.key_path.as_str()));
         let pending_changes = codex_core_plugins::toggles::collect_plugin_enabled_candidates_from_segments(
             params
                 .edits
@@ -244,9 +245,7 @@ impl ConfigRequestProcessor {
             .map_err(map_error)?;
         self.handle_config_mutation();
         self.emit_plugin_toggle_events(pending_changes).await;
-        if reload_user_config {
-            self.reload_user_config(&refreshed_features).await?;
-        }
+        self.reload_user_config(&refreshed_features).await?;
         Ok(response)
     }
 

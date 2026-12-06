@@ -5,4 +5,20 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 import type { PluginShareDiscoverability } from "./PluginShareDiscoverability";
 import type { PluginShareTarget } from "./PluginShareTarget";
 
-export type PluginShareSaveParams = { pluginPath: AbsolutePathBuf, remotePluginId?: string | null, discoverability?: PluginShareDiscoverability | null, shareTargets?: Array<PluginShareTarget> | null, };
+export type PluginShareSaveParams = { pluginPath: AbsolutePathBuf,
+/**
+ * Omit or pass null to create a share; supply the remote ID to republish its contents.
+ */
+remotePluginId?: string | null,
+/**
+ * On creation, omit or pass null to leave visibility to the service default.
+ * On republishing, omit or pass null to leave visibility unchanged; other values are rejected.
+ */
+discoverability?: PluginShareDiscoverability | null,
+/**
+ * On creation, omit or pass null to leave targets unspecified, or pass [] to supply
+ * no explicit targets. UNLISTED still grants workspace link access.
+ * On republishing, omit or pass null to leave targets unchanged; any array is rejected.
+ * Identical entries are collapsed; conflicting roles for one principal are rejected.
+ */
+shareTargets?: Array<PluginShareTarget> | null, };

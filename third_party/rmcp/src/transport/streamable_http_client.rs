@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    task::{Poll, ready},
     time::Duration,
 };
 
@@ -19,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::common::client_side_sse::{
-    DEFAULT_MAX_SSE_EVENT_SIZE, ExponentialBackoff, ReconnectErrorDisposition, SseRetryPolicy,
-    SseStreamReconnect,
+    DEFAULT_MAX_SSE_EVENT_SIZE, ExponentialBackoff, ReconnectErrorDisposition, SSE_POLL_BUDGET,
+    SseRetryPolicy, SseStreamReconnect,
 };
 use crate::{
     RoleClient,
@@ -1585,18 +1586,29 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         uses_modern_http: bool,
     ) -> BoxStream<'static, Result<ServerJsonRpcMessage, StreamableHttpError<C::Error>>> {
         if uses_modern_http {
-            return stream
-                .filter_map(|event| async move {
-                    let event = match event {
-                        Ok(event) => event,
-                        Err(error) => return Some(Err(StreamableHttpError::Sse(error))),
+            let mut stream = stream;
+            return futures::stream::poll_fn(move |cx| {
+                // An already-decoded batch of ignored events must not keep
+                // the caller from polling cancellation or the other streams.
+                for _ in 0..SSE_POLL_BUDGET {
+                    let event = match ready!(stream.poll_next_unpin(cx)) {
+                        Some(Ok(event)) => event,
+                        Some(Err(error)) => {
+                            return Poll::Ready(Some(Err(StreamableHttpError::Sse(error))));
+                        }
+                        None => return Poll::Ready(None),
                     };
-                    if !matches!(event.event.as_deref(), None | Some("") | Some("message")) {
-                        return None;
+                    if matches!(event.event.as_deref(), None | Some("") | Some("message"))
+                        && let Some(data) = event.data.as_deref()
+                        && let Ok(message) = serde_json::from_str(data)
+                    {
+                        return Poll::Ready(Some(Ok(message)));
                     }
-                    serde_json::from_str(event.data.as_deref()?).ok().map(Ok)
-                })
-                .boxed();
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .boxed();
         }
         Self::reconnecting_sse_to_jsonrpc(
             stream,
@@ -4272,6 +4284,58 @@ mod tests {
                 true,
             );
         assert!(fixture_deadline(stream.next()).await.is_none());
+        assert!(records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn modern_response_stream_yields_between_skipped_events() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            task::{Context, Poll},
+        };
+
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl futures::task::ArcWake for Wakes {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // The event decoder can return items already parsed from one body frame,
+        // without yielding to the runtime between these ignored extension events.
+        let mut body = b"event: extension\ndata: ignored\n\n".repeat(128);
+        let expected = RequestId::Number(1);
+        let response = fixture_event(legacy_init_response(expected.clone()), None);
+        body.extend_from_slice(&bytes::Bytes::from(response));
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(body))]);
+        let client = StatelessReconnectClient::default();
+        let records = client.reconnects.clone();
+        let mut stream =
+            StreamableHttpClientWorker::<StatelessReconnectClient>::response_sse_to_jsonrpc(
+                sse_stream::SseStream::from_bytes_stream(source).boxed(),
+                None,
+                client,
+                Arc::from("http://localhost/mcp"),
+                None,
+                HashMap::new(),
+                DEFAULT_MAX_SSE_EVENT_SIZE,
+                Arc::new(ExponentialBackoff::default()),
+                true,
+            );
+        let wakes = Arc::new(Wakes::default());
+        let waker = futures::task::waker_ref(&wakes);
+        let mut cx = Context::from_waker(&waker);
+        assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        let Poll::Ready(Some(Ok(ServerJsonRpcMessage::Response(response)))) =
+            stream.poll_next_unpin(&mut cx)
+        else {
+            panic!("missing response after yielding");
+        };
+        assert_eq!(response.id, expected);
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Ready(None)));
         assert!(records.lock().unwrap().is_empty());
     }
 

@@ -7,10 +7,10 @@ import type { WindowsSandboxSetupMode } from "./WindowsSandboxSetupMode";
 
 export type WindowsSandboxSetupStartParams = { mode: WindowsSandboxSetupMode, cwd?: AbsolutePathBuf | null,
 /**
- * Named permission profile to resolve on the app-server before setup.
+ * Optional named profile. Cannot be combined with a non-null inline profile.
  */
 permissionProfileId?: string,
 /**
- * Inline permission profile used when setup precedes persisting a preset.
+ * Optional inline profile. Cannot be combined with a non-null profile ID.
  */
 permissionProfile?: PermissionProfile<AbsolutePathBuf>, };

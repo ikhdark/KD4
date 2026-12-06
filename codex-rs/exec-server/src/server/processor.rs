@@ -169,7 +169,7 @@ async fn run_connection_with_shutdown(
             if tokio::select! {
                 biased;
                 _ = outbound_cancelled.cancelled() => true,
-                result = json_outgoing_tx.send(json_message) => result.is_err(),
+                result = json_outgoing_tx.send(json_message.into()) => result.is_err(),
             } {
                 break;
             }

@@ -177,6 +177,23 @@ impl OperationAttempts {
         self.0.attempts.iter()
     }
 
+    pub(crate) fn needs_migration(&self, operation: &str) -> bool {
+        if self.iter().any(|attempt| attempt.needs_archive()) {
+            return true;
+        }
+        // The migration pass also clears archived exact failures that no
+        // longer own recovery. Do not skip that existing cleanup.
+        let mut archived_recovery = self.iter().enumerate().filter_map(|(index, attempt)| {
+            (attempt.archived_original.is_some() && attempt.original_failure.is_some())
+                .then_some(index)
+        });
+        let Some(first) = archived_recovery.next() else {
+            return false;
+        };
+        let pending = self.0.index(operation).pending_positions();
+        !pending.contains(&first) || archived_recovery.any(|index| !pending.contains(&index))
+    }
+
     pub(crate) fn try_archive(
         &mut self,
         operation: &str,

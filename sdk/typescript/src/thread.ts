@@ -25,6 +25,8 @@ export type Turn = {
   /** Authoritative typed result when a tool directly completes the turn. */
   surfacedResult?: TurnCompletedEvent["surfaced_result"];
   finalAnswer?: NonNullable<TurnCompletedEvent["timing"]>["finalAnswer"];
+  /** Nonfatal diagnostics sent as top-level errors by older exec producers. */
+  warnings?: ThreadError[];
 };
 
 /** Alias for `Turn` to describe the result of `run()`. */
@@ -254,7 +256,8 @@ export class Thread {
       ...turnOptions,
       signal: controller.signal,
     });
-    const items: ThreadItem[] = [];
+    const completedItems = new Map<string, { item: ThreadItem; order: number }>();
+    const warnings: ThreadError[] = [];
     const partialItems = new Map<string, { item: ThreadItem; order: number }>();
     const commandProgress = new ProgressTail<PartialCommandEvidence>();
     const otherProgress = new ProgressTail<
@@ -263,11 +266,7 @@ export class Thread {
     let order = 0;
     let partialResponseItemId: string | undefined;
     let partialPlan = "";
-    let finalResponse: string = "";
     let agentMessageSeen = false;
-    let explicitFinalSeen = false;
-    let usage: Usage | null = null;
-    let surfacedResult: Turn["surfacedResult"];
     let terminal: TurnFailedEvent | TurnCompletedEvent | undefined;
     let streamError: ThreadError | undefined;
     let cause: unknown;
@@ -343,43 +342,49 @@ export class Thread {
             }
           }
         }
-        if (event.type === "item.completed") {
+        if (
+          event.type === "item.completed" ||
+          (event.type === "item.updated" &&
+            completedItems.has(event.item.id) &&
+            !isOpenSnapshot(event.item))
+        ) {
+          // Exec emits a changed settled snapshot as item.updated, including
+          // recovered items and revised plans. Keep first-completion order.
+          const previous = completedItems.get(event.item.id);
+          // Under tracking limits an unchanged plan can replay under its
+          // stable ID. Do not make it newer than a different plan.
+          const snapshotOrder =
+            previous?.item.type === "plan" &&
+            event.item.type === "plan" &&
+            previous.item.text === event.item.text
+              ? previous.order
+              : order;
+          completedItems.set(event.item.id, { item: event.item, order: snapshotOrder });
           if (event.item.type === "command_execution") commandProgress.complete(event.item.id);
           else if (event.item.type === "agent_message" || event.item.type === "mcp_tool_call") {
             otherProgress.complete(event.item.id);
           }
-          if (
-            event.item.type === "agent_message" &&
-            event.item.interruption === undefined &&
-            event.item.phase !== "commentary" &&
-            event.item.phase !== "partial_answer" &&
-            (!explicitFinalSeen || event.item.phase === "final_answer")
-          ) {
+          if (finalResponseRank(event.item) >= 2) {
             agentMessageSeen = true;
-            explicitFinalSeen ||= event.item.phase === "final_answer";
-            finalResponse = event.item.text;
-          } else if (event.item.type === "plan" && !agentMessageSeen) {
-            finalResponse = event.item.text;
+          } else if (event.item.type === "plan" && !agentMessageSeen && snapshotOrder === order) {
             partialResponseItemId = undefined;
             partialPlan = event.item.text;
           }
-          items.push(event.item);
         } else if (event.type === "turn.completed") {
           terminal = event;
-          usage = event.usage;
-          if (event.surfaced_result) {
-            surfacedResult = event.surfaced_result;
-            finalResponse = surfacedResult.canonicalMessage ?? "";
-          } else if (event.timing?.finalAnswer !== undefined) {
-            finalResponse = event.timing.finalAnswer.message?.text ?? "";
-          }
         } else if (event.type === "turn.failed") {
           terminal = event;
           boundFailureDrain();
         } else if (event.type === "error") {
           const { type: _type, ...error } = event;
-          streamError ??= error;
-          boundFailureDrain();
+          if (error.code === "item_tracking_limit") {
+            // Older exec exposed this nonfatal tracking diagnostic as an error
+            // while continuing toward a normal terminal event.
+            warnings.push(error);
+          } else {
+            streamError ??= error;
+            boundFailureDrain();
+          }
         }
       }
     } catch (error) {
@@ -388,6 +393,14 @@ export class Thread {
       clearTimeout(failureTimer);
       turnOptions.signal?.removeEventListener("abort", abort);
     }
+    const completed = terminal?.type === "turn.completed" ? terminal : undefined;
+    const surfacedResult = completed?.surfaced_result;
+    const finalAnswer = completed?.timing?.finalAnswer;
+    const finalResponse = surfacedResult
+      ? (surfacedResult.canonicalMessage ?? "")
+      : finalAnswer !== undefined
+        ? (finalAnswer.message?.text ?? "")
+        : fallbackFinalResponse(completedItems.values());
     if (streamError || terminal?.type !== "turn.completed" || cause !== undefined) {
       const message =
         terminal?.type === "turn.failed"
@@ -438,16 +451,50 @@ export class Thread {
       );
     }
     return {
-      items,
+      items: [...completedItems.values()].map(({ item }) => item),
       finalResponse,
-      usage,
+      usage: terminal.usage,
       ...("timing" in terminal ? { timing: terminal.timing } : {}),
-      ...(terminal.timing?.finalAnswer !== undefined
-        ? { finalAnswer: terminal.timing.finalAnswer }
-        : {}),
+      ...(finalAnswer !== undefined ? { finalAnswer } : {}),
       ...(surfacedResult ? { surfacedResult } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
+}
+
+function isOpenSnapshot(item: ThreadItem): boolean {
+  // A provisional update must not reopen a settled item, even when the
+  // producer could not track the item across recovery.
+  return (
+    ("status" in item && item.status === "in_progress") ||
+    (item.type === "code_mode_cell" && item.status === "yielded")
+  );
+}
+
+// Mirror native exec's legacy final-message ranking when there is no receipt.
+function finalResponseRank(item: ThreadItem): number {
+  if (item.type === "agent_message" && item.interruption === undefined) {
+    if (item.phase === "final_answer") return 3;
+    if (item.phase === undefined) return 2;
+  }
+  return item.type === "plan" && item.text.length > 0 ? 1 : 0;
+}
+
+function fallbackFinalResponse(snapshots: Iterable<{ item: ThreadItem; order: number }>): string {
+  let selectedRank = 0;
+  let selectedOrder = 0;
+  let response = "";
+  for (const { item, order } of snapshots) {
+    if (item.type !== "agent_message" && item.type !== "plan") continue;
+    const rank = finalResponseRank(item);
+    if (rank === 0 || rank < selectedRank || (rank === selectedRank && order < selectedOrder)) {
+      continue;
+    }
+    selectedRank = rank;
+    selectedOrder = order;
+    response = item.text;
+  }
+  return response;
 }
 
 // Each failure-evidence tail retains at most 128 records and 4,096 UTF-16

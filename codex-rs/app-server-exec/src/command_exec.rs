@@ -177,6 +177,21 @@ pub(crate) fn validate_command_argv(command: &[String]) -> Result<(), JSONRPCErr
 }
 
 
+/// Apply the same workload policy as the model command tools. Request shape,
+/// privileges and lifecycle admission remain owned by their existing paths.
+pub(crate) async fn enforce_command_admission(
+    command: &[String],
+    cwd: &std::path::Path,
+) -> Result<(), JSONRPCErrorError> {
+    if let Some(reason) = codex_core::full_dot_five_argv_refusal(command, Some(cwd))
+        .await
+        .map_err(|error| internal_error(format!("command policy worker failed: {error}")))?
+    {
+        return Err(invalid_request(reason));
+    }
+    Ok(())
+}
+
 pub(crate) trait ConnectionSessionKey: Eq + std::hash::Hash {
     fn connection_id(&self) -> ConnectionId;
 }

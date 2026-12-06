@@ -1050,7 +1050,7 @@ fn build_code_mode_executors(
                     definition.description = if hidden_description {
                         "Nested apply_patch is available: await tools.apply_patch(patchText). Result: {success, operation_id, outcome, text, changes, changes_exact, environment_id, diagnostics, tool_failure?, retry?}; outcome is committed/unchanged/failed/unknown, independently of success; multi_file_atomic is false. changes[].write_receipt hashes exact committed bytes, not current freshness; a rejected patch returns success:false instead of throwing.".to_string()
                     } else if needs_environment {
-                        format!("{}\nFor ordinary hunks, put `*** Environment ID: <id>` after `*** Begin Patch` and any Operation ID/Evidence Review headers; it is required when multiple environments are available. Omit it for `*** Retry Patch:`; the retained receipt supplies the original scope.", codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end())
+                        format!("{}\nFor ordinary hunks, put `*** Environment ID: <id>` after `*** Begin Patch` and the optional Operation ID header; it is required when multiple environments are available. Omit it for `*** Retry Patch:`; the retained receipt supplies the original scope.", codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end())
                     } else {
                         codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end().to_string()
                     }

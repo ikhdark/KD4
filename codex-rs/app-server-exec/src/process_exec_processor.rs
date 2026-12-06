@@ -194,6 +194,7 @@ impl ProcessExecRequestProcessor {
             .map(|size| terminal_size_from_protocol(size.into_inner(), "process"))
             .transpose()?;
 
+        crate::command_exec::enforce_command_admission(&command, cwd.as_path()).await?;
         self.start(
             StartProcessParams {
                 outgoing: self.outgoing.clone(),

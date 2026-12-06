@@ -278,6 +278,13 @@ impl FsWatchManager {
                 .map_err(|err| {
                     internal_error(format!("failed to register filesystem watch: {err}"))
                 })?;
+            let matched_path = registration
+                .matched_path(watch_root.as_path())
+                .ok_or_else(|| internal_error("filesystem watch registration has no match path"))?;
+            let response_path = matched_path
+                .to_path_buf()
+                .try_into()
+                .map_err(|err| internal_error(format!("invalid filesystem watch match path: {err}")))?;
             let task_cancellation = cancellation.clone();
             let task_watch_id = watch_id.clone();
             let task_state = Arc::downgrade(&setup_manager.state);
@@ -352,7 +359,7 @@ impl FsWatchManager {
                 native: NativeWatchHandles(Some((subscriber, registration))),
             };
             drop(task);
-            Ok::<_, JSONRPCErrorError>((entry, start_tx))
+            Ok::<_, JSONRPCErrorError>((entry, start_tx, response_path))
         });
         // The blocking owner retains its permit and drops any late handles.
         // Dropping its JoinHandle only releases the canceled RPC's wait.
@@ -364,7 +371,7 @@ impl FsWatchManager {
             result = setup => result
                 .map_err(|err| internal_error(format!("filesystem watch setup worker failed: {err}")))?,
         };
-        let (entry, start_tx) = match setup_result {
+        let (entry, start_tx, response_path) = match setup_result {
             Ok(setup) => setup,
             Err(err) => {
                 self.remove_pending_reservation(&watch_key, reservation_id)
@@ -412,7 +419,7 @@ impl FsWatchManager {
         reservation.armed = false;
         commit_result.ok_or_else(|| invalid_request("connection is closed"))??;
 
-        Ok(FsWatchResponse { path: params.path })
+        Ok(FsWatchResponse { path: response_path })
     }
 
     fn file_watcher(&self) -> Result<&Arc<FileWatcher>, JSONRPCErrorError> {

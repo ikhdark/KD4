@@ -23,6 +23,7 @@ use super::ClientResponsePayload;
 use super::CodexAuth;
 use super::Config;
 use super::ConfigManager;
+use super::config_errors::ConfigLoadResultExt;
 use super::ConnectionRequestId;
 use super::Duration;
 use super::ForcedLoginMethod;
@@ -188,7 +189,7 @@ impl AccountRequestProcessor {
         let config = self.config_manager
             .load_latest_config(/*fallback_cwd*/ None)
             .await
-            .map_err(|err| internal_error(format!("failed to load current account configuration: {err}")))?;
+            .map_config_load_error()?;
         let mut guard = self.active_login.lock().await;
         if self.config_manager.publish_account_login_restrictions(
             generation, &self.auth_manager, &config,
@@ -1053,7 +1054,17 @@ impl AccountRequestProcessor {
     }
 
     async fn logout_common(&self) -> std::result::Result<Option<AuthMode>, JSONRPCErrorError> {
-        let config = self.current_config().await?;
+        // A failed managed-config load must not prevent signing out.
+        // Login and read requests still require fresh managed policy.
+        let (chatgpt_base_url, http_client_factory) = match self.current_config().await {
+            Ok(config) => (config.chatgpt_base_url.clone(), config.http_client_factory()),
+            Err(error) => {
+                tracing::warn!(code = error.code, "logging out without a fresh account configuration");
+                let cached = self.backend_client.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (cached.0.clone(), cached.1.clone())
+            }
+        };
         let mut guard = Arc::clone(&self.active_login).lock_owned().await;
         Self::cancel_active_login_locked(&mut guard).await;
         let processor = self.clone();
@@ -1063,8 +1074,8 @@ impl AccountRequestProcessor {
             processor.config_manager
                 .complete_auth_transition(
                     processor.auth_manager.clone(),
-                    config.chatgpt_base_url.clone(),
-                    config.http_client_factory(),
+                    chatgpt_base_url,
+                    http_client_factory,
                 )
                 .await;
             drop(guard);

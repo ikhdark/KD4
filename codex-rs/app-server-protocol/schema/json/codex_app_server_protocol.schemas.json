@@ -2092,6 +2092,30 @@
             },
             "method": {
               "enum": [
+                "turn/start/cancel"
+              ],
+              "title": "Turn/start/cancelRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/TurnStartCancelParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Turn/start/cancelRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "turn/steer"
               ],
               "title": "Turn/steerRequestMethod",
@@ -4249,7 +4273,7 @@
           "type": "boolean"
         },
         "stdioReattach": {
-          "description": "Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
+          "description": "Opt into a replacement connection when the server retires this stdio connection because its input or output backlog cannot be admitted. The server writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
           "type": "boolean"
         }
       },
@@ -5710,6 +5734,20 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "threadSettingsUpdateCorrelation": {
+          "description": "This connection can correlate thread settings updates by updateId. The client must still be subscribed to the target thread.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "turnStartCancellation": {
+          "description": "Supports cancelling an unclaimed turn/start by its original request ID on this connection. After the start is claimed, use its assigned turn ID.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7376,7 +7414,8 @@
     },
     "StdioConnectionRetiredReason": {
       "enum": [
-        "outputBacklog"
+        "outputBacklog",
+        "ingressSaturation"
       ],
       "type": "string"
     },
@@ -10131,7 +10170,7 @@
             "type": "integer"
           },
           "stderr": {
-            "description": "Buffered stderr capture.\n\nEmpty when stderr was streamed via `command/exec/outputDelta`.",
+            "description": "Buffered stderr capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
             "type": "string"
           },
           "stderrBase64": {
@@ -10157,7 +10196,7 @@
             ]
           },
           "stdout": {
-            "description": "Buffered stdout capture.\n\nEmpty when stdout was streamed via `command/exec/outputDelta`.",
+            "description": "Buffered stdout capture.\n\nWhen streaming, contains only the undelivered suffix, or is empty if every captured byte was sent via `command/exec/outputDelta`.",
             "type": "string"
           },
           "stdoutBase64": {
@@ -10614,7 +10653,7 @@
             ]
           },
           "reloadUserConfig": {
-            "description": "When true, hot-reload the updated user config into all loaded threads after writing.",
+            "description": "Legacy compatibility field. The server refreshes the user config for loaded threads after writing, regardless of this value.",
             "type": "boolean"
           }
         },
@@ -13258,7 +13297,7 @@
       },
       "FsReadDirectoryPageParams": {
         "additionalProperties": false,
-        "description": "Options for one opt-in directory page.",
+        "description": "Options for one directory page.",
         "properties": {
           "cursor": {
             "description": "Opaque cursor from the previous page of this exact path on this server.",
@@ -13296,7 +13335,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set to an object (including `{}`) to opt into lexicographic pages. Omit or set to null for a non-paged listing; exceeding the response budget returns an error."
+            "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; the server returns an error if that listing cannot fit."
           },
           "path": {
             "allOf": [
@@ -13318,7 +13357,7 @@
         "description": "Directory entries returned by `fs/readDirectory`.",
         "properties": {
           "entries": {
-            "description": "Direct child entries in the requested directory.",
+            "description": "Direct child entries in the requested listing or lexicographic page.",
             "items": {
               "$ref": "#/definitions/v2/FsReadDirectoryEntry"
             },
@@ -13334,7 +13373,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present only when the server applied opt-in pagination."
+            "description": "Present for page requests; an empty object indicates the last page."
           }
         },
         "required": [
@@ -13379,7 +13418,7 @@
         "description": "Read a bounded byte range without transferring the rest of a file.",
         "properties": {
           "expectedRevision": {
-            "description": "Refuse a file revision different from a preceding range response.",
+            "description": "Refuse a weak metadata revision different from a preceding range response. Matching revisions do not bind the ranges to one content version.",
             "type": [
               "string",
               "null"
@@ -13418,7 +13457,7 @@
       },
       "FsReadFileRangeResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Bounded contents and the opened file's size and revision.",
+        "description": "Bounded contents and the opened file's size and weak metadata revision.",
         "properties": {
           "dataBase64": {
             "anyOf": [
@@ -15412,40 +15451,6 @@
               "type"
             ],
             "title": "ChatgptDeviceCodev2::LoginAccountParams",
-            "type": "object"
-          },
-          {
-            "description": "[UNSTABLE] FOR OPENAI INTERNAL USE ONLY - DO NOT USE. The access token must contain the same scopes that Codex-managed ChatGPT auth tokens have.",
-            "properties": {
-              "accessToken": {
-                "description": "Access token (JWT) supplied by the client. This token is used for backend API requests and email extraction.",
-                "type": "string"
-              },
-              "chatgptAccountId": {
-                "description": "Workspace/account identifier supplied by the client.",
-                "type": "string"
-              },
-              "chatgptPlanType": {
-                "description": "Optional plan type supplied by the client.\n\nWhen `null`, Codex attempts to derive the plan type from access-token claims. If unavailable, the plan defaults to `unknown`.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "type": {
-                "enum": [
-                  "chatgptAuthTokens"
-                ],
-                "title": "ChatgptAuthTokensv2::LoginAccountParamsType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "accessToken",
-              "chatgptAccountId",
-              "type"
-            ],
-            "title": "ChatgptAuthTokensv2::LoginAccountParams",
             "type": "object"
           }
         ],
@@ -22870,6 +22875,15 @@
       },
       "ThreadCompactStartResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "turnId": {
+            "description": "Accepted compaction turn ID, also used by its lifecycle notifications. Older servers can omit it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "title": "ThreadCompactStartResponse",
         "type": "object"
       },
@@ -27783,6 +27797,59 @@
           "sourceSnapshot"
         ],
         "type": "object"
+      },
+      "TurnStartCancelParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "requestId": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/RequestId"
+              }
+            ],
+            "description": "The same connection's original turn/start JSON-RPC ID, including its type. Do not recycle the ID until the cancellation exchange has also settled."
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId",
+          "threadId"
+        ],
+        "title": "TurnStartCancelParams",
+        "type": "object"
+      },
+      "TurnStartCancelResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "status": {
+            "$ref": "#/definitions/v2/TurnStartCancelStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "TurnStartCancelResponse",
+        "type": "object"
+      },
+      "TurnStartCancelStatus": {
+        "oneOf": [
+          {
+            "description": "The targeted request lost the dispatch claim and cannot start a turn.",
+            "enum": [
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "No cancellable owner matched. This can also mean dispatch won the race; use the original request's result to learn the exact turn ID, if any.",
+            "enum": [
+              "notMatched"
+            ],
+            "type": "string"
+          }
+        ]
       },
       "TurnStartParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",

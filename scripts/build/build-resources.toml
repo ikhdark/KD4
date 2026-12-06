@@ -1,0 +1,17 @@
+# Defaults for the one Windows build-admission pool that KD4, KDR and KDA
+# builds share. This is the only copy: each repo's
+# scripts/build/cargo_resources.py and kdr-native/resources.rs
+# read it. CODEX_CARGO_BUILD_<NAME> still overrides a value for one run.
+# MAX_COLD defaults to MAX_ACTIVE. Keep it a flat list of integers.
+#
+# Sized from 208 receipts on the 32-thread, 64 GiB host (2026-12-04): peak commit
+# was about 4 GiB plus 0.12-0.19 GiB per Cargo job, cold or warm, and builds
+# averaged 0.7 processors because most of a `cargo test` lease is test time.
+# Admission measures live memory, so MAX_ACTIVE only backstops it.
+MAX_ACTIVE = 10
+CPU_PERCENT = 100
+MEMORY_PER_JOB_MIB = 256
+COLD_BASE_MIB = 4096
+WARM_BASE_MIB = 2048
+PHYSICAL_RESERVE_MIB = 2048
+COMMIT_RESERVE_MIB = 2048

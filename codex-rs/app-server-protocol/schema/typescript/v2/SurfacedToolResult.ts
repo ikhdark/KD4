@@ -5,7 +5,7 @@ import type { JsonValue } from "../serde_json/JsonValue";
 
 /**
  * Authoritative typed tool result surfaced as the terminal result of a turn.
- * `canonical_message`, when present, is owner-authored and may be copied
+ * `canonicalMessage`, when present, is owner-authored and may be copied
  * unchanged into legacy last-message consumers. `value` is never rendered into
  * synthetic assistant prose by the host.
  */

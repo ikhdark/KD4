@@ -596,21 +596,9 @@ impl Session {
         input: Vec<TurnInput>,
         task: T,
     ) {
-        let Ok(task_start_permit) = self.task_start_gate.acquire().await else {
-            unreachable!("session-owned task-start semaphore is never closed");
-        };
-        self.abort_all_tasks(TurnAbortReason::Replaced).await;
-        self.clear_connector_selection().await;
         let turn_id = turn_context.sub_id.clone();
         if let Err(error) = self
-            .start_task_locked(
-                &task_start_permit,
-                /*reservation*/ None,
-                turn_context,
-                input,
-                task,
-                /*pending_work_start*/ false,
-            )
+            .spawn_replacing_task(turn_context, input, task, /*manual_compact*/ None)
             .await
         {
             // The execution guard reports its own protocol error. Record
@@ -619,6 +607,35 @@ impl Session {
         }
     }
 
+
+    pub(crate) async fn spawn_replacing_task<T: SessionTask>(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        task: T,
+        manual_compact: Option<&crate::session::ManualCompactAdmission>,
+    ) -> CodexResult<()> {
+        let Ok(task_start_permit) = self.task_start_gate.acquire().await else {
+            unreachable!("session-owned task-start semaphore is never closed");
+        };
+        // Claim the compaction before the first irreversible replacement effect.
+        // Stop either revokes a queued compaction or joins this dispatch under
+        // the task-start gate and targets exactly the installed turn.
+        if manual_compact.is_some_and(|admission| !admission.install()) {
+            return Err(CodexErr::TurnAborted);
+        }
+        self.abort_all_tasks(TurnAbortReason::Replaced).await;
+        self.clear_connector_selection().await;
+        self.start_task_locked(
+            &task_start_permit,
+            /*reservation*/ None,
+            turn_context,
+            input,
+            task,
+            /*pending_work_start*/ false,
+        )
+        .await
+    }
 
     pub(crate) async fn start_task_with_admission<T: SessionTask>(
         self: &Arc<Self>,
@@ -1202,7 +1219,7 @@ impl Session {
                 Vec::new(),
                 RegularTask::new(),
                 /*pending_work_start*/ true,
-            )
+                )
             .await;
         startup_guard.disarm();
         if matches!(result, Err(CodexErr::AgentLimitReached { .. })) {
@@ -2745,14 +2762,8 @@ impl Session {
         };
     }
 
-    pub(crate) async fn close_unified_exec_processes(&self) {
-        if let Err(error) = self.services
-            .unified_exec_manager
-            .terminate_all_processes()
-            .await
-        {
-            tracing::warn!(%error, "background process cleanup remains unconfirmed");
-        }
+    pub(crate) async fn close_unified_exec_processes(&self) -> Result<(), String> {
+        self.services.unified_exec_manager.terminate_all_processes().await
     }
 
     pub(crate) async fn list_background_terminals(&self) -> Vec<BackgroundTerminalInfo> {

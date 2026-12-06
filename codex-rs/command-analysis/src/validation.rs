@@ -120,10 +120,12 @@ impl RepositoryRunnerCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !entries.contains_key(&key) && entries.len() >= 64 {
                 // Never evict an in-flight key: its waiters must coalesce.
-                entries.retain(|_, slot| std::sync::Arc::strong_count(slot) > 1);
-                if entries.len() >= 64 {
+                let Some(idle) = entries.iter().find_map(|(key, slot)| {
+                    (std::sync::Arc::strong_count(slot) == 1).then(|| key.clone())
+                }) else {
                     return CachedRepositoryRunners::default();
-                }
+                };
+                entries.remove(&idle);
             }
             std::sync::Arc::clone(entries.entry(key.clone()).or_default())
         };
@@ -667,6 +669,19 @@ pub async fn analyze_validation_policy_with_shell(
     .await
 }
 
+/// Check a direct process owner's final argv before reserving or spawning it.
+/// Process observation and permission checks remain the caller's responsibility.
+pub async fn full_dot_five_argv_refusal(
+    command: &[String],
+    cwd: Option<&std::path::Path>,
+) -> Result<Option<&'static str>, tokio::task::JoinError> {
+    let Some((program, args)) = command.split_first() else { return Ok(None); };
+    let invocation = CommandInvocation::Argv { program: program.clone(), args: args.to_vec() };
+    analyze_validation_policy_with_shell(&invocation, None, cwd)
+        .await
+        .map(|(class, _)| class.full_dot_five_refusal())
+}
+
 pub fn classify_validation_policy(
     invocation: &CommandInvocation,
 ) -> ValidationPolicyClassification {
@@ -993,7 +1008,53 @@ fn canonical_cargo_source_selection(command: &[String]) -> Option<Vec<String>> {
     )
 }
 
+#[cfg(test)]
+mod audit_observation_policy_tests {
+    use super::*;
 
+    #[test]
+    fn runner_cache_evicts_only_one_idle_entry_at_capacity() {
+        let cache = RepositoryRunnerCache::default();
+        let root = std::path::Path::new("checkout");
+        for index in 0..64 {
+            cache.get_or_load(root, &index.to_string(), || {
+                Some(CachedRepositoryRunners::default())
+            });
+        }
 
+        let in_flight = {
+            let entries = cache.entries.lock().expect("runner cache");
+            std::sync::Arc::clone(&entries[&(root.to_path_buf(), "0".to_owned())])
+        };
+        cache.get_or_load(root, "new", || Some(CachedRepositoryRunners::default()));
+        let entries = cache.entries.lock().expect("runner cache");
+        assert_eq!(entries.len(), 64);
+        assert!(entries.contains_key(&(root.to_path_buf(), "new".to_owned())));
+        assert!(std::sync::Arc::ptr_eq(
+            &entries[&(root.to_path_buf(), "0".to_owned())],
+            &in_flight
+        ));
+    }
 
-
+    #[test]
+    fn runner_cache_does_not_evict_when_every_entry_is_in_use() {
+        let cache = RepositoryRunnerCache::default();
+        let root = std::path::Path::new("checkout");
+        for index in 0..64 {
+            cache.get_or_load(root, &index.to_string(), || {
+                Some(CachedRepositoryRunners::default())
+            });
+        }
+        let _in_flight = cache
+            .entries
+            .lock()
+            .expect("runner cache")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        cache.get_or_load(root, "new", || panic!("all slots are in use"));
+        let entries = cache.entries.lock().expect("runner cache");
+        assert_eq!(entries.len(), 64);
+        assert!(!entries.contains_key(&(root.to_path_buf(), "new".to_owned())));
+    }
+}

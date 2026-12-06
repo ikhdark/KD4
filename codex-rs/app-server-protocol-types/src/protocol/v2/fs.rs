@@ -209,15 +209,15 @@ pub struct FsReadDirectoryParams {
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
-    /// Set to an object (including `{}`) to opt into lexicographic pages.
-    /// Omit or set to null for a non-paged listing; exceeding the response budget returns an error.
+    /// Options for a lexicographic page. Omit or set to null for a complete
+    /// bounded listing; the server returns an error if that listing cannot fit.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub pagination: Option<FsReadDirectoryPageParams>,
 }
 
-/// Options for one opt-in directory page.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+/// Options for one directory page.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsReadDirectoryPageParams {
@@ -271,10 +271,10 @@ fn directory_child_name_schema(generator: &mut SchemaGenerator) -> Schema {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadDirectoryResponse {
-    /// Direct child entries in the requested directory.
+    /// Direct child entries in the requested listing or lexicographic page.
     #[schemars(length(max = "FsReadDirectoryResponse::MAX_ENTRIES"))]
     pub entries: Vec<FsReadDirectoryEntry>,
-    /// Present only when the server applied opt-in pagination.
+    /// Present for page requests; an empty object indicates the last page.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pagination: Option<FsReadDirectoryPageInfo>,

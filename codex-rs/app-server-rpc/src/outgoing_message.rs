@@ -316,6 +316,7 @@ struct ActiveConnection {
     outstanding_bytes: Arc<tokio::sync::Semaphore>,
     initialized: Arc<AtomicBool>,
     supports_openai_form_elicitation: bool,
+    experimental_api_enabled: bool,
     file_change_effects: bool,
     remote_control: bool,
     delivery_failure: Arc<CancellationToken>,
@@ -324,6 +325,7 @@ struct ActiveConnection {
 #[derive(Clone)]
 struct DeliveryRoute {
     initialized: Arc<AtomicBool>,
+    experimental_api_enabled: bool,
     failed: Arc<CancellationToken>,
     remote_control: bool,
 }
@@ -346,6 +348,7 @@ impl ActiveConnection {
     fn delivery_route(&self) -> DeliveryRoute {
         DeliveryRoute {
             initialized: Arc::clone(&self.initialized),
+            experimental_api_enabled: self.experimental_api_enabled,
             failed: Arc::clone(&self.delivery_failure),
             remote_control: self.remote_control,
         }
@@ -1331,6 +1334,7 @@ impl OutgoingMessageSender {
                 outstanding_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
                 initialized,
                 supports_openai_form_elicitation: false,
+                experimental_api_enabled: false,
                 file_change_effects: false,
                 remote_control: matches!(
                     origin,
@@ -1341,23 +1345,17 @@ impl OutgoingMessageSender {
         );
     }
 
-    pub async fn set_connection_openai_form_elicitation(
+    pub async fn set_connection_capabilities(
         &self,
         connection_id: ConnectionId,
-        supported: bool,
+        experimental_api_enabled: bool,
+        supports_openai_form_elicitation: bool,
+        file_change_effects: bool,
     ) {
         if let Some(connection) = self.active_connections.lock().await.get_mut(&connection_id) {
-            connection.supports_openai_form_elicitation = supported;
-        }
-    }
-
-    pub async fn set_connection_file_change_effects(
-        &self,
-        connection_id: ConnectionId,
-        requested: bool,
-    ) {
-        if let Some(connection) = self.active_connections.lock().await.get_mut(&connection_id) {
-            connection.file_change_effects = requested;
+            connection.experimental_api_enabled = experimental_api_enabled;
+            connection.supports_openai_form_elicitation = supports_openai_form_elicitation;
+            connection.file_change_effects = file_change_effects;
         }
     }
 
@@ -2387,7 +2385,10 @@ impl OutgoingMessageSender {
         let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let response = ClientResponsePayload::from(response);
         let serialization_start = Self::resume_serialization_start(true);
-        let serialized = response.into_jsonrpc_parts_and_payload(request_id.request_id.clone());
+        let serialized = response.into_projected_jsonrpc_parts(
+            request_id.request_id.clone(),
+            route.experimental_api_enabled,
+        );
         let serialization_timing = serialization_start.map(|start| (start, codex_protocol::timing::process_monotonic_ns(), serialized.is_ok()));
         let (id, result, analytics_response) = match serialized {
             Ok(parts) => parts,
@@ -2636,7 +2637,10 @@ impl OutgoingMessageSender {
         let retryable_history_page = matches!(&response, ClientResponsePayload::ThreadTurnsList(_));
         let resume_response = matches!(&response, ClientResponsePayload::ThreadResume(_));
         let serialization_start = Self::resume_serialization_start(resume_response);
-        let serialized = response.into_jsonrpc_parts_and_payload(request_id.request_id.clone());
+        let serialized = response.into_projected_jsonrpc_parts(
+            request_id.request_id.clone(),
+            route.experimental_api_enabled,
+        );
         let serialization_timing = serialization_start.map(|start| (start, codex_protocol::timing::process_monotonic_ns(), serialized.is_ok()));
         let serialized_response = serialized.map(|(id, result, response)| {
             if let Some(response) = response {

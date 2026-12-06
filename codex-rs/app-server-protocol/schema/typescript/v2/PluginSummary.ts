@@ -11,7 +11,8 @@ import type { PluginSource } from "./PluginSource";
 
 export type PluginSummary = { id: string,
 /**
- * Backend remote plugin identifier when available.
+ * Backend identifier for remote actions; always present for remote catalog entries.
+ * The configuration key in `id` is not a substitute.
  */
 remotePluginId: string | null,
 /**

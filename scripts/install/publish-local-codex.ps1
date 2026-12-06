@@ -1833,7 +1833,7 @@ function Invoke-ForkFrontendPublish {
     # Never copy app.asar here or close the fork to bypass its running-app guard.
     $arguments = @("-B", (Join-Path $ForkRoot "patches\deployment.py"), "publish")
     if ($DryRun) { $arguments += "--dry-run" }
-    $releaseRuntime = Join-Path $PSScriptRoot "..\..\..\KDR\tools\frontend_release.py"
+    $releaseRuntime = Join-Path $PSScriptRoot "..\..\..\KDR\frontend\scripts\frontend_release.py"
     $previousReleaseRuntime = $env:KDR_FRONTEND_RELEASE_RUNTIME
     try {
         if ([string]::IsNullOrEmpty($previousReleaseRuntime) -and (Test-Path -LiteralPath $releaseRuntime -PathType Leaf)) {

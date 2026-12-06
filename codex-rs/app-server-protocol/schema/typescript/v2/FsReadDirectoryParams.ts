@@ -13,7 +13,7 @@ export type FsReadDirectoryParams = {
  */
 path: AbsolutePathBuf,
 /**
- * Set to an object (including `{}`) to opt into lexicographic pages.
- * Omit or set to null for a non-paged listing; exceeding the response budget returns an error.
+ * Options for a lexicographic page. Omit or set to null for a complete
+ * bounded listing; the server returns an error if that listing cannot fit.
  */
 pagination?: FsReadDirectoryPageParams | null, };

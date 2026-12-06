@@ -21,7 +21,6 @@ use crate::diagnostics::config_error_from_toml;
 use crate::diagnostics::deserialize_layered_config;
 use crate::diagnostics::io_error_from_config_error;
 use crate::merge::is_multi_agent_v2_feature_path;
-use crate::merge::merge_toml_values;
 use crate::overrides::build_cli_overrides_layer;
 use crate::project_root_markers::default_project_root_markers;
 use crate::project_root_markers::project_root_markers_from_config;
@@ -330,7 +329,7 @@ pub async fn load_config_layers_state(
             let mut merged_so_far = TomlValue::Table(toml::map::Map::new());
             let discovery_layers = || layers.iter().chain(cli_layer.iter()).chain(managed_layer.iter());
             for layer in discovery_layers().filter(|layer| !layer.is_disabled()) {
-                merge_toml_values(&mut merged_so_far, &layer.config);
+                merge_project_discovery_layer(&mut merged_so_far, &layer.config);
             }
 
             let project_root_markers = project_root_markers_from_config(&merged_so_far)
@@ -1618,6 +1617,20 @@ async fn cached_discovery_metadata(
     Ok(metadata)
 }
 
+// Discovery needs only these top-level values; full layers are retained for the final config.
+fn merge_project_discovery_layer(base: &mut TomlValue, layer: &TomlValue) {
+    let discovery = match layer {
+        TomlValue::Table(table) => TomlValue::Table(
+            ["project_root_markers", "projects"]
+                .into_iter()
+                .filter_map(|key| table.get(key).map(|value| (key.to_owned(), value.clone())))
+                .collect(),
+        ),
+        value => value.clone(),
+    };
+    crate::merge::merge_owned_toml_values(base, discovery);
+}
+
 async fn discovery_metadata(
     fs: &dyn ExecutorFileSystem,
     path: &AbsolutePathBuf,
@@ -1945,3 +1958,28 @@ struct LegacyManagedConfigToml {
     sandbox_mode: Option<SandboxMode>,
 }
 
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn project_discovery_merge_preserves_structural_precedence() {
+        let mut entries = Vec::new();
+        for source in [
+            "project_root_markers=['first']\nprojects.one.trust_level='trusted'",
+            "project_root_markers=['bad', 1]\nprojects.two.trust_level='untrusted'",
+            "project_root_markers=false\nprojects=[]",
+            "project_root_markers=['last']\nprojects.three.trust_level='trusted'",
+        ] {
+            entries.push(toml::from_str::<toml::Value>(source).unwrap());
+        }
+        let mut discovery = toml::Value::Table(toml::map::Map::new());
+        let mut full = discovery.clone();
+        for entry in &entries {
+            super::merge_project_discovery_layer(&mut discovery, entry);
+            crate::merge::merge_toml_values(&mut full, entry);
+            for key in ["projects", "project_root_markers"] {
+                assert_eq!(discovery.get(key), full.get(key));
+            }
+        }
+    }
+}

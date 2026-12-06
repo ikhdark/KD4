@@ -7,6 +7,7 @@ import type { ToolExecutionId } from "../ToolExecutionId";
 import type { ToolLifecycleTimerWait } from "../ToolLifecycleTimerWait";
 import type { TurnTimingToolLifecycleEvent } from "../TurnTimingToolLifecycleEvent";
 import type { TurnTimingToolCallSource } from "./TurnTimingToolCallSource";
+import type { TurnTimingToolDurationsNs } from "./TurnTimingToolDurationsNs";
 
 /**
  * Relay and persistence lifecycle for one model-issued or nested tool call.
@@ -16,7 +17,11 @@ import type { TurnTimingToolCallSource } from "./TurnTimingToolCallSource";
  * arguments, output, or paths are persisted; nested identifiers are opaque
  * correlation keys only.
  */
-export type TurnTimingToolCall = { callId: string,
+export type TurnTimingToolCall = { callId: string, durationNs: TurnTimingToolDurationsNs,
+/**
+ * Non-coalescible timer-wait rows omitted from this tool's ledger.
+ */
+timerWaitsOmittedCount: number,
 /**
  * Model-visible outer tool call that owns this nested call, when any.
  */

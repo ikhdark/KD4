@@ -224,7 +224,7 @@ cargo-fetch:
     cargo fetch
 
 release package:
-    cargo build --profile release -p {{ package }}
+    python (Join-Path $env:KD4_JUST_ROOT "scripts/common/process_owner.py") -- cargo build --profile release -p {{ package }}; exit $LASTEXITCODE
 
 [windows]
 cargo-lane lane *args:
@@ -287,7 +287,7 @@ release-lane *args:
 
 # Build the default Cargo workspace members with the release profile.
 build-for-release *args:
-    cargo build --release {args}
+    python (Join-Path $env:KD4_JUST_ROOT "scripts/common/process_owner.py") -- cargo build --release {args}; exit $LASTEXITCODE
 
 # Show duplicate crate versions in the CLI build graph.
 deps-duplicates *args:

@@ -43,7 +43,7 @@ from ._run import (
 )
 from ._sandbox import Sandbox as Sandbox, _sandbox_mode, _sandbox_policy
 from .async_client import AsyncCodexClient
-from .client import CodexClient, CodexConfig, _Operation, _params_dict
+from .client import ApprovalHandler, CodexClient, CodexConfig, _Operation, _params_dict
 from .errors import InvalidRequestError, MethodNotFoundError, TransportClosedError
 from .generated.v2_all import (
     AbsolutePathBuf,
@@ -55,10 +55,10 @@ from .generated.v2_all import (
     FsReadFileRangeResponse,
     GetAccountParams,
     GetAccountResponse,
+    InputPermissionProfile,
     LoginAccountParams,
     MessagePhase,
     ModelListResponse,
-    InputPermissionProfile,
     Personality,
     ReasoningEffort,
     ReasoningSummary,
@@ -88,6 +88,7 @@ from .generated.v2_all import (
     TurnEnvironmentParams,
     TurnInterruptResponse,
     TurnItemsView,
+    TurnsPage,
     TurnStartParams,
     TurnStatus,
     TurnSteerResponse,
@@ -216,8 +217,11 @@ class Codex:
     context manager so resources are closed promptly.
     """
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._client = CodexClient(config=config)
+    def __init__(
+        self, config: CodexConfig | None = None, *, approval_handler: ApprovalHandler | None = None
+    ) -> None:
+        """Use an optional synchronous server-request handler; defaults fail closed."""
+        self._client = CodexClient(config=config, approval_handler=approval_handler)
         try:
             self._client.start()
             self._init = validate_initialize_metadata(
@@ -404,7 +408,7 @@ class Codex:
         sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
     ) -> Thread:
-        """Resume an existing conversation thread by ID."""
+        """Resume a thread and attach any requested page as ``initial_turns_page``."""
         approval_policy = _approval_mode_override_settings(approval_mode)
         params = ThreadResumeParams(
             thread_id=thread_id,
@@ -426,13 +430,15 @@ class Codex:
             sandbox=_sandbox_mode(sandbox),
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
         )
-        # This facade returns a handle, not history. Keep the low-level API's
-        # full response and the nonexperimental wire contract unchanged.
+        # Default to a lightweight resume without overriding explicit caller choices.
+        # Keep the low-level API's full response and the nonexperimental default.
         resume_params: ThreadResumeParams | JsonObject = params
-        if self._client.config.experimental_api:
+        if exclude_turns is None and self._client.config.experimental_api:
             resume_params = {**_params_dict(params), "excludeTurns": True}
         resumed = self._client.thread_resume(thread_id, resume_params)
-        return Thread(self._client, resumed.thread.id)
+        return Thread(
+            self._client, resumed.thread.id, initial_turns_page=resumed.initial_turns_page
+        )
 
     def thread_fork(
         self,
@@ -505,8 +511,11 @@ class AsyncCodex:
     or first awaited API use.
     """
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
-        self._client = AsyncCodexClient(config=config)
+    def __init__(
+        self, config: CodexConfig | None = None, *, approval_handler: ApprovalHandler | None = None
+    ) -> None:
+        """Use an optional synchronous server-request handler; defaults fail closed."""
+        self._client = AsyncCodexClient(config=config, approval_handler=approval_handler)
         self._init: InitializeResponse | None = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -721,7 +730,7 @@ class AsyncCodex:
         sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
     ) -> AsyncThread:
-        """Resume an existing conversation thread by ID."""
+        """Resume a thread and attach any requested page as ``initial_turns_page``."""
         await self._ensure_initialized()
         approval_policy = _approval_mode_override_settings(approval_mode)
         params = ThreadResumeParams(
@@ -746,10 +755,10 @@ class AsyncCodex:
         )
         # Match the sync facade without changing the low-level response API.
         resume_params: ThreadResumeParams | JsonObject = params
-        if self._client._sync.config.experimental_api:
+        if exclude_turns is None and self._client._sync.config.experimental_api:
             resume_params = {**_params_dict(params), "excludeTurns": True}
         resumed = await self._client.thread_resume(thread_id, resume_params)
-        return AsyncThread(self, resumed.thread.id)
+        return AsyncThread(self, resumed.thread.id, initial_turns_page=resumed.initial_turns_page)
 
     async def thread_fork(
         self,
@@ -823,6 +832,9 @@ class Thread:
 
     _client: CodexClient
     id: str
+    initial_turns_page: TurnsPage | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     def fork(self, *, last_turn_id: str | None = None, ephemeral: bool | None = None) -> Thread:
         """Fork this history for isolated work without changing its instruction scope."""
@@ -931,7 +943,8 @@ class Thread:
         return self._client.thread_set_name(self.id, name)
 
     def compact(self) -> ThreadCompactStartResponse:
-        return self._client.thread_compact(self.id)
+        """Start compaction without retaining the acknowledged turn's events."""
+        return self._client._thread_compact_unobserved(self.id)
 
 
 @dataclass(slots=True)
@@ -940,6 +953,9 @@ class AsyncThread:
 
     _codex: AsyncCodex
     id: str
+    initial_turns_page: TurnsPage | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     async def fork(
         self, *, last_turn_id: str | None = None, ephemeral: bool | None = None
@@ -1060,8 +1076,9 @@ class AsyncThread:
         return await self._codex._client.thread_set_name(self.id, name)
 
     async def compact(self) -> ThreadCompactStartResponse:
+        """Start compaction without retaining the acknowledged turn's events."""
         await self._codex._ensure_initialized()
-        return await self._codex._client.thread_compact(self.id)
+        return await self._codex._client._thread_compact_unobserved(self.id)
 
 
 @dataclass(slots=True)

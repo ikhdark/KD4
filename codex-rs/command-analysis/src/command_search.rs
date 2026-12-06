@@ -456,11 +456,15 @@ fn nearest_existing_paths_with_budget(
     }
     let within_cwd = missing.starts_with(cwd);
     let mut climbs = 0;
+    let mut completed_subtrees = [None; MAX_SUGGESTION_CLIMBS];
     while let Some(directory) = base {
         if budget.check().is_err() {
             break;
         }
-        let mut candidates = suggestion_candidates(directory, &name, &stem, budget);
+        let SuggestionScan {
+            mut candidates,
+            complete,
+        } = suggestion_candidates(directory, &name, &stem, &completed_subtrees, budget);
         if !candidates.is_empty() {
             candidates.sort();
             return candidates
@@ -472,10 +476,20 @@ fn nearest_existing_paths_with_budget(
         if climbs == MAX_SUGGESTION_CLIMBS || (within_cwd && directory == cwd) {
             break;
         }
+        if complete {
+            // A later climb has less depth below this root. Its parent still
+            // scores the root entry before considering whether to descend.
+            completed_subtrees[climbs] = Some(directory);
+        }
         climbs += 1;
         base = directory.parent();
     }
     Vec::new()
+}
+
+struct SuggestionScan {
+    candidates: Vec<(std::cmp::Reverse<u8>, usize, usize, PathBuf)>,
+    complete: bool,
 }
 
 /// Breadth-first so a bounded walk covers the nearest levels first; ranked by
@@ -484,33 +498,50 @@ fn suggestion_candidates(
     base: &Path,
     name: &str,
     stem: &str,
+    completed_subtrees: &[Option<&Path>],
     budget: &mut SearchDiagnosticBudget,
-) -> Vec<(std::cmp::Reverse<u8>, usize, usize, PathBuf)> {
+) -> SuggestionScan {
     let mut candidates = Vec::new();
+    let mut complete = true;
     let mut pending = std::collections::VecDeque::from([(base.to_path_buf(), 1)]);
-    while let Some((directory, depth)) = pending.pop_front() {
+    'walk: while let Some((directory, depth)) = pending.pop_front() {
+        // Use exact path equality, not case folding: Windows directories may
+        // be case-sensitive, and an alias is not proof of an earlier scan.
+        if completed_subtrees.contains(&Some(directory.as_path())) {
+            continue;
+        }
         if budget.check().is_err() {
+            complete = false;
             break;
         }
         let Ok(mut entries) = std::fs::read_dir(&directory) else {
+            complete = false;
             continue;
         };
         // Charge before advancing the iterator. Sorting an unbounded read_dir
         // first defeats the advisory budget on very large directories.
         loop {
             if budget.check().is_err() {
-                return candidates;
+                complete = false;
+                break 'walk;
             }
             let Some(entry) = entries.next() else {
                 break;
             };
             let Ok(entry) = entry else {
+                complete = false;
                 continue;
             };
             let Some(entry_name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
                 continue;
             };
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let is_dir = match entry.file_type() {
+                Ok(kind) => kind.is_dir(),
+                Err(_) => {
+                    complete = false;
+                    false
+                }
+            };
             if let Some(score) = suggestion_score(&entry_name, is_dir, name, stem) {
                 candidates.push((
                     std::cmp::Reverse(score),
@@ -527,7 +558,10 @@ fn suggestion_candidates(
             }
         }
     }
-    candidates
+    SuggestionScan {
+        candidates,
+        complete,
+    }
 }
 
 /// Exact names first, then the same stem (`code_mode.rs` -> `code_mode/`),
@@ -765,5 +799,98 @@ impl<'a> RgArgumentRoles<'a> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod audit_command_tests {
+    use super::*;
 
+    /// Isolated directories; never follow a pre-existing name as a fixture.
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
+    impl TempDir {
+        pub(crate) fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            loop {
+                let order = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!("command-audit-{}-{order}", std::process::id()));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create disposable fixture: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn missing_path_climb_skips_only_an_exhaustively_scanned_empty_subtree() {
+        let fixture = TempDir::new();
+        let outer = fixture.0.join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).expect("fixture directory");
+        for i in 0..16 {
+            std::fs::write(inner.join(format!("unrelated-{i}.txt")), []).expect("fixture file");
+        }
+        let requested = inner.join("requested_symbol.rs");
+        let sibling = outer.join("requested_symbol.rs");
+        std::fs::write(&sibling, []).expect("fixture sibling");
+        let budget = || SearchDiagnosticBudget {
+            remaining: 128,
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            cancellation: CancellationToken::new(),
+        };
+        let mut climbed = budget();
+        assert_eq!(
+            nearest_existing_paths_with_budget(&requested, &fixture.0, &mut climbed),
+            [sibling]
+        );
+        assert!(128 - climbed.remaining <= 30, "rescanned the 16-entry subtree");
+
+        std::fs::write(&requested, []).expect("nearer candidate");
+        let mut near = budget();
+        assert_eq!(
+            nearest_existing_paths_with_budget(&requested, &fixture.0, &mut near),
+            [requested.clone()]
+        );
+        let mut canceled = budget();
+        canceled.cancellation.cancel();
+        assert!(nearest_existing_paths_with_budget(&requested, &fixture.0, &mut canceled).is_empty());
+    }
+
+    #[test]
+    fn incomplete_or_differently_spelled_subtree_is_not_reused() {
+        let fixture = TempDir::new();
+        let lower = fixture.0.join("inner");
+        let upper = fixture.0.join("INNER");
+        let expected = lower.join("needle.rs");
+        std::fs::create_dir(&lower).expect("fixture directory");
+        std::fs::write(&expected, []).expect("fixture file");
+        let budget = || SearchDiagnosticBudget {
+            remaining: 128,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: CancellationToken::new(),
+        };
+        let candidates = suggestion_candidates(
+            &fixture.0, "needle.rs", "needle", &[Some(&upper)], &mut budget(),
+        );
+        assert!(candidates.complete);
+        assert_eq!(candidates.candidates[0].3, expected);
+
+        let incomplete = suggestion_candidates(
+            &fixture.0.join("missing"), "needle.rs", "needle", &[], &mut budget(),
+        );
+        assert!(!incomplete.complete);
+        assert!(incomplete.candidates.is_empty());
+
+        let mut spent = budget();
+        spent.remaining = 1;
+        let interrupted = suggestion_candidates(&fixture.0, "needle.rs", "needle", &[], &mut spent);
+        assert!(!interrupted.complete);
+        assert!(interrupted.candidates.is_empty());
+    }
+}

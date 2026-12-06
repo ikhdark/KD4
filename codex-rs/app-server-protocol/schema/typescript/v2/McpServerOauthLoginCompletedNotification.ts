@@ -6,4 +6,8 @@ export type McpServerOauthLoginCompletedNotification = { name: string,
 /**
  * Matches the explicit login response; automatic plugin login has no request ID.
  */
-loginId?: string, threadId: string | null, success: boolean, error?: string, };
+loginId?: string, threadId: string | null, success: boolean,
+/**
+ * Diagnostic for this attempt's failure; omitted on success.
+ */
+error?: string, };

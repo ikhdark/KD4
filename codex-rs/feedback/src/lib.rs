@@ -412,6 +412,14 @@ pub struct FeedbackSnapshot {
     pub thread_id: String,
 }
 
+/// Bounded counts from collection before envelope attachment reads begin.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FeedbackCollectionOmissions {
+    pub subtree_unavailable: bool,
+    pub unselected_threads: usize,
+    pub unresolved_rollouts: usize,
+}
+
 pub struct FeedbackAttachmentPath {
     pub path: PathBuf,
     /// A selected rollout, rather than an arbitrary user-supplied log. Hydrate
@@ -549,13 +557,26 @@ impl FeedbackSnapshot {
         options: FeedbackUploadOptions<'_>,
         unexamined_candidates: usize,
     ) -> Result<()> {
+        self.upload_feedback_with_collection_omissions(
+            options,
+            unexamined_candidates,
+            FeedbackCollectionOmissions::default(),
+        )
+    }
+
+    pub fn upload_feedback_with_collection_omissions(
+        &self,
+        options: FeedbackUploadOptions<'_>,
+        unexamined_candidates: usize,
+        collection_omissions: FeedbackCollectionOmissions,
+    ) -> Result<()> {
         let dsn: Dsn = SENTRY_DSN
             .parse()
             .map_err(|e| anyhow!("invalid DSN: {e}"))?;
         let client = BlockingHttpClientBuilder::new()
             .build_with_transport_default_proxy()
             .map_err(|err| anyhow!("failed to build feedback upload client: {err}"))?;
-        let body = self.encode_envelope(options, unexamined_candidates)?;
+        let body = self.encode_envelope(options, unexamined_candidates, collection_omissions)?;
         let deadline = upload_deadline(body.len());
         send_envelope(&client, &dsn, body, deadline)
     }
@@ -564,6 +585,7 @@ impl FeedbackSnapshot {
         &self,
         options: FeedbackUploadOptions<'_>,
         unexamined_candidates: usize,
+        collection_omissions: FeedbackCollectionOmissions,
     ) -> Result<Vec<u8>> {
         use sentry::protocol::Envelope;
         use sentry::protocol::EnvelopeItem;
@@ -607,6 +629,21 @@ impl FeedbackSnapshot {
                 value: Some(bounded_str(r, MAX_FEEDBACK_REASON_BYTES).to_owned()),
                 ..Default::default()
             }]);
+        }
+        let FeedbackCollectionOmissions {
+            subtree_unavailable,
+            unselected_threads,
+            unresolved_rollouts,
+        } = collection_omissions;
+        if options.include_logs && (subtree_unavailable || unselected_threads != 0 || unresolved_rollouts != 0) {
+            event.extra.insert(
+                "feedback_collection_omissions".to_string(),
+                serde_json::json!({
+                    "subtree_unavailable": subtree_unavailable,
+                    "unselected_threads": unselected_threads,
+                    "unresolved_rollouts": unresolved_rollouts,
+                }),
+            );
         }
         let (attachments, omitted) = self.feedback_attachment_payloads(
             options.include_logs,
@@ -1270,3 +1307,51 @@ impl Visit for FeedbackTagsVisitor {
     }
 }
 
+
+#[cfg(test)]
+mod collection_omission_tests {
+    use super::*;
+
+    #[test]
+    fn collection_omissions_survive_a_memory_log_override_without_an_upload() -> Result<()> {
+        let feedback = CodexFeedback::new();
+        let snapshot = feedback.snapshot_with_logs(None, true);
+        for include_logs in [true, false] {
+            let envelope = snapshot.encode_envelope(
+                FeedbackUploadOptions {
+                    classification: "bug",
+                    reason: None,
+                    tags: None,
+                    include_logs,
+                    extra_attachments: &[],
+                    extra_attachment_paths: &[],
+                    session_source: None,
+                    logs_override: Some(b"disposable SQLite log fixture".to_vec()),
+                },
+                0,
+                FeedbackCollectionOmissions {
+                    subtree_unavailable: true,
+                    unselected_threads: 5,
+                    unresolved_rollouts: 2,
+                },
+            )?;
+            let event: serde_json::Value = serde_json::from_slice(
+                envelope.split(|&byte| byte == b'\n').nth(2).expect("encoded event"),
+            )?;
+            let omissions = &event["extra"]["feedback_collection_omissions"];
+            if include_logs {
+                assert_eq!(
+                    omissions,
+                    &serde_json::json!({
+                        "subtree_unavailable": true,
+                        "unselected_threads": 5,
+                        "unresolved_rollouts": 2,
+                    }),
+                );
+            } else {
+                assert!(omissions.is_null());
+            }
+        }
+        Ok(())
+    }
+}

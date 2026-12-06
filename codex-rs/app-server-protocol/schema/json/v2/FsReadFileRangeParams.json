@@ -10,7 +10,7 @@
   "description": "Read a bounded byte range without transferring the rest of a file.",
   "properties": {
     "expectedRevision": {
-      "description": "Refuse a file revision different from a preceding range response.",
+      "description": "Refuse a weak metadata revision different from a preceding range response. Matching revisions do not bind the ranges to one content version.",
       "type": [
         "string",
         "null"

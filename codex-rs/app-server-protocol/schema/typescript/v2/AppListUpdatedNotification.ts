@@ -4,6 +4,9 @@
 import type { AppInfo } from "./AppInfo";
 
 /**
- * Notification emitted when the app list changes.
+ * Advisory snapshot of the global app catalog, not a page or delta.
+ * Thread-scoped lists do not emit this notification. Loading may emit
+ * intermediate snapshots, so omission alone does not establish removal.
+ * Use a completed `app/list` result to reconcile removals.
  */
 export type AppListUpdatedNotification = { data: Array<AppInfo>, };

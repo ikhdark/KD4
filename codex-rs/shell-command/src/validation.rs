@@ -300,6 +300,8 @@ pub enum ValidationPolicyClassification {
     Tooling,
     /// Test execution and full-suite runners, in any language.
     Tests,
+    /// A recognized command writes test-framework source.
+    TestCreation,
     /// Non-compilation checks, including diagnostic-only lint/format/schema checks.
     Checks,
     Restricted,
@@ -308,9 +310,19 @@ pub enum ValidationPolicyClassification {
 
 impl ValidationPolicyClassification {
     pub fn is_validation(self) -> bool {
-        matches!(self, Self::TargetedCompilation | Self::Benchmark | Self::Tooling | Self::Tests | Self::Checks | Self::Restricted)
+        matches!(self, Self::TargetedCompilation | Self::Benchmark | Self::Tooling | Self::Tests | Self::TestCreation | Self::Checks | Self::Restricted)
     }
 
+    /// Launch admission only. Neither an allowed classification nor opaque
+    /// work is evidence of verification or a substitute for permissions.
+    pub fn full_dot_five_refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Tests => Some("Full .5 prohibits test execution, including test workflows and wrappers."),
+            Self::TestCreation => Some("Full .5 prohibits creating test-framework code."),
+            Self::Checks => Some("Full .5 requires KDR for non-compilation verification. Run .\\kdr.cmd from the KDR root."),
+            _ => None,
+        }
+    }
 }
 
 fn combine_policy_classifications(
@@ -320,7 +332,7 @@ fn combine_policy_classifications(
     classifications.into_iter().reduce(|left, right| {
         // A test or check leaf decides the launch even beside opaque, benchmark
         // or tooling leaves, so it never takes the compile-only path.
-        for decisive in [Policy::Tests, Policy::Checks] {
+        for decisive in [Policy::Tests, Policy::TestCreation, Policy::Checks] {
             if left == decisive || right == decisive { return decisive; }
         }
         // A mixed launch is not compile-only, nor does it inherit a
@@ -1558,7 +1570,7 @@ fn recognize_operations(binary: &str, args: &[String]) -> (Vec<ValidationOperati
             jvm_test_operation(binary, args).into_iter().collect(),
             false,
         ),
-        "npm" | "pnpm" | "yarn" => {
+        "npm" | "pnpm" | "yarn" | "bun" => {
             let operations = node_operations(binary, args);
             // Script names describe intent, not their repository-owned bodies.
             let opaque = !operations.is_empty();
@@ -1920,7 +1932,7 @@ fn node_operations(binary: &str, args: &[String]) -> Vec<ValidationOperation> {
             .and_then(|run_offset| args.get(command_index + 3 + run_offset))
             .map_or_else(Vec::new, |selector| selector_operations(selector));
     }
-    if matches!(binary, "pnpm" | "yarn") {
+    if matches!(binary, "pnpm" | "yarn" | "bun") {
         return selector_operations(&command);
     }
     Vec::new()
@@ -2819,6 +2831,24 @@ fn policy_argv_inner(
     if binary == "just" {
         return policy_just(args, runners, depth, leaves);
     }
+    if binary == "start-process" {
+        return policy_start_process(args, depth, leaves);
+    }
+    if matches!(binary.as_str(), "invoke-expression" | "iex")
+        && let Some(script) = match args {
+            [script] => Some(script),
+            [flag, script] if flag.eq_ignore_ascii_case("-command") => Some(script),
+            _ => None,
+        }
+    {
+        let policy = policy_script(script, &[], true, depth + 1, leaves);
+        return if policy.full_dot_five_refusal().is_some() { policy } else { Policy::Opaque };
+    }
+    if matches!(binary.as_str(), "set-content" | "sc" | "add-content" | "ac" | "new-item" | "ni")
+        && powershell_writes_test_source(args)
+    {
+        return Policy::TestCreation;
+    }
     if matches!(binary.as_str(), "npx" | "bunx") {
         let mut index = 0;
         while let Some(arg) = args.get(index) {
@@ -2858,8 +2888,8 @@ fn policy_argv_inner(
         });
     }
     if is_python_launcher(&binary) {
-        let interactive_policy = |policy| {
-            if python_interactive(args) && !matches!(policy, Policy::Tests | Policy::Checks) {
+        let interactive_policy = |policy: Policy| {
+            if python_interactive(args) && policy.full_dot_five_refusal().is_none() {
                 Policy::Restricted
             } else {
                 policy
@@ -2908,15 +2938,18 @@ fn policy_argv_inner(
         return policy_kda(args);
     }
     if matches!(binary.as_str(), "kdr" | "rolloutdetect") {
-        return policy_kdr(args);
+        return policy_kdr(args, depth, leaves);
     }
     if is_python_launcher(&binary) && !python_interactive(args)
-        && let Some(policy) = policy_kdr_python(args)
+        && let Some(kdr_args) = kdr_python_args(args)
     {
-        return policy;
+        return policy_kdr(kdr_args, depth, leaves);
     }
     if matches!(binary.as_str(), "cargo-clippy" | "cargo-shear") {
         return policy_lint(args);
+    }
+    if binary.ends_with(".test") || binary.starts_with("testhost") && binary.ends_with(".dll") {
+        return Policy::Tests;
     }
     if let Some(policy) = policy_language_tool(&binary, args) {
         return policy;
@@ -2939,6 +2972,14 @@ fn policy_argv_inner(
         return Policy::ReadOnly;
     }
     let classification = classify_argv_with_runners(program, args, runners);
+    if matches!(&classification, ValidationClassification::Validation { leaves, .. }
+        if leaves.iter().any(|leaf| leaf.operation == ValidationOperation::Test && leaf.mode == ValidationExecutionMode::Listing))
+        && (pytest_args(&binary, args).is_some() || binary == "dotnet")
+    {
+        // Test collection and discovery can load project code. Help/version
+        // are handled separately above and don't load the test inventory.
+        return Policy::Checks;
+    }
     if let Some(policy) = policy_test_or_check(&classification) {
         return policy;
     }
@@ -2956,6 +2997,73 @@ fn policy_argv_inner(
         return Policy::ReadOnly;
     }
     if is_python_launcher(&binary) { Policy::Opaque } else { Policy::Unrelated }
+}
+
+fn policy_start_process(
+    args: &[String],
+    depth: usize,
+    leaves: &mut Vec<Vec<String>>,
+) -> ValidationPolicyClassification {
+    use ValidationPolicyClassification as Policy;
+    let mut program = None;
+    let mut child_args = Vec::new();
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        match arg.to_ascii_lowercase().as_str() {
+            "-filepath" => program = args.next(),
+            "-argumentlist" | "-args" => {
+                while args.peek().is_some_and(|arg| {
+                    !matches!(arg.to_ascii_lowercase().as_str(),
+                        "-wait" | "-passthru" | "-nonewwindow" | "-filepath" | "-workingdirectory")
+                }) {
+                    // The PowerShell AST flattens known literal array elements;
+                    // Start-Process also accepts one space-separated string.
+                    let Some(words) = args.next().and_then(|arg| split_deterministic_script(arg)
+                        .filter(|(parts, compound)| !compound && parts.len() == 1)
+                        .and_then(|_| shlex::split(arg))) else { return Policy::Opaque; };
+                    child_args.extend(words);
+                }
+            }
+            "-wait" | "-passthru" | "-nonewwindow" => (),
+            "-workingdirectory" => { let _ = args.next(); }
+            word if !word.starts_with('-') && program.is_none() => program = Some(arg),
+            _ => return Policy::Opaque,
+        }
+    }
+    let policy = program.map_or(Policy::Opaque, |program| {
+        policy_argv(program, &child_args, &[], depth + 1, leaves)
+    });
+    // This transport can alter execution settings. Only propagate refusals.
+    if policy.full_dot_five_refusal().is_some() { policy } else { Policy::Opaque }
+}
+
+fn powershell_writes_test_source(args: &[String]) -> bool {
+    let option = |name: &str| args.iter().position(|arg| arg.eq_ignore_ascii_case(name))
+        .and_then(|index| args.get(index + 1));
+    let path = option("-path").or_else(|| option("-literalpath")).or_else(|| {
+        args.first().filter(|arg| !arg.starts_with('-'))
+    });
+    let source = option("-value").or_else(|| match args {
+        [path, source] if !path.starts_with('-') => Some(source),
+        _ => None,
+    });
+    path.zip(source).is_some_and(|(path, source)| source_declares_test(path, source))
+}
+
+pub fn source_declares_test(path: &str, source: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+    source.lines().map(str::trim).any(|line| {
+        match extension.as_deref() {
+            Some("rs") => line.starts_with("#[test]") || line.starts_with("#[tokio::test"),
+            Some("py") => line.starts_with("def test_") || line.starts_with("async def test_") || line.starts_with("@pytest."),
+            Some("java" | "kt") => line == "@Test" || line.starts_with("@Test("),
+            Some("go") => line.starts_with("func Test"),
+            Some("js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs") => {
+                line.starts_with("test(") || line.starts_with("it(") || line.starts_with("describe(")
+            }
+            _ => false,
+        }
+    })
 }
 
 fn policy_test_or_check(classification: &ValidationClassification,
@@ -3014,12 +3122,16 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
             _ => None,
         };
     }
-    if matches!(binary, "ctest" | "mocha" | "ava" | "tap")
+    if matches!(binary, "ctest" | "mocha" | "ava" | "tap" | "invoke-pester" | "pester"
+        | "nosetests" | "nose2" | "tox" | "rspec" | "phpunit")
         || binary == "dotnet" && args.first().is_some_and(|arg| arg == "vstest")
         || binary == "java" && args.iter().any(|arg| {
                 matches!(arg.as_str(), "org.junit.runner.JUnitCore" | "org.junit.platform.console.ConsoleLauncher" | "org.testng.TestNG" | "junit.textui.TestRunner")
             })
     { return Some(Policy::Tests); }
+    if binary == "rustfmt" && has(&["--check"]) {
+        return Some(Policy::Checks);
+    }
     if matches!(binary, "mvn" | "mvnw" | "gradle" | "gradlew")
         && jvm_task_names(binary, args).any(|task| {
             if matches!(binary, "mvn" | "mvnw") {
@@ -3028,6 +3140,7 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
         })
         && matches!(execution_mode(binary, args, ValidationOperation::Test), ValidationExecutionMode::Execution | ValidationExecutionMode::Unknown)
     { return Some(Policy::Tests); }
+    if binary == "mix" && args.first().is_some_and(|arg| arg == "test") { return Some(Policy::Tests); }
     if matches!(binary, "eslint" | "jsonlint" | "ajv" | "shellcheck" | "pylint" | "mypy" | "pyright") {
         return Some(if has(&["--fix", "--write"]) { Policy::Tooling } else { Policy::Checks });
     }
@@ -3056,7 +3169,9 @@ fn policy_node(args: &[String]) -> ValidationPolicyClassification {
             "--" | "-" => break,
             // A script or eval/print expression owns the remaining arguments,
             // not the Node CLI. Preloads and package scripts are not syntax checks.
-            "-e" | "--eval" | "-p" | "--print" | "--run" => {
+            "--run" => return options.next().map_or(Policy::Opaque, |script| policy_package_script(script)),
+            flag if let Some(script) = flag.strip_prefix("--run=") => return policy_package_script(script),
+            "-e" | "--eval" | "-p" | "--print" => {
                 other_work = true;
                 break;
             }
@@ -3068,7 +3183,6 @@ fn policy_node(args: &[String]) -> ValidationPolicyClassification {
                 let _ = options.next();
             }
             flag if flag.starts_with("--eval=") || flag.starts_with("--print=")
-                || flag.starts_with("--run=")
                 || flag.starts_with("-e") && !flag.starts_with("--")
                 || flag.starts_with("-p") && !flag.starts_with("--") => {
                 other_work = true;
@@ -3082,6 +3196,18 @@ fn policy_node(args: &[String]) -> ValidationPolicyClassification {
         if other_work { Policy::Restricted } else { Policy::TargetedCompilation }
     } else {
         Policy::Unrelated
+    }
+}
+
+fn policy_package_script(script: &str) -> ValidationPolicyClassification {
+    use ValidationPolicyClassification as Policy;
+    let operations = selector_operations(script);
+    if operations.contains(&ValidationOperation::Test) || operations.contains(&ValidationOperation::Fuzz) {
+        Policy::Tests
+    } else if operations.contains(&ValidationOperation::Check) || operations.contains(&ValidationOperation::Lint) {
+        Policy::Checks
+    } else {
+        Policy::Opaque
     }
 }
 
@@ -3120,7 +3246,15 @@ fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
     if matches!(&classification, ValidationClassification::Validation { leaves, .. }
         if !leaves.is_empty() && leaves.iter().all(|leaf| leaf.mode == ValidationExecutionMode::Listing))
     {
-        return Policy::ReadOnly;
+        let tail = &args[index + 1..];
+        let separator = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
+        let cargo_flags = option_flags(&tail[..separator], CARGO_VALUE_OPTIONS);
+        if cargo_flags.iter().any(|flag| matches!(*flag, "--help" | "-h" | "--version")) {
+            return Policy::ReadOnly;
+        }
+        // A nextest inventory or libtest harness is a process workload, not
+        // Cargo's argument help. Do not run it as local verification.
+        return Policy::Checks;
     }
     match args[index].as_str() {
         "check" | "c" | "bench" => {
@@ -3186,13 +3320,27 @@ fn policy_lint(args: &[String]) -> ValidationPolicyClassification {
     }
 }
 
-fn policy_kdr(args: &[String]) -> ValidationPolicyClassification {
+fn policy_kdr(args: &[String], depth: usize, leaves: &mut Vec<Vec<String>>) -> ValidationPolicyClassification {
+    use ValidationPolicyClassification as Policy;
     if args.iter().take_while(|arg| arg.as_str() != "--")
         .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version"))
-    { ValidationPolicyClassification::ReadOnly } else { ValidationPolicyClassification::Tooling }
+    {
+        return Policy::ReadOnly;
+    }
+    // KDR is the verification owner, but its managed Cargo entrypoint is a
+    // transport. It must not turn an arbitrary test child into KDR verification.
+    if let [command, lane_command, tail @ ..] = args
+        && command == "managed-cargo" && lane_command == "run-lane"
+        && let Some((program, args)) = tail.iter().position(|arg| arg == "--")
+            .and_then(|index| tail[index + 1..].split_first())
+    {
+        let policy = policy_argv(program, args, &[], depth + 1, leaves);
+        if matches!(policy, Policy::Tests | Policy::TestCreation) { return policy; }
+    }
+    Policy::Tooling
 }
 
-fn policy_kdr_python(args: &[String]) -> Option<ValidationPolicyClassification> {
+fn kdr_python_args(args: &[String]) -> Option<&[String]> {
     // Use the actual interpreter operand, not a later argument or -c payload.
     let tail = if let Some((module, tail)) = python_module(args) {
         matches!(module, "kdr" | "rolloutdetect"
@@ -3207,7 +3355,7 @@ fn policy_kdr_python(args: &[String]) -> Option<ValidationPolicyClassification> 
                 script == *path || script.strip_suffix(*path).is_some_and(|prefix| prefix.ends_with('/'))
             }).then_some(&args[index + 1..])?
     };
-    Some(policy_kdr(tail))
+    Some(tail)
 }
 
 fn policy_kda(mut args: &[String]) -> ValidationPolicyClassification {
@@ -3229,7 +3377,7 @@ fn policy_kda(mut args: &[String]) -> ValidationPolicyClassification {
     }
     if args.first().is_some_and(|arg| arg == "op") {
         if is_kda_static_gate(&args[1..]) {
-            return Policy::Tooling;
+            return Policy::Checks;
         }
         let json = args.windows(2).find(|pair| pair[0] == "--json").map(|pair| pair[1].as_str())
             .or_else(|| args.iter().find_map(|arg| arg.strip_prefix("--json=")));
@@ -3369,9 +3517,6 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
                 runner.admission_runner.as_deref() == Some("rust_build_status")
                 && runner.passthrough_args == Some(2)
             });
-        if policy == Policy::Checks && owned_lane {
-            return Policy::Tooling;
-        }
         // The visible child may restrict a foreign recipe, but cannot prove
         // that this recipe delegates only to that compiler/tooling workload.
         return if !owned_lane && matches!(policy, Policy::TargetedCompilation | Policy::Tooling | Policy::Benchmark | Policy::ReadOnly) {
@@ -3391,24 +3536,15 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
     if !changed_owner && matches!(recipe.as_str(), "clippy" | "clippy-lane" | "cargo-shear" | "lint-rust") {
         leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
         );
-        let policy = policy_lint(&tail[1..]);
-        // Only these recipes delegate the whole check to the lane script;
-        // cargo-shear and the mixed lint-rust recipe stay checks.
-        return if policy == Policy::Checks && matches!(recipe.as_str(), "clippy" | "clippy-lane")
-            && owner.is_some_and(|runner| {
-                runner.admission_runner.as_deref() == Some("rust_build_status")
-                && runner.operations.contains(&ValidationOperation::Lint)
-            }) {
-            Policy::Tooling
-        } else { policy };
+        return policy_lint(&tail[1..]);
     }
-    if !changed_owner && matches!(recipe.as_str(), "fmt-check" | "fmt-check-fast") {
-        // These repository recipes invoke scripts/maintenance/format.py.
-        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
-        );
-        return if owner.is_some_and(|runner| runner.operations.contains(&ValidationOperation::Lint)) {
-            Policy::Tooling
-        } else { Policy::Checks };
+    if (matches!(recipe.as_str(), "fmt" | "fmt-full") && tail[1..].iter().any(|arg| arg == "--check"))
+        || matches!(recipe.as_str(), "fmt-check" | "fmt-check-fast" | "generate-config-proto-check"
+        | "generate-exec-server-relay-proto-check" | "protos-check" | "sdk-python-check"
+        | "codex-cli-wrapper-check" | "check-config-schema" | "argument-comment-lint")
+    {
+        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect());
+        return Policy::Checks;
     }
     if !changed_owner && matches!(recipe.as_str(), "core-test-plan" | "core-test-list") {
         let arity = if recipe == "core-test-plan" { 2 } else { 1 };
@@ -3428,7 +3564,7 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
         );
         return policy;
     }
-    if !changed_owner && matches!(recipe.as_str(),
+    if matches!(recipe.as_str(),
         "test" | "test-fast" | "test-fast-nosccache" | "test-timings"
         | "test-lane" | "test-lane-main" | "test-lane-fast" | "test-lane-package"
         | "_test-lane-local-reserved" | "_test-lane-fast-reserved" | "_test-lane-package-reserved"
@@ -3456,7 +3592,9 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
     let kind = if script.ends_with("scripts/build/rust_test_runner.py") { 0 }
         else if script.ends_with("scripts/build/rust_build_status.py") { 1 }
         else if script.ends_with("scripts/maintenance/root_maintenance.py") { 2 }
-        else { return None; };
+        else if script.ends_with("scripts/maintenance/format.py") {
+            return Some(if args.iter().any(|arg| arg == "--check") { Policy::Checks } else { Policy::Tooling });
+        } else { return None; };
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if matches!(arg.as_str(), "--help" | "-h") { return Some(Policy::ReadOnly); }
@@ -3478,9 +3616,6 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
                     && runner.passthrough_after.as_deref() == Some("--")
                     && runner.matches("python", &invocation)
             });
-        if policy == Policy::Checks && owned_lane {
-            return Some(Policy::Tooling);
-        }
         // A script wrapper must never erase a test or full-test-suite child.
         return Some(if !owned_lane && matches!(policy, Policy::TargetedCompilation | Policy::Tooling | Policy::Benchmark | Policy::ReadOnly) {
             Policy::Restricted
@@ -3507,42 +3642,96 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
     })
 }
 
-/// CMD's literal subset uses double quotes, not POSIX single-quote escaping.
-/// Expansion, FOR/IF blocks and redirection intentionally remain opaque.
-fn policy_cmd_script(script: &str, runners: &[RepositoryRunner], depth: usize, leaves: &mut Vec<Vec<String>>,
+/// Decode a literal CMD sequence. Partially resolved commands can establish
+/// refusals only: redirection, groups and expansion are not launch authority.
+fn policy_cmd_script(
+    script: &str,
+    runners: &[RepositoryRunner],
+    depth: usize,
+    leaves: &mut Vec<Vec<String>>,
 ) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
-    if script.contains(['%', '!', '^', '(', ')', '<', '>']) { return Policy::Opaque; }
     let script = script.trim();
-    let script = if script.starts_with('"') && script.ends_with('"') && script.matches('"').count() == 2 { &script[1..script.len() - 1] } else { script };
+    let script = if script.starts_with('"') && script.ends_with('"') && script.matches('"').count() == 2 {
+        &script[1..script.len() - 1]
+    } else {
+        script
+    };
+    let mut partial = false;
     let mut quoted = false;
+    let mut skip_arguments = false;
     let mut word = String::new();
     let mut argv = Vec::new();
     let mut commands = Vec::new();
-    for character in script.chars() {
-        if character == '"' { quoted = !quoted; continue; }
-        if !quoted && (character.is_whitespace() || matches!(character, '&' | '|')) {
+    let mut chars = script.chars();
+    while let Some(character) = chars.next() {
+        if character == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if !quoted && character == '^' {
+            partial = true;
+            if let Some(escaped) = chars.next() && !skip_arguments { word.push(escaped); }
+            continue;
+        }
+        if matches!(character, '%' | '!') {
+            partial = true;
+            word.clear();
+            skip_arguments = true;
+        } else if !quoted && matches!(character, '&' | '|' | '(' | ')' | '\r' | '\n') {
+            partial |= matches!(character, '(' | ')');
             if !word.is_empty() { argv.push(std::mem::take(&mut word)); }
-            if matches!(character, '&' | '|') && !argv.is_empty() { commands.push(std::mem::take(&mut argv)); }
-        } else { word.push(character); }
+            if !argv.is_empty() { commands.push(std::mem::take(&mut argv)); }
+            skip_arguments = false;
+        } else if !skip_arguments {
+            if !quoted && character.is_whitespace() {
+                if !word.is_empty() { argv.push(std::mem::take(&mut word)); }
+            } else if !quoted && matches!(character, '<' | '>') {
+                partial = true;
+                // A trailing fd selector belongs to redirection, not argv.
+                if !word.is_empty() && !word.bytes().all(|byte| byte.is_ascii_digit()) {
+                    argv.push(std::mem::take(&mut word));
+                }
+                word.clear();
+                skip_arguments = true;
+            } else {
+                word.push(character);
+            }
+        }
     }
-    if quoted { return Policy::Opaque; }
-    if !word.is_empty() { argv.push(word); }
+    partial |= quoted;
+    if !word.is_empty() && !quoted { argv.push(word); }
     if !argv.is_empty() { commands.push(argv); }
-    combine_policy_classifications(commands.iter().filter_map(|argv| {
+    let policy = combine_policy_classifications(commands.iter().filter_map(|argv| {
         let (program, args) = argv.split_first()?;
         let program = program.trim_start_matches('@');
-        if program.eq_ignore_ascii_case("if") || program.eq_ignore_ascii_case("for") {
-            return Some(Policy::Opaque);
+        if program.eq_ignore_ascii_case("if") {
+            let mut condition = args;
+            for optional in ["/i", "not"] {
+                if condition.first().is_some_and(|arg| arg.eq_ignore_ascii_case(optional)) {
+                    condition = &condition[1..];
+                }
+            }
+            let [operator, ..] = condition else { return Some(Policy::Opaque); };
+            let skip = if operator.contains("==") { 1 }
+                else if ["exist", "defined", "errorlevel", "cmdextversion"]
+                    .iter().any(|value| operator.eq_ignore_ascii_case(value)) { 2 }
+                else { return Some(Policy::Opaque); };
+            return Some(condition.get(skip..).and_then(|tail| tail.split_first()).map_or(
+                Policy::Opaque, |(program, args)| {
+                    let policy = policy_argv(program, args, &[], depth + 1, leaves);
+                    if policy.full_dot_five_refusal().is_some() { policy } else { Policy::Opaque }
+                }));
         }
+        if program.eq_ignore_ascii_case("for") { return Some(Policy::Opaque); }
         if program.eq_ignore_ascii_case("call") {
             return Some(args.split_first().map_or(Policy::Opaque, |(program, args)| {
-                policy_argv(program, args, runners, depth + 1, leaves)
-            }),
-            );
+                policy_argv(program, args, &[], depth + 1, leaves)
+            }));
         }
-        Some(policy_argv(program, args, runners, depth + 1, leaves))
-    }))
+        Some(policy_argv(program, args, if partial { &[] } else { runners }, depth + 1, leaves))
+    }));
+    if partial && policy.full_dot_five_refusal().is_none() { Policy::Opaque } else { policy }
 }
 
 fn python_inline_code(args: &[String]) -> Option<&str> {
@@ -3575,12 +3764,35 @@ fn policy_python_code(
     let functions = ["run", "call", "check_call", "check_output", "Popen"];
     let mut module_aliases = vec!["subprocess"];
     let mut function_aliases = Vec::new();
+    let mut test_modules = Vec::new();
+    let mut test_functions = Vec::new();
+    let mut has_pathlib_path = false;
     let mut policies = Vec::new();
     for statement in statements {
         let statement = statement.trim();
         if statement.is_empty()
             || matches!(statement, "import subprocess" | "import sys" | "import subprocess, sys" | "import sys, subprocess")
         {
+            continue;
+        }
+        if let Some(import) = statement.strip_prefix("import ") {
+            let (module, alias) = import.split_once(" as ").unwrap_or((import, import));
+            if matches!(module, "pytest" | "unittest") && identifier(alias) {
+                test_modules.push(alias);
+                continue;
+            }
+        }
+        if let Some(import) = statement.strip_prefix("from pytest import main")
+            .or_else(|| statement.strip_prefix("from unittest import main"))
+        {
+            let alias = if import.is_empty() { "main" } else { import.strip_prefix(" as ").unwrap_or_default() };
+            if identifier(alias) {
+                test_functions.push(alias);
+                continue;
+            }
+        }
+        if statement == "from pathlib import Path" {
+            has_pathlib_path = true;
             continue;
         }
         if let Some(alias) = statement.strip_prefix("import subprocess as ").filter(|alias| identifier(alias)) {
@@ -3611,6 +3823,21 @@ fn policy_python_code(
             policies.push(Policy::Opaque);
             continue;
         };
+        if body.ends_with(')') && (test_functions.contains(&callee)
+            || callee.strip_suffix(".main").is_some_and(|module| test_modules.contains(&module)))
+        {
+            policies.push(Policy::Tests);
+            continue;
+        }
+        if has_pathlib_path && callee == "Path"
+            && let Some((path, tail)) = python_literal_string(body)
+            && let Some((source, end)) = tail.trim_start().strip_prefix(").write_text(").and_then(python_literal_string)
+            && (end.trim() == ")" || end.trim_start().starts_with(", encoding="))
+            && source_declares_test(&path, &source)
+        {
+            policies.push(Policy::TestCreation);
+            continue;
+        }
         let supported = function_aliases.contains(&callee)
             || callee.split_once('.').is_some_and(|(module, function)| {
                 module_aliases.contains(&module) && functions.contains(&function)
@@ -3671,12 +3898,12 @@ fn policy_python_code(
         } else {
             Policy::Opaque
         };
-        policies.push(if shell_list && !matches!(policy, Policy::Tests | Policy::Checks) {
+        policies.push(if shell_list && policy.full_dot_five_refusal().is_none() {
             // Windows serializes lists using CRT quoting before COMSPEC /c;
             // shell metacharacters are not inert argv. Do not grant compile-
             // only or readonly authority from that list. Keep visible tests and checks.
             Policy::Restricted
-        } else if safe_options || matches!(policy, Policy::Restricted | Policy::Tests | Policy::Checks) {
+        } else if safe_options || policy == Policy::Restricted || policy.full_dot_five_refusal().is_some() {
             policy
         } else if matches!(policy, Policy::TargetedCompilation | Policy::Benchmark | Policy::Tooling) {
             // Effectful/unknown keyword expressions are not compile/benchmark/tooling-only.

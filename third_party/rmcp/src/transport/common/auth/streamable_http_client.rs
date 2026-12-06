@@ -37,6 +37,7 @@ where
         // Missing credentials are not an error in the reactive model: the
         // request goes out unauthenticated and the server's 401 challenge
         // drives authorization.
+        let token_from_store = auth_token.is_none();
         let auth_token = match auth_token {
             None => match self.get_access_token().await {
                 Ok(token) => Some(token),
@@ -54,7 +55,11 @@ where
                 };
                 let refreshed = {
                     let manager = self.auth_manager.lock().await;
-                    manager.try_refresh_or_reauth().await
+                    if token_from_store {
+                        manager.refresh_rejected_token(&sent_token).await
+                    } else {
+                        manager.try_refresh_or_reauth().await
+                    }
                 };
                 match refreshed {
                     Ok(fresh_token) if fresh_token != sent_token => call(Some(fresh_token)).await,
@@ -606,6 +611,69 @@ mod tests {
         );
         assert_eq!(refreshes.load(Ordering::Relaxed), 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_rejections_of_one_stored_token_refresh_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SequencedRefresh(Arc<AtomicUsize>);
+        impl OAuthHttpClient for SequencedRefresh {
+            fn execute(&self, _: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+                let issued = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                Box::pin(async move {
+                    Ok(oauth2::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(
+                            format!(
+                                r#"{{"access_token":"fresh-token-{issued}","token_type":"Bearer"}}"#
+                            )
+                            .into_bytes(),
+                        )
+                        .unwrap())
+                })
+            }
+        }
+
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let manager =
+            manager_with_stored_refresh_token(Arc::new(SequencedRefresh(refreshes.clone()))).await;
+        let client = AuthClient::new(reqwest::Client::new(), manager);
+        // Both requests are rejected with the stored token before either one recovers.
+        let both_rejected = tokio::sync::Barrier::new(2);
+        let retried_with = Mutex::new(Vec::new());
+        let call = |token: Option<String>| {
+            let both_rejected = &both_rejected;
+            let retried_with = &retried_with;
+            async move {
+                if token.as_deref() == Some("old-token") {
+                    both_rejected.wait().await;
+                    Err::<(), StreamableHttpError<reqwest::Error>>(
+                        StreamableHttpError::AuthRequired(AuthRequiredError::new("Bearer".into())),
+                    )
+                } else {
+                    retried_with.lock().unwrap().push(token);
+                    Ok(())
+                }
+            }
+        };
+
+        let (first, second) = tokio::join!(
+            client.call_reacting_to_challenges(None, call),
+            client.call_reacting_to_challenges(None, call),
+        );
+        first.unwrap();
+        second.unwrap();
+
+        assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *retried_with.lock().unwrap(),
+            [
+                Some("fresh-token-1".to_string()),
+                Some("fresh-token-1".to_string())
+            ]
+        );
     }
 
     /// Drive one call whose server answer is a 401 challenge.

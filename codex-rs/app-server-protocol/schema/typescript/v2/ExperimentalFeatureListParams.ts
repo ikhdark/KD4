@@ -8,7 +8,8 @@ export type ExperimentalFeatureListParams = {
  */
 cursor?: string | null,
 /**
- * Optional page size; defaults to a reasonable server-side value.
+ * Maximum items on this page. Omit or pass null for all remaining features.
+ * Zero is treated as one; limits above the remaining count return the remainder.
  */
 limit?: number | null,
 /**

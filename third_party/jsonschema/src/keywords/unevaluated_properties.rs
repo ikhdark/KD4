@@ -478,7 +478,7 @@ fn compile_subschema<'a, F: Json>(
         return Ok(None);
     };
     let at = ctx.new_at_location(keyword);
-    compiler::compile(&at, at.as_resource_ref(schema)).map(Some)
+    compiler::compile_coverage_node(&at, at.as_resource_ref(schema)).map(Some)
 }
 
 fn compile_ref<'a, F: Json>(
@@ -518,7 +518,7 @@ fn compile_pattern_properties<'a, F: Json>(
         let Ok(()) = result.push(&schema_ctx, pattern) else {
             return Err(invalid_regex(&schema_ctx, pattern));
         };
-        compiler::compile(&schema_ctx, schema_ctx.as_resource_ref(schema))
+        compiler::compile_coverage_node(&schema_ctx, schema_ctx.as_resource_ref(schema))
             .map_err(ValidationError::to_owned)?;
     }
 
@@ -550,7 +550,7 @@ fn compile_conditional<'a, F: Json>(
         return Ok(None);
     };
     let if_ctx = ctx.new_at_location("if");
-    let condition = compiler::compile(&if_ctx, if_ctx.as_resource_ref(schema))?;
+    let condition = compiler::compile_coverage_node(&if_ctx, if_ctx.as_resource_ref(schema))?;
     Ok(Some(Box::new(ConditionalValidators {
         condition,
         if_: compile_branch(&if_ctx, schema, graph)?,
@@ -612,7 +612,7 @@ fn compile_dependent<'a, F: Json>(
                 let at = at.new_at_location(property.as_str());
                 // A boolean or property-name dependency supplies no coverage.
                 if let Some(id) = compile_branch(&at, schema, graph)? {
-                    let node = compiler::compile(&at, at.as_resource_ref(schema))?;
+                    let node = compiler::compile_coverage_node(&at, at.as_resource_ref(schema))?;
                     result.push((F::prepare_key(property), node, id));
                 }
             }
@@ -1733,5 +1733,32 @@ mod tests {
         assert_eq!(validator.is_valid(instance), expected);
         assert_eq!(validator.validate(instance).is_ok(), expected);
         assert_eq!(without_resource.is_valid(instance), expected);
+    }
+
+    // Each subschema carries its own `unevaluatedProperties` and refers back to the root, which
+    // reaches the subschema again through a keyword that is not an allOf/anyOf/oneOf branch.
+    #[test_case(&json!({"additionalProperties": {"$ref": "#", "unevaluatedProperties": {}}}); "additional properties")]
+    #[test_case(&json!({"patternProperties": {"^x": {"$ref": "#", "unevaluatedProperties": false}}}); "pattern properties")]
+    #[test_case(&json!({"if": {"$ref": "#", "unevaluatedProperties": {}}}); "if")]
+    #[test_case(&json!({"dependentSchemas": {"a": {"$ref": "#", "unevaluatedProperties": {}}}}); "dependent schemas")]
+    #[test_case(&json!({"unevaluatedProperties": {"$ref": "#", "unevaluatedProperties": {}}}); "the keyword itself")]
+    #[test_case(&json!({"unevaluatedProperties": {"items": {"unevaluatedProperties": {}, "$ref": "#"}}}); "through a plain subschema")]
+    fn coverage_subschema_that_refers_to_an_ancestor_compiles(schema: &Value) {
+        let validator = crate::validator_for(schema).expect("schema compiles");
+        for instance in [json!({"b": 1}), json!({"a": {"a": 1}})] {
+            assert!(validator.is_valid(&instance), "{instance}");
+            assert_eq!(validator.iter_errors(&instance).count(), 0, "{instance}");
+        }
+    }
+
+    #[test]
+    fn coverage_subschema_that_refers_to_an_ancestor_still_constrains() {
+        let schema =
+            json!({"patternProperties": {"^x": {"$ref": "#", "unevaluatedProperties": false}}});
+        let validator = crate::validator_for(&schema).expect("schema compiles");
+        assert!(validator.is_valid(&json!({"b": 1})));
+        assert!(validator.is_valid(&json!({"xa": {"xb": {}}})));
+        assert!(!validator.is_valid(&json!({"xa": {"b": {}}})));
+        assert_eq!(validator.iter_errors(&json!({"xa": {"b": {}}})).count(), 1);
     }
 }

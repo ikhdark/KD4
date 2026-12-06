@@ -91,11 +91,94 @@ pub(crate) struct InFlightTaskReference {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TurnStartClaim {
     Claimed,
+    Cancelled,
     Replay(String),
     SubmissionConflict,
     IdenticalTask(InFlightTaskReference),
     ActiveTurn(InFlightTaskReference),
     CapacityExceeded,
+}
+
+type DirectTurnStarts = Arc<StdMutex<HashMap<ConnectionRequestId, Arc<PendingDirectTurnStart>>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectTurnStartPhase {
+    Pending,
+    Claimed,
+    Cancelled,
+    Retired,
+}
+
+/// Exact, pre-dispatch authority. Never shared with a thread or a different
+/// generation of the same JSON-RPC ID. The decision mutex is never held across
+/// an await; a successful cancellation and a dispatch claim exclude each other.
+pub(crate) struct PendingDirectTurnStart {
+    thread_id: ThreadId,
+    phase: StdMutex<DirectTurnStartPhase>,
+    cancelled: CancellationToken,
+}
+
+impl PendingDirectTurnStart {
+    fn transition(&self, next: DirectTurnStartPhase) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *phase != DirectTurnStartPhase::Pending {
+            return false;
+        }
+        *phase = next;
+        true
+    }
+
+    pub(crate) fn try_claim(&self) -> bool {
+        self.transition(DirectTurnStartPhase::Claimed)
+    }
+
+    /// Resolves cancellation against a handler result that never claimed dispatch.
+    pub(crate) fn finish_without_cancellation(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *phase == DirectTurnStartPhase::Pending {
+            *phase = DirectTurnStartPhase::Retired;
+        }
+        *phase != DirectTurnStartPhase::Cancelled
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.cancelled.cancelled().await;
+    }
+}
+
+/// Owned by the original admitted request from ingress through handler
+/// settlement, including queue rejection and disconnect. No tombstones.
+pub(crate) struct DirectTurnStartRegistration {
+    starts: DirectTurnStarts,
+    owner: ConnectionRequestId,
+    pub(crate) pending: Arc<PendingDirectTurnStart>,
+}
+
+impl Drop for DirectTurnStartRegistration {
+    fn drop(&mut self) {
+        self.pending.finish_without_cancellation();
+        let mut starts = self.starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if starts.get(&self.owner).is_some_and(|entry| Arc::ptr_eq(entry, &self.pending)) {
+            starts.remove(&self.owner);
+        }
+    }
+}
+
+/// Bound at control ingress, not by looking up a potentially recycled ID
+/// when the queued control request eventually runs.
+pub(crate) struct DirectTurnStartCancellation(Weak<PendingDirectTurnStart>);
+
+impl DirectTurnStartCancellation {
+    pub(crate) fn cancel(&self) -> bool {
+        let Some(target) = self.0.upgrade() else {
+            return false;
+        };
+        if !target.transition(DirectTurnStartPhase::Cancelled) {
+            return false;
+        }
+        target.cancelled.cancel();
+        true
+    }
 }
 
 /// A re-sent turn/start folds into the start it repeats only this long after
@@ -348,15 +431,7 @@ impl ThreadTurnIndex {
     }
 
     fn apply_changes(&mut self, changes: ThreadHistoryChangeSet) {
-        if !changes.removed_turn_ids.is_empty() {
-            for turn_id in changes.removed_turn_ids {
-                self.turns.remove(&turn_id);
-                self.rollback_eligible_turn_ids.remove(&turn_id);
-            }
-            self.order
-                .retain(|candidate| self.turns.contains_key(candidate));
-            self.rebuild_positions();
-        }
+        self.remove_turns(changes.removed_turn_ids);
 
         for change in changes.changed_turns {
             self.apply_turn_change(change);
@@ -387,6 +462,43 @@ impl ThreadTurnIndex {
                 };
                 self.insert_item_key(key, offset);
             }
+        }
+    }
+
+    fn remove_turns(&mut self, removed: Vec<String>) {
+        if removed.is_empty() {
+            return;
+        }
+        if !self.order.ends_with(&removed) {
+            for turn_id in removed {
+                self.turns.remove(&turn_id);
+                self.rollback_eligible_turn_ids.remove(&turn_id);
+            }
+            self.order.retain(|turn_id| self.turns.contains_key(turn_id));
+            self.rebuild_positions();
+            return;
+        }
+
+        // A rollback removes an ordered suffix. Retained turn and item
+        // positions do not change, even if the suffix has itemless turns.
+        let retained = self.order.len() - removed.len();
+        while let Some(key) = self.item_order.last()
+            && self.turn_positions[&key.turn_id] >= retained
+        {
+            let key = self.item_order.pop().expect("last item was just checked");
+            self.item_locations.remove(&key);
+            if let Some(owners) = self.legacy_tool_locations.get_mut(&key.item_id) {
+                owners.retain(|(turn, _)| turn != &key.turn_id);
+                if owners.is_empty() {
+                    self.legacy_tool_locations.remove(&key.item_id);
+                }
+            }
+        }
+        self.order.truncate(retained);
+        for turn_id in removed {
+            self.turns.remove(&turn_id);
+            self.turn_positions.remove(&turn_id);
+            self.rollback_eligible_turn_ids.remove(&turn_id);
         }
     }
 
@@ -1055,12 +1167,14 @@ impl ThreadState {
         index
             .rollback_eligible_turn_ids
             .extend(live_index.rollback_eligible_turn_ids);
-        for turn_id in live_index.order {
-            if let Some(turn) = live_index.turns.remove(&turn_id) {
-                index.overlay_turn(turn);
+        if !live_index.order.is_empty() {
+            for turn_id in live_index.order {
+                if let Some(turn) = live_index.turns.remove(&turn_id) {
+                    index.overlay_turn(turn);
+                }
             }
+            index.rebuild_positions();
         }
-        index.rebuild_positions();
         index.initialized = true;
         self.turn_index = index;
     }
@@ -1120,6 +1234,19 @@ impl ThreadState {
         event_turn_id: &str,
         event: &EventMsg,
     ) -> Vec<ThreadHistoryItemChange> {
+        // Live errors carry the originating submission on the Event envelope.
+        // A rejected settings update, for example, belongs to its own ID.
+        // Do not let the unscoped history reducer
+        // attach that error to a different active turn.
+        if matches!(event, EventMsg::Error(_))
+            && !event_turn_id.is_empty()
+            && self
+                .current_turn_history
+                .active_turn_id_if_explicit()
+                .is_some_and(|turn_id| turn_id != event_turn_id)
+        {
+            return Vec::new();
+        }
         let review_event = match event {
             EventMsg::EnteredReviewMode(_) | EventMsg::ExitedReviewMode(_) => true,
             EventMsg::ItemStarted(payload) => matches!(&payload.item,
@@ -1535,6 +1662,8 @@ pub(crate) struct ConnectionCapabilities {
 #[derive(Clone, Default)]
 pub(crate) struct ThreadStateManager {
     state: Arc<Mutex<ThreadStateManagerInner>>,
+    // Entries are additionally bounded by existing admitted RPC work budgets.
+    direct_turn_starts: DirectTurnStarts,
     /// Live connections that can generate attestation, readable without the async state lock.
     attestation_capable_connections: Arc<AtomicUsize>,
 }
@@ -1596,6 +1725,41 @@ fn release_all_out_of_band_elicitation_leases_for_connection(
 impl ThreadStateManager {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn register_direct_turn_start(
+        &self,
+        owner: ConnectionRequestId,
+        thread_id: ThreadId,
+    ) -> DirectTurnStartRegistration {
+        let pending = Arc::new(PendingDirectTurnStart {
+            thread_id,
+            phase: StdMutex::new(DirectTurnStartPhase::Pending),
+            cancelled: CancellationToken::new(),
+        });
+        let previous = self.direct_turn_starts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(owner.clone(), Arc::clone(&pending));
+        // The transport rejects simultaneous duplicate IDs. If the response
+        // released the ID before the previous guard dropped, fence that entry.
+        if let Some(previous) = previous {
+            previous.transition(DirectTurnStartPhase::Retired);
+        }
+        DirectTurnStartRegistration {
+            starts: Arc::clone(&self.direct_turn_starts),
+            owner,
+            pending,
+        }
+    }
+
+    pub(crate) fn bind_direct_turn_start_cancellation(
+        &self,
+        owner: &ConnectionRequestId,
+        thread_id: ThreadId,
+    ) -> Option<DirectTurnStartCancellation> {
+        let starts = self.direct_turn_starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = starts.get(owner).filter(|pending| pending.thread_id == thread_id)?;
+        Some(DirectTurnStartCancellation(Arc::downgrade(pending)))
     }
 
     pub(crate) async fn turn_start_cancellation(
@@ -1680,8 +1844,12 @@ impl ThreadStateManager {
         turn_id: &str,
         client_submission: Option<(&str, &str)>,
         request_identity: Option<&str>,
+        pending_direct: Option<&PendingDirectTurnStart>,
     ) -> TurnStartClaim {
         let mut state = self.state.lock().await;
+        if pending_direct.is_some_and(|pending| !pending.try_claim()) {
+            return TurnStartClaim::Cancelled;
+        }
         if let Some((client_id, fingerprint)) = client_submission
             && let Some((id, hash, original)) = state.in_flight_client_submissions.get(&thread_id)
             && id == client_id
@@ -1912,6 +2080,17 @@ impl ThreadStateManager {
                 break;
             }
         }
+    }
+
+    pub(crate) async fn subscribed_thread_ids(&self) -> HashSet<ThreadId> {
+        self.state
+            .lock()
+            .await
+            .thread_ids_by_connection
+            .values()
+            .flatten()
+            .copied()
+            .collect()
     }
 
     pub(crate) async fn subscribed_connection_ids(&self, thread_id: ThreadId) -> Vec<ConnectionId> {
@@ -2225,5 +2404,248 @@ impl ThreadStateManager {
             .threads
             .get(&thread_id)
             .map(|thread_entry| thread_entry.has_connections_watcher.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_app_server_protocol_types::WebSearchItem;
+    use codex_protocol::protocol::ErrorEvent;
+    use codex_protocol::protocol::TurnCompleteEvent;
+    use codex_protocol::protocol::TurnStartedEvent;
+
+    fn add_item(index: &mut ThreadTurnIndex, turn: &str, id: &str) {
+        index.apply_changes(ThreadHistoryChangeSet {
+            changed_items: vec![ThreadHistoryItemChange {
+                turn_id: turn.to_string(),
+                item: ThreadItem::WebSearch(WebSearchItem {
+                    id: id.to_string(),
+                    query: String::new(),
+                    action: None,
+                    status: None,
+                    error: None,
+                }),
+            }],
+            ..Default::default()
+        });
+    }
+
+    fn assert_index_matches_rebuild(index: &mut ThreadTurnIndex) {
+        let positions = index.turn_positions.clone();
+        let order = index.item_order.clone();
+        let owners = index.legacy_tool_locations.clone();
+        let locations = index
+            .item_locations
+            .iter()
+            .map(|(key, value)| (key.clone(), (value.position, value.offset)))
+            .collect::<HashMap<_, _>>();
+        index.rebuild_positions();
+        assert_eq!(positions, index.turn_positions);
+        assert_eq!(order, index.item_order);
+        assert_eq!(owners, index.legacy_tool_locations);
+        assert_eq!(
+            locations,
+            index.item_locations.iter().map(|(key, value)| {
+                (key.clone(), (value.position, value.offset))
+            }).collect::<HashMap<_, _>>(),
+        );
+    }
+
+    #[test]
+    fn projected_install_and_rollback_keep_item_anchors_and_legacy_owners() {
+        let mut prepared = ThreadTurnIndex::default();
+        add_item(&mut prepared, "first", "shared");
+        add_item(&mut prepared, "middle", "obsolete");
+        add_item(&mut prepared, "last", "shared");
+        add_item(&mut prepared, "first", "late-first");
+        prepared.turn_mut("empty-suffix");
+        prepared.rollback_eligible_turn_ids.insert("last".into());
+
+        let mut state = ThreadState::default();
+        state.install_turn_index(prepared, false);
+        assert!(state.turn_index.initialized);
+        let index = &mut state.turn_index;
+        assert_index_matches_rebuild(index);
+
+        index.remove_turns(vec!["last".into(), "empty-suffix".into()]);
+        assert_eq!(index.order, vec!["first", "middle"]);
+        assert!(!index.rollback_eligible_turn_ids.contains("last"));
+        assert_eq!(index.legacy_tool_locations["shared"], vec![("first".into(), 0)]);
+        assert_index_matches_rebuild(index);
+
+        index.remove_turns(vec!["first".into()]);
+        assert_eq!(index.order, vec!["middle"]);
+        assert!(!index.legacy_tool_locations.contains_key("shared"));
+        assert_index_matches_rebuild(index);
+    }
+
+    #[test]
+    fn projected_install_still_overlays_live_items() {
+        let mut prepared = ThreadTurnIndex::default();
+        add_item(&mut prepared, "first", "persisted");
+        let mut state = ThreadState::default();
+        add_item(&mut state.turn_index, "first", "live");
+        add_item(&mut state.turn_index, "next", "live-next");
+        state.install_turn_index(prepared, false);
+        let index = &mut state.turn_index;
+        assert_eq!(index.order, vec!["first", "next"]);
+        assert_eq!(
+            index.item_order.iter().map(|key| key.item_id.as_str()).collect::<Vec<_>>(),
+            vec!["persisted", "live", "live-next"],
+        );
+        assert_index_matches_rebuild(index);
+    }
+
+    fn turn_start_owner(connection: u64, request_id: RequestId) -> ConnectionRequestId {
+        ConnectionRequestId { connection_id: ConnectionId(connection), request_id }
+    }
+
+    #[tokio::test]
+    async fn direct_turn_start_cancel_wins_before_claim_without_revoking_thread() {
+        let manager = ThreadStateManager::new();
+        let thread = ThreadId::new();
+        let original = turn_start_owner(1, RequestId::Integer(42));
+        let other_connection = turn_start_owner(2, RequestId::Integer(42));
+        let other_request = turn_start_owner(1, RequestId::String("42".to_string()));
+        let original_registration = manager.register_direct_turn_start(original.clone(), thread);
+        let other_connection_registration = manager.register_direct_turn_start(other_connection, thread);
+        let other_request_registration = manager.register_direct_turn_start(other_request, thread);
+        let legacy = manager.turn_start_cancellation(thread).await;
+        assert!(manager.bind_direct_turn_start_cancellation(&original, ThreadId::new()).is_none());
+        assert!(manager.bind_direct_turn_start_cancellation(
+            &turn_start_owner(3, RequestId::Integer(42)), thread,
+        ).is_none());
+        let cancellation = manager.bind_direct_turn_start_cancellation(&original, thread).unwrap();
+
+        // Deterministically park the real dispatch claim after admission and
+        // before its state lock. The separately dispatched control wins.
+        let _block_claim = manager.state.lock().await;
+        let mut claim = Box::pin(manager.claim_turn_start(
+            None, thread, "cancelled-turn", None, None, Some(&original_registration.pending),
+        ));
+        assert!(futures::poll!(&mut claim).is_pending());
+        assert!(cancellation.cancel());
+        assert!(!cancellation.cancel());
+        assert!(!original_registration.pending.finish_without_cancellation());
+        drop(_block_claim);
+        assert_eq!(claim.await, TurnStartClaim::Cancelled);
+        assert!(manager.pending_turn_start_id(thread).await.is_none());
+        assert!(!legacy.is_cancelled());
+        assert!(other_connection_registration.pending.try_claim());
+        assert!(other_request_registration.pending.try_claim());
+    }
+
+    #[tokio::test]
+    async fn direct_turn_start_cancel_cannot_cross_dispatch_or_existing_active_turn() {
+        let manager = ThreadStateManager::new();
+        let thread = ThreadId::new();
+        let original = turn_start_owner(1, RequestId::Integer(17));
+        let registration = manager.register_direct_turn_start(original.clone(), thread);
+        let cancellation = manager.bind_direct_turn_start_cancellation(&original, thread).unwrap();
+        assert_eq!(manager.claim_turn_start(
+            None, thread, "already-claimed", None, None, Some(&registration.pending),
+        ).await, TurnStartClaim::Claimed);
+        assert!(!cancellation.cancel());
+
+        let second = turn_start_owner(2, RequestId::Integer(17));
+        let second_registration = manager.register_direct_turn_start(second.clone(), thread);
+        assert!(manager.bind_direct_turn_start_cancellation(&second, thread).unwrap().cancel());
+        assert_eq!(manager.claim_turn_start(
+            None, thread, "never-admitted", None, None, Some(&second_registration.pending),
+        ).await, TurnStartClaim::Cancelled);
+        assert_eq!(manager.pending_turn_start_id(thread).await.as_deref(), Some("already-claimed"));
+        let legacy = manager.turn_start_cancellation(thread).await;
+        assert_eq!(manager.cancel_pending_turn_starts(thread).await.as_deref(), Some("already-claimed"));
+        assert!(legacy.is_cancelled());
+        assert!(!manager.turn_start_cancellation(thread).await.is_cancelled());
+    }
+
+    #[test]
+    fn direct_turn_start_cancel_is_retired_on_drop_completion_and_rpc_id_reuse() {
+        let manager = ThreadStateManager::new();
+        let thread = ThreadId::new();
+        let original = turn_start_owner(1, RequestId::String("original".to_string()));
+        let registration = manager.register_direct_turn_start(original.clone(), thread);
+        let delayed_control = manager.bind_direct_turn_start_cancellation(&original, thread).unwrap();
+        let delayed_dispatch = Arc::clone(&registration.pending);
+        // Queue removal/disconnect drops the original guard even if another
+        // task still holds a reference to the old dispatch decision.
+        drop(registration);
+        assert!(manager.bind_direct_turn_start_cancellation(&original, thread).is_none());
+        let replacement = manager.register_direct_turn_start(original.clone(), thread);
+        assert!(!delayed_control.cancel());
+        assert!(!delayed_dispatch.try_claim());
+        let new_control = manager.bind_direct_turn_start_cancellation(&original, thread).unwrap();
+        assert!(replacement.pending.finish_without_cancellation());
+        assert!(!new_control.cancel());
+        assert!(!replacement.pending.try_claim());
+    }
+
+    #[test]
+    fn rejected_non_turn_submission_does_not_fail_active_history_turn() {
+        let thread_id = ThreadId::new();
+        let mut state = ThreadState::default();
+        let active_turn_id = "active-turn";
+        let error = EventMsg::Error(ErrorEvent {
+            message: "settings update could not persist".to_string(),
+            codex_error_info: None,
+        });
+        let start = |turn_id: &str| {
+            EventMsg::TurnStarted(TurnStartedEvent {
+                turn_id: turn_id.to_string(),
+                trace_id: None,
+                started_at: None,
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            })
+        };
+        state.track_current_turn_event_with_reconciled_wait_items(
+            thread_id,
+            active_turn_id,
+            &start(active_turn_id),
+        );
+        state.track_current_turn_event_with_reconciled_wait_items(
+            thread_id,
+            "settings-submission",
+            &error,
+        );
+        assert_eq!(state.in_progress_turn_id(), Some(active_turn_id));
+
+        let complete = EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: active_turn_id.to_string(),
+            last_agent_message: None,
+            surfaced_result: None,
+            error: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+            timing: None,
+        });
+        state.track_current_turn_event_with_reconciled_wait_items(
+            thread_id,
+            active_turn_id,
+            &complete,
+        );
+        assert_eq!(
+            state.turn_index.turns[active_turn_id].status,
+            TurnStatus::Completed
+        );
+
+        let failed_turn_id = "failed-turn";
+        state.track_current_turn_event_with_reconciled_wait_items(
+            thread_id,
+            failed_turn_id,
+            &start(failed_turn_id),
+        );
+        state.track_current_turn_event_with_reconciled_wait_items(
+            thread_id,
+            failed_turn_id,
+            &error,
+        );
+        assert_eq!(
+            state.turn_index.turns[failed_turn_id].status,
+            TurnStatus::Failed
+        );
     }
 }

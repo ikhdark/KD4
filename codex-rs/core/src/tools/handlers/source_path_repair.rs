@@ -98,7 +98,8 @@ async fn plan(
     let policy = turn.file_system_sandbox_policy();
     // The planner is a local read-only child, not a route around executor
     // visibility or a way to launch host code on a remote turn's behalf.
-    if environment.environment.is_remote()
+    if !cfg!(windows)
+        || environment.environment.is_remote()
         || !policy.has_full_disk_read_access()
         || matches!(
             turn.permission_profile(),
@@ -382,7 +383,10 @@ fn path_key(path: &str) -> String {
     }
 }
 
-fn installed_launcher(checkout: &Path) -> Option<PathBuf> {
+fn installed_launcher(excluded: Option<&Path>) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
     // Resolve only relative to KD4's installation or source build. Never run a
     // launcher or Python module from the checkout whose source is being edited.
     let executable = std::env::current_exe().ok();
@@ -397,26 +401,175 @@ fn installed_launcher(checkout: &Path) -> Option<PathBuf> {
         .flat_map(|parent| ["KDR", "kdr"].map(|name| parent.join(name)))
         .find_map(|root| {
             let root = root.canonicalize().ok()?;
-            if root.starts_with(checkout) {
+            if excluded.is_some_and(|checkout| root.starts_with(checkout)) {
                 return None;
             }
             // A recognized installation may be an ancestor of the selected
             // checkout. Check each resolved executable/module against both roots.
             let launcher = root.join(name);
+            // Match kdr.cmd's backend-first entrypoint selection. An unsafe or
+            // incomplete backend must not be accepted via the flat runtime.
+            let backend = root.join("backend");
+            let source = if backend.join("kdr/__main__.py").try_exists().ok()? {
+                &backend
+            } else {
+                &root
+            };
             for path in [
                 launcher.clone(),
-                root.join("kdr/__main__.py"),
-                root.join("kdr/__init__.py"),
-                root.join("rolloutdetect/__init__.py"),
-                root.join("rolloutdetect/source_path_repair.py"),
+                source.join("kdr/__main__.py"),
+                source.join("kdr/__init__.py"),
+                source.join("rolloutdetect/__init__.py"),
+                source.join("rolloutdetect/source_path_repair.py"),
             ] {
                 let resolved = path.canonicalize().ok()?;
-                if !resolved.is_file() || !resolved.starts_with(&root) || resolved.starts_with(checkout) {
+                if !resolved.is_file()
+                    || !resolved.starts_with(&root)
+                    || excluded.is_some_and(|checkout| resolved.starts_with(checkout))
+                {
                     return None;
                 }
             }
             Some(launcher)
         })
+}
+
+pub(crate) fn benchmark_results_location() -> Option<PathBuf> {
+    let launcher = installed_launcher(None)?;
+    let root = launcher.parent()?;
+    let results = root.join("benchmark-results");
+    let resolved = results.canonicalize().ok()?;
+    (resolved.is_dir() && resolved.starts_with(root)).then_some(resolved)
+}
+
+pub(crate) fn benchmark_session_results() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let path = PathBuf::from(std::env::var_os("KDR_BENCHMARK_RESULTS")?);
+    if !path.is_absolute() || path.file_name()? != "benchmark-results" {
+        return None;
+    }
+    let root = path.parent()?.canonicalize().ok()?;
+    let archive = path.canonicalize().ok()?;
+    (root.join("kdr.cmd").is_file()
+        && archive.is_dir()
+        && archive.parent() == Some(root.as_path()))
+        .then_some(archive)
+}
+
+/// A native failure to observe a KDR diagnostic cannot become a successful
+/// terminal just because the model stops. KDR owns writing and settling holds.
+#[cfg(windows)]
+pub(crate) fn pending_kdr_diagnostics(cwd: &Path, thread_id: &str) -> Option<serde_json::Value> {
+    use std::fs;
+    use std::io::Read;
+    use std::os::windows::fs::MetadataExt;
+
+    fn ordinary(path: &Path, directory: bool) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.file_attributes() & 0x400 == 0
+                && if directory { meta.is_dir() } else { meta.is_file() }
+        })
+    }
+
+    fn receipt_path(path: &Path, settled: bool) -> Option<PathBuf> {
+        if !ordinary(path, false) {
+            return None;
+        }
+        let mut text = String::new();
+        fs::File::open(path).ok()?.take(16 * 1024 + 1).read_to_string(&mut text).ok()?;
+        let path = PathBuf::from(if settled { text.strip_suffix('\n')? } else { &text });
+        if !path.is_absolute()
+            || (settled
+                && (path.file_name().and_then(|name| name.to_str()) != Some("summary.json")
+                    || !ordinary(&path, false)))
+        {
+            return None;
+        }
+        Some(path)
+    }
+
+    let benchmark = benchmark_session_results().and_then(|archive| {
+        let path = PathBuf::from(std::env::var_os("KDR_BENCHMARK_RUN_WORKSPACE")?);
+        let scope = path.canonicalize().ok()?;
+        let scratch = archive.parent()?.join(".local").join("scratch");
+        let owner = scope.parent()?;
+        let name = scope.file_name()?.to_str()?;
+        (owner.parent() == Some(scratch.as_path())
+            && ordinary(&path, true)
+            && ordinary(owner, true)
+            && match owner.file_name()?.to_str()? {
+                "benchmark-script" => name.starts_with("work-"),
+                "benchmark-dispatch" => name.starts_with("kdr-benchmark-"),
+                _ => false,
+            })
+            .then(|| scope.join("verification-work"))
+    });
+    let workspace = benchmark.or_else(|| {
+        let archive = cwd.ancestors()
+            .map(|root| root.join("benchmark-results"))
+            .find(|archive| {
+                let Some(root) = archive.parent() else { return false };
+                root.join("kdr.cmd").is_file()
+                    && root.join("backend/rolloutdetect/verification_capabilities.py").is_file()
+                    && ordinary(archive, true)
+            })
+            .or_else(benchmark_results_location)?;
+        let verification = archive.join("verification");
+        let thread_index = verification.join("by-thread");
+        if !ordinary(&verification, true) || !ordinary(&thread_index, true) {
+            return None;
+        }
+        Some(thread_index.join(thread_id))
+    })?;
+
+    let registered = match fs::symlink_metadata(&workspace) {
+        Ok(_) if ordinary(&workspace, true) => fs::read_dir(&workspace).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => None,
+    };
+    let mut receipts = Vec::new();
+    let mut count = 0;
+    let mut unreadable = registered.is_none();
+    if let Some(entries) = registered {
+        for (index, entry) in entries.enumerate() {
+            let Ok(entry) = entry else {
+                unreadable = true;
+                break;
+            };
+            if index >= 4096 {
+                unreadable = true;
+                break;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("required") {
+                continue;
+            }
+            if receipt_path(&path.with_extension("settled"), true).is_some() {
+                continue;
+            }
+            count += 1;
+            if receipts.len() < 8 {
+                receipts.push(receipt_path(&path, false).unwrap_or(path));
+            }
+        }
+    }
+    if count == 0 && !unreadable {
+        return None;
+    }
+    Some(serde_json::json!({
+        "state": "incomplete",
+        "pending": count,
+        "receipts": receipts,
+        "workspace": workspace,
+        "unreadable": unreadable,
+    }))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pending_kdr_diagnostics(_cwd: &Path, _thread_id: &str) -> Option<serde_json::Value> {
+    None
 }
 
 fn planner_launch(
@@ -425,7 +578,7 @@ fn planner_launch(
     let checkout = checkout
         .canonicalize()
         .map_err(|_| "cannot resolve the selected checkout")?;
-    let launcher = installed_launcher(&checkout)
+    let launcher = installed_launcher(Some(&checkout))
         .ok_or("no KDR runtime was found outside the checkout being edited")?;
     let env = std::env::vars_os()
         .filter_map(|(key, value)| {
@@ -454,6 +607,7 @@ fn planner_launch(
             matches!(
                 name.as_str(),
                 "PATHEXT"
+                    | "OS"
                     | "SYSTEMROOT"
                     | "WINDIR"
                     | "COMSPEC"
@@ -486,17 +640,18 @@ async fn run_kdr(checkout: PathBuf, request: Vec<u8>) -> Result<RepairPlan, &'st
         .as_path()
         .parent()
         .ok_or("KDR launcher has no working directory")?;
-    let launcher = launcher
-        .as_path()
-        .to_str()
-        .ok_or("KDR launcher path is not Unicode")?;
-    let (program, args) = if cfg!(windows) {
-        // Only a constant subcommand is passed through cmd.exe. All paths
-        // supplied by the patch are data on stdin, never command syntax.
-        (launcher, vec!["path-repair".to_owned()])
-    } else {
-        ("sh", vec![launcher.to_owned(), "path-repair".to_owned()])
-    };
+
+    // Run the fixed launcher from its trusted directory. No path or patch
+    // content is interpolated into the command-interpreter payload.
+    let system_root = env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("SYSTEMROOT"))
+        .map(|(_, path)| Path::new(path))
+        .filter(|path| path.is_absolute())
+        .ok_or("Windows system directory is unavailable")?;
+    let cmd = system_root.join("System32/cmd.exe");
+    let program = cmd.to_str().ok_or("CMD path is not Unicode")?;
+    let args = ["/d", "/s", "/v:off", "/c", r".\kdr.cmd path-repair"].map(str::to_owned);
     let codex_utils_pty::SpawnedProcess {
         session,
         stdout_rx,

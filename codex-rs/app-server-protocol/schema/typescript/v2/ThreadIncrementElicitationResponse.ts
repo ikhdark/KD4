@@ -11,7 +11,7 @@ export type ThreadIncrementElicitationResponse = {
  */
 leaseId: string,
 /**
- * Current active out-of-band elicitation lease count after the acquisition.
+ * Active out-of-band elicitation lease count at acquisition, including the new lease.
  */
 count: number,
 /**

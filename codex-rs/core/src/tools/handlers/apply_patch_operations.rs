@@ -98,6 +98,7 @@ pub(super) fn split(input: &str) -> Result<(Option<String>, String), FunctionCal
     }
     let next = if declaration.is_some() { lines.next() } else { Some(second) };
     let mut patch = first.to_string();
+    // Ignore the retired metadata so older clients can recover by operation ID.
     if let Some(next) = next
         && !next.starts_with("*** Evidence Review:")
     {
@@ -107,17 +108,7 @@ pub(super) fn split(input: &str) -> Result<(Option<String>, String), FunctionCal
     Ok((declaration.map(str::to_owned), patch))
 }
 
-/// Optional, untrusted self-report; malformed metadata must not reject an edit.
-pub(super) fn evidence_review(input: &str) -> Option<&str> {
-    let mut lines = input.trim_start().lines();
-    if lines.next()? != "*** Begin Patch" { return None; }
-    let mut next = lines.next()?;
-    if next.starts_with("*** Operation ID: ") { next = lines.next()?; }
-    next.strip_prefix("*** Evidence Review:").map(str::trim)
-}
-
 pub(super) fn with_id(input: &str, id: Option<&str>) -> Result<String, FunctionCallError> {
-    let review = evidence_review(input);
     let (updated_id, patch) = split(input)?;
     if updated_id
         .as_deref()
@@ -128,11 +119,6 @@ pub(super) fn with_id(input: &str, id: Option<&str>) -> Result<String, FunctionC
             "A patch hook cannot replace the declared operation identity.",
         )));
     }
-    let patch = if let Some(review) = review {
-        let (first, rest) = patch.split_once('\n')
-            .ok_or_else(|| unknown("Hook returned an invalid patch envelope"))?;
-        format!("{first}\n*** Evidence Review: {review}\n{rest}")
-    } else { patch };
     match id {
         Some(id) => {
             let (first, rest) = patch
@@ -337,8 +323,8 @@ fn normalized_binding_hash(id: &str, patch: &str, environments: &[Value]) -> Res
         }
     }
     let mut hash = HashWriter(Sha256::new());
-    // Envelope identity is separate; Evidence Review is advisory-only. Keep
-    // every executable byte and the exact environment scope in the binding.
+    // Envelope identity is separate. Keep every executable byte and the
+    // exact environment scope in the binding.
     serde_json::to_writer(&mut hash, &(3, id, patch, environments))
         .map_err(|error| unknown(error.to_string()))?;
     Ok(hex::encode(hash.0.finalize()))

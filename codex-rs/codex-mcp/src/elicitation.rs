@@ -51,8 +51,14 @@ pub struct StartupElicitationHandler {
     >,
 }
 
+#[derive(Clone)]
+struct StartupElicitationScope {
+    handler: StartupElicitationHandler,
+    lifetime: CancellationToken,
+}
+
 tokio::task_local! {
-    static STARTUP_ELICITATION_HANDLER: StartupElicitationHandler;
+    static STARTUP_ELICITATION_HANDLER: StartupElicitationScope;
 }
 
 impl StartupElicitationHandler {
@@ -68,13 +74,28 @@ impl StartupElicitationHandler {
     }
 
     pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+        let lifetime = CancellationToken::new();
+        let _retire = lifetime.clone().drop_guard();
         STARTUP_ELICITATION_HANDLER
-            .scope(self.clone(), future)
+            .scope(StartupElicitationScope { handler: self.clone(), lifetime }, future)
             .await
+    }
+
+    /// Capture the caller's route before spawning its owned startup operation.
+    /// The operation can finish cleanup after the caller is dropped, but cannot
+    /// issue or keep waiting on a form after the originating RPC scope ends.
+    pub fn inherit<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+        let scope = STARTUP_ELICITATION_HANDLER.try_with(Clone::clone).ok();
+        async move {
+            match scope {
+                Some(scope) => STARTUP_ELICITATION_HANDLER.scope(scope, future).await,
+                None => future.await,
+            }
+        }
     }
 }
 
-type StartupOwner = (codex_protocol::ThreadId, StartupElicitationHandler);
+type StartupOwner = (codex_protocol::ThreadId, StartupElicitationScope);
 
 /// Keeps the startup handler live only while the owning startup operation runs.
 pub struct StartupElicitationRoute {
@@ -148,7 +169,7 @@ impl ElicitationRequestRouter {
     /// Ordinary response tokens continue to share the same responder map.
     pub fn startup_route(&self, thread_id: codex_protocol::ThreadId) -> StartupElicitationRoute {
         let owner = STARTUP_ELICITATION_HANDLER
-            .try_with(|handler| Arc::new((thread_id, handler.clone())))
+            .try_with(|scope| Arc::new((thread_id, scope.clone())))
             .ok();
         StartupElicitationRoute {
             router: Self {
@@ -402,11 +423,17 @@ impl ElicitationRequestManager {
                     .as_ref()
                     .and_then(Weak::upgrade)
                     .map(|owner| owner.as_ref().clone());
-                if let Some((thread_id, handler)) = startup {
-                    return Ok(validate_form_response(
-                        form_validator.as_ref(),
-                        (handler.reply)(thread_id, event).await,
-                    ));
+                if let Some((thread_id, scope)) = startup {
+                    let response = tokio::select! {
+                        biased;
+                        () = scope.lifetime.cancelled() => ElicitationResponse {
+                            action: ElicitationAction::Cancel,
+                            content: None,
+                            meta: None,
+                        },
+                        response = async { (scope.handler.reply)(thread_id, event).await } => response,
+                    };
+                    return Ok(validate_form_response(form_validator.as_ref(), response));
                 }
                 let (tx, rx) = oneshot::channel();
                 let lifetime = CancellationToken::new();
@@ -500,6 +527,72 @@ fn can_auto_accept_elicitation(elicitation: &Elicitation) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    async fn request_startup_form(thread_id: codex_protocol::ThreadId) -> ElicitationResponse {
+        let route = ElicitationRequestRouter::default().startup_route(thread_id);
+        let manager = ElicitationRequestManager::new(
+            AskForApproval::OnRequest,
+            PermissionProfile::default(),
+            None,
+            route.router(),
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        let params = serde_json::from_value(json!({
+            "mode": "form", "message": "Provide an answer",
+            "requestedSchema": { "type": "object", "properties": { "answer": { "type": "string" } } }
+        })).unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.make_sender("required".to_string(), tx)(
+                RequestId::String("startup".into()),
+                Elicitation::Mcp(params),
+            ),
+        ).await.expect("startup reply must not wait for a thread event listener").unwrap();
+        assert!(rx.is_empty(), "startup form leaked to ordinary thread events");
+        response
+    }
+
+    #[tokio::test]
+    async fn owned_startup_form_keeps_request_route_across_spawn() {
+        let thread_id = codex_protocol::ThreadId::new();
+        let handler = StartupElicitationHandler::new(move |received, event| async move {
+            assert_eq!(received, thread_id);
+            assert_eq!(event.server_name, "required");
+            ElicitationResponse {
+                action: ElicitationAction::Accept,
+                content: Some(json!({"answer": "accepted during startup"})),
+                meta: None,
+            }
+        });
+        let response = handler.scope(async move {
+            tokio::spawn(StartupElicitationHandler::inherit(request_startup_form(thread_id)))
+                .await.unwrap()
+        }).await;
+        assert_eq!(response.action, ElicitationAction::Accept);
+        assert_eq!(response.content, Some(json!({"answer": "accepted during startup"})));
+        assert!(STARTUP_ELICITATION_HANDLER.try_with(|_| ()).is_err());
+    }
+
+    #[tokio::test]
+    async fn owned_startup_form_stops_waiting_when_request_scope_ends() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_in_handler = Arc::clone(&started);
+        let handler = StartupElicitationHandler::new(move |_, _| {
+            started_in_handler.notify_one();
+            std::future::pending()
+        });
+        let owner = handler.scope(async {
+            let owner = tokio::spawn(StartupElicitationHandler::inherit(
+                request_startup_form(codex_protocol::ThreadId::new()),
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                .await.expect("the form handler was not invoked");
+            owner
+        }).await;
+        let response = owner.await.unwrap();
+        assert_eq!(response.action, ElicitationAction::Cancel);
+        assert_eq!(response.content, None);
+    }
 
     #[tokio::test]
     async fn elicitation_schema_admission_preserves_form_routing_and_format_validation() {

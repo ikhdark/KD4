@@ -50,6 +50,20 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "threadSettingsUpdateCorrelation": {
+          "description": "This connection can correlate thread settings updates by updateId. The client must still be subscribed to the target thread.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "turnStartCancellation": {
+          "description": "Supports cancelling an unclaimed turn/start by its original request ID on this connection. After the start is claimed, use its assigned turn ID.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

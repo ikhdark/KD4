@@ -119,6 +119,16 @@ pub struct ServerCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub diagnostics: Option<ServerDiagnosticCapabilities>,
+    /// This connection can correlate thread settings updates by updateId.
+    /// The client must still be subscribed to the target thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_settings_update_correlation: Option<bool>,
+    /// Supports cancelling an unclaimed turn/start by its original request ID
+    /// on this connection. After the start is claimed, use its assigned turn ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_start_cancellation: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

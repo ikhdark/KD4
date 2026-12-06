@@ -5,6 +5,7 @@ pub(crate) use codex_conversation::plan_store::{
     PlanSamplingRevision,
     PlanScopeInputs,
     PlanStore,
+    StagedPlanUpdate,
     PlanToolArgs,
     PlanToolResponse,
     PlanUpdateEffect,

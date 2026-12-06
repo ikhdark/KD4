@@ -1297,14 +1297,17 @@ impl ThreadManager {
         reconstruction: ThreadSettingsReconstruction,
     ) -> CodexResult<NewThread> {
         let manager = Self { state: Arc::clone(&self.state) };
-        tokio::spawn(async move {
+        // Resume owns storage/publication across RPC cancellation. Move the
+        // request's startup route across this task boundary, not its lifetime.
+        let resume = codex_mcp::StartupElicitationHandler::inherit(async move {
             manager.resume_thread_owned(
                 config, initial_history, auth_manager, parent_trace,
                 supports_openai_form_elicitation, reconstruction,
             ).await
-        })
-        .await
-        .map_err(|error| CodexErr::Fatal(format!("thread resume owner failed: {error}")))?
+        });
+        tokio::spawn(resume)
+            .await
+            .map_err(|error| CodexErr::Fatal(format!("thread resume owner failed: {error}")))?
     }
 
     async fn resume_thread_owned(
