@@ -78,6 +78,7 @@ const SHELL_TRANSPORT_ENV_KEYS: &[&str] = &[
 ];
 
 pub(crate) mod apply_patch;
+pub(crate) mod managed_write;
 pub(crate) mod shell;
 pub(crate) mod unified_exec;
 

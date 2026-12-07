@@ -22,4 +22,4 @@
   `scripts/build/`. KD4, KDR, KDA, and KDvUP use that owner; keep only thin
   entrypoints and project-specific Cargo configuration in the consumers.
 - Keep both root `AGENTS.md` files byte-for-byte identical.
-- For KDR, add onto existing related scripts instead of merely changing for your own needs, if no script relates to your task that is when you have permission to create a new one.
+- When creating or editing code, preserve existing surrounding code and behavior. Make narrowly scoped, additive modifications. Do not replace, restructure, or rewrite existing code when the required functionality can be added to it. If the necessary functionality or script does not exist, you are authorized to create it.

@@ -109,6 +109,10 @@ impl RequestUserInputHandler {
         } else {
             None
         };
+        let decision_admission = crate::session::turn_execution::declarations::admit_questions(
+            &invocation, &args.questions,
+        ).map_err(FunctionCallError::RespondToModel)?;
+        let questions = args.questions.clone();
         let response = session
             .request_user_input_with_optional_dismissal(
                 turn.as_ref(),
@@ -130,8 +134,18 @@ impl RequestUserInputHandler {
             })?;
 
         let response = match response {
-            UserInputOutcome::Response(response) => response,
+            UserInputOutcome::Response(response) => {
+                // An owner-settled choice answers the declaration, not the task.
+                // Legacy/partial replies without a usable answer stay unresolved.
+                decision_admission.settle(&questions, |id| {
+                    !response.interrupted && response.answers.get(id).is_some_and(|answer| {
+                        answer.answers.iter().any(|value| !value.trim().is_empty())
+                    })
+                });
+                response
+            }
             UserInputOutcome::Dismissed => {
+                decision_admission.settle(&questions, |_| true);
                 let receipt = serde_json::json!({"status": "dismissed"});
                 let content = serde_json::json!({
                     "answers": {},

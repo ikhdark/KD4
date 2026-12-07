@@ -13,6 +13,10 @@ mod environment;
 mod frontend_ipc {
     include!(env!("KDR_FRONTEND_IPC_SOURCE"));
 }
+#[cfg(kdr_link_diagnostics)]
+mod link_diagnostics {
+    include!(env!("KDR_LINK_DIAGNOSTICS_SOURCE"));
+}
 mod private_home;
 mod resources;
 #[cfg(kdr_request_census)]
@@ -971,7 +975,12 @@ fn runtime_verifier_is_current(root: &Path) -> bool {
 }
 
 fn frontend_ipc_is_current(root: &Path) -> bool {
-    let source = root.join("frontend/scripts/windows_ipc_qualification.rs");
+    let source = root.join("scripts/frontend/windows_ipc_qualification.rs");
+    let source = match source.try_exists() {
+        Ok(true) => source,
+        Ok(false) => root.join("frontend/scripts/windows_ipc_qualification.rs"),
+        Err(_) => return false,
+    };
     #[cfg(kdr_frontend_ipc)]
     return fs::read(source)
         .is_ok_and(|actual| actual == include_bytes!(env!("KDR_FRONTEND_IPC_SOURCE")));
@@ -985,6 +994,15 @@ fn request_census_is_current(root: &Path) -> bool {
     return fs::read(source)
         .is_ok_and(|actual| actual == include_bytes!(env!("KDR_REQUEST_CENSUS_SOURCE")));
     #[cfg(not(kdr_request_census))]
+    return source.try_exists().is_ok_and(|exists| !exists);
+}
+
+fn link_diagnostics_is_current(root: &Path) -> bool {
+    let source = root.join("scripts/build/link_diagnostics.rs");
+    #[cfg(kdr_link_diagnostics)]
+    return fs::read(source)
+        .is_ok_and(|actual| actual == include_bytes!(env!("KDR_LINK_DIAGNOSTICS_SOURCE")));
+    #[cfg(not(kdr_link_diagnostics))]
     return source.try_exists().is_ok_and(|exists| !exists);
 }
 
@@ -1007,6 +1025,7 @@ fn bootstrap_is_current(root: &Path) -> bool {
         && benchmark_policy_is_current(root)
         && runtime_verifier_is_current(root)
         && frontend_ipc_is_current(root)
+        && link_diagnostics_is_current(root)
         && request_census_is_current(root)
 }
 
@@ -1050,11 +1069,36 @@ fn main() -> ExitCode {
             [root, option] if option == "--verify-runtime" => {
                 runtime_verification::command(Path::new(root))
             }
+            #[cfg(kdr_runtime_verification)]
+            [root, option, manifest, digest] if option == "--qualify-kda-completion-reuse-ab" => {
+                runtime_verification::qualify_kda_completion_reuse_ab(Path::new(root), Path::new(manifest), digest)
+            }
+            #[cfg(kdr_runtime_verification)]
+            [root, option, manifest, digest] if option == "--qualify-kda-live" => {
+                runtime_verification::qualify_kda_live(Path::new(root), Path::new(manifest), digest)
+            }
+            #[cfg(kdr_kda_verification)]
+            [root, option, binary, digest] if option == "--verify-kda" => {
+                let digest = digest.to_str().ok_or_else(|| io::Error::other("invalid KDA executable digest"))?;
+                runtime_verification::kda_command(Path::new(root), Path::new(binary), digest)
+            }
+            #[cfg(kdr_kda_verification)]
+            [root, option, a, a_digest, b, b_digest] if option == "--qualify-kda-proofs" => {
+                let invalid = || io::Error::other("invalid KDA executable digest");
+                runtime_verification::kda_proof_qualification(
+                    Path::new(root), Path::new(a), a_digest.to_str().ok_or_else(invalid)?,
+                    Path::new(b), b_digest.to_str().ok_or_else(invalid)?,
+                )
+            }
             [root, option] if option == "--expired-cargo-lanes" => {
                 artifact_retention::report_expired_cargo_lanes(
                     &std::path::absolute(Path::new(root))?,
                 )?;
                 Ok(0)
+            }
+            #[cfg(kdr_link_diagnostics)]
+            [root, option] if option == "--link-diagnostics" => {
+                Ok(link_diagnostics::command(&std::path::absolute(Path::new(root))?))
             }
             [root, option] if option == "--scratch-directory" => {
                 let root = std::path::absolute(Path::new(root))?;

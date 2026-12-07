@@ -346,6 +346,19 @@ impl ApplyPatchAction {
         &self.changes
     }
 
+    /// Source bytes observed for the single verified Update of this path.
+    /// Repeated updates are intermediate states, not an operation preimage.
+    pub fn update_preimage(&self, path: &PathUri) -> Option<&str> {
+        let mut matching = self.prepared_hunks.iter().zip(&self.prepared).filter_map(
+            |(hunk, update)| {
+                (hunk.resolve_path(&self.cwd).ok().as_ref() == Some(path))
+                    .then_some(update.as_ref())
+            },
+        );
+        let first = matching.next()??;
+        matching.next().is_none().then_some(&first.original_contents)
+    }
+
     /// Content an Add target or move destination had at verification, or
     /// `None` when it was absent. Application refuses to proceed if it changed,
     /// so a projection may show it as the content the patch displaces.

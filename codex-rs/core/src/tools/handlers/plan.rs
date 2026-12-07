@@ -402,9 +402,9 @@ impl PlanHandler {
                 let receipts = futures::stream::iter(receipt_ids.into_iter().enumerate())
                     .map(|(index, call_id)| async move {
                         let proof = load_plan_validation_receipt(session, turn, &call_id).await?;
-                        let result = verify_plan_validation_receipt(turn, &proof, &proof.argv)
+                        let result = verify_plan_validation_receipt(turn, &proof, proof.argv())
                             .await
-                            .map(|()| proof.argv)
+                            .map(|()| proof.argv().to_vec())
                             .map_err(str::to_owned);
                         Some((index, (call_id, result)))
                     })

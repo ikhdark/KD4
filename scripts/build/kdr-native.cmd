@@ -54,13 +54,18 @@ if exist "%KDR_BENCHMARK_POLICY_SOURCE%" set "KDR_POLICY_CFG=--cfg kdr_benchmark
 set "KDR_RUNTIME_VERIFICATION_SOURCE=%KDR_ROOT%\scripts\runtime\verification"
 set "KDR_VERIFICATION_CFG="
 if exist "%KDR_RUNTIME_VERIFICATION_SOURCE%\mod.rs" set "KDR_VERIFICATION_CFG=--cfg kdr_runtime_verification"
-set "KDR_FRONTEND_IPC_SOURCE=%KDR_ROOT%\frontend\scripts\windows_ipc_qualification.rs"
+if defined KDR_VERIFICATION_CFG if exist "%KDR_RUNTIME_VERIFICATION_SOURCE%\kda.rs" set "KDR_VERIFICATION_CFG=--cfg kdr_runtime_verification --cfg kdr_kda_verification"
+set "KDR_FRONTEND_IPC_SOURCE=%KDR_ROOT%\scripts\frontend\windows_ipc_qualification.rs"
+if not exist "%KDR_FRONTEND_IPC_SOURCE%" set "KDR_FRONTEND_IPC_SOURCE=%KDR_ROOT%\frontend\scripts\windows_ipc_qualification.rs"
 set "KDR_FRONTEND_IPC_CFG="
 if exist "%KDR_FRONTEND_IPC_SOURCE%" set "KDR_FRONTEND_IPC_CFG=--cfg kdr_frontend_ipc"
 set "KDR_REQUEST_CENSUS_SOURCE=%KDR_ROOT%\scripts\runtime\request_census.rs"
 set "KDR_REQUEST_CENSUS_CFG="
 if exist "%KDR_REQUEST_CENSUS_SOURCE%" set "KDR_REQUEST_CENSUS_CFG=--cfg kdr_request_census"
-"%KDR_RUSTC%" %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
+set "KDR_LINK_DIAGNOSTICS_SOURCE=%KDR_ROOT%\scripts\build\link_diagnostics.rs"
+set "KDR_LINK_DIAGNOSTICS_CFG="
+if exist "%KDR_LINK_DIAGNOSTICS_SOURCE%" set "KDR_LINK_DIAGNOSTICS_CFG=--cfg kdr_link_diagnostics"
+"%KDR_RUSTC%" %KDR_LINK_DIAGNOSTICS_CFG% %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
 if errorlevel 1 goto compile_failed
 move /y "%KDR_PENDING%" "%KDR_BOOT%" >nul 2>&1
 if not exist "%KDR_PENDING%" goto published_success

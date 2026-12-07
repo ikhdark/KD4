@@ -1,5 +1,7 @@
 //! Per-turn validation mode policy.
 
+pub(crate) mod kda_scan;
+
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::sandboxing::ToolCtx;
@@ -251,12 +253,17 @@ pub(crate) enum NativeValidationTarget {
 /// The direct handler keeps custody until the exact process is promoted into
 /// the managed store. Then its exit watcher is the only proof producer.
 pub(crate) enum ExecValidationOwner {
-    Direct(Option<Vec<NativeValidationTarget>>),
+    Direct(Option<NativeValidationProducer>),
     Watcher,
 }
 
+pub(crate) enum NativeValidationProducer {
+    Compilation(Vec<NativeValidationTarget>),
+    KdaScan(kda_scan::Admission),
+}
+
 impl ExecValidationOwner {
-    pub(crate) fn transfer_to_watcher(&mut self) -> Option<Vec<NativeValidationTarget>> {
+    pub(crate) fn transfer_to_watcher(&mut self) -> Option<NativeValidationProducer> {
         match self {
             Self::Direct(Some(_)) => {
                 let Self::Direct(targets) = std::mem::replace(self, Self::Watcher) else {
@@ -271,11 +278,16 @@ impl ExecValidationOwner {
 
 pub(crate) struct ExecCompilationProof {
     receipt_id: String,
+    exit_code: i32,
     criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
     raw_output_artifact: crate::tools::command_output_artifact::RawOutputArtifact,
 }
 
 impl ExecCompilationProof {
+    pub(crate) fn accepts_exit(&self, exit_code: Option<i32>) -> bool {
+        exit_code == Some(self.exit_code)
+    }
+
     pub(crate) fn attach(&self, response: &mut crate::tools::context::ExecCommandToolOutput) {
         response.validation_receipt_id = Some(self.receipt_id.clone());
         response.criterion_evidence.clone_from(&self.criterion_evidence);
@@ -392,6 +404,7 @@ pub(crate) async fn retain_compilation_success(
     }
     Some(ExecCompilationProof {
         receipt_id,
+        exit_code: 0,
         criterion_evidence: if references.len() == 1 { references.pop() } else { None },
         raw_output_artifact: raw_artifact.clone(),
     })

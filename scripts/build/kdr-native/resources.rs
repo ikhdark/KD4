@@ -2144,7 +2144,7 @@ fn stop(job: &OwnedHandle, child: &Child) -> io::Result<()> {
     }
 }
 
-#[cfg(kdr_runtime_verification)]
+#[cfg(any(kdr_runtime_verification, kdr_link_diagnostics))]
 pub(crate) fn capture_verification(
     program: &Path,
     args: &[OsString],

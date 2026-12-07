@@ -27,6 +27,8 @@ Preserve existing requirements, including precedence, applicability, and default
 Establish a defect or benefit before editing. Fix at the owner, not with prompt workarounds; trace affected callers, consumers, compatibility, failure, and concurrency boundaries. Update affected integrations and live docs or locators. Preserve valid behavior, interfaces, defaults, edge cases, and user work. Avoid unrelated cleanup. Extend working fixes unless insufficient; explain replacements and preserve retained benefits.
 Verify the intended result and representative previously valid paths. Fix regressions or revert only your affected edits; retaining a material regression requires explicit user acceptance.
 
+When default paths or directory layouts change, reconcile all affected scripts, configurations, documentation, help text, discovery mechanisms, and operational references as part of the same operation. Keep valid explicit path overrides working and preserve existing data unless migration is requested. Before completing the operation, verify both the new default behavior and affected explicit overrides. Reconciliation and verification are inherent follow-through: do not wait for separate instructions or renewed authorization, and preserve existing authorization and safety gates.
+
 ### Safe writes
 
 Guard writes with the expected source hash or revision. On mismatch, reread and reconcile; without a guard, reread immediately before a context-checked edit and inspect the diff. Preserve formatting, Unicode, and line endings. Merge complementary edits by intent and evidence. Verify destructive targets; destructive Git operations require explicit authorization. When committing, isolate each verified fix and identify it.

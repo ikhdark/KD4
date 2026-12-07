@@ -1260,9 +1260,18 @@ impl UnifiedExecProcess {
     }
 
     pub(super) fn native_validation_passed(&self) -> bool {
+        self.native_validation_exit() == Some(0)
+    }
+
+    pub(super) fn native_validation_exit(&self) -> Option<i32> {
         let state = self.state_rx.borrow();
-        state.has_exited && state.exit_code == Some(0) && state.shutdown.is_none()
+        if state.has_exited && state.shutdown.is_none()
             && state.failure_message.is_none() && !state.sandbox_denied
+        {
+            state.exit_code
+        } else {
+            None
+        }
     }
 
     pub(super) fn retain_native_validation_proof(
@@ -1277,12 +1286,14 @@ impl UnifiedExecProcess {
         &self,
         response: &mut crate::tools::context::ExecCommandToolOutput,
     ) {
-        if self.native_validation_passed() && response.process_id.is_none()
-            && response.process_exited && response.exit_code == Some(0) && response.error.is_none()
+        if response.process_id.is_none() && response.process_exited
+            && response.exit_code.is_some() && self.native_validation_exit() == response.exit_code
+            && response.error.is_none()
             && response.process_output.as_ref().is_some_and(|output| {
                 output.output_closed && output.aggregated_output_is_exact && output.streams_are_exact
             })
             && let Some(proof) = self.native_validation_proof.get()
+            && proof.accepts_exit(response.exit_code)
         {
             proof.attach(response);
         }

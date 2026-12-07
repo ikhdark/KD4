@@ -1,4 +1,7 @@
-//! Plan guarded path-reference repairs for explicit native file moves.
+//! Reconcile operation-local dependencies using guarded native patches.
+mod inventory;
+pub(crate) mod completion;
+mod transitions;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -35,7 +38,7 @@ struct RepairPlan {
     skipped: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
     path: String,
@@ -43,7 +46,7 @@ struct Edit {
     changes: Vec<Replacement>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Replacement {
     from: String,
@@ -51,7 +54,274 @@ struct Replacement {
     count: usize,
 }
 
+pub(super) struct Reconciliation {
+    completion: Option<completion::Preparation>,
+    scan: Option<(PathBuf, inventory::Scan)>,
+    diagnostics: Vec<String>,
+    active: bool,
+    reference_inventory: bool,
+    unrelated: Vec<String>,
+}
+
+impl Reconciliation {
+    pub(super) async fn register(
+        &mut self, action: &ApplyPatchAction, ctx: &ToolCtx,
+    ) -> std::io::Result<Option<completion::Admission>> {
+        completion::register(ctx.session.as_ref(), ctx.turn.as_ref(), action, self.completion.take()).await
+    }
+
+    /// Called by the mutation owner, before publication of the tool's terminal
+    /// outcome. A failed/partial patch cannot certify the desired post-state.
+    pub(super) async fn finish(
+        mut self,
+        ctx: &ToolCtx,
+        admission: Option<completion::Admission>,
+        applied: bool,
+        delta: &codex_apply_patch::AppliedPatchDelta,
+    ) -> Option<String> {
+        let may_have_mutated = !delta.is_exact() || !delta.is_empty();
+        if may_have_mutated && !applied {
+            self.diagnostics
+                .push("partial or failed commit; projected dependencies are not certified".into());
+        } else if may_have_mutated && let Some((root, scan)) = self.scan {
+            let verified = tokio::time::timeout(NATIVE_DEADLINE, async move {
+                let permit = RECONCILIATION_SLOTS.acquire().await.ok()?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    scan.verify(&root)
+                })
+                .await
+                .ok()
+            })
+            .await;
+            match verified {
+                Ok(Some(diagnostics)) => self.diagnostics.extend(diagnostics),
+                _ => self
+                    .diagnostics
+                    .push("post-commit verification did not complete".into()),
+            }
+        }
+        let managed = admission.is_some();
+        if let Some(admission) = admission {
+            match admission.finish(ctx.session.as_ref(), delta, applied, &self.diagnostics).await {
+                Ok(diagnostics) => self.diagnostics.extend(diagnostics),
+                Err(error) => {
+                    tracing::warn!(%error, "managed-patch evidence could not be settled");
+                    self.diagnostics.push("managed-patch evidence could not be settled durably".into());
+                }
+            }
+        }
+        if !(managed || self.active) || (!may_have_mutated && self.diagnostics.is_empty()) {
+            return None;
+        }
+        // Full integrity is only asserted for the declared static scope.
+        let mut note = if !self.diagnostics.is_empty() {
+            format!(
+                "Dependency reconciliation: affected state accounted for with diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):\n- {}",
+                self.diagnostics.join("\n- "),
+            )
+        } else if self.reference_inventory {
+            "Dependency reconciliation: verified within the supported checkout-local static reference scope; external and dynamic consumers are not certified.".into()
+        } else {
+            "Dependency reconciliation: verified exact postimages; no supported reference transition detected. Semantic consumers are not certified.".into()
+        };
+        if !self.unrelated.is_empty() {
+            note.push_str("\nPre-existing unrelated dependencies (not changed):\n- ");
+            note.push_str(&self.unrelated.join("\n- "));
+        }
+        Some(note)
+    }
+}
+
+const NATIVE_DEADLINE: Duration = Duration::from_secs(8);
+static RECONCILIATION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 pub(super) async fn prepare(
+    action: ApplyPatchAction,
+    ctx: &ToolCtx,
+    environment: &TurnEnvironment,
+    cancellation: &CancellationToken,
+) -> (ApplyPatchAction, Reconciliation) {
+    let mut state = Reconciliation {
+        completion: None,
+        scan: None,
+        diagnostics: Vec::new(),
+        active: false,
+        reference_inventory: false,
+        unrelated: Vec::new(),
+    };
+    let managed = completion::managed(ctx.turn.as_ref());
+    let changes_existing = action.changes().iter().any(|(path, change)| match change {
+        ApplyPatchFileChange::Add { .. } => action.destination_preimage(path).is_some(),
+        ApplyPatchFileChange::Delete { .. } | ApplyPatchFileChange::Update { .. } => true,
+    });
+    if action.is_empty() || (!changes_existing && !managed) {
+        return (action, state);
+    }
+    state.active = true;
+    let analyzed = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
+        analysis = tokio::time::timeout(NATIVE_DEADLINE, async {
+            let root = checkout(&action, ctx, environment).await?;
+            let impact = transitions::derive(&root, &action)?;
+            Ok((root, impact))
+        }) => analysis.unwrap_or(Err("checkout or operation analysis timed out")),
+    };
+    let (root, mut impact) = match analyzed {
+        Ok(value) => value,
+        Err(reason) => {
+            state.diagnostics.push(reason.into());
+            return (action, state);
+        }
+    };
+    if impact.projected.is_empty() {
+        state.active = false;
+        return (action, state);
+    }
+    state.diagnostics.append(&mut impact.diagnostics);
+
+    if managed {
+        match completion::prepare(root.clone(), impact.transitions.clone()).await {
+            Ok(preparation) => state.completion = Some(preparation),
+            Err(reason) => state.diagnostics.push(reason.into()),
+        }
+    }
+    state.reference_inventory = !impact.transitions.is_empty();
+
+    // Preserve the existing narrowly recognized AST-backed path rewrites, but
+    // audit their projected output with the native scope, not a sampled prefix.
+    let only_additions = action
+        .changes()
+        .values()
+        .all(|change| matches!(change, ApplyPatchFileChange::Add { .. }));
+    let (action, legacy_note) = prepare_legacy_moves(action, ctx, environment, cancellation).await;
+    state.diagnostics.extend(legacy_note);
+    for (path, change) in action.changes() {
+        if let ApplyPatchFileChange::Update {
+            new_content,
+            move_path: None,
+            ..
+        } = change
+            && let Some(path) = relative_path(&root, path)
+            && !impact.projected.contains_key(&path)
+        {
+            impact.projected.insert(path, Some(new_content.to_string()));
+        }
+    }
+
+    let scan_root = root.clone();
+    let scanned = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err("turn cancelled before reference inventory completed"),
+        scan = tokio::time::timeout(NATIVE_DEADLINE, async {
+            let permit = RECONCILIATION_SLOTS.acquire().await
+                .map_err(|_| "reconciliation worker unavailable")?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                inventory::scan(&scan_root, &impact.transitions, &impact.projected)
+            }).await.map_err(|_| "reference inventory worker failed")
+        }) => scan.unwrap_or(Err("reference inventory timed out")),
+    };
+    let mut scan = match scanned {
+        Ok(scan) => scan,
+        Err(reason) => {
+            state.diagnostics.push(reason.into());
+            return (action, state);
+        }
+    };
+    let mut candidate = None;
+    if !scan.edits.is_empty() {
+        let result = if only_additions {
+            Err(
+                "operation holds an additions-only workspace lease; generated writes were not authorized",
+            )
+        } else {
+            let args = codex_apply_patch::parse_patch(&action.patch);
+            let mut excluded = action
+                .changes()
+                .keys()
+                .filter_map(|path| relative_path(&root, path))
+                .collect::<BTreeSet<_>>();
+            if let Ok(args) = args {
+                excluded.extend(args.revision_guards.iter().filter_map(|guard| {
+                    let endpoint = action.cwd.join(guard.path.to_str()?).ok()?;
+                    relative_path(&root, &endpoint)
+                }));
+            }
+            let edits = scan.edits.clone();
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err("turn cancelled before generated guards could be admitted"),
+                result = tokio::time::timeout(NATIVE_DEADLINE, append_edits(&action, ctx, environment, &root, excluded, edits)) => {
+                    result.unwrap_or(Err("generated guards could not be admitted within the deadline"))
+                }
+            }
+        };
+        match result {
+            Ok(combined) => candidate = Some(combined),
+            Err(reason) => {
+                scan.discard_edits();
+                state.diagnostics.push(reason.into());
+            }
+        }
+    }
+    state.diagnostics.append(&mut scan.diagnostics);
+    state.unrelated.append(&mut scan.unrelated);
+    state.scan = Some((root, scan));
+    (candidate.unwrap_or(action), state)
+}
+
+async fn checkout(
+    action: &ApplyPatchAction,
+    ctx: &ToolCtx,
+    environment: &TurnEnvironment,
+) -> Result<PathBuf, &'static str> {
+    let turn = &ctx.turn;
+    let policy = turn.file_system_sandbox_policy();
+    if !cfg!(windows)
+        || environment.environment.is_remote()
+        || !policy.has_full_disk_read_access()
+        || matches!(
+            turn.permission_profile(),
+            codex_protocol::models::PermissionProfile::External { .. }
+        )
+    {
+        return Err("checkout reconciliation requires a local environment with unrestricted reads");
+    }
+    let hooks = ctx.session.hooks();
+    let handler = match ctx.tool_name.to_string().as_str() {
+        "exec_command" => HookToolName::exec_command(),
+        "shell_command" => HookToolName::shell_command(),
+        "apply_patch" => HookToolName::apply_patch(),
+        _ => HookToolName::bash(),
+    };
+    if [handler, HookToolName::apply_patch()]
+        .iter()
+        .any(|name| hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases()))
+    {
+        return Err(
+            "a pre-tool hook governs the submitted patch; generated mutations were not admitted",
+        );
+    }
+    let cwd = action
+        .cwd
+        .to_abs_path()
+        .map_err(|_| "local patch directory unavailable")?;
+    let managed = completion::managed(turn);
+    tokio::task::spawn_blocking(move || {
+        // A missing Git owner is not by itself a coverage gap for an exact
+        // local patch: the selected directory bounds its supported scope.
+        // Do not widen to a sibling, home, or filesystem root.
+        codex_git_utils::get_git_repo_root(cwd.as_path())
+            .or_else(|| managed.then(|| cwd.as_path().to_path_buf()))
+    })
+    .await
+    .map_err(|_| "checkout lookup could not complete")?
+    .ok_or("patch directory is not in a Git checkout")
+}
+
+async fn prepare_legacy_moves(
     action: ApplyPatchAction,
     ctx: &ToolCtx,
     environment: &TurnEnvironment,
@@ -254,6 +524,20 @@ async fn plan(
         return Ok((None, incomplete));
     }
 
+    let candidate = append_edits(action, ctx, environment, &root, excluded, response.edits).await?;
+    Ok((Some(candidate), incomplete))
+}
+
+async fn append_edits(
+    action: &ApplyPatchAction,
+    ctx: &ToolCtx,
+    environment: &TurnEnvironment,
+    root: &Path,
+    excluded: BTreeSet<String>,
+    edits: Vec<Edit>,
+) -> Result<ApplyPatchAction, &'static str> {
+    let turn = &ctx.turn;
+    let policy = turn.file_system_sandbox_policy();
     let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
     let permission_cwd = environment
         .cwd()
@@ -265,10 +549,37 @@ async fn plan(
         .iter()
         .map(|path| path_key(path))
         .collect::<BTreeSet<_>>();
+    let mut guards = String::new();
+    // The dependency plan depends on the original operation's exact inputs,
+    // not only the referencers' bytes. Do not let a rebased operation publish
+    // repairs computed from a different declaration/default or move preimage.
+    use sha2::Digest;
+    let mut preimages = action.changes().iter().collect::<Vec<_>>();
+    preimages.sort_unstable_by_key(|(path, _)| path.to_string());
+    for (path, change) in preimages {
+        let old = match change {
+            ApplyPatchFileChange::Update { .. } => Some(action.update_preimage(path)
+                .ok_or("generated repair depends on an unavailable update preimage")?),
+            ApplyPatchFileChange::Delete { content } => Some(content.as_str()),
+            ApplyPatchFileChange::Add { .. } => action.destination_preimage(path),
+        };
+        let Some(old) = old else { continue };
+        let label = path.inferred_native_path_string().replace('\\', "/");
+        if label.contains(['\r', '\n']) {
+            return Err("invalid operation preimage guard");
+        }
+        writeln!(
+            guards,
+            "*** Guard File: {label}\n*** Expect: sha256:{}",
+            hex::encode(sha2::Sha256::digest(old.as_bytes())),
+        )
+            .map_err(|_| "cannot encode operation preimage guard")?;
+    }
     let mut suffix = String::new();
-    let mut endpoints = Vec::with_capacity(response.edits.len());
-    for edit in response.edits {
+    let mut endpoints = Vec::with_capacity(edits.len());
+    for edit in edits {
         if !portable_relative(&edit.path)
+            || inventory::is_historical(&edit.path)
             || !seen.insert(path_key(&edit.path))
             || edit.source_sha256.len() != 64
             || !edit
@@ -337,7 +648,23 @@ async fn plan(
         .trim_end()
         .strip_suffix("\n*** End Patch")
         .ok_or("patch cannot be extended")?;
-    let combined = format!("{body}\n{suffix}{END_PATCH}");
+    // Native revision guards belong after the submitted header (including
+    // environment and any user guards), but before the first file hunk.
+    let mut hunk_start = 0;
+    for line in body.split_inclusive('\n') {
+        if ["*** Add File: ", "*** Delete File: ", "*** Update File: "]
+            .iter()
+            .any(|marker| line.trim_start().starts_with(marker))
+        {
+            break;
+        }
+        hunk_start += line.len();
+    }
+    if hunk_start == body.len() {
+        return Err("patch has no file hunks for generated guards");
+    }
+    let (header, hunks) = body.split_at(hunk_start);
+    let combined = format!("{header}{guards}{hunks}\n{suffix}{END_PATCH}");
     let args =
         codex_apply_patch::parse_patch(&combined).map_err(|_| "cannot encode repair patch")?;
     let verified =
@@ -353,7 +680,7 @@ async fn plan(
     {
         return Err("original patch changed during repair planning");
     }
-    Ok((Some(candidate), incomplete))
+    Ok(candidate)
 }
 
 fn relative_path(root: &Path, path: &PathUri) -> Option<String> {

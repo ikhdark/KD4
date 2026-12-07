@@ -320,6 +320,11 @@ impl ToolRuntime<ShellRequest, ExecToolCallOutput> for ShellRuntime {
             &env,
             req.additional_permissions.clone(),
         )?;
+        let validation_command = std::iter::once(command.program.to_string_lossy().into_owned())
+            .chain(command.args.iter().cloned()).collect::<Vec<_>>();
+        let command = super::managed_write::prepare(
+            command, &req.command_for_approval, &req.turn_environment, ctx,
+        ).await?;
         let mut expiration: crate::exec::ExecExpiration = req.timeout_ms.into();
         expiration = expiration.with_cancellation(req.cancellation_token.clone());
         let stall_cancellation = req.stall_timeout_ms.map(|_| CancellationToken::new());
@@ -337,7 +342,7 @@ impl ToolRuntime<ShellRequest, ExecToolCallOutput> for ShellRuntime {
         let validation_resource = crate::validation_task::acquire_execution_resources(
             ctx, &req.command_for_approval, Some(req.cwd.as_path()),
             (!req.turn_environment.environment.is_remote())
-                .then_some((env.command.as_slice(), &env.env)),
+                .then_some((validation_command.as_slice(), &env.env)),
         ).await.map_err(ToolError::Rejected)?;
         crate::validation_task::begin_policy_attempt(ctx).await.map_err(ToolError::Rejected)?;
         let validation_attempt_started = Arc::new(AtomicBool::new(false));

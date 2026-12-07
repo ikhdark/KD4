@@ -98,6 +98,7 @@ pub struct TurnDiffTracker {
     first_invalidation_cause: Option<serde_json::Value>,
     invalidation_causes: Vec<serde_json::Value>,
     owned_operations: VecDeque<OwnedPatchOperation>,
+    observed_patch_paths: BTreeSet<PathBuf>,
     next_owned_operation: u64,
     owned_operation_bytes: usize,
     owned_operations_complete: bool,
@@ -142,6 +143,7 @@ impl Default for TurnDiffTracker {
             first_invalidation_cause: None,
             invalidation_causes: Vec::new(),
             owned_operations: VecDeque::new(),
+            observed_patch_paths: BTreeSet::new(),
             next_owned_operation: 0,
             owned_operation_bytes: 0,
             owned_operations_complete: true,
@@ -250,6 +252,13 @@ impl TurnDiffTracker {
         call_id: Option<&str>,
         agent_id: Option<&str>,
     ) {
+        for original in delta.changes() {
+            let change = delta.endpoint_change(original);
+            self.observed_patch_paths.insert(change.path.clone());
+            if let AppliedPatchFileChange::Update { move_path: Some(path), .. } = &change.change {
+                self.observed_patch_paths.insert(path.clone());
+            }
+        }
         self.retain_owned_operation(environment_id, delta, call_id, agent_id);
         if !delta.is_empty() {
             self.observed_patch_mutation = true;
@@ -482,6 +491,12 @@ impl TurnDiffTracker {
             .into_iter()
             .map(|(path, (before, after))| (path, before, after))
             .collect()
+    }
+
+    /// Known endpoints of committed patch operations, including adds, moves,
+    /// and edits later reverted. Opaque commands do not prove any endpoint.
+    pub(crate) fn observed_patch_paths(&self) -> &BTreeSet<PathBuf> {
+        &self.observed_patch_paths
     }
 
     pub(crate) fn uncertain_content_paths(&self) -> Vec<String> {

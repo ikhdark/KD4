@@ -4,7 +4,9 @@
 # Use Cargo's profile defaults for incremental compilation: dev/test enable it,
 # release disables it. CARGO_INCREMENTAL remains an explicit per-run override.
 
-# Shared by x64 and ARM64. KD4 tooling links both with lld-link when installed
+# Shared by x64 and ARM64. The 8 MiB stack also covers KDA's large
+# rust-analyzer workspace-loading frames.
+# KD4 tooling links both with lld-link when installed
 # (scripts/build/rust_tool_env.py), and lld-link rejects link.exe-only arguments such
 # as upstream's ARM64 /arm64hazardfree warning suppressor, so add none here.
 # Setting RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, even to an empty value, replaces

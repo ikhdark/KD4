@@ -955,7 +955,7 @@ impl ApplyPatchHandler {
             };
             match verified {
                 codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
-                    let (changes, repair_note) = super::source_path_repair::prepare(
+                    let (changes, reconciliation) = super::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token,
                     ).await;
                     refuse_test_creation(&changes)?;
@@ -1005,15 +1005,15 @@ impl ApplyPatchHandler {
                                 call_id: call_id.clone(),
                                 tool_name: tool_name.clone(),
                             };
-                            let mut output = run_owned_patch(
+                            let output = run_owned_patch(
                                 req,
                                 tool_ctx,
                                 Some(tracker),
                                 emitter,
                                 workspace_operation_permit,
+                                reconciliation,
                             )
                             .await?;
-                            append_path_repair_note(&mut output, repair_note.as_deref());
                             Ok(output)
                         }
                     }
@@ -1409,6 +1409,7 @@ async fn run_owned_patch(
     tracker: Option<SharedTurnDiffTracker>,
     emitter: ToolEmitter,
     workspace_operation_permit: Option<crate::scoped_workspace_gate::WorkspaceLease>,
+    mut reconciliation: super::source_path_repair::Reconciliation,
 ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
     let terminal_tasks = tool_ctx.session.terminal_tasks.clone();
     let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
@@ -1420,10 +1421,24 @@ async fn run_owned_patch(
             &tool_ctx.call_id,
             tracker.as_ref(),
         );
-        emitter
-            .begin(event_ctx)
-            .await
-            .map_err(|error| FunctionCallError::Fatal(error.to_string()))?;
+        // Both direct and intercepted invocations reach this owner before the
+        // orchestrator can enter native mutation, including additions-only.
+        let admission = reconciliation.register(&req.action, &tool_ctx).await.map_err(|error| {
+            FunctionCallError::RespondToModel(format!(
+                "apply_patch did not start: could not register completion evidence: {error}",
+            ))
+        })?;
+        if let Err(error) = emitter.begin(event_ctx).await {
+            if let Some(admission) = admission
+                && let Err(evidence_error) = admission.finish(
+                    tool_ctx.session.as_ref(), &codex_apply_patch::AppliedPatchDelta::default(),
+                    false, &[],
+                ).await
+            {
+                tracing::warn!(%evidence_error, "no-effect managed-patch evidence could not be settled");
+            }
+            return Err(FunctionCallError::Fatal(error.to_string()));
+        }
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime =
             ApplyPatchRuntime::with_workspace_operation_permit(workspace_operation_permit);
@@ -1464,7 +1479,7 @@ async fn run_owned_patch(
             .await
             .map(|result| result.output)
         };
-        let (out, delta) = match out {
+        let (mut out, delta) = match out {
             Ok(output) => (Ok(output.exec_output), Some(output.delta)),
             Err(_)
                 if req.cancellation_token.is_cancelled()
@@ -1509,7 +1524,27 @@ async fn run_owned_patch(
         ) {
             Some(ToolFailure::new(ToolFailureCode::PermissionDenied, "Patch execution was denied by the active permission policy."))
         } else { runtime.failure().cloned() };
-        let result = emitter.finish(event_ctx, out, delta.as_ref()).await;
+        let mut reconciliation_note = reconciliation.finish(
+            &tool_ctx,
+            admission,
+            out.as_ref().is_ok_and(|output| output.exit_code == 0),
+            runtime.committed_delta(),
+        ).await;
+        if let Ok(output) = &mut out
+            && let Some(note) = reconciliation_note.take()
+        {
+            output.stdout.text.push('\n');
+            output.stdout.text.push_str(&note);
+            output.aggregated_output.text.push('\n');
+            output.aggregated_output.text.push_str(&note);
+        }
+        let mut result = emitter.finish(event_ctx, out, delta.as_ref()).await;
+        if let Err(FunctionCallError::RespondToModel(text)) = &mut result
+            && let Some(note) = reconciliation_note
+        {
+            text.push('\n');
+            text.push_str(&note);
+        }
         let parsed = (runtime.committed_delta().manifest().is_empty()
             || matches!(&result, Err(FunctionCallError::RespondToModel(_))))
             .then(|| codex_apply_patch::parse_patch(&req.action.patch).ok())
@@ -1730,7 +1765,7 @@ pub(crate) async fn intercept_apply_patch(
                 require_implementation_mode(turn.collaboration_mode.mode, "apply_patch")?;
             }
             let tool_ctx = refusal_ctx();
-            let (changes, repair_note) = super::source_path_repair::prepare(
+            let (changes, reconciliation) = super::source_path_repair::prepare(
                 changes, &tool_ctx, &turn_environment, &cancellation_token,
             ).await;
             refuse_test_creation(&changes)?;
@@ -1774,15 +1809,15 @@ pub(crate) async fn intercept_apply_patch(
                             .permissions_preapproved,
                     };
 
-                    let mut output = run_owned_patch(
+                    let output = run_owned_patch(
                         req,
                         tool_ctx,
                         tracker.cloned(),
                         emitter,
                         workspace_operation_permit,
+                        reconciliation,
                     )
                     .await?;
-                    append_path_repair_note(&mut output, repair_note.as_deref());
                     if !output.success {
                         return Err(intercepted_patch_failure(
                             output,
@@ -1802,13 +1837,6 @@ pub(crate) async fn intercept_apply_patch(
             Ok(None)
         }
         codex_apply_patch::MaybeApplyPatchVerified::NotApplyPatch => Ok(None),
-    }
-}
-
-fn append_path_repair_note(output: &mut ApplyPatchToolOutput, note: Option<&str>) {
-    if let Some(note) = note {
-        output.text.push('\n');
-        output.text.push_str(note);
     }
 }
 

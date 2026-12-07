@@ -15,11 +15,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Sequence
 
 from scripts.build.cargo_resources import (
@@ -34,6 +36,47 @@ from scripts.build.rust_tool_env import local_rust_env
 from scripts.common.atomic_json import write_json_atomic
 
 KD4_ROOT = Path(__file__).resolve().parents[2]
+KD4_TOOLCHAIN = "codex-rs/rust-toolchain.toml"
+KD4_CARGO_CONFIG = "scripts/build/cargo-config.toml"
+
+
+def _read_toolchain():
+    source = (KD4_ROOT / KD4_TOOLCHAIN).read_bytes()
+    channel = tomllib.loads(source.decode("utf-8"))["toolchain"]["channel"]
+    if not isinstance(channel, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", channel):
+        raise ValueError("expected a named Rust toolchain channel")
+    return channel, source
+
+
+def _delivery_recipe(preview: Path) -> dict:
+    """Prepare the shared recipe for an owned, relocated KDA source snapshot."""
+    if (not preview.is_absolute() or preview.name != "src" or preview.resolve(strict=True) != preview
+            or not (preview / "Cargo.toml").is_file()):
+        raise ValueError("expected the absolute src directory of a private delivery snapshot")
+    config = KD4_ROOT / KD4_CARGO_CONFIG
+    raw = config.read_bytes()
+    args = [] if os.environ.get("RUSTUP_TOOLCHAIN") else [f"+{_read_toolchain()[0]}"]
+    # Cargo reads a mandatory project include even with an explicit --config.
+    # Supply the identical bytes at that relative path in the owned scratch
+    # container; do not edit the snapshotted project config or add the same
+    # flags twice. Former KDA layouts still receive the explicit config.
+    staged = None
+    local = preview / ".cargo/config"
+    if not local.is_file():
+        local = local.with_suffix(".toml")
+    if local.is_file():
+        document = tomllib.loads(local.read_text(encoding="utf-8"))
+        if {"path": "../../kd4/scripts/build/cargo-config.toml"} in document.get("include", []):
+            owner = preview.parent / "kd4"
+            owner.mkdir()
+            staged = owner / KD4_CARGO_CONFIG
+            staged.parent.mkdir(parents=True)
+            with staged.open("xb") as handle:
+                handle.write(raw)
+    if staged is None:
+        args.extend(["--config", str(config)])
+    return {"args": args, "configSha256": hashlib.sha256(raw).hexdigest(),
+            "stagedConfig": None if staged is None else str(staged)}
 
 
 def _selected_profile(args: Sequence[str]) -> str:
@@ -77,9 +120,10 @@ def _uses_json_messages(args: Sequence[str]) -> bool:
 
 class _CargoBuildOutput:
     """Forward Cargo JSON while retaining only this checkout's executable."""
-    def __init__(self, reader, checkout):
+    def __init__(self, reader, checkout, record):
         self.reader = reader
         self.checkout = checkout
+        self.record = record
         self.tail = b""
         self.artifacts = set()
         self.completed = False
@@ -123,11 +167,23 @@ class _CargoBuildOutput:
         if self.malformed or self.tail or not self.completed or len(self.artifacts) != 1:
             raise ValueError("cannot bind compiler dependencies to one completed KDA Cargo artifact")
         from scripts.build.compiler_dependency_proof import publish_compiler_dependency_proof
-        publish_compiler_dependency_proof(self.checkout, next(iter(self.artifacts)))
+        executable = next(iter(self.artifacts))
+        proof = publish_compiler_dependency_proof(self.checkout, executable)
+        # Bind the bytes observed under build custody before handing this
+        # mutable Cargo path to a consumer such as update-local.ps1.
+        self.record["cargoArtifact"] = {"path": str(executable), "sha256": proof.stem}
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
+    if argv[:1] == ["--delivery-preview"]:
+        parser.add_argument("--delivery-preview", required=True, type=Path)
+        try:
+            print(json.dumps(_delivery_recipe(parser.parse_args(argv).delivery_preview)))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"cannot prepare the shared KDA delivery recipe: {error}")
+        return 0
     parser.add_argument("--repo-root", type=Path, required=True,
                         help="Absolute KDA checkout root supplied by the KDA launcher.")
     parser.add_argument("--cwd", type=Path,
@@ -154,6 +210,18 @@ def main(argv=None):
     if not cwd.is_dir():
         parser.error("--cwd must name an existing directory")
 
+    # KDR reads the same pin. Keep explicit Cargo/rustup selections and
+    # preserve the foreign checkout's toolchain for --cwd build workloads.
+    toolchain_source = None
+    if (cwd.is_relative_to(checkout) and not command[1].startswith("+")
+            and not os.environ.get("RUSTUP_TOOLCHAIN")):
+        try:
+            channel, toolchain_source = _read_toolchain()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"cannot read the shared Rust pin in {KD4_ROOT / KD4_TOOLCHAIN}: {error}")
+        command.insert(1, f"+{channel}")
+        index += 1
+
     started = time.perf_counter()
     record = {
         "schemaVersion": 1, "status": "running", "exitCode": None,
@@ -176,6 +244,8 @@ def main(argv=None):
         },
         "resources": {},
     }
+    if toolchain_source is not None:
+        record["runnerSources"][KD4_TOOLCHAIN] = hashlib.sha256(toolchain_source).hexdigest()
     if args.timing_json is not None:
         write_json_atomic(args.timing_json, record, exclusive=True)
     try:
@@ -199,7 +269,7 @@ def main(argv=None):
                   tempfile.TemporaryDirectory(prefix="kda-cargo-output-") as spool):
                 output = Path(spool) / "cargo.jsonl"
                 with output.open("xb", buffering=0) as writer, output.open("rb") as reader:
-                    observer = _CargoBuildOutput(reader, cwd)
+                    observer = _CargoBuildOutput(reader, cwd, record)
                     try:
                         result = run_build(command, stdout=writer, observe_output=observer.forward,
                                            after_output=observer.finish, **run_options)

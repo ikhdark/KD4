@@ -1,4 +1,5 @@
 mod convergence;
+pub(crate) mod declarations;
 mod obligations;
 
 pub(crate) use convergence::ConvergenceGuardKind;
@@ -494,6 +495,7 @@ struct SamplingRequestSignalState {
 
 
 
+    qualification: declarations::Observations,
     validation_ordinals: BTreeSet<u64>,
     validation_check_identities: BTreeMap<u64, String>,
     compilation_check_scopes: BTreeMap<u64, crate::validation::CompilationCheckScope>,
@@ -579,6 +581,7 @@ impl SamplingRequestSignalState {
                 bounded_validation_detail(&format!("Execution: {context}")),
             );
         }
+        self.qualification.observe_command(validation);
         if validation["validation"] == true {
             self.saw_validation = true;
             self.validation_ordinals.insert(ordinal);
@@ -743,6 +746,13 @@ impl SamplingRequestSignalCollector {
             return false;
         };
         validation_status_from_arguments(&format.canonical_name(), arguments)
+    }
+
+    pub(crate) fn accumulate_qualification(&self, observed: &mut declarations::Observations) {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        observed.command_dirs.extend(state.qualification.command_dirs.iter().cloned());
+        observed.verification |= state.qualification.verification;
+        observed.benchmark |= state.qualification.benchmark;
     }
 
     pub(crate) fn completion_evidence_key(&self) -> Option<String> {
