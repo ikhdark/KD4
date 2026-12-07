@@ -1,0 +1,23 @@
+# KD4 Cargo upstream source
+
+The build uses the complete, unchanged upstream Cargo tree. The partial
+production-only import in this directory is retained as historical local
+material and is **not** a build input. Do not use it to build Cargo.
+
+- Upstream: [rust-lang/cargo@3acc79c0c841844675bc53a605922dbfc441e750](https://github.com/rust-lang/cargo/commit/3acc79c0c841844675bc53a605922dbfc441e750), 2026-11-05. GitHub reports a valid signature and tree `eba02717e126bf430f01b503a9e6ec3ddd49b673`. The original Rustup stable Cargo reports the same commit and release `1.100.1`.
+- Source: [GitHub source archive](https://codeload.github.com/rust-lang/cargo/tar.gz/3acc79c0c841844675bc53a605922dbfc441e750), SHA-256 `f2893d0562f9445fb2510f84ead290919f80b978e38432d91615b70f5033bf41`. The Windows build fetches the pinned archive automatically if no cached copy exists. It verifies the digest before extracting into a fresh staging directory and retains tests, fixtures, symlinks, templates, and the full upstream lockfile. Upstream tests are not run.
+- From the KD4 root, run `pwsh.exe -NoProfile -File scripts/build/build-vendored-cargo.ps1`. The entrypoint uses the matching original Rustup Cargo and rustc for a locked, executable-only, all-static release build. It supplies Cargo's documented `git-commit-info` sidecar in staging and uses the Rust release metadata expected by upstream. This is not a bit-for-bit reproduction of the Rustup binary.
+- The build prints the source directory, verified archive digest, executable identity, and executable SHA-256. Build artifacts, cache, and staging are under `.scratch/`. The build itself does not edit PATH or Rustup.
+
+The machine installation uses `C:\Program Files\KD4 Cargo` on Windows.
+The dispatcher uses the caller's Rustup for toolchain selection and starts the
+adjacent source-built `cargo-real.exe`. For recovery, invoke the original
+Rustup `cargo.exe` proxy by absolute path, or remove the KD4 Cargo directory
+from machine PATH. A shell that already had PATH in memory may need to be
+reopened.
+
+The runtime write policy independently checks the archive digest and the
+complete file contents before admitting a single create-only native patch
+that would otherwise be mistaken for test authorship. A vendor path alone
+does not qualify. Test execution and modifications that introduce test code
+remain subject to the existing restrictions.

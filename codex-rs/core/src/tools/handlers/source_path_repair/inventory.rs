@@ -56,6 +56,7 @@ pub(super) struct Scan {
     pub edits: Vec<Edit>,
     pub diagnostics: Vec<String>,
     pub unrelated: Vec<String>,
+    pub proven_directories: Vec<Transition>,
     expected: BTreeMap<String, Hash>,
     original: BTreeMap<String, Hash>,
     deleted: BTreeSet<String>,
@@ -622,6 +623,7 @@ pub(super) fn scan(
     root: &Path,
     transitions: &[Transition],
     projected: &BTreeMap<String, Option<String>>,
+    proven_directories: &[Transition],
 ) -> Scan {
     let mut notes = Notes::default();
     let mut expected = BTreeMap::new();
@@ -643,7 +645,7 @@ pub(super) fn scan(
             kind: item.kind,
             default_key: item.default_key.clone(),
         })
-        .chain(paths.proven)
+        .chain(paths.proven.iter().chain(proven_directories).cloned())
         .collect();
     let mut files = census.files;
     let names: BTreeMap<_, _> = files.iter().map(|path| (key(path), path.clone())).collect();
@@ -815,6 +817,7 @@ pub(super) fn scan(
         complete,
         full_inventory: true,
         unrelated: unrelated.finish(),
+        proven_directories: paths.proven,
     }
 }
 
@@ -998,7 +1001,7 @@ fn normalized(base: &str, path: &str) -> Option<String> {
     valid_path(&joined).then_some(joined)
 }
 
-fn strip_prefix(path: &str, prefix: &str) -> Option<usize> {
+pub(super) fn strip_prefix(path: &str, prefix: &str) -> Option<usize> {
     // Compare by component to retain byte indices even for Unicode casing.
     let mut offset = 0;
     let mut parts = path.split('/');
@@ -1775,6 +1778,7 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>) -> Scan {
         deleted,
         full_inventory: false,
         unrelated: Vec::new(),
+        proven_directories: Vec::new(),
     }
 }
 

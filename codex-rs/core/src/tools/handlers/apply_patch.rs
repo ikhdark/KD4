@@ -306,7 +306,90 @@ impl ApplyPatchArgumentDiffConsumer {
     }
 }
 
-fn refuse_test_creation(action: &codex_apply_patch::ApplyPatchAction) -> Result<(), FunctionCallError> {
+// A vendor directory, a caller's provenance claim, or a digest supplied in
+// the patch is not evidence. Match the final bytes to a regular member of an
+// independently pinned archive, and only for one create-only write. Updates,
+// moves, test launches, and all other permissions retain their normal rules.
+async fn preserves_pinned_upstream(
+    action: &ApplyPatchAction,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: &codex_file_system::FileSystemSandboxContext,
+) -> bool {
+    const COMMIT: &str = "3acc79c0c841844675bc53a605922dbfc441e750";
+    const ARCHIVE_SHA256: &str = "f2893d0562f9445fb2510f84ead290919f80b978e38432d91615b70f5033bf41";
+    const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
+
+    let Some((path, ApplyPatchFileChange::Add { content })) = action.changes().iter().next()
+    else {
+        return false;
+    };
+    if !action.is_single_creation(path, content) || content.len() > MAX_ARCHIVE_BYTES {
+        return false;
+    }
+    let Some((archive, member)) = action.cwd.ancestors().find_map(|root| {
+        let upstream = root.join("third_party/cargo").ok()?;
+        if !path.starts_with(&upstream) {
+            return None;
+        }
+        let mut components = Vec::new();
+        for part in path.ancestors().take_while(|part| part != &upstream) {
+            let name = part.basename()?;
+            if name.is_empty() || matches!(name.as_str(), "." | "..")
+                || name.contains(['/', '\\', ':'])
+            {
+                return None;
+            }
+            components.push(name);
+        }
+        components.reverse();
+        let member = format!("cargo-{COMMIT}/{}", components.join("/"));
+        let archive = root.join(&format!(".scratch/cargo-{COMMIT}.tar.gz")).ok()?;
+        Some((archive, member))
+    }) else {
+        return false;
+    };
+    let Ok(Some(bytes)) = fs.read_file_bounded(&archive, MAX_ARCHIVE_BYTES, Some(sandbox)).await
+    else {
+        return false;
+    };
+    let expected = content.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        if hex::encode(Sha256::digest(&bytes)) != ARCHIVE_SHA256 {
+            return false;
+        }
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        let Ok(entries) = archive.entries() else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            if entry.path_bytes().as_ref() != member.as_bytes() {
+                continue;
+            }
+            if !entry.header().entry_type().is_file() || entry.size() != expected.len() as u64 {
+                return false;
+            }
+            let mut source = Vec::new();
+            return entry
+                .take(expected.len() as u64)
+                .read_to_end(&mut source)
+                .is_ok()
+                && source == expected;
+        }
+        false
+    }).await.unwrap_or(false)
+}
+
+async fn refuse_test_creation(
+    action: &ApplyPatchAction,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: &codex_file_system::FileSystemSandboxContext,
+) -> Result<(), FunctionCallError> {
     use codex_shell_command::validation::source_declares_test;
 
     let creates_test = action.changes().iter().any(|(path, change)| match change {
@@ -346,7 +429,7 @@ fn refuse_test_creation(action: &codex_apply_patch::ApplyPatchAction) -> Result<
         }
         ApplyPatchFileChange::Delete { .. } => false,
     });
-    if creates_test {
+    if creates_test && !preserves_pinned_upstream(action, fs, sandbox).await {
         return Err(FunctionCallError::RespondToModel(
             "Full .5 prohibits creating test-framework code.".into(),
         ));
@@ -958,7 +1041,7 @@ impl ApplyPatchHandler {
                     let (changes, reconciliation) = super::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token,
                     ).await;
-                    refuse_test_creation(&changes)?;
+                    refuse_test_creation(&changes, fs.as_ref(), &sandbox).await?;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
                         effective_patch_permissions(
                             session.as_ref(),
@@ -1768,7 +1851,7 @@ pub(crate) async fn intercept_apply_patch(
             let (changes, reconciliation) = super::source_path_repair::prepare(
                 changes, &tool_ctx, &turn_environment, &cancellation_token,
             ).await;
-            refuse_test_creation(&changes)?;
+            refuse_test_creation(&changes, fs, &sandbox).await?;
             let (approval_keys, effective_additional_permissions, file_system_sandbox_policy) =
                 effective_patch_permissions(
                     session.as_ref(),

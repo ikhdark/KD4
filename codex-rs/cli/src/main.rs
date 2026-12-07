@@ -888,13 +888,6 @@ fn without_config_flags(
 }
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(windows)]
-    {
-        let mut args = std::env::args_os().skip(1);
-        if args.next().is_some_and(|arg| arg == "--codex-managed-write-child") {
-            std::process::exit(codex_exec_server::managed_write::run(args));
-        }
-    }
     // SAFETY: This binary has not started any threads or invoked runtime code.
     let remote_control_disabled = unsafe { codex_app_server::take_remote_control_disabled_env() };
     let prepare_main = move || {

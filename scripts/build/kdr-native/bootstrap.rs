@@ -1070,25 +1070,25 @@ fn main() -> ExitCode {
                 runtime_verification::command(Path::new(root))
             }
             #[cfg(kdr_runtime_verification)]
-            [root, option, manifest, digest] if option == "--qualify-kda-completion-reuse-ab" => {
-                runtime_verification::qualify_kda_completion_reuse_ab(Path::new(root), Path::new(manifest), digest)
+            [root, option, binary, digest] if option == "--verify-kda-python" => {
+                let digest = digest.to_str().ok_or_else(|| io::Error::other("invalid KDA executable digest"))?;
+                runtime_verification::verify_kda_python(Path::new(root), Path::new(binary), digest)
             }
             #[cfg(kdr_runtime_verification)]
-            [root, option, manifest, digest] if option == "--qualify-kda-live" => {
-                runtime_verification::qualify_kda_live(Path::new(root), Path::new(manifest), digest)
-            }
-            #[cfg(kdr_kda_verification)]
-            [root, option, binary, digest] if option == "--verify-kda" => {
+            [root, option, binary, digest] if option == "--verify-kda-facts" => {
                 let digest = digest.to_str().ok_or_else(|| io::Error::other("invalid KDA executable digest"))?;
-                runtime_verification::kda_command(Path::new(root), Path::new(binary), digest)
+                runtime_verification::verify_kda_fact_reports(Path::new(root), Path::new(binary), digest)
             }
-            #[cfg(kdr_kda_verification)]
-            [root, option, a, a_digest, b, b_digest] if option == "--qualify-kda-proofs" => {
-                let invalid = || io::Error::other("invalid KDA executable digest");
-                runtime_verification::kda_proof_qualification(
-                    Path::new(root), Path::new(a), a_digest.to_str().ok_or_else(invalid)?,
-                    Path::new(b), b_digest.to_str().ok_or_else(invalid)?,
-                )
+            #[cfg(kdr_runtime_verification)]
+            [root, option, binary, dispatcher_digest, cargo_digest] if option == "--verify-cargo" => {
+                let invalid = || io::Error::other("invalid Cargo executable digest");
+                runtime_verification::verify_cargo(
+                    Path::new(root),
+                    Path::new(binary),
+                    dispatcher_digest.to_str().ok_or_else(invalid)?,
+                    cargo_digest.to_str().ok_or_else(invalid)?,
+                )?;
+                Ok(0)
             }
             [root, option] if option == "--expired-cargo-lanes" => {
                 artifact_retention::report_expired_cargo_lanes(

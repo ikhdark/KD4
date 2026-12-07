@@ -81,6 +81,7 @@ codex-utils-string = { workspace = true }
 codex-utils-stream-parser = { workspace = true }
 csv = { workspace = true }
 dunce = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 glob = { workspace = true }
 hex = { workspace = true }
@@ -107,6 +108,7 @@ sha2 = { workspace = true }
 shlex = { workspace = true }
 similar = { workspace = true }
 sqlx = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [

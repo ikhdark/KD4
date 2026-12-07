@@ -99,6 +99,8 @@ impl From<Reference> for Transition {
 struct Operation {
     root: PathBuf,
     references: Vec<Reference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    directories: Vec<Reference>,
     contracts: Vec<Contract>,
     preservation: BTreeMap<String, Hash>,
 }
@@ -121,6 +123,11 @@ struct Proof {
     revision: Hash,
     mutation_revision: Hash,
     inventory_revision: Hash,
+    // An exact write and a reconciled dependency inventory are separate.
+    // Preserve diagnostics at the write without treating them as current.
+    // Omit the empty field to preserve existing clean proof identities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reconciliation_at_write: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -210,8 +217,10 @@ fn proof_identity(proof: &Proof) -> Option<Hash> {
 
 struct TurnLedger(Arc<State>);
 
-pub(super) fn managed(turn: &TurnContext) -> bool {
-    turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
+pub(super) const fn managed(_turn: &TurnContext) -> bool {
+    // Match the Windows publication boundary; changing an unrelated feature
+    // profile must never suppress the associated completion obligations.
+    cfg!(windows)
 }
 
 /// Read existing, model-invisible rollout evidence once per live session.
@@ -284,12 +293,14 @@ pub(super) struct Preparation(Operation);
 /// contract. An unrelated or absent manifest does not require probes for an
 /// ordinary move; an invalid matching declaration is not an opt-out.
 pub(super) async fn prepare(
-    root: PathBuf, transitions: Vec<Transition>,
+    root: PathBuf,
+    transitions: Vec<Transition>,
+    directories: Vec<Transition>,
 ) -> Result<Preparation, &'static str> {
     bounded(move || {
         let mut contracts = Vec::new();
         let mut preservation = BTreeMap::new();
-        let relevant = transitions.iter().filter(|change| {
+        let relevant = transitions.iter().chain(&directories).filter(|change| {
             change.kind == Kind::Default || (change.kind == Kind::Path && change.new.is_some())
         }).collect::<Vec<_>>();
         if !relevant.is_empty() {
@@ -324,8 +335,24 @@ pub(super) async fn prepare(
                 }
             }
         }
+        // The native pre-write census proves directory transitions. Require
+        // a diagnostic for each outer relocation, even without a default
+        // declaration edit. A consumer contract may name a moved file in
+        // that directory rather than the directory itself.
+        for directory in &directories {
+            let to = directory.new.as_deref().expect("proved directory destination");
+            let nested = directories.iter().any(|parent| {
+                parent.old != directory.old && relocation_contains(parent, &directory.old, to)
+            });
+            if !nested && !contracts.iter().any(|spec| {
+                relocation_contains(directory, &spec.from, &spec.to)
+            }) {
+                return Err("the proved directory relocation has no applicable checkout-local diagnostic contract");
+            }
+        }
         Ok(Preparation(Operation {
             root, references: transitions.into_iter().map(Reference::from).collect(),
+            directories: directories.into_iter().map(Reference::from).collect(),
             contracts, preservation,
         }))
     }).await.ok_or("the checkout-local completion scope could not be prepared")?
@@ -393,6 +420,11 @@ pub(super) async fn register(
 ) -> io::Result<Option<Admission>> {
     if !managed(turn) || action.is_empty() {
         return Ok(None);
+    }
+    if turn.config.ephemeral || session.live_thread().is_none() {
+        return Err(io::Error::other(
+            "managed source publication requires a durable reconciliation journal; this session does not persist rollout evidence",
+        ));
     }
     restore(session, turn).await;
     let state = turn.extension_data.get::<TurnLedger>()
@@ -469,17 +501,22 @@ impl Admission {
                             })
                 }) && actual == self.intent.endpoints
             });
-            if let Some(operation) = op.filter(|_| exact && diagnostics.is_empty()) {
+            if let Some(operation) = op.filter(|_| exact) {
                 let operation = operation.clone();
                 let endpoints = self.intent.endpoints.clone();
+                let mut reconciliation_at_write = diagnostics.iter().take(16).cloned().collect::<Vec<_>>();
                 match bounded(move || {
-                    let mut issues = Vec::new();
-                    let digest = observe(&operation, false, &mut issues);
-                    verify_endpoints(&operation.root, &endpoints, &mut issues);
-                    if issues.is_empty() { Ok(digest) } else { Err(issues) }
+                    let mut endpoint_issues = Vec::new();
+                    verify_endpoints(&operation.root, &endpoints, &mut endpoint_issues);
+                    if !endpoint_issues.is_empty() {
+                        return Err(endpoint_issues);
+                    }
+                    let digest = observe(&operation, false, &mut reconciliation_at_write);
+                    reconciliation_at_write.truncate(24);
+                    Ok((digest, reconciliation_at_write))
                 }).await {
-                    Some(Ok(inventory_revision)) => Record::Proof { id, proof: Proof {
-                        revision, mutation_revision, inventory_revision,
+                    Some(Ok((inventory_revision, reconciliation_at_write))) => Record::Proof { id, proof: Proof {
+                        revision, mutation_revision, inventory_revision, reconciliation_at_write,
                     }},
                     observation => Record::Unresolved {
                         id, revision, mutation_revision,
@@ -498,11 +535,13 @@ impl Admission {
                 Record::Unresolved { id, revision, mutation_revision, diagnostics }
             }
         };
-        let additions = match &record {
-            Record::Unresolved { diagnostics: unresolved, .. } => unresolved.iter()
-                .filter(|note| !diagnostics.contains(note)).cloned().collect(),
-            _ => Vec::new(),
+        let extra_diagnostics = match &record {
+            Record::Unresolved { diagnostics, .. } => diagnostics.as_slice(),
+            Record::Proof { proof, .. } => proof.reconciliation_at_write.as_slice(),
+            _ => &[],
         };
+        let additions = extra_diagnostics.iter()
+            .filter(|note| !diagnostics.contains(note)).cloned().collect();
         let _journal = self.state.journal.lock().await;
         persist(session, &record).await?;
         self.state.pending().apply(record);
@@ -514,6 +553,13 @@ fn read_manifest(root: &Path) -> Option<Manifest> {
     let bytes = inventory::diagnostic_read(root, MANIFEST, MAX_CONTRACT_BYTES)?;
     let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
     (manifest.version == 1 && manifest.operations.len() <= MAX_CHANGES).then_some(manifest)
+}
+
+fn relocation_contains(directory: &Transition, from: &str, to: &str) -> bool {
+    let Some(destination) = directory.new.as_deref() else { return false; };
+    let Some(old_suffix) = inventory::strip_prefix(from, &directory.old) else { return false; };
+    let Some(new_suffix) = inventory::strip_prefix(to, destination) else { return false; };
+    super::path_key(&from[old_suffix..]) == super::path_key(&to[new_suffix..])
 }
 
 fn exact_contract<'a>(manifest: &'a Manifest, change: &Transition) -> Option<&'a Contract> {
@@ -655,12 +701,13 @@ fn can_read(turn: &TurnContext) -> bool {
 fn observe(operation: &Operation, runtime: bool, issues: &mut Vec<String>) -> Hash {
     let root = &operation.root;
     let transitions: Vec<_> = operation.references.iter().cloned().map(Transition::from).collect();
-    let scan = inventory::scan(root, &transitions, &BTreeMap::new());
+    let directories: Vec<_> = operation.directories.iter().cloned().map(Transition::from).collect();
+    let scan = inventory::scan(root, &transitions, &BTreeMap::new(), &directories);
     issues.extend(scan.diagnostics.iter().cloned());
     issues.extend(scan.edits.iter().take(12).map(|edit| {
         format!("{:?}: a live reference still needs reconciliation", edit.path)
     }));
-    for change in &transitions {
+    for change in transitions.iter().chain(&directories) {
         if change.kind == Kind::Path && change.new.is_some()
             && !inventory::path_transition_current(root, change)
         {
@@ -764,10 +811,11 @@ fn current(
         let before = issues.len();
         let revision = observe(&op, true, &mut issues);
         digest.update(revision);
+        let reconciled = issues.len() == before;
         for (index, spec) in op.contracts.iter().enumerate() {
             for (explicit, argv) in [(false, &spec.default), (true, &spec.explicit)] {
                 let accepted = observed.get(&(entry.id, index, explicit)).copied();
-                if issues.len() != before || accepted != Some(revision) {
+                if !reconciled || accepted != Some(revision) {
                     let branch = if explicit { "explicit override" } else { "default" };
                     issues.push(format!("{branch} diagnostic not verified in {:?}: {argv:?}", op.root));
                 }

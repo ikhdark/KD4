@@ -40,6 +40,10 @@ node_modules
 /codex-rs/.cargo/cargo-vendor.local.toml
 !/third_party/KD4-CARGO-VENDOR.md
 # Cargo imports; see codex-rs/.cargo/CARGO-SOURCE-MIRROR.md.
+!/third_party/ripgrep/
+/third_party/ripgrep/target/
+!/third_party/cargo/
+/third_party/cargo/target/
 !/third_party/anstream/
 /third_party/anstream/Cargo.lock
 !/third_party/anyhow/

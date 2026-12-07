@@ -1032,20 +1032,8 @@ impl ExecCommandHandler {
         {
             Some(crate::validation_task::native_validation_targets(&session, &turn).await)
         } else { None };
-        use crate::validation_task::NativeValidationProducer;
-        let validation_producer = if let Some(targets) = validation_targets {
-            Some(NativeValidationProducer::Compilation(targets))
-        } else if allow_native_analysis && !shell_wrapper_is_owned && !tty && !pipe_stdin
-            && !environment_is_remote && let Some(cwd) = native_cwd.as_ref()
-        {
-            crate::validation_task::kda_scan::begin(
-                &turn, cwd.as_path(), &command, &effective_environment,
-            ).await.map(NativeValidationProducer::KdaScan)
-        } else {
-            None
-        };
         let mut validation_owner =
-            crate::validation_task::ExecValidationOwner::Direct(validation_producer);
+            crate::validation_task::ExecValidationOwner::Direct(validation_targets);
         let layout_probe = if !shell_wrapper_is_owned && !tty && !pipe_stdin
             && !environment_is_remote && let Some(cwd) = native_cwd.as_ref()
         {
@@ -1238,26 +1226,11 @@ impl ExecCommandHandler {
                     )
                     .await;
                 if !response.sandbox_denied
-                    && let crate::validation_task::ExecValidationOwner::Direct(Some(producer)) = validation_owner
+                    && let crate::validation_task::ExecValidationOwner::Direct(targets) = validation_owner
                 {
-                    match producer {
-                        NativeValidationProducer::Compilation(targets) => {
-                            crate::validation_task::retain_exec_compilation(
-                                &session, &turn, &call_id, &mut response, &turn_environment, &cwd, Some(targets),
-                            ).await;
-                        }
-                        NativeValidationProducer::KdaScan(admission) => {
-                            if response.process_exited && response.process_id.is_none()
-                                && response.error.is_none()
-                                && let (Some(exit), Some(output)) = (response.exit_code, response.process_output.as_deref())
-                                && let Some(proof) = crate::validation_task::kda_scan::retain(
-                                    &session, &turn, &call_id, admission, output, exit, response.raw_output_artifact.clone(),
-                                ).await
-                            {
-                                proof.attach(&mut response);
-                            }
-                        }
-                    }
+                    crate::validation_task::retain_exec_compilation(
+                        &session, &turn, &call_id, &mut response, &turn_environment, &cwd, targets,
+                    ).await;
                 }
                 if let Some(probe) = layout_probe {
                     probe.settle(&turn, &response);

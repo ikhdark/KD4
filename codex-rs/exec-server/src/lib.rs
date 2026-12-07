@@ -14,8 +14,6 @@ mod fs_helper;
 mod local_file_system;
 mod local_process;
 #[cfg(windows)]
-pub mod managed_write;
-#[cfg(windows)]
 #[allow(dead_code, reason = "reserved for managed-write broker admission")]
 mod managed_write_token;
 mod noise_channel;

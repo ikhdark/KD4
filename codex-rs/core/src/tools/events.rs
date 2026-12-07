@@ -915,22 +915,7 @@ async fn emit_exec_end(
     if execution_possible {
         let mutation = command_mutation(exec_input.command, None);
         let classified_mutation = matches!(mutation, CommandMutation::KnownMutation { .. });
-        let confined = crate::tools::runtimes::managed_write::covers_call(ctx.turn, ctx.call_id);
-        if confined && exec_result.exit_code.is_some_and(|code| code != 0) {
-            let stderr = exec_result.stderr.to_ascii_lowercase();
-            if classified_mutation || stderr.contains("unauthorizedaccessexception") || stderr.contains("access is denied") {
-                ctx.session.send_event(
-                    ctx.turn,
-                    EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                        message: format!(
-                            "Managed write boundary for command {}: the confined command failed. Unmediated writes to managed source are denied; use native apply_patch.",
-                            ctx.call_id,
-                        ),
-                    }),
-                ).await;
-            }
-        }
-        if classified_mutation && !confined {
+        if classified_mutation {
             // Shell effects are not a verified path/identity delta. Do not
             // guess destinations from argv or attribute existing drift to
             // this process. Keep stdout, exit codes and ownership unchanged.
@@ -952,7 +937,6 @@ async fn emit_exec_end(
                 (tracker.current_mutation_revision(), tracker.unproven_command_revision() != before)
             };
             if may_have_mutated {
-                crate::session::turn::note_workspace_mutation(ctx.session, ctx.turn, revision).await;
                 ctx.session.invalidate_tool_history_sources(None, Some(ctx.call_id)).await;
             }
             ctx.session.services.command_execution
@@ -1105,9 +1089,8 @@ async fn emit_patch_end(
         None => {}
     }
     if let Some(tracker) = ctx.turn_diff_tracker {
-        let (unified_diff, invalidation_warning, mutation_revision) = {
+        let (unified_diff, invalidation_warning) = {
             let mut guard = tracker.lock().await;
-            let before = guard.current_mutation_revision();
             let unified_diff = match tracker_update {
                 TurnDiffTrackerUpdate::Track {
                     environment_id,
@@ -1134,12 +1117,8 @@ async fn emit_patch_end(
             (
                 unified_diff,
                 guard.take_invalidation_warning(),
-                (guard.current_mutation_revision() != before).then(|| guard.current_mutation_revision()),
             )
         };
-        if let Some(revision) = mutation_revision {
-            crate::session::turn::note_workspace_mutation(ctx.session, ctx.turn, revision).await;
-        }
         if let Some(message) = invalidation_warning {
             ctx.session
                 .send_event(

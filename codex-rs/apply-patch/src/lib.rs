@@ -346,6 +346,17 @@ impl ApplyPatchAction {
         &self.changes
     }
 
+    /// Whether this action is one verified, create-only write of these bytes.
+    pub fn is_single_creation(&self, path: &PathUri, content: &str) -> bool {
+        let [hunk @ Hunk::AddFile { contents, .. }] = self.prepared_hunks.as_slice() else {
+            return false;
+        };
+        self.changes.len() == 1
+            && contents == content
+            && hunk.resolve_path(&self.cwd).ok().as_ref() == Some(path)
+            && self.destination_preimages.get(path) == Some(&None)
+    }
+
     /// Source bytes observed for the single verified Update of this path.
     /// Repeated updates are intermediate states, not an operation preimage.
     pub fn update_preimage(&self, path: &PathUri) -> Option<&str> {

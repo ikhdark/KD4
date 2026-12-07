@@ -12,7 +12,11 @@ a path literal. Before the layout operation, supply the owning project's
 diagnostic contract in `.codex/path-layout-diagnostics.json` at the checkout
 root. This specifies the mandatory observations; it does not enable the gate,
 grant command permissions, or authorize data migration. Missing or ambiguous
-contracts leave the operation incomplete.
+contracts leave the operation incomplete. A proven whole-directory relocation
+requires a diagnostic even when no default declaration changed. The contract
+may name the outer directory or a consumer's proven file move within it. A
+standalone file rename without a path/layout contract still gets static
+reconciliation, not invented runtime probes.
 
 ```json
 {

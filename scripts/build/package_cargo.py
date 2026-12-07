@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -36,6 +37,7 @@ DEFAULT_RUST_MIN_STACK = "8388608"
 SCCACHE_CACHE_SIZE_ENV_VAR = shared_rust_tool_env.SCCACHE_CACHE_SIZE_ENV_VAR
 DEFAULT_SCCACHE_CACHE_SIZE = shared_rust_tool_env.DEFAULT_SCCACHE_CACHE_SIZE
 PACKAGE_TARGET_DIR_ENV = "CODEX_PACKAGE_TARGET_DIR"
+RIPGREP_PROFILE = "release-lto"
 SOURCE_BUILD_STAMP = "codex-package-source-builds.json"
 DISCOVERY_TIMEOUT_SECONDS = 15
 WINDOWS_LLVM_LLD_LINK_DEFAULT = shared_rust_tool_env.WINDOWS_LLVM_LLD_LINK_DEFAULT
@@ -415,6 +417,43 @@ def build_in_fresh_target(cargo, spec, profile, binaries, outputs, variant, targ
             os.replace(staged, destination)
 
 
+@contextmanager
+def ripgrep_package_target(spec: TargetSpec):
+    # This is a private target, not part of the Codex target that may be cleaned
+    # or incrementally reused. Keep it alive through package assembly.
+    parent = package_target_base(spec, RIPGREP_PROFILE)
+    parent.mkdir(parents=True, exist_ok=True)
+    with fresh_package_target(parent) as target_dir:
+        yield target_dir
+
+
+def build_ripgrep(
+    spec: TargetSpec, *, cargo: str, manifest: Path, target_dir: Path,
+) -> Path:
+    env = cargo_build_env(spec, RIPGREP_PROFILE, target_dir=target_dir)
+    reject_rustflags_overrides(env)
+    env.pop("CARGO_BUILD_BUILD_DIR", None)
+    # Match the upstream Windows release profile and bundled static PCRE2.
+    env["PCRE2_SYS_STATIC"] = "1"
+    run_cargo_build(
+        cargo,
+        spec,
+        RIPGREP_PROFILE,
+        ["rg"],
+        build_env=env,
+        target_dir=target_dir,
+        build_dir=target_dir / "build",
+        extra_args=("--manifest-path", str(manifest), "--locked", "--features", "pcre2"),
+    )
+    output_dir = cargo_profile_output_dir(spec, RIPGREP_PROFILE, target_dir=target_dir)
+    binary = output_dir / spec.rg_name
+    if not binary.is_file():
+        raise RuntimeError(f"Cargo did not produce {binary}")
+    if pe_machine(binary) != spec.pe_machine:
+        raise RuntimeError(f"Invalid ripgrep PE for {spec.target}: {binary}")
+    return binary
+
+
 def run_cargo_build(
     cargo: str,
     spec: TargetSpec,
@@ -425,6 +464,7 @@ def run_cargo_build(
     release_version: str | None = None,
     build_env: dict[str, str] | None = None,
     build_dir: Path | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> None:
     cargo_env = (
         build_env
@@ -450,6 +490,7 @@ def run_cargo_build(
         cmd.extend(["--config", f"build.build-dir={build_dir_value}"])
     for binary in binaries:
         cmd.extend(["--bin", binary])
+    cmd.extend(extra_args)
 
     print("+", " ".join(cmd))
     start = time.perf_counter()
@@ -460,8 +501,12 @@ def run_cargo_build(
             check=True,
             env=cargo_env,
             creationflags=batch_creation_flags(),
+            capture_output=bool(extra_args),
         )
     except subprocess.CalledProcessError as exc:
+        for detail in (exc.stdout, exc.stderr):
+            if detail:
+                print(detail.decode("utf-8", errors="replace"), end="", file=sys.stderr)
         raise RuntimeError(
             "package cargo build failed: "
             f"bins={','.join(binaries)} "

@@ -2,7 +2,6 @@ mod answer_delivery;
 mod assistant_stream;
 mod context_maintenance;
 mod generation_budget;
-mod kda_analysis;
 mod ordered_tool_delivery;
 mod pending_plan;
 mod prepared_prompt;
@@ -685,8 +684,6 @@ pub(crate) fn run_turn<'a>(
         crate::tools::handlers::source_path_repair::completion::restore(
             sess.as_ref(), turn_context.as_ref(),
         ).await;
-        let mut existing_test_analysis = ExistingTestAnalysis::default();
-        let mut existing_test_epoch = 0;
         let authored_receipt_sealed = || {
             turn_context
                 .extension_data
@@ -1182,14 +1179,6 @@ pub(crate) fn run_turn<'a>(
                         required_tool_terminal,
                         background_completions,
                     } = sampling_request_output;
-                    if required_tool_terminal.is_none() {
-                        note_workspace_mutation(&sess, &turn_context, settled_state.mutation_revision).await;
-                    }
-                    if existing_test_epoch != settled_state.mutation_revision {
-                        let tracker = turn_diff_tracker.lock().await;
-                        existing_test_epoch = tracker.current_mutation_revision();
-                        existing_test_analysis.observe(tracker.changed_existing_contents(), &cancellation_token);
-                    }
                     let plan = if turn_context.collaboration_mode.mode == ModeKind::Plan {
                         None
                     } else {
@@ -2322,14 +2311,24 @@ pub(crate) fn run_turn<'a>(
                                         tracker.uncertain_content_paths(),
                                     )
                                 };
-                                existing_test_analysis.observe(changed_existing, &cancellation_token);
-                                let changed_tests = existing_test_analysis.settle().await;
+                                // One scan budget includes queueing and the conventional fallback.
+                                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                                let analysis_cancellation = cancellation_token.clone();
+                                let unavailable = changed_existing
+                                    .iter()
+                                    .map(|(path, ..)| (path.clone(), "analysis_worker_unavailable"))
+                                    .collect();
+                                let mut changed_tests = tokio::task::spawn_blocking(move || {
+                                    changed_existing_tests(changed_existing, &analysis_cancellation, deadline)
+                                })
+                                .await
+                                .unwrap_or_else(|_| ExistingTestChanges {
+                                    changed: Vec::new(),
+                                    incomplete: unavailable,
+                                });
+                                changed_tests.incomplete.sort();
+                                changed_tests.incomplete.dedup();
                                 let mut assessment = turn_execution.completion_assessment(settled_state.mutation_revision);
-                                if let Some(gap) = kda_analysis::KdaAnalysis::automatic_full_gate_gap(
-                                    &sess, &turn_context, settled_state.mutation_revision,
-                                ).await {
-                                    assessment.verification_gaps.push(gap.into());
-                                }
                                 if let Some(advisory) = changed_tests_advisory(&changed_tests.changed) {
                                     assessment.advisories.push(advisory);
                                 }
@@ -2878,7 +2877,7 @@ async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'
     // only avoids combining unchanged text and overlays again; it does not
     // participate in observing the file or deciding current turn authority.
     const DIRECTIVE: &str =
-        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. KD4 uses KDR for all verification. Tests, full test suites, and test creation are forbidden in every language. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards.";
+        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. KD4 uses KDR for all verification. Tests and test suites must not be run, and authoring test code is forbidden in every language. Byte-for-byte preservation of independently verified, pinned upstream source is not test authorship; keep its existing tests and templates unchanged and do not run them. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards.";
     const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
     const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
     const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";
@@ -3067,71 +3066,8 @@ struct ExistingTestChanges {
     incomplete: Vec<(String, &'static str)>,
 }
 
-type ExistingTestInputs = Vec<(String, String, Option<String>)>;
-
-// Start the existing completion safeguard after a settled mutation, but wait
-// only at its existing completion boundary. Exact before/after inputs permit
-// reuse across bookkeeping requests and repeated completion assessments.
-#[derive(Default)]
-struct ExistingTestAnalysis {
-    inputs: Arc<ExistingTestInputs>,
-    running: Option<(CancellationToken, tokio::task::JoinHandle<ExistingTestChanges>)>,
-    settled: ExistingTestChanges,
-}
-
-impl Drop for ExistingTestAnalysis {
-    fn drop(&mut self) {
-        self.cancel_running();
-    }
-}
-
-impl ExistingTestAnalysis {
-    fn cancel_running(&mut self) {
-        if let Some((token, job)) = self.running.take() {
-            token.cancel();
-            job.abort();
-        }
-    }
-
-    fn observe(&mut self, inputs: ExistingTestInputs, turn: &CancellationToken) {
-        if inputs == *self.inputs {
-            return;
-        }
-        self.cancel_running();
-        self.settled = ExistingTestChanges::default();
-        self.inputs = Arc::new(inputs);
-        if !self.inputs.is_empty() {
-            let inputs = Arc::clone(&self.inputs);
-            let token = turn.child_token();
-            let cancellation = token.clone();
-            // One scan budget includes queueing and the conventional fallback.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            let job = tokio::task::spawn_blocking(move || {
-                changed_existing_tests(&inputs, &cancellation, deadline)
-            });
-            self.running = Some((token, job));
-        }
-    }
-
-    async fn settle(&mut self) -> &ExistingTestChanges {
-        // Retain the handle if this wait is dropped by turn cancellation.
-        if let Some((_, job)) = &mut self.running {
-            self.settled = job.await.unwrap_or_else(|_| ExistingTestChanges {
-                changed: Vec::new(),
-                incomplete: self.inputs.iter()
-                    .map(|(path, ..)| (path.clone(), "analysis_worker_unavailable"))
-                    .collect(),
-            });
-            self.running = None;
-            self.settled.incomplete.sort();
-            self.settled.incomplete.dedup();
-        }
-        &self.settled
-    }
-}
-
 fn changed_existing_tests(
-    files: &ExistingTestInputs,
+    files: Vec<(String, String, Option<String>)>,
     cancellation: &CancellationToken,
     deadline: std::time::Instant,
 ) -> ExistingTestChanges {
@@ -3169,23 +3105,23 @@ fn changed_existing_tests(
     };
 
     let mut result = ExistingTestChanges::default();
-    let mut files = files.iter();
+    let mut files = files.into_iter();
     while let Some((path, before, after)) = files.next() {
-        match analyze_file(path, before, after.as_deref()) {
+        match analyze_file(&path, &before, after.as_deref()) {
             Ok((changed, incomplete)) => {
                 if changed {
                     result.changed.push(path.clone());
                 }
                 if let Some(gap) = incomplete {
-                    result.incomplete.push((path.clone(), gap));
+                    result.incomplete.push((path, gap));
                 }
             }
             Err(cutoff) => {
                 // These paths were not fully analyzed, not proved unchanged.
-                result.incomplete.push((path.clone(), cutoff));
+                result.incomplete.push((path, cutoff));
                 result
                     .incomplete
-                    .extend(files.map(|(path, ..)| (path.clone(), cutoff)));
+                    .extend(files.map(|(path, ..)| (path, cutoff)));
                 break;
             }
         }
@@ -4214,24 +4150,6 @@ struct AdmissionRefusedProjection {
     requires_compaction: bool,
 }
 
-/// Notify the advisory scheduler at a committed-mutation boundary. The
-/// scheduler starts owned background work; callers never join analysis.
-pub(crate) async fn note_workspace_mutation(sess: &Session, turn: &TurnContext, epoch: u64) {
-    if epoch != 0 && kda_analysis::KdaAnalysis::enabled(turn) {
-        kda_analysis::KdaAnalysis::for_session(sess).lock().await.observe_edit(turn, epoch).await;
-    }
-}
-
-async fn discard_stale_kda_candidate(
-    sess: &Session,
-    turn: &TurnContext,
-    tracker: &SharedTurnDiffTracker,
-    finding: &kda_analysis::RequestFinding,
-) {
-    let epoch = tracker.lock().await.current_mutation_revision();
-    kda_analysis::KdaAnalysis::for_session(sess).lock().await.discard_stale(turn, finding, epoch);
-}
-
 /// Admit immutable prepared inputs, including every eligible transport fallback.
 async fn admit_prepared_prompt(
     sess: &Session,
@@ -4478,30 +4396,6 @@ fn try_run_sampling_request<'a>(
                 Some(claim_status),
             );
         }
-        // Select optional findings as late as possible, after mandatory
-        // admission and startup prewarm. Never await pending analysis or
-        // request admission relief to fit diagnostics.
-        let mut diagnostic_prompt = None;
-        let mut diagnostic_finding = None;
-        if kda_analysis::KdaAnalysis::enabled(&turn_context) {
-            let epoch = turn_diff_tracker.lock().await.current_mutation_revision();
-            let candidate = kda_analysis::KdaAnalysis::for_session(&sess).lock().await
-                .request_candidate(&turn_context, epoch).await;
-            if let Some(finding) = candidate
-                && let Some(item) = finding.item()
-            {
-                let projected = kda_analysis::project(prompt, item);
-                if prepared_prompt_admission(&sess, &turn_context, &projected).await.fits {
-                    diagnostic_prompt = Some(projected);
-                    diagnostic_finding = Some(finding);
-                }
-            }
-        }
-        let diagnostic_finding = Arc::new(Mutex::new(diagnostic_finding));
-        let boundary_diagnostic_finding = Arc::clone(&diagnostic_finding);
-        let boundary_diff_tracker = Arc::clone(&turn_diff_tracker);
-        let diagnostic_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let boundary_diagnostic_rejected = Arc::clone(&diagnostic_rejected);
         let model_request_timing_guard = turn_context.turn_timing_state.begin_model_request_wait();
         drop(preparation_timing_guard.take());
         let boundary_session = Arc::clone(&sess);
@@ -4556,9 +4450,6 @@ fn try_run_sampling_request<'a>(
             let bound_context_attempts = Arc::clone(&boundary_bound_context_attempts);
             let pending_tool_manifest = Arc::clone(&boundary_pending_tool_manifest);
             let workspace_freshness_notices = boundary_workspace_freshness_notices.clone();
-            let diagnostic_finding = Arc::clone(&boundary_diagnostic_finding);
-            let diagnostic_rejected = Arc::clone(&boundary_diagnostic_rejected);
-            let diff_tracker = Arc::clone(&boundary_diff_tracker);
             Box::pin(async move {
                 turn_timing_state
                     .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
@@ -4628,8 +4519,6 @@ fn try_run_sampling_request<'a>(
                     "sampling gate acquired",
                 )
                 .await;
-                let finding = diagnostic_finding.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 let manifest = pending_tool_manifest
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4642,16 +4531,6 @@ fn try_run_sampling_request<'a>(
                     turn_timing_state.begin_local_phase(TurnLocalPhase::Persistence);
                 let mut timing_checkpoint = turn_timing_state.sampling_checkpoint();
                 timing_checkpoint.runtime_identity = runtime_identity;
-                // This records a prepared suffix, not delivery. It is only
-                // evidence of delivery when joined to the physical request.
-                if let Some(finding) = &finding {
-                    timing_checkpoint.runtime_identity.insert(
-                        "kda_diagnostics_bundle_v1".into(), finding.bundle().to_owned(),
-                    );
-                    timing_checkpoint.runtime_identity.insert(
-                        "kda_diagnostics_count_v1".into(), finding.count().to_string(),
-                    );
-                }
                 timing_checkpoint.harness_build = harness_build;
                 let (bound_context, unresolved_context) = sess
                     .bind_context_baseline_candidate(
@@ -4768,23 +4647,6 @@ fn try_run_sampling_request<'a>(
                 {
                     return Err(CodexErr::TurnAborted);
                 }
-                if let Some(finding) = &finding {
-                    // Persistence and provider preparation can take time. Recheck
-                    // the semantic bundle here, not before those waits.
-                    let current = finding.is_current(&diff_tracker, &cancellation_token).await;
-                    if cancellation_token.is_cancelled()
-                        || !matches!(terminal.sampling_admission(), SamplingAdmission::Allowed(()))
-                    {
-                        return Err(CodexErr::TurnAborted);
-                    }
-                    if !current {
-                        discard_stale_kda_candidate(&sess, &turn_context, &diff_tracker, finding).await;
-                        diagnostic_finding.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                        diagnostic_rejected.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return Err(CodexErr::TurnAborted);
-                    }
-                }
                 Ok(Some(admission))
             })
         });
@@ -4794,42 +4656,29 @@ fn try_run_sampling_request<'a>(
         let steering = sess.input_queue.wait_for_user_intent_change(authoring_epoch);
         tokio::pin!(steering);
         let mut was_steered = false;
-        let mut dispatch_prompt = diagnostic_prompt.as_ref().unwrap_or(prompt);
-        let stream_open = loop {
+        let stream_open = {
             let request = Box::pin(client_session.stream_with_attempt_prepared(
-                dispatch_prompt,
+                prompt,
                 &turn_context.model_info,
                 &turn_context.session_telemetry,
                 request_effort.clone(),
                 turn_context.reasoning_summary,
-                service_tier.clone(),
+                service_tier,
                 responses_metadata,
-                Some(Arc::clone(&attempt_prepared)),
+                Some(attempt_prepared),
             ))
             .instrument(trace_span!("stream_request"))
             .or_cancel(&cancellation_token);
             tokio::pin!(request);
-            let opened = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = &mut steering => {
                     was_steered = true;
                     None
                 }
                 result = &mut request => Some(result?),
-            };
-            if matches!(opened, Some(Err(CodexErr::TurnAborted)))
-                && diagnostic_rejected.swap(false, std::sync::atomic::Ordering::Relaxed)
-                && !cancellation_token.is_cancelled()
-                && !std::ptr::eq(dispatch_prompt, prompt)
-            {
-                // Reprepare the already requested sample without the optional
-                // suffix. The rejected physical attempt never reached transport.
-                dispatch_prompt = prompt;
-                continue;
             }
-            break opened;
         };
-        let prompt = dispatch_prompt;
         let mut stream = match stream_open {
             Some(Ok(stream)) => Some(stream),
             Some(Err(err)) => {

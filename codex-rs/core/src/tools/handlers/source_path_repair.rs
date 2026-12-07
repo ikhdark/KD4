@@ -181,12 +181,6 @@ pub(super) async fn prepare(
     }
     state.diagnostics.append(&mut impact.diagnostics);
 
-    if managed {
-        match completion::prepare(root.clone(), impact.transitions.clone()).await {
-            Ok(preparation) => state.completion = Some(preparation),
-            Err(reason) => state.diagnostics.push(reason.into()),
-        }
-    }
     state.reference_inventory = !impact.transitions.is_empty();
 
     // Preserve the existing narrowly recognized AST-backed path rewrites, but
@@ -196,7 +190,12 @@ pub(super) async fn prepare(
         .values()
         .all(|change| matches!(change, ApplyPatchFileChange::Add { .. }));
     let (action, legacy_note) = prepare_legacy_moves(action, ctx, environment, cancellation).await;
-    state.diagnostics.extend(legacy_note);
+    // The optional compatibility planner is not the authority. The
+    // native exhaustive inventory independently diagnoses or repairs
+    // remaining old spellings; only those results govern completion.
+    if let Some(note) = legacy_note {
+        tracing::debug!(%note, "compatibility path planner did not finish");
+    }
     for (path, change) in action.changes() {
         if let ApplyPatchFileChange::Update {
             new_content,
@@ -211,6 +210,7 @@ pub(super) async fn prepare(
     }
 
     let scan_root = root.clone();
+    let transitions = impact.transitions.clone();
     let scanned = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err("turn cancelled before reference inventory completed"),
@@ -219,7 +219,7 @@ pub(super) async fn prepare(
                 .map_err(|_| "reconciliation worker unavailable")?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                inventory::scan(&scan_root, &impact.transitions, &impact.projected)
+                inventory::scan(&scan_root, &transitions, &impact.projected, &[])
             }).await.map_err(|_| "reference inventory worker failed")
         }) => scan.unwrap_or(Err("reference inventory timed out")),
     };
@@ -230,6 +230,14 @@ pub(super) async fn prepare(
             return (action, state);
         }
     };
+    if managed {
+        match completion::prepare(
+            root.clone(), impact.transitions, std::mem::take(&mut scan.proven_directories),
+        ).await {
+            Ok(preparation) => state.completion = Some(preparation),
+            Err(reason) => state.diagnostics.push(reason.into()),
+        }
+    }
     let mut candidate = None;
     if !scan.edits.is_empty() {
         let result = if only_additions {

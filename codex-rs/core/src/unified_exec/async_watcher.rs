@@ -369,7 +369,7 @@ pub(super) fn spawn_exit_watcher(
     tty: bool,
     classified_search: bool,
     validation_started_at: Option<Instant>,
-    native_validation_producer: Option<crate::validation_task::NativeValidationProducer>,
+    native_validation_targets: Option<Vec<crate::validation_task::NativeValidationTarget>>,
     mut append: BackgroundTerminalAppend,
 ) {
     let exit_token = process.cancellation_token();
@@ -555,32 +555,20 @@ pub(super) fn spawn_exit_watcher(
             // Only the exact launch watcher sees native exit, drain and the
             // accepted terminal publication. An observer cannot construct
             // validation proof from its own call or turn.
-            if terminal_result.is_ok() && tracked && let Some(producer) = native_validation_producer {
-                use crate::validation_task::NativeValidationProducer;
+            if terminal_result.is_ok() && tracked && process.native_validation_passed()
+                && let Some(targets) = native_validation_targets
+                && let Some(environment) = process.environment.get()
+            {
                 let output = process.snapshot_tool_output(tty).await;
                 // End publication already waited for artifact readiness.
                 let mut artifact = process.try_raw_output_artifact();
-                let proof = match producer {
-                    NativeValidationProducer::Compilation(targets) => {
-                        if output.streams_are_exact && process.native_validation_passed()
-                            && let Some(environment) = process.environment.get()
-                        {
-                            crate::validation_task::retain_compilation_success(
-                                &session_ref, &turn_ref, &call_id, environment, &cwd, &output,
-                                &mut artifact, Some(process.incarnation()), duration, Some(targets),
-                                || process.native_validation_passed(),
-                            ).await
-                        } else { None }
-                    }
-                    NativeValidationProducer::KdaScan(admission) => {
-                        if let Some(exit) = process.native_validation_exit() {
-                            crate::validation_task::kda_scan::retain(
-                                &session_ref, &turn_ref, &call_id, admission, &output, exit, artifact,
-                            ).await
-                        } else { None }
-                    }
-                };
-                if let Some(proof) = proof {
+                if output.streams_are_exact
+                    && let Some(proof) = crate::validation_task::retain_compilation_success(
+                        &session_ref, &turn_ref, &call_id, environment, &cwd, &output,
+                        &mut artifact, Some(process.incarnation()), duration, Some(targets),
+                        || process.native_validation_passed(),
+                    ).await
+                {
                     process.retain_native_validation_proof(proof);
                 }
             }

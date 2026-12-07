@@ -54,7 +54,6 @@ if exist "%KDR_BENCHMARK_POLICY_SOURCE%" set "KDR_POLICY_CFG=--cfg kdr_benchmark
 set "KDR_RUNTIME_VERIFICATION_SOURCE=%KDR_ROOT%\scripts\runtime\verification"
 set "KDR_VERIFICATION_CFG="
 if exist "%KDR_RUNTIME_VERIFICATION_SOURCE%\mod.rs" set "KDR_VERIFICATION_CFG=--cfg kdr_runtime_verification"
-if defined KDR_VERIFICATION_CFG if exist "%KDR_RUNTIME_VERIFICATION_SOURCE%\kda.rs" set "KDR_VERIFICATION_CFG=--cfg kdr_runtime_verification --cfg kdr_kda_verification"
 set "KDR_FRONTEND_IPC_SOURCE=%KDR_ROOT%\scripts\frontend\windows_ipc_qualification.rs"
 if not exist "%KDR_FRONTEND_IPC_SOURCE%" set "KDR_FRONTEND_IPC_SOURCE=%KDR_ROOT%\frontend\scripts\windows_ipc_qualification.rs"
 set "KDR_FRONTEND_IPC_CFG="

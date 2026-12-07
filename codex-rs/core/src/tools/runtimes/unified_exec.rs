@@ -355,9 +355,6 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
             }
             other => other,
         })?;
-        let command = super::managed_write::prepare(
-            command, &req.command_for_approval, &req.turn_environment, ctx,
-        ).await?;
         let options = unified_exec_options();
         drop(setup_phase);
         drop(setup_timing);

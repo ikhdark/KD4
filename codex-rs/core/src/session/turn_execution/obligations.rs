@@ -333,48 +333,24 @@ fn declares_user_only_prerequisite(text: &str, path: &str) -> bool {
     })
 }
 
-pub(crate) enum PlanValidationReceipt {
-    Native(codex_agent_task_store::NativeCommandResult),
-    KdaScan(crate::validation_task::kda_scan::Receipt),
-}
-
-impl PlanValidationReceipt {
-    pub(crate) fn argv(&self) -> &[String] {
-        match self {
-            Self::Native(proof) => &proof.argv,
-            Self::KdaScan(proof) => &proof.argv,
-        }
-    }
-}
-
 pub(crate) async fn load_plan_validation_receipt(
     session: &crate::session::Session,
     turn: &crate::session::turn_context::TurnContext,
     artifact_id: &str,
-) -> Option<PlanValidationReceipt> {
+) -> Option<codex_agent_task_store::NativeCommandResult> {
     let value = crate::tools::command_output_artifact::load_durable_receipt(
         turn.config.codex_home.as_path(),
         &session.thread_id().to_string(),
         artifact_id,
     ).await?;
-    if value["kind"] == "native_kda_scan_v1" {
-        serde_json::from_value(value).ok().map(PlanValidationReceipt::KdaScan)
-    } else {
-        serde_json::from_value(value).ok().map(PlanValidationReceipt::Native)
-    }
+    serde_json::from_value(value).ok()
 }
 
 pub(crate) async fn verify_plan_validation_receipt(
     turn: &crate::session::turn_context::TurnContext,
-    proof: &PlanValidationReceipt,
+    proof: &codex_agent_task_store::NativeCommandResult,
     argv: &[String],
 ) -> Result<(), &'static str> {
-    let proof = match proof {
-        PlanValidationReceipt::Native(proof) => proof,
-        PlanValidationReceipt::KdaScan(proof) => {
-            return crate::validation_task::kda_scan::verify_current(turn, proof, argv).await;
-        }
-    };
     let Some(environment) = turn.environments.primary().filter(|environment| {
         environment.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
     }) else {

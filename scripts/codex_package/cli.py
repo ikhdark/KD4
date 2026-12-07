@@ -149,16 +149,17 @@ def parse_args() -> argparse.Namespace:
         "--rg-bin",
         type=Path,
         help=(
-            "Optional local ripgrep executable override instead of fetching from "
-            "scripts/codex_package/rg."
+            "Optional local ripgrep executable override instead of building "
+            "the vendored source in third_party/ripgrep."
         ),
     )
     parser.add_argument(
         "--skip-build-if-present",
         action="store_true",
         help=(
-            "Skip Cargo only when source, recipe, and output fingerprints match; "
-            "otherwise fail."
+            "Skip the Codex Cargo build only when source, recipe, and output "
+            "fingerprints match; otherwise fail. Ripgrep still builds unless "
+            "--rg-bin is provided."
         ),
     )
     parser.add_argument(
@@ -245,9 +246,11 @@ def main() -> int:
                         for name in SourceBuildOutputs.__dataclass_fields__
                     )
                 ),
-            ):
+            ), ExitStack() as build_outputs:
                 with timed_step("inputs", timings):
-                    version, inputs = resolve_package_inputs(args, spec, variant)
+                    version, inputs = resolve_package_inputs(
+                        args, spec, variant, build_outputs=build_outputs,
+                    )
                     validate_package_input_roles(inputs)
                 with timed_step("package-dir", timings):
                     prepare_package_dir(
@@ -908,6 +911,8 @@ def resolve_package_inputs(
     args: argparse.Namespace,
     spec: TargetSpec,
     variant: PackageVariant,
+    *,
+    build_outputs: ExitStack,
 ) -> tuple[str, PackageInputs]:
     version = getattr(args, "release_version", None) or read_workspace_version()
     # Validate explicit local inputs before starting the expensive source build.
@@ -922,16 +927,13 @@ def resolve_package_inputs(
             raise RuntimeError(
                 "ripgrep executable architecture does not match package target"
             )
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        # Copy context includes the held build lease; the owner waits for every
-        # worker to stop before releasing it or removing staging files.
-        source_future = executor.submit(resolve_source_outputs, args, spec, variant)
-        rg_future = (
-            executor.submit(resolve_rg_bin, spec, None) if rg_bin is None else None
+    source_outputs = resolve_source_outputs(args, spec, variant)
+    if rg_bin is None:
+        # Both inputs now use Cargo. Keep the owned launches sequential and
+        # retain the private ripgrep output until the package copy is complete.
+        rg_bin = resolve_rg_bin(
+            spec, None, cargo=args.cargo, build_outputs=build_outputs,
         )
-        source_outputs = source_future.result()
-        if rg_future is not None:
-            rg_bin = rg_future.result()
     return (
         version,
         PackageInputs(
