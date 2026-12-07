@@ -2309,10 +2309,10 @@ pub struct TurnTimingToolCallIdentity {
 
 /// Reconciliation summary for all accepted tool executions in a turn.
 ///
-/// `complete` is true for a turn with no accepted calls. Otherwise it requires
-/// every accepted execution to have a timing record, terminal outcome, and
-/// exactly-once persisted projection, with no orphan or duplicate lifecycle
-/// records and no ledger overflow.
+/// `complete` requires every accepted execution to have a timing record,
+/// terminal outcome, and exactly-once persisted projection. Even with no
+/// accepted calls, orphan or duplicate lifecycle records and ledger overflow
+/// prevent completeness.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -2385,19 +2385,18 @@ impl TurnTimingToolClosure {
     }
 
     fn accepted_calls_covered(&self) -> bool {
-        self.accepted_count == 0
-            || (self.timing_paired_count == self.accepted_count
-                && self.terminal_count == self.accepted_count
-                && self.persisted_count == self.accepted_count
-                && self.duplicate_call_id_count == 0
-                && self.duplicate_acceptance_count == 0
-                && self.duplicate_timing_count == 0
-                && self.duplicate_persistence_count == 0
-                && self.orphan_timing_count == 0
-                && self.orphan_persistence_count == 0
-                && self.overflow_count == 0
-                && self.unresolved_calls.is_empty()
-                && self.orphan_calls.is_empty())
+        self.timing_paired_count == self.accepted_count
+            && self.terminal_count == self.accepted_count
+            && self.persisted_count == self.accepted_count
+            && self.duplicate_call_id_count == 0
+            && self.duplicate_acceptance_count == 0
+            && self.duplicate_timing_count == 0
+            && self.duplicate_persistence_count == 0
+            && self.orphan_timing_count == 0
+            && self.orphan_persistence_count == 0
+            && self.overflow_count == 0
+            && self.unresolved_calls.is_empty()
+            && self.orphan_calls.is_empty()
     }
 
     fn deserialize_ledger<'de, D>(deserializer: D) -> Result<Self, D::Error>
@@ -2413,7 +2412,6 @@ impl TurnTimingToolClosure {
                 "an unmeasured tool closure cannot be complete",
             ));
         }
-        // A measured turn without accepted calls needs no accepted-call coverage.
         if !ledger.accepted_calls_covered() {
             return Err(serde::de::Error::custom(
                 "complete tool closure requires full accepted-call coverage and no ledger errors",
@@ -4588,6 +4586,7 @@ impl TokenUsage {
         let coverage = self.coverage.as_ref()?;
         (self.interval_coverage.is_none()
             && !coverage.saturated
+            && self.subtotals_have_receipt_backing(coverage, /*has_untracked_additions*/ false)
             && reported(coverage) == coverage.receipts
             && value >= 0)
             .then_some(value)
@@ -4637,7 +4636,11 @@ impl TokenUsage {
                         }));
                     }
                 }
-            } else if after.untracked_additions == 0 && before_totals == [0; 5] {
+            } else if after.untracked_additions == 0
+                && before.coverage.is_none()
+                && before.interval_coverage.is_none()
+                && before_totals == [0; 5]
+            {
                 // Keep the empty-default baseline compatibility case for
                 // all-tracked usage. Without earlier interval bookkeeping,
                 // an opaque subtotal cannot otherwise be canceled safely.
@@ -4648,10 +4651,25 @@ impl TokenUsage {
     }
 
     fn tracked_coverage(&self) -> Option<TokenUsageIntervalCoverage> {
-        self.interval_coverage
+        let interval = self
+            .interval_coverage
             .as_deref()
             .copied()
-            .or_else(|| self.coverage.map(TokenUsageIntervalCoverage::tracked))
+            .or_else(|| self.coverage.map(TokenUsageIntervalCoverage::tracked))?;
+        self.subtotals_have_receipt_backing(&interval.tracked, interval.untracked_additions != 0)
+            .then_some(interval)
+    }
+
+    fn subtotals_have_receipt_backing(
+        &self,
+        coverage: &TokenUsageCoverage,
+        has_untracked_additions: bool,
+    ) -> bool {
+        // A restored empty ledger may have zero sums, but must not lend
+        // measured coverage to a subtotal that no receipt contributed.
+        coverage.receipts != 0
+            || (coverage.cache_write_input_tokens == 0
+                && (has_untracked_additions || self.token_totals() == [0; 5]))
     }
 
     fn token_totals(&self) -> [i64; 5] {
@@ -4707,18 +4725,33 @@ impl TokenUsage {
             .into_iter()
             .zip(other.token_totals())
             .any(|(left, right)| left.checked_add(right).is_none());
-        if let (Some(coverage), None, Some(other_coverage), None) = (
-            self.coverage.as_mut(),
-            &self.interval_coverage,
-            other.coverage.as_ref(),
-            &other.interval_coverage,
-        ) {
+        let backed_absolute_ledgers = self.interval_coverage.is_none()
+            && other.interval_coverage.is_none()
+            && self.coverage.as_ref().is_some_and(|coverage| {
+                self.subtotals_have_receipt_backing(coverage, /*has_untracked_additions*/ false)
+            })
+            && other.coverage.as_ref().is_some_and(|coverage| {
+                other.subtotals_have_receipt_backing(coverage, /*has_untracked_additions*/ false)
+            });
+        if backed_absolute_ledgers
+            && let (Some(coverage), Some(other_coverage)) =
+                (self.coverage.as_mut(), other.coverage.as_ref())
+        {
             coverage.add_assign(other_coverage);
             coverage.saturated |= saturated;
         } else {
             let left = self.tracked_coverage();
             let right = other.tracked_coverage();
-            if left.is_some() || right.is_some() || saturated {
+            // Quarantine unsupported subtotals as opaque additions so later
+            // measured receipts cannot turn them into known consumption.
+            if left.is_some()
+                || right.is_some()
+                || self.coverage.is_some()
+                || self.interval_coverage.is_some()
+                || other.coverage.is_some()
+                || other.interval_coverage.is_some()
+                || saturated
+            {
                 let mut left = left.unwrap_or_else(TokenUsageIntervalCoverage::untracked);
                 let right = right.unwrap_or_else(TokenUsageIntervalCoverage::untracked);
                 left.tracked.add_assign(&right.tracked);
@@ -5019,8 +5052,8 @@ pub struct ImageGenerationEndEvent {
     pub saved_path: Option<AbsolutePathBuf>,
 }
 
-/// Exact identity of one warning, error, or stream error first admitted by the
-/// native writer. Physical record timestamps on forks are independent of it.
+/// Identity and capture time of a diagnostic observation. Physical record
+/// timestamps on forks are independent of the observation's origin.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct DiagnosticOrigin {
     #[schemars(with = "String")]
@@ -5028,11 +5061,27 @@ pub struct DiagnosticOrigin {
     pub thread_id: ThreadId,
     #[schemars(with = "String")]
     pub timestamp: chrono::DateTime<chrono::Utc>,
+    /// Original harness event ID. Startup and submission events can have non-turn IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// Present only when the producer knows the physical model attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_attempt_id: Option<String>,
+    /// Root startup attempt of a reconnect; not a model transport attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mcp_startup_attempt_id: Option<String>,
 }
 
 impl DiagnosticOrigin {
     pub fn new(thread_id: ThreadId, timestamp: chrono::DateTime<chrono::Utc>) -> Self {
-        Self { id: uuid::Uuid::new_v4(), thread_id, timestamp }
+        Self {
+            id: uuid::Uuid::new_v4(),
+            thread_id,
+            timestamp,
+            event_id: None,
+            physical_attempt_id: None,
+            parent_mcp_startup_attempt_id: None,
+        }
     }
 }
 
@@ -5472,6 +5521,8 @@ fn multi_agent_version_from_items(
             | RolloutItem::ToolManifest(_)
             | RolloutItem::ContextReplay { .. }
             | RolloutItem::SamplingBoundary(_)
+            | RolloutItem::ReasoningGeneration(_)
+            | RolloutItem::SessionDiagnostics(_)
             | RolloutItem::ResponseItem(_)
             | RolloutItem::InterAgentCommunication(_)
             | RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -5653,6 +5704,10 @@ pub enum RolloutItem {
     /// Model-invisible marker for the exact committed history prefix prepared
     /// for one physical provider attempt.
     SamplingBoundary(SamplingBoundaryItem),
+    /// Model-invisible proof of a committed conversational generation.
+    ReasoningGeneration(ReasoningGenerationItem),
+    /// Process startup observations; never enters model or UI history.
+    SessionDiagnostics(SessionDiagnosticsItem),
     /// Always-on local replay evidence. Never conversation input or acceptance proof.
     ContextReplay {
         version: u8,
@@ -5688,6 +5743,22 @@ pub enum RolloutItem {
     EventMsg(EventMsg),
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
+pub struct SessionDiagnosticsItem {
+    pub schema_version: u8,
+    pub thread_id: ThreadId,
+    #[schemars(with = "String")]
+    #[ts(type = "string")]
+    pub startup_id: uuid::Uuid,
+    pub first_observation_index: usize,
+    pub observations: Vec<serde_json::Value>,
+    /// Process-global journals can be joined using this identity and thread
+    /// scope. It is not an authorization to retrieve other threads' records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub runtime_journal: Option<serde_json::Value>,
+}
+
 /// Persisted before consuming a physical sampling attempt. The marker's
 /// position in the rollout is the history prefix transmitted by that attempt.
 /// An unresolved marker makes reconstructed context provenance conservative.
@@ -5706,6 +5777,17 @@ pub struct SamplingBoundaryItem {
     /// Model-invisible observation before dispatch, never a terminal result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing_checkpoint: Option<SamplingTimingCheckpoint>,
+}
+
+/// Committed canonical positions after accepting a sampling completion.
+/// The digest binds this span's reasoning, not a projected or provider input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
+pub struct ReasoningGenerationItem {
+    pub turn_id: String,
+    pub generation: u32,
+    pub start: usize,
+    pub end: usize,
+    pub reasoning_sha256: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
@@ -5751,6 +5833,11 @@ pub struct ContextFragmentDigest {
 pub struct AcceptedAttemptProvenance {
     pub sampling_request_id: String,
     pub physical_attempt_id: String,
+    /// When the same prepared request was redispatched, this is the key of
+    /// its pre-send boundary and retained body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prepared_attempt_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
@@ -6106,9 +6193,31 @@ impl Mul<f64> for TruncationPolicy {
     }
 }
 
+impl EventMsg {
+    /// Diagnostic observations with no canonical replacement. Live-view deltas
+    /// that mirror already recorded text or output do not belong here.
+    pub fn is_rollout_diagnostic(&self) -> bool {
+        matches!(
+            self,
+            Self::Warning(_)
+                | Self::Error(_)
+                | Self::StreamError(_)
+                | Self::ModelReroute(_)
+                | Self::ModelVerification(_)
+                | Self::TurnPhaseChanged(_)
+                | Self::SafetyBuffering(_)
+                | Self::AgentReasoningSectionBreak(_)
+                | Self::McpToolCallProgress(_)
+                | Self::McpStartupUpdate(_)
+                | Self::McpStartupComplete(_)
+                | Self::DeprecationNotice(_)
+        )
+    }
+}
+
 impl RolloutItem {
     pub fn is_origin_diagnostic(&self) -> bool {
-        matches!(self, Self::EventMsg(EventMsg::Warning(_) | EventMsg::Error(_) | EventMsg::StreamError(_)))
+        matches!(self, Self::EventMsg(event) if event.is_rollout_diagnostic())
     }
 }
 

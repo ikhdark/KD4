@@ -836,6 +836,12 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
         EnvironmentManager::from_codex_home_with_http_client_factory(config.codex_home.clone(), Some(local_runtime_paths), config.http_client_factory())
             .await?
     };
+    // Unlike shared in-process handles, this command owns one runtime home.
+    // An ephemeral invocation does not introduce a durable diagnostic store.
+    let record_diagnostics = !config.ephemeral;
+    if record_diagnostics {
+        codex_protocol::timing::observations::configure_process(config.codex_home.as_path());
+    }
     let in_process_start_args = InProcessClientStartArgs {
         arg0_paths,
         config: std::sync::Arc::new(config.clone()),
@@ -1239,9 +1245,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
             stream_error.get_or_insert(message);
         }
     }
-    let shutdown_error = match wait_for!(cleanup, || None) {
-        Ok(Err(error)) => shutdown_error.or_else(|| Some(format!("session cleanup failed: {error}"))),
-        _ => shutdown_error,
+    let (shutdown_error, cleanup_finished) = match wait_for!(cleanup, || None) {
+        Ok(Ok(())) => (shutdown_error, true),
+        Ok(Err(error)) => (shutdown_error.or_else(|| Some(format!("session cleanup failed: {error}"))), false),
+        Err(_) => (shutdown_error, false),
     };
     if let Some(error) = shutdown_error.clone() {
         error_seen = true;
@@ -1257,6 +1264,15 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
     }
     if let Some(reason) = interrupts.forced {
         return Err(ExecForcedShutdown(reason).into());
+    }
+    if record_diagnostics && cleanup_finished && shutdown_error.is_none()
+        && !tokio::task::spawn_blocking(|| {
+            codex_protocol::timing::observations::drain_after_normal_shutdown(
+                std::time::Duration::from_secs(2),
+            )
+        }).await.unwrap_or(false)
+    {
+        warn!("runtime observation journal drain was not confirmed");
     }
     if !output_errors.is_empty() {
         let mut errors = output_errors.into_iter().map(|error| error.to_string()).collect::<Vec<_>>();

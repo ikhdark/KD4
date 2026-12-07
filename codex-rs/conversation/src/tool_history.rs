@@ -1467,9 +1467,15 @@ pub fn is_pressure_retirement_checkpoint_text(text: &str) -> bool {
 }
 
 /// A model switch retires only tool output, not older reasoning.
-pub(crate) fn is_reasoning_retirement_checkpoint_text(text: &str) -> bool {
-    pressure_retirement_payload(text)
-        .is_some_and(|payload| payload["trigger"] != PressureRetirementTrigger::ModelSwitch.as_str())
+pub(crate) fn pressure_reasoning_receipts(text: &str) -> Option<Vec<serde_json::Value>> {
+    let mut payload = pressure_retirement_payload(text)?;
+    if payload["trigger"] == PressureRetirementTrigger::ModelSwitch.as_str() {
+        return None;
+    }
+    match payload.get_mut("lifecycle")?.get_mut("retired_reasoning")?.take() {
+        serde_json::Value::Array(proofs) => Some(proofs),
+        _ => None,
+    }
 }
 
 fn pressure_retirement_payload(text: &str) -> Option<serde_json::Value> {

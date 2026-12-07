@@ -24,6 +24,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use crate::codex_apps::normalize_codex_apps_callable_name;
 use crate::codex_apps::normalize_codex_apps_callable_namespace;
@@ -32,6 +33,8 @@ use crate::codex_apps_cache::CodexAppsToolsCacheContext;
 use crate::codex_apps_cache::CodexAppsToolsFetchSource;
 use crate::connection_manager::DeferredCatalogRegistration;
 use crate::connection_manager::LiveDeferredCatalog;
+use crate::connection_manager::McpDiagnostics;
+use crate::connection_manager::record_mcp_diagnostic;
 use crate::elicitation::ElicitationRequestManager;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::mcp::ToolPluginProvenance;
@@ -61,6 +64,7 @@ use codex_protocol::mcp::McpServerInfo;
 use codex_protocol::mcp::decode_tool_call_progress_token;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::McpStartupFailureReason;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_protocol::protocol::McpToolCallProgressEvent;
@@ -160,9 +164,13 @@ const UNTRUSTED_CONNECTOR_META_KEYS: &[&str] = &[
     "connectorDescription",
 ];
 
-fn make_progress_sender(tx_event: Sender<Event>) -> SendProgress {
+fn make_progress_sender(
+    tx_event: Sender<Event>,
+    diagnostics: Option<McpDiagnostics>,
+) -> SendProgress {
     Box::new(move |params: ProgressNotificationParam| {
         let tx_event = tx_event.clone();
+        let diagnostics = diagnostics.clone();
         async move {
             let NumberOrString::String(token) = &params.progress_token.0 else {
                 return;
@@ -174,18 +182,17 @@ fn make_progress_sender(tx_event: Sender<Event>) -> SendProgress {
                 Some(total) => format!("MCP tool progress: {}/{total}", params.progress),
                 None => format!("MCP tool progress: {}", params.progress),
             });
-            crate::event_queue::offer_optional_event(
-                &tx_event,
-                Event {
-                    id: turn_id,
-                    msg: EventMsg::McpToolCallProgress(McpToolCallProgressEvent {
-                        call_id: item_id,
-                        message,
-                        progress: Some(params.progress),
-                        total: params.total,
-                    }),
-                },
-            );
+            let event = Event {
+                id: turn_id,
+                msg: EventMsg::McpToolCallProgress(McpToolCallProgressEvent {
+                    call_id: item_id,
+                    message,
+                    progress: Some(params.progress),
+                    total: params.total,
+                }),
+            };
+            record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
+            crate::event_queue::offer_optional_event(&tx_event, event);
         }
         .boxed()
     })
@@ -397,16 +404,44 @@ struct CodexAppsStartupReconnectState {
     current_client: Option<ManagedClient>,
     retiring_client: Option<Arc<RmcpClient>>,
     pending_client: Option<ManagedClientFuture>,
+    diagnostic_tail: Option<Shared<BoxFuture<'static, ()>>>,
     initial_catalog_retired: bool,
     consecutive_failures: u32,
     retry_not_before: Option<TokioInstant>,
 }
 
-#[derive(Clone)]
 struct CodexAppsStartupStatusContext {
     submit_id: String,
+    parent_startup_attempt_id: String,
     server_name: String,
     tx_event: Sender<Event>,
+    live_update_complete: tokio::sync::watch::Receiver<bool>,
+    diagnostics: Option<McpDiagnostics>,
+}
+
+impl CodexAppsStartupStatusContext {
+    fn reconnect_update(&self, attempt_id: &str, status: McpStartupStatus) -> Event {
+        Event {
+            id: self.submit_id.clone(),
+            msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
+                server: self.server_name.clone(),
+                startup_attempt_id: Some(attempt_id.to_owned()),
+                // The child reconnect is not a queued refresh.
+                refresh_id: None,
+                status,
+            }),
+        }
+    }
+
+    async fn record_reconnect(&self, event: &Event, observed_at: SystemTime) {
+        record_mcp_diagnostic(
+            self.diagnostics.as_ref(),
+            event,
+            Some(&self.parent_startup_attempt_id),
+            observed_at,
+        )
+        .await;
+    }
 }
 
 pub(crate) struct CodexAppsStartupReconnect {
@@ -444,13 +479,19 @@ impl CodexAppsStartupReconnect {
     fn with_startup_status_context(
         mut self,
         submit_id: String,
+        parent_startup_attempt_id: String,
         server_name: String,
         tx_event: Sender<Event>,
+        live_update_complete: tokio::sync::watch::Receiver<bool>,
+        diagnostics: Option<McpDiagnostics>,
     ) -> Self {
         self.startup_status_context = Some(CodexAppsStartupStatusContext {
             submit_id,
+            parent_startup_attempt_id,
             server_name,
             tx_event,
+            live_update_complete,
+            diagnostics,
         });
         self
     }
@@ -468,7 +509,14 @@ impl CodexAppsStartupReconnect {
         failed_client: Option<ManagedClient>,
         wait_for_backoff: bool,
     ) -> Option<ManagedClientFuture> {
-        let (pending, complete, retry_not_before, retired_client) = {
+        let (
+            pending,
+            complete,
+            retry_not_before,
+            retired_client,
+            previous_diagnostics,
+            diagnostic_completion,
+        ) = {
             let mut state = self
                 .state
                 .lock()
@@ -517,11 +565,49 @@ impl CodexAppsStartupReconnect {
             .boxed()
             .shared();
             state.pending_client = Some(pending.clone());
-            (pending, complete, retry_not_before, state.retiring_client.clone())
+            // A later recovery may be requested after this one has published its
+            // client. Serialize its diagnostic start behind this attempt's end.
+            let (previous_diagnostics, diagnostic_completion) = if self
+                .startup_status_context
+                .as_ref()
+                .is_some_and(|context| context.diagnostics.is_some())
+            {
+                let (complete, finished) = oneshot::channel::<()>();
+                let previous = state.diagnostic_tail.replace(
+                    async move {
+                        let _ = finished.await;
+                    }
+                    .boxed()
+                    .shared(),
+                );
+                (previous, Some(complete))
+            } else {
+                (None, None)
+            };
+            (
+                pending,
+                complete,
+                retry_not_before,
+                state.retiring_client.clone(),
+                previous_diagnostics,
+                diagnostic_completion,
+            )
         };
 
         let reconnect = Arc::clone(self);
         tokio::spawn(async move {
+            let attempt = reconnect
+                .startup_status_context
+                .as_ref()
+                .map(|context| (context, new_mcp_startup_attempt_id()));
+            if let Some(previous_diagnostics) = previous_diagnostics {
+                previous_diagnostics.await;
+            }
+            if let Some((context, id)) = &attempt {
+                let observed_at = SystemTime::now();
+                let event = context.reconnect_update(id, McpStartupStatus::Starting);
+                context.record_reconnect(&event, observed_at).await;
+            }
             let previously_exposed_tools = reconnect
                 .codex_apps_tools_cache_context
                 .as_ref()
@@ -593,40 +679,46 @@ impl CodexAppsStartupReconnect {
                         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                         let retry_after = codex_apps_reconnect_backoff(state.consecutive_failures);
                         state.retry_not_before = Some(TokioInstant::now() + retry_after);
-                        Some((error.clone(), retry_after))
+                        Some((error.is_authentication_required(), error.is_timeout(), retry_after))
                     }
                 }
             };
-            let ready = result.is_ok();
+            let observed_at = SystemTime::now();
+            let status = match &result {
+                Ok(_) => McpStartupStatus::Ready,
+                Err(StartupOutcomeError::Cancelled) => McpStartupStatus::Cancelled,
+                Err(error) => McpStartupStatus::Failed {
+                    error: "MCP reconnect failed".to_owned(),
+                    reason: error
+                        .is_authentication_required()
+                        .then_some(McpStartupFailureReason::ReauthenticationRequired),
+                },
+            };
             // Publish to waiters only after the recovered client and its
             // revision are visible to every other operation.
             let _ = complete.send(result);
 
-            if let Some((error, retry_after)) = failure {
+            if let Some((authentication_required, timed_out, retry_after)) = failure {
                 warn!(
-                    error = %error,
+                    authentication_required,
+                    timed_out,
                     retry_after_ms = retry_after.as_millis(),
                     "MCP startup reconnect failed; will retry after backoff"
                 );
             }
-            if ready
-                && !reconnect.cancel_token.is_cancelled()
-                && let Some(context) = reconnect.startup_status_context.clone()
-            {
-                let _ = crate::event_queue::send_event(
-                    &context.tx_event,
-                    Event {
-                        id: context.submit_id,
-                        msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
-                            server: context.server_name,
-                            // Recovery does not revise the original startup's terminal status.
-                            startup_attempt_id: Some(new_mcp_startup_attempt_id()),
-                            refresh_id: None,
-                            status: McpStartupStatus::Ready,
-                        }),
-                    },
-                )
-                .await;
+            if let Some((context, id)) = attempt {
+                let ready = matches!(status, McpStartupStatus::Ready);
+                let event = context.reconnect_update(&id, status);
+                context.record_reconnect(&event, observed_at).await;
+                // Retirement observes durable admission, not a live send.
+                drop(diagnostic_completion);
+                if ready {
+                    let mut live_update_complete = context.live_update_complete.clone();
+                    let _ = live_update_complete.wait_for(|complete| *complete).await;
+                    if !reconnect.cancel_token.is_cancelled() {
+                        let _ = crate::event_queue::send_event(&context.tx_event, event).await;
+                    }
+                }
             }
         });
         Some(pending)
@@ -659,6 +751,7 @@ struct ManagedClientStartup {
     store_mode: OAuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
     tx_event: Sender<Event>,
+    diagnostics: Option<McpDiagnostics>,
     elicitation_requests: ElicitationRequestManager,
     codex_apps_tools_cache_context: Option<CodexAppsToolsCacheContext>,
     runtime_context: McpRuntimeContext,
@@ -695,6 +788,7 @@ impl ManagedClientStartup {
             store_mode,
             keyring_backend_kind,
             tx_event,
+            diagnostics,
             elicitation_requests,
             codex_apps_tools_cache_context,
             runtime_context,
@@ -782,6 +876,7 @@ impl ManagedClientStartup {
                             .unwrap_or(DEFAULT_TOOL_TIMEOUT),
                         tool_filter,
                         tx_event,
+                        diagnostics,
                         elicitation_requests,
                         codex_apps_tools_cache_context,
                         client_elicitation_capability,
@@ -917,11 +1012,14 @@ impl AsyncManagedClient {
         server_name: String,
         codex_home: PathBuf,
         startup_submit_id: String,
+        startup_attempt_id: String,
+        live_update_complete: tokio::sync::watch::Receiver<bool>,
         server: EffectiveMcpServer,
         store_mode: OAuthCredentialsStoreMode,
         keyring_backend_kind: AuthKeyringBackendKind,
         cancel_token: CancellationToken,
         tx_event: Sender<Event>,
+        startup_diagnostics: Option<McpDiagnostics>,
         elicitation_requests: ElicitationRequestManager,
         codex_apps_tools_cache_context: Option<CodexAppsToolsCacheContext>,
         tool_plugin_provenance: Arc<ToolPluginProvenance>,
@@ -959,6 +1057,7 @@ impl AsyncManagedClient {
             store_mode,
             keyring_backend_kind,
             tx_event,
+            diagnostics: startup_diagnostics.clone(),
             elicitation_requests,
             codex_apps_tools_cache_context: codex_apps_tools_cache_context.clone(),
             runtime_context,
@@ -986,8 +1085,11 @@ impl AsyncManagedClient {
                 )
                 .with_startup_status_context(
                     startup_submit_id,
+                    startup_attempt_id,
                     reconnect_server_name,
                     reconnect_tx_event,
+                    live_update_complete,
+                    startup_diagnostics,
                 ),
             )
         };
@@ -1173,6 +1275,23 @@ impl AsyncManagedClient {
         let client = wait?;
         self.refresh_catalog_if_invalidated(&client);
         Ok(client)
+    }
+
+    pub(crate) async fn wait_for_reconnect_diagnostics(&self) {
+        // A retained client can still be active under its replacement manager.
+        if !self.cancel_token.is_cancelled() {
+            return;
+        }
+        let tail = self
+            .startup_reconnect
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostic_tail
+            .clone();
+        if let Some(tail) = tail {
+            tail.await;
+        }
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
@@ -2067,6 +2186,7 @@ async fn start_server_task(
         tool_timeout,
         tool_filter,
         tx_event,
+        diagnostics,
         elicitation_requests,
         codex_apps_tools_cache_context,
         client_elicitation_capability,
@@ -2087,7 +2207,7 @@ async fn start_server_task(
     );
 
     let send_elicitation = elicitation_requests.make_sender(server_name.clone(), tx_event.clone());
-    let send_progress = make_progress_sender(tx_event);
+    let send_progress = make_progress_sender(tx_event, diagnostics);
     let (tool_list_changed_tx, tool_list_changed_rx) = async_channel::bounded(1);
     let tool_catalog_refresh = tool_list_changed_tx.clone();
     let weak_client = Arc::downgrade(&client);
@@ -2309,6 +2429,7 @@ struct StartServerTaskParams {
     tool_timeout: Duration,
     tool_filter: ToolFilter,
     tx_event: Sender<Event>,
+    diagnostics: Option<McpDiagnostics>,
     elicitation_requests: ElicitationRequestManager,
     codex_apps_tools_cache_context: Option<CodexAppsToolsCacheContext>,
     client_elicitation_capability: ElicitationCapability,

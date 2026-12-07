@@ -11,6 +11,7 @@ from collections import deque
 import contextlib
 import ctypes
 from ctypes import wintypes as w
+from functools import lru_cache
 from functools import cached_property
 import json
 import os
@@ -63,7 +64,10 @@ def _pool_owner():
 
 def resource_root(env):
     if PREFIX + "RESOURCE_ROOT" in env:
-        return Path(env[PREFIX + "RESOURCE_ROOT"]).absolute()
+        path = Path(env[PREFIX + "RESOURCE_ROOT"])
+        if not path.is_absolute():
+            raise ValueError(f"{PREFIX}RESOURCE_ROOT must be an absolute path: {path}")
+        return Path(os.path.abspath(path))
     owner = _pool_owner()
     kdr = owner if owner.name.casefold() == "kdr" else owner.parent / "KDR"
     current = kdr / ".local/builds/resources"
@@ -87,8 +91,10 @@ def shared_defaults():
                        "codex-rs/rust-settings/build-resources.toml"):
             try:
                 return tomllib.loads((root / config).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 continue
+            except (OSError, ValueError) as error:
+                raise ValueError(f"cannot read shared Cargo resource policy {root / config}: {error}") from error
     return {}
 
 
@@ -118,6 +124,47 @@ def policy(env):
 def arrival_order_enabled(env):
     """`CODEX_CARGO_BUILD_FIFO=off` restores unordered admission (no ticket, no yielding)."""
     return env.get(PREFIX + "FIFO", "on").strip().casefold() not in ("off", "0", "false", "no")
+
+
+def host_logical_processor_count(kernel32=None):
+    """Read Windows capacity rather than Python's configured worker count."""
+    api = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+    query = api.GetActiveProcessorCount
+    query.argtypes, query.restype = [w.WORD], w.DWORD
+    return query(0xffff) or None  # ALL_PROCESSOR_GROUPS
+
+
+@lru_cache(maxsize=1)
+def _boot_id():
+    """Optional Windows kernel boot ID, matching the Rust lease schema."""
+    try:
+        query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+        query.argtypes = [w.ULONG, w.LPVOID, w.ULONG, ctypes.POINTER(w.ULONG)]
+        query.restype = w.LONG
+        data, returned = (ctypes.c_uint64 * 8)(), w.ULONG()
+        status = query(90, data, ctypes.sizeof(data), ctypes.byref(returned))
+    except (AttributeError, OSError):
+        return None
+    if status >= 0 and returned.value >= 16 and (data[0] or data[1]):
+        return f"{data[0]:016x}{data[1]:016x}"
+    return None
+
+
+def _lease_has_live_custody(api, row):
+    with api.job(row["jobName"]) as job:
+        if job is not None:
+            return bool(api.job_active(job))
+    if not row.get("quarantined"):
+        return False
+    # A vanished Job handle does not establish cleanup. An independently
+    # observed reboot can settle older rows; unknown/same-boot stay reserved.
+    before, now = row.get("bootId"), _boot_id()
+    return not (isinstance(before, str) and re.fullmatch(r"(?!0{32})[0-9a-f]{32}", before)
+                and now is not None and before != now)
+
+
+class ResourceStateError(ValueError):
+    """Shared pool state is uncertain; do not admit or loosen existing caps."""
 
 
 class ResourceCoordinationTimeout(TimeoutError):
@@ -162,12 +209,17 @@ class WindowsResources:
         return handle
 
     @contextlib.contextmanager
-    def coordination(self, root, *, cancellable=True, timeout=10.0):
+    def coordination(self, root, *, cancellable=True, timeout=10.0, on_wait=None):
         deadline = time.monotonic() + timeout
         handle = None
+        heartbeat_at = 0.0
         while handle is None:
             if cancellable:
                 check_operation()
+            now = time.monotonic()
+            if on_wait is not None and now >= heartbeat_at:
+                on_wait()
+                heartbeat_at = now + WAITER_ACTIVE_SECONDS / 4
             handle = self.exclusive(root / "coordination.lock")
             if handle is None:
                 if time.monotonic() >= deadline:
@@ -378,23 +430,31 @@ def _active(api, root, *, cache=None):
     live_cache = {}
     reclaimed = False
     for path in sorted(root.glob("*.json")):
-        entry = stamp = None
-        if cache is not None:
-            # Lease JSON is published by atomic replacement. Stat the live
-            # path so a replacement (including quarantine) invalidates it.
-            info = path.stat()
-            if info.st_ino:
-                stamp = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
-                entry = cache.get(path)
-        row = entry[1] if entry is not None and entry[0] == stamp else json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(row, dict)
-                or len(path.stem) != 32 or any(c not in "0123456789abcdef" for c in path.stem)
-                or row.get("schemaVersion") != 1
-                or not {"policy", "reservedBytes", "jobs", "cold"}.issubset(row)
-                or row.get("jobName") != "Global\\CodexCargoResource-" + path.stem):
-            raise ValueError(f"unrecognized build resource state; refusing to reclaim {path}")
-        if row.get("quarantined"):
-            raise CleanupFailed(f"unconfirmed build cleanup; inspect {path}")
+        try:
+            entry = stamp = None
+            if cache is not None:
+                # Lease JSON is published by atomic replacement. Stat the live
+                # path so a replacement (including quarantine) invalidates it.
+                info = path.stat()
+                if info.st_ino:
+                    stamp = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+                    entry = cache.get(path)
+            row = entry[1] if entry is not None and entry[0] == stamp else json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(row, dict)
+                    or len(path.stem) != 32 or any(c not in "0123456789abcdef" for c in path.stem)
+                    or row.get("schemaVersion") != 1
+                    or not isinstance(row.get("policy"), dict)
+                    or any(type(row["policy"].get(key)) is not int or row["policy"][key] < 1 for key in _POLICY_FIELDS)
+                    or row["policy"]["cpuPercent"] > 100
+                    or type(row.get("reservedBytes")) is not int or row["reservedBytes"] < 1
+                    or type(row.get("jobs")) is not int or row["jobs"] < 1
+                    or type(row.get("cold")) is not bool
+                    or row.get("jobName") != "Global\\CodexCargoResource-" + path.stem):
+                raise ValueError("invalid lease identity or accounting fields")
+        except (OSError, ValueError) as error:
+            # Unknown reservations block new admission. Running jobs retain
+            # their installed cap; malformed state is never reclaimed here.
+            raise ResourceStateError(f"cannot authenticate build resource lease {path}: {error}") from error
         lease_path = path.with_suffix(".lock")
         handle = api.exclusive(lease_path)
         if handle is None:
@@ -403,12 +463,19 @@ def _active(api, root, *, cache=None):
                 live_cache[path] = stamp, row
             continue
         try:
-            with api.job(row["jobName"]) as job:
-                if job and api.job_active(job):
-                    rows.append(row)  # Owner died; retain custody until its tree is gone.
-                    if stamp is not None:
-                        live_cache[path] = stamp, row
-                    continue
+            # A publisher may quarantine without coordination while it
+            # owns the lock. Reread after exclusive acquisition before disposal.
+            try:
+                observed = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise ResourceStateError(f"cannot reread build resource lease {path}: {error}") from error
+            if observed != row:
+                raise ResourceStateError(f"resource lease changed during custody acquisition: {path}")
+            if _lease_has_live_custody(api, row):
+                rows.append(row)
+                if stamp is not None:
+                    live_cache[path] = stamp, row
+                continue
             path.unlink()
             reclaimed = True
             # Close before unlinking on Windows, still under coordination.
@@ -487,7 +554,7 @@ def _admission(own, cold, rows, memory, future, settled=0, idle=None):
         memory["commitLimitBytes"] - memory["commitBytes"] - max(p["commitReserveBytes"] for p in policies),
     ) - future
     percent = min(p["cpuPercent"] for p in policies)
-    share = (os.cpu_count() or 1) * percent // 100
+    share = (host_logical_processor_count() or 1) * percent // 100
     jobs = max(1, share // (len(rows) + 1))
     if idle is not None and percent >= 100:
         # The even split assumes every active build is compiling. Builds averaged
@@ -590,8 +657,7 @@ def _jobs_value(value, logical):
     return max(1, logical + jobs) if jobs < 0 else jobs
 
 
-# Cargo's default short aliases can themselves be overridden by user config.
-# Invoke their native, non-overridable commands without changing build identity.
+# Only use the default mappings after refusing overrides at launch.
 _CARGO_SHORTHANDS = {"b": "build", "c": "check", "d": "doc", "r": "run", "t": "test", "rm": "remove"}
 _CARGO_BUILDS = {
     "build", "check", "rustc", "rustdoc", "fix", "clippy", "doc",
@@ -606,16 +672,32 @@ _CARGO_NON_BUILDS = {
 _CARGO_EXTERNAL = {"clippy", "fmt", "llvm-cov", "nextest"}
 _NEXTEST_BUILDS = {"archive", "bench", "b", "list", "run", "r"}
 _NEXTEST_NON_BUILDS = {"help", "self", "show-config"}
+_CARGO_BUILD_OPTIONS_WITH_VALUES = {
+    "--config", "--target-dir", "--manifest-path", "--target", "--profile", "--cargo-profile",
+    "-p", "--package", "-F", "--features", "--bin", "--example", "--test", "--bench",
+    "--exclude", "--color", "-Z", "--message-format", "--crate-type", "--print",
+    "--artifact-dir", "--out-dir",
+}
+_NEXTEST_BUILD_OPTIONS_WITH_VALUES = {
+    "--test-threads", "-j", "--filter-expr", "-E", "--archive-file", "--binaries-metadata",
+}
 
 
 def _require_budgetable(command):
     raise ValueError(f"managed Cargo resources cannot bound {command}; select a direct Cargo invocation")
 
 
+def _refuse_cargo_alias(name, source):
+    if name in _CARGO_SHORTHANDS:
+        raise ValueError(f"Cargo alias {name!r} in {source} overrides a managed shorthand; "
+                         f"use 'cargo {_CARGO_SHORTHANDS[name]}' explicitly or remove the alias")
+    raise ValueError(f"Cargo alias {name!r} in {source} shadows a managed plugin; remove the alias")
+
+
 def _check_external_cargo_alias(command, env, cwd):
-    """Refuse configured aliases before Cargo can intercept plugin arguments."""
+    """Refuse configured shorthand and plugin aliases in the original dispatch context."""
     from scripts.build.managed_cargo.cargo_command import (
-        _cargo_invocation_index, _cargo_subcommand_index, _cargo_working_directory,
+        _cargo_global_values, _cargo_invocation_index, _cargo_subcommand_index, _cargo_working_directory,
     )
 
     start = _cargo_invocation_index(command)
@@ -623,24 +705,27 @@ def _check_external_cargo_alias(command, env, cwd):
         return
     cargo = command[start:]
     index = _cargo_subcommand_index(cargo)
-    if index is None or cargo[index] not in _CARGO_EXTERNAL:
+    if index is None:
         return
     name = cargo[index]
-
-    def reject(source):
-        raise ValueError(f"Cargo alias {name!r} in {source} shadows a managed plugin; remove the alias")
+    if name not in _CARGO_EXTERNAL and name not in _CARGO_SHORTHANDS:
+        return
 
     env = {key.upper(): value for key, value in env.items()}
     env_key = "CARGO_ALIAS_" + name.upper().replace("-", "_")
     if env_key in env or "CARGO_ALIAS_" + name.upper() in env:
-        reject(env_key)
+        _refuse_cargo_alias(name, env_key)
 
     def includes(document, source):
         aliases, included = document.get("alias", {}), document.get("include", [])
-        if not isinstance(aliases, dict) or not isinstance(included, list):
-            raise ValueError(f"cannot verify managed Cargo plugin {name!r} in {source}")
+        if not isinstance(aliases, dict):
+            raise ValueError(f"cannot verify managed Cargo alias {name!r} in {source}")
         if name in aliases:
-            reject(source)
+            _refuse_cargo_alias(name, source)
+        if isinstance(included, str):
+            included = [included]  # Older Cargo accepted a single include path.
+        if not isinstance(included, list):
+            raise ValueError(f"cannot verify managed Cargo includes in {source}")
         return included
 
     directory = _cargo_working_directory(command, Path(cwd) if cwd is not None else None)
@@ -652,17 +737,14 @@ def _check_external_cargo_alias(command, env, cwd):
         legacy = folder / "config"
         # Cargo prefers the extensionless config if both names exist.
         files.append((legacy if legacy.is_file() else folder / "config.toml", True))
-    options = iter(cargo[1:index])
-    for option in options:
-        if option in {"-C", "-Z", "--color"}:
-            next(options, None)
-        elif option == "--config" or option.startswith("--config="):
-            value = next(options) if option == "--config" else option.split("=", 1)[1]
-            if "=" in value:
-                if includes(tomllib.loads(value), "--config"):
-                    _require_budgetable(f"Cargo include override before {name!r}")
-            else:
-                files.append((directory / value, False))
+    for option, value in _cargo_global_values(cargo, index):
+        if option != "--config":
+            continue
+        if "=" in value:
+            if includes(tomllib.loads(value), "--config"):
+                _require_budgetable(f"Cargo include override before {name!r}")
+        else:
+            files.append((directory / value, False))
     checked = set()
     while files:
         path, optional = files.pop()
@@ -683,17 +765,19 @@ def _check_external_cargo_alias(command, env, cwd):
                   and type(include.get("optional", False)) is bool):
                 files.append((path.parent / include["path"], include.get("optional", False)))
             else:
-                raise ValueError(f"cannot verify managed Cargo plugin {name!r} in invalid include in {path}")
+                raise ValueError(f"cannot verify managed Cargo alias {name!r}: invalid include in {path}")
 
 
-def budget_command(command, jobs, env):
-    """Enforce the admitted cap at Cargo's highest argument precedence."""
-    from scripts.build.rust_build_status import NEXTEST_GLOBAL_OPTIONS_WITH_VALUES, _cargo_subcommand_index
+def budget_command(command, jobs, env, *, checked_aliases=False):
+    """Enforce the admitted cap without normalizing unverified shorthand names."""
+    from scripts.build.managed_cargo.cargo_command import (
+        NEXTEST_GLOBAL_OPTIONS_WITH_VALUES, _cargo_global_option, _cargo_subcommand_index,
+    )
     result = list(command)
-    logical = os.cpu_count() or 1
-    # A caller's CARGO_BUILD_JOBS is not a cap either: the pool overwrites it.
-    if env.get(PREFIX + "MAX_JOBS"):
-        jobs = min(jobs, _jobs_value(env[PREFIX + "MAX_JOBS"], logical))
+    logical = host_logical_processor_count() or 1
+    for name in ("CARGO_BUILD_JOBS", PREFIX + "MAX_JOBS"):
+        if env.get(name):
+            jobs = min(jobs, _jobs_value(env[name], logical))
     start = 0
     if result and Path(result[0]).stem.lower() == "rustup" and result[1:2] == ["run"]:
         start = 4 if result[2:3] == ["--install"] else 3
@@ -704,7 +788,14 @@ def budget_command(command, jobs, env):
             if "--" in result[start + 1:-1]:
                 _require_budgetable("a Cargo command after a leading -- separator")
             return result, jobs
-        subcommand = result[index] = _CARGO_SHORTHANDS.get(result[index], result[index])
+        name = result[index]
+        if name in _CARGO_SHORTHANDS:
+            env_key = f"CARGO_ALIAS_{name.upper()}"
+            if any(key.upper() == env_key for key in env):
+                _refuse_cargo_alias(name, env_key)
+        subcommand = _CARGO_SHORTHANDS.get(name, name)
+        if checked_aliases:
+            result[index] = subcommand
         jobs_option, short_jobs = '--jobs', True
         if subcommand == 'nextest':
             nextest_start = index + 1
@@ -720,41 +811,55 @@ def budget_command(command, jobs, env):
                 return result, jobs
             if result[index] not in _NEXTEST_BUILDS:
                 _require_budgetable(f"cargo nextest {result[index]!r}")
+            separator = result.index("--", index + 1) if "--" in result[index + 1:] else len(result)
+            if result[index] != "archive" and any(
+                token.partition("=")[0] in {"--archive-file", "--binaries-metadata"}
+                for token in result[index + 1:separator]
+            ):
+                return result, jobs
             jobs_option, short_jobs = '--build-jobs', False
         elif subcommand in _CARGO_NON_BUILDS:
             return result, jobs
         elif subcommand not in _CARGO_BUILDS:
             _require_budgetable(f"cargo {subcommand!r}")
+        elif subcommand == "llvm-cov" and index + 1 < len(result):
+            mode = result[index + 1]
+            if mode in {"report", "clean", "show-env"}:
+                return result, jobs
+            if mode in {"run", "test", "nextest", "nextest-archive"}:
+                index += 1
+            if mode in {"nextest", "nextest-archive"}:
+                jobs_option, short_jobs = "--build-jobs", False
         rebuilt = result[:index + 1]
+        with_values = _CARGO_BUILD_OPTIONS_WITH_VALUES
+        if not short_jobs:
+            with_values = with_values | _NEXTEST_BUILD_OPTIONS_WITH_VALUES
         i = index + 1
         while i < len(result):
             token = result[i]
             if token == "--":
                 rebuilt.extend(result[i:])
                 break
-            if token == jobs_option or (short_jobs and token == '-j'):
-                if i + 1 == len(result):
-                    raise ValueError(f"{token} requires a Cargo job count")
-                # The pool sets build parallelism. A caller's flag is validated and dropped;
-                # measured workloads cap it with CODEX_CARGO_BUILD_MAX_JOBS.
-                _jobs_value(result[i + 1], logical)
-                i += 2
+            data = _cargo_global_option(result, i, with_values, short_flags="qvrhVln")
+            if data is not None:
+                width = data[2]
+                rebuilt.extend(result[i:i + width])
+                i += width
                 continue
-            cluster = re.fullmatch(r'-([qvr]*)j(.*)', token) if short_jobs else None
-            if token.startswith(jobs_option + '='):
-                _jobs_value(token.split('=', 1)[1], logical)
+            cluster = re.fullmatch(r"-([qvrhVln]*)j(.*)", token) if short_jobs else None
+            if token == jobs_option or (cluster and not cluster[2]):
+                if i + 1 == len(result) or result[i + 1] == "--":
+                    raise ValueError(f"{token} requires a Cargo job count")
+                i += 1
+                jobs = min(jobs, _jobs_value(result[i].removeprefix("="), logical))
+            elif token.startswith(jobs_option + '='):
+                jobs = min(jobs, _jobs_value(token.split('=', 1)[1], logical))
             elif cluster:
-                prefix, count = cluster.groups()
-                if not count:
-                    if i + 1 == len(result):
-                        raise ValueError(f'{token} requires a Cargo job count')
-                    i += 1
-                    count = result[i]
-                _jobs_value(count.removeprefix('='), logical)
-                if prefix:
-                    rebuilt.append('-' + prefix)
+                jobs = min(jobs, _jobs_value(cluster[2].removeprefix("="), logical))
             else:
                 rebuilt.append(token)
+            if cluster and cluster[1]:
+                rebuilt.append("-" + cluster[1])
             i += 1
         # --config (including config files) overrides CARGO_BUILD_JOBS.
         # Enforce the selected cap only in the executed vector; callers
@@ -812,7 +917,7 @@ class BuildLease:
     def _idle_processors(self):
         """Idle logical processors since this lease's previous reading."""
         reading = self._system_times()
-        idle = idle_processors(self.cpu_reading, reading, os.cpu_count() or 1)
+        idle = idle_processors(self.cpu_reading, reading, host_logical_processor_count() or 1)
         if reading is not None and (self.cpu_reading is None or reading[1] > self.cpu_reading[1]):
             self.cpu_reading = reading
         return idle
@@ -829,7 +934,7 @@ class BuildLease:
             check_operation()
             coordination = contextlib.ExitStack()
             try:
-                coordination.enter_context(self.api.coordination(self.root))
+                coordination.enter_context(self.api.coordination(self.root, on_wait=self._heartbeat_waiter))
             except ResourceCoordinationTimeout as busy:
                 # A holder stalled past the grace: a refused pass, retried like
                 # the others (bounded by check_operation or the caller).
@@ -897,6 +1002,7 @@ class BuildLease:
                     self.handle = self.api.exclusive(self.path.with_suffix(".lock"))
                     if self.handle is None:
                         raise RuntimeError("new resource lease unexpectedly exists")
+                    self.row["bootId"] = _boot_id()
                     write_json_atomic(self.path, self.row, exclusive=True)
                     self._dequeue()
                     _rebalance(self.api, rows + [self.row])
@@ -946,13 +1052,24 @@ class BuildLease:
         try:
             if self.waiter_cold is None:
                 _safe_directory(self.waiter_path.parent)
-            _, job_limit = budget_command(self.record["command"], os.cpu_count() or 1, self.env)
+            _, job_limit = budget_command(self.record["command"], host_logical_processor_count() or 1, self.env)
             self.waiter_path.write_text(json.dumps({"schemaVersion": 1, "pid": os.getpid(), "cold": cold,
                                                     "policy": self.policy, "jobLimit": job_limit}), encoding="utf-8")
             self.waiter_cold = cold
         except (OSError, ValueError) as error:
             # Without a ticket this request is simply unordered, as before.
             self.record["waiterError"] = f"{type(error).__name__}: {error}"
+
+    def _heartbeat_waiter(self):
+        # Only renew our published ticket; never create or rewrite a ticket
+        # outside coordination. Abandoned tickets still expire on schedule.
+        if self.waiter_cold is not None:
+            try:
+                os.utime(self.waiter_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                self.record["waiterError"] = f"{type(error).__name__}: {error}"
 
     def _dequeue(self):
         """Remove this request's arrival ticket; under coordination."""
@@ -978,17 +1095,21 @@ class BuildLease:
     def ready(self, job):
         self.job = job
         self.started_at = time.perf_counter()
+        # The primary is still suspended; enforce its cap before resume.
+        with self.api.coordination(self.root):
+            rows, _ = _active(self.api, self.root, cache=self.active_cache)
+            if not any(row["jobName"] == self.job_name for row in rows):
+                raise RuntimeError("admitted Cargo resource lease disappeared before job resume")
+            _rebalance(self.api, rows)
+            rate = _rate_for_pool(rows)
+            self.api.set_cpu(job.handle, rate)
+        self.record["hostLogicalProcessorCount"] = host_logical_processor_count(self.api.api)
         try:
-            with self.api.coordination(self.root):
-                rows, _ = _active(self.api, self.root, cache=self.active_cache)
-                _rebalance(self.api, rows)
-        except ResourceCoordinationTimeout:
-            # A stalled holder must not stop the build; later polls rebalance.
-            self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
-        self.paging = PagingCounters()
-        self.system_cpu = SystemCpuCounters(self.api)
-        self.record["hostLogicalProcessorCount"] = self.system_cpu.host_processor_count
-        self.poll()
+            self.paging = PagingCounters()
+            self.system_cpu = SystemCpuCounters(self.api)
+        except (OSError, ValueError) as error:
+            self.record["measurementError"] = f"{type(error).__name__}: {error}"
+        self.measure(rows, rate)
 
     def poll(self, force=False):
         now = time.perf_counter()
@@ -1010,14 +1131,25 @@ class BuildLease:
             # A stalled holder must not kill the running build: skip this sample.
             self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
             return
-        job = self.job.build_resource_receipt()
-        measured_at = time.perf_counter()
-        system = self.api.snapshot()
-        cpu = self.system_cpu.sample() if self.system_cpu else {"systemCpuPercent": None}
-        percent = cpu.pop("systemCpuPercent")
-        sample = {"elapsedSeconds": measured_at - self.started_at, "activeBuilds": len(rows),
-                  "cpuRate": rate, "job": job, "system": {**system, **cpu},
-                  "paging": self.paging.sample() if self.paging else {"error": "not initialized"}}
+        except ResourceStateError as error:
+            self.record["poolObservationError"] = str(error)
+            rows, rate = None, None
+        self.measure(rows, rate)
+
+    def measure(self, rows, rate):
+        try:
+            job = self.job.build_resource_receipt()
+            measured_at = time.perf_counter()
+            system = self.api.snapshot()
+            cpu = self.system_cpu.sample() if self.system_cpu else {"systemCpuPercent": None}
+            percent = cpu.pop("systemCpuPercent")
+            sample = {"elapsedSeconds": measured_at - self.started_at,
+                      "activeBuilds": len(rows) if rows is not None else None,
+                      "cpuRate": rate, "job": job, "system": {**system, **cpu},
+                      "paging": self.paging.sample() if self.paging else {"error": "not initialized"}}
+        except (OSError, ValueError, TimeoutError) as error:
+            self.record["measurementError"] = f"{type(error).__name__}: {error}"
+            return
         if self.rows:
             previous = self.rows[-1]
             elapsed = sample["elapsedSeconds"] - previous["elapsedSeconds"]
@@ -1073,8 +1205,12 @@ class BuildLease:
                 self.handle = None
                 if not quarantined:
                     self.path.with_suffix(".lock").unlink(missing_ok=True)
-                    rows, _ = _active(self.api, self.root)
-                    _rebalance(self.api, rows)
+                    try:
+                        rows, _ = _active(self.api, self.root)
+                    except ResourceStateError as error:
+                        self.record["poolObservationError"] = str(error)
+                    else:
+                        _rebalance(self.api, rows)
         except ResourceCoordinationTimeout:
             if quarantined:
                 # Runs while CleanupFailed propagates: raising would replace it
@@ -1097,6 +1233,7 @@ class BuildLease:
     def finish(self, quarantined=False):
         if self.finished:
             return
+        self.finished = True
         try:
             try:
                 self._withdraw()
@@ -1125,8 +1262,14 @@ class BuildLease:
             if self.rows:
                 record["sampledPeakSystemCommitBytes"] = self.peak_system_commit
                 record["sampledMinimumAvailablePhysicalBytes"] = self.minimum_physical
-            write_json_atomic(self.receipt_path, record, exclusive=True)
-            self.finished = True
+            try:
+                record["receiptStatus"] = "published"
+                write_json_atomic(self.receipt_path, record, exclusive=True)
+            except OSError as error:
+                record.update(receiptStatus="failed", receiptError=f"{type(error).__name__}: {error}")
+                with contextlib.suppress(OSError):
+                    print(f"warning: Cargo resource receipt could not be saved: {self.receipt_path}: {error}",
+                          file=sys.stderr)
 
 
 def _inherited_lease(env):
@@ -1200,9 +1343,10 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
                   status="pending", samples=[], startedUtc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     inherited = _inherited_lease(env) if lease is None else None
     if inherited is not None:
-        adjusted, jobs = budget_command(command, inherited["jobs"], env)
-        _check_external_cargo_alias(adjusted, env, kwargs.get("cwd"))
-        record.update(status="inherited", jobs=jobs, parentJob=inherited["jobName"], executedCommand=adjusted)
+        _check_external_cargo_alias(command, env, kwargs.get("cwd"))
+        adjusted, jobs = budget_command(command, inherited["jobs"], env, checked_aliases=True)
+        record.update(status="inherited", jobs=jobs, executedJobs=jobs,
+                      parentJob=inherited["jobName"], executedCommand=adjusted)
         kwargs["creationflags"] = compiler_creation_flags(
             adjusted, _cargo_subcommand_index, kwargs.get("creationflags", 0),
         )
@@ -1215,11 +1359,11 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
             raise BuildResourcesBusy("global Cargo resources are busy; command was not executed")
         # Admission may precede target-dir/message-format insertion by the lane
         # owner. Reapply the selected job cap to the final, owned command.
-        lease.command, launch_jobs = budget_command(command, record["jobs"], env)
-        _check_external_cargo_alias(lease.command, env, kwargs.get("cwd"))
+        _check_external_cargo_alias(command, env, kwargs.get("cwd"))
+        lease.command, launch_jobs = budget_command(command, record["jobs"], env, checked_aliases=True)
         env.update({PREFIX + "LEASE": lease.token, PREFIX + "RESOURCE_ROOT": str(lease.root),
                     "CARGO_BUILD_JOBS": str(launch_jobs)})
-        record["executedCommand"] = lease.command
+        record.update(executedCommand=lease.command, executedJobs=launch_jobs)
         sample_phases = _sample_build_phases(lease, record) if observe_units else None
 
         def poll():

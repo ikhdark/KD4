@@ -16,6 +16,7 @@ use super::CodeModeService;
 use super::command_control::cancellation_confirmed;
 use super::delivery_recovery::DeliveryArtifactCoverage;
 use super::delivery_recovery::delivery_recovery_refusal;
+use super::delivery_recovery::recoverable_command_log_byte_omissions;
 use super::execute_handler;
 
 /// A finished answer whose delivery waited only on evidence recovery. Once the
@@ -38,6 +39,7 @@ pub(super) struct CodeModeDeliveryIntent {
 pub(super) enum DeliveryObservation {
     CancelledPassiveWait((u32, uuid::Uuid)),
     CollectedTerminalStreams((u32, uuid::Uuid)),
+    ScopedArtifactRecovery,
 }
 
 impl CodeModeService {
@@ -390,7 +392,11 @@ impl CodeModeService {
             // A selector error makes the whole read incomplete without hiding
             // the selections that were delivered. Only unfinished results owe
             // recovery; finished ones already delivered their exact ranges.
-            let mut required_ranges = Vec::new();
+            let omissions = (tool_name == &ToolName::plain("read_tool_output"))
+                .then(|| recoverable_command_log_byte_omissions(value))
+                .flatten();
+            let omission_bounds_known = omissions.is_some();
+            let mut required_ranges = omissions.unwrap_or_default();
             let mut delivered_ranges = Vec::new();
             let mut unauthenticated = false;
             for result in results {
@@ -418,6 +424,10 @@ impl CodeModeService {
                         delivered_ranges.push((start, end));
                     }
                     (false, Some(required)) => required_ranges.push(required),
+                    (false, None)
+                        if omission_bounds_known && result["status"] == "aggregate_omitted" => {
+                        // The native continuation named the whole omitted window above.
+                    }
                     (false, None) => unauthenticated = true,
                 }
             }

@@ -882,6 +882,8 @@ fn content_match_preview(
         | RolloutItem::ToolManifest(_)
         | RolloutItem::ContextReplay { .. }
         | RolloutItem::SamplingBoundary(_)
+        | RolloutItem::ReasoningGeneration(_)
+        | RolloutItem::SessionDiagnostics(_)
         | RolloutItem::TurnContext(_)
         | RolloutItem::EventMsg(_)
         | RolloutItem::ResponseItem(_)

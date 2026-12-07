@@ -11,6 +11,7 @@ from collections import deque
 import contextlib
 import ctypes
 from ctypes import wintypes as w
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -56,7 +57,10 @@ def _main_checkout(checkout):
 def resource_root(env):
     owner = _main_checkout(Path(__file__).resolve().parents[2])
     if PREFIX + "RESOURCE_ROOT" in env:
-        return Path(env[PREFIX + "RESOURCE_ROOT"]).absolute()
+        path = Path(env[PREFIX + "RESOURCE_ROOT"])
+        if not path.is_absolute():
+            raise ValueError(f"{PREFIX}RESOURCE_ROOT must be an absolute path: {path}")
+        return Path(os.path.abspath(path))
     kdr = owner if owner.name.casefold() == "kdr" else owner.parent / "KDR"
     if owner.parent.name.casefold() == "workspaces":
         for ancestor in (owner.parent.parent, owner.parent.parent.parent):
@@ -83,8 +87,10 @@ def shared_defaults():
         try:
             return tomllib.loads(
                 (root / "scripts/build/build-resources.toml").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             continue
+        except (OSError, ValueError) as error:
+            raise ValueError(f"cannot read shared Cargo resource policy under {root}: {error}") from error
     return {}
 
 
@@ -109,6 +115,39 @@ def policy(env):
         "physicalReserveBytes": setting("PHYSICAL_RESERVE_MIB", 2048) * 1024 ** 2,
         "commitReserveBytes": setting("COMMIT_RESERVE_MIB", 2048) * 1024 ** 2,
     }
+
+
+@lru_cache(maxsize=1)
+def _boot_id():
+    """Optional Windows kernel boot ID, matching the Rust lease schema."""
+    try:
+        query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+        query.argtypes = [w.ULONG, w.LPVOID, w.ULONG, ctypes.POINTER(w.ULONG)]
+        query.restype = w.LONG
+        data, returned = (ctypes.c_uint64 * 8)(), w.ULONG()
+        status = query(90, data, ctypes.sizeof(data), ctypes.byref(returned))
+    except (AttributeError, OSError):
+        return None
+    if status >= 0 and returned.value >= 16 and (data[0] or data[1]):
+        return f"{data[0]:016x}{data[1]:016x}"
+    return None
+
+
+def _lease_has_live_custody(api, row):
+    with api.job(row["jobName"]) as job:
+        if job is not None:
+            return bool(api.job_active(job))
+    if not row.get("quarantined"):
+        return False
+    # A vanished Job handle does not establish cleanup. An independently
+    # observed reboot can settle older rows; unknown/same-boot stay reserved.
+    before, now = row.get("bootId"), _boot_id()
+    return not (isinstance(before, str) and re.fullmatch(r"(?!0{32})[0-9a-f]{32}", before)
+                and now is not None and before != now)
+
+
+class ResourceStateError(ValueError):
+    """Shared pool state is uncertain; do not admit or loosen existing caps."""
 
 
 class ResourceCoordinationTimeout(TimeoutError):
@@ -176,15 +215,20 @@ class WindowsResources:
         return handle
 
     @contextlib.contextmanager
-    def coordination(self, root, *, cancellable=True, timeout=10.0):
+    def coordination(self, root, *, cancellable=True, timeout=10.0, on_wait=None):
         deadline = time.monotonic() + timeout
         path = root / "coordination.lock"
         # Stagger processes that begin retrying together, without a random
         # source in the critical path. Cancellation is checked on each attempt.
         delay = 0.018 + (os.getpid() % 17) * 0.00025
+        heartbeat_at = 0.0
         while True:
             if cancellable:
                 check_operation()
+            now = time.monotonic()
+            if on_wait is not None and now >= heartbeat_at:
+                on_wait()
+                heartbeat_at = now + WAITER_ACTIVE_SECONDS / 4
             handle = self.exclusive(path)
             if handle is not None:
                 break
@@ -371,32 +415,47 @@ def _active(api, root, *, cache=None):
     rows, live_cache = [], {}
     reclaimed = False
     for path in sorted(root.glob("*.json")):
-        stamp = None
-        cached = None
-        if cache is not None:
-            # Protocol writers publish by atomic replacement, including the
-            # emergency quarantine path. No stable file ID means no cache hit.
-            info = path.stat()
-            if info.st_ino:
-                stamp = info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
-                cached = cache.get(path)
-        row = cached[1] if cached and cached[0] == stamp else json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(row, dict)
-                or len(path.stem) != 32 or any(c not in "0123456789abcdef" for c in path.stem)
-                or row.get("schemaVersion") != 1
-                or not {"policy", "reservedBytes", "jobs", "cold"}.issubset(row)
-                or row.get("jobName") != "Global\\CodexCargoResource-" + path.stem):
-            raise ValueError(f"unrecognized build resource state; refusing to reclaim {path}")
-        if row.get("quarantined"):
-            raise CleanupFailed(f"unconfirmed build cleanup; inspect {path}")
+        try:
+            stamp = None
+            cached = None
+            if cache is not None:
+                # Protocol writers publish by atomic replacement, including the
+                # emergency quarantine path. No stable file ID means no cache hit.
+                info = path.stat()
+                if info.st_ino:
+                    stamp = info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+                    cached = cache.get(path)
+            row = cached[1] if cached and cached[0] == stamp else json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(row, dict)
+                    or len(path.stem) != 32 or any(c not in "0123456789abcdef" for c in path.stem)
+                    or row.get("schemaVersion") != 1
+                    or not isinstance(row.get("policy"), dict)
+                    or any(type(row["policy"].get(key)) is not int or row["policy"][key] < 1 for key in _POLICY_FIELDS)
+                    or row["policy"]["cpuPercent"] > 100
+                    or type(row.get("reservedBytes")) is not int or row["reservedBytes"] < 1
+                    or type(row.get("jobs")) is not int or row["jobs"] < 1
+                    or type(row.get("cold")) is not bool
+                    or row.get("jobName") != "Global\\CodexCargoResource-" + path.stem):
+                raise ValueError("invalid lease identity or accounting fields")
+        except (OSError, ValueError) as error:
+            # Unknown reservations block new admission. Running jobs retain
+            # their installed cap; malformed state is never reclaimed here.
+            raise ResourceStateError(f"cannot authenticate build resource lease {path}: {error}") from error
         lease_path = path.with_suffix(".lock")
         handle = api.exclusive(lease_path)
         if handle is None:
             live = True
         else:
             try:
-                with api.job(row["jobName"]) as job:
-                    live = bool(job and api.job_active(job))
+                # The publisher can quarantine outside coordination while
+                # holding the lock. Fence stale cached rows before disposal.
+                try:
+                    observed = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as error:
+                    raise ResourceStateError(f"cannot reread build resource lease {path}: {error}") from error
+                if observed != row:
+                    raise ResourceStateError(f"resource lease changed during custody acquisition: {path}")
+                live = _lease_has_live_custody(api, row)
                 if not live:
                     path.unlink()
                     reclaimed = True
@@ -489,7 +548,7 @@ def _admission(own, cold, rows, memory, future, settled=0, idle=None):
         memory["commitLimitBytes"] - memory["commitBytes"] - max(p["commitReserveBytes"] for p in policies),
     ) - future
     percent = min(p["cpuPercent"] for p in policies)
-    share = (os.cpu_count() or 1) * percent // 100
+    share = (host_logical_processor_count() or 1) * percent // 100
     jobs = max(1, share // (len(rows) + 1))
     if idle is not None and percent >= 100:
         # The even split assumes every active build is compiling. Builds averaged
@@ -595,8 +654,28 @@ def _jobs_value(value, logical):
     return max(1, logical + jobs) if jobs < 0 else jobs
 
 
+def _environment_job_limit(env, logical):
+    limits = (_jobs_value(env[name], logical)
+              for name in ("CARGO_BUILD_JOBS", PREFIX + "MAX_JOBS") if env.get(name))
+    return min(limits, default=None)
+
+
+_CARGO_BUILD_OPTIONS_WITH_VALUES = {
+    "--config", "--target-dir", "--manifest-path", "--target", "--profile", "--cargo-profile",
+    "-p", "--package", "-F", "--features", "--bin", "--example", "--test", "--bench",
+    "--exclude", "--color", "-Z", "--message-format", "--crate-type", "--print",
+    "--artifact-dir", "--out-dir",
+}
+_NEXTEST_BUILD_OPTIONS_WITH_VALUES = {
+    "--test-threads", "-j", "--filter-expr", "-E", "--archive-file", "--binaries-metadata",
+}
+
+
 def _jobs_option_edits(command, start, jobs, logical, *, option="--jobs", short_jobs=True):
     edits = []
+    with_values = _CARGO_BUILD_OPTIONS_WITH_VALUES
+    if not short_jobs:
+        with_values = with_values | _NEXTEST_BUILD_OPTIONS_WITH_VALUES
     i = start
     while i < len(command):
         token = command[i]
@@ -604,10 +683,9 @@ def _jobs_option_edits(command, start, jobs, logical, *, option="--jobs", short_
             break
         # An option's data is not a job flag. In particular a quoted watch
         # --config value is already one argv element, not another option.
-        if token in {"--config", "--target-dir", "--manifest-path", "--target", "--profile", "--cargo-profile",
-                     "-p", "--package", "-F", "--features", "--bin", "--example", "--test", "--bench",
-                     "--exclude", "--color", "-Z"}:
-            i += 2
+        data = _cargo_global_option(command, i, with_values, short_flags="qvrhVln")
+        if data is not None:
+            i += data[2]
             continue
         first = i
         cluster = re.fullmatch(r"-([qvrhVln]*)j(.*)", token) if short_jobs else None
@@ -623,9 +701,7 @@ def _jobs_option_edits(command, start, jobs, logical, *, option="--jobs", short_
         else:
             i += 1
             continue
-        # The pool sets build parallelism. A caller's flag is validated and dropped;
-        # measured workloads cap it with CODEX_CARGO_BUILD_MAX_JOBS.
-        _jobs_value(count, logical)
+        jobs = min(jobs, _jobs_value(count, logical))
         prefix = ("-" + cluster[1],) if cluster and cluster[1] else ()
         i += 1
         edits.append((first, i, prefix))
@@ -640,22 +716,23 @@ def budget_command(command, jobs, env):
         CARGO_NEXTEST_COMMANDS,
         NEXTEST_GLOBAL_OPTIONS_WITH_VALUES,
         _cargo_program_index,
-        _cargo_subcommand_index,
         _cargo_watch_arg_edits,
         _cargo_watch_execs,
         _cargo_watch_words,
     )
 
     result = list(command)
-    logical = os.cpu_count() or 1
-    # A caller's CARGO_BUILD_JOBS is not a cap either: the pool overwrites it.
-    if env.get(PREFIX + "MAX_JOBS"):
-        jobs = min(jobs, _jobs_value(env[PREFIX + "MAX_JOBS"], logical))
+    logical = host_logical_processor_count() or 1
+    limit = _environment_job_limit(env, logical)
+    if limit is not None:
+        jobs = min(jobs, limit)
     cargo_index = _cargo_program_index(result)
     if cargo_index is None:
         return result, jobs
-    subcommand = _cargo_subcommand_index(result[cargo_index:])
+    subcommand = _direct_cargo_subcommand_index(result[cargo_index:])
     if subcommand is None:
+        if "--" in result[cargo_index + 1:-1]:
+            raise ValueError("Cargo resource budget cannot bound a subcommand after a leading --")
         return result, jobs
     index = cargo_index + subcommand
     command_name = result[index]
@@ -680,11 +757,15 @@ def budget_command(command, jobs, env):
         return result, max(caps, default=jobs)
     option, short_jobs = "--jobs", True
     if command_name == "nextest":
-        nextest = _cargo_subcommand_index(
+        nextest = _direct_cargo_subcommand_index(
             result, start_index=index + 1,
             global_options_with_values=NEXTEST_GLOBAL_OPTIONS_WITH_VALUES | {"--config"},
         )
-        if nextest is None or result[nextest] not in CARGO_NEXTEST_COMMANDS:
+        if nextest is None:
+            if "--" in result[index + 1:-1]:
+                raise ValueError("Cargo resource budget cannot bound a Nextest subcommand after a leading --")
+            return result, jobs
+        if result[nextest] not in CARGO_NEXTEST_COMMANDS:
             return result, jobs
         end = result.index("--", nextest + 1) if "--" in result[nextest + 1:] else len(result)
         # Already-built binaries and archives do not compile. Adding a
@@ -712,43 +793,70 @@ def budget_command(command, jobs, env):
     return result, jobs
 
 
-def _direct_cargo_subcommand_index(command) -> int | None:
-    index = 2 if len(command) > 1 and command[1].startswith("+") else 1
-    global_options_with_values = {"--color", "--config", "-C", "-Z"}
+_CARGO_GLOBAL_OPTIONS_WITH_VALUES = {"--color", "--config", "-C", "-Z"}
+
+
+def _cargo_global_option(command, index, global_options_with_values, *, short_flags="qvhV"):
+    """Return (option, value, width) for a recognized value-taking option."""
+    token = command[index]
+
+    def separated(option):
+        if index + 1 >= len(command) or command[index + 1] == "--":
+            raise ValueError(f"Cargo option {option} requires a value")
+        return option, command[index + 1], 2
+
+    if token.startswith("--"):
+        option, equals, value = token.partition("=")
+        if option in global_options_with_values:
+            return (option, value, 1) if equals else separated(option)
+    elif token.startswith("-"):
+        for offset, short in enumerate(token[1:], start=1):
+            option = f"-{short}"
+            if option in global_options_with_values:
+                attached = token[offset + 1:]
+                return (option, attached.removeprefix("="), 1) if attached else separated(option)
+            if short not in short_flags:
+                break
+    return None
+
+
+def _direct_cargo_subcommand_index(
+    command,
+    *,
+    start_index: int = 1,
+    global_options_with_values: set[str] | None = None,
+) -> int | None:
+    index = start_index
+    if index == 1 and index < len(command) and command[index].startswith("+"):
+        index += 1
+    if global_options_with_values is None:
+        global_options_with_values = _CARGO_GLOBAL_OPTIONS_WITH_VALUES
     while index < len(command):
         argument = command[index]
         if argument == "--":
             return None
         if not argument.startswith("-"):
             return index
-        if argument in global_options_with_values:
-            if index + 1 >= len(command):
-                raise ValueError(f"Cargo global option {argument} requires a value")
-            index += 2
-            continue
-        if not argument.startswith("--"):
-            for offset, short in enumerate(argument[1:], start=1):
-                if f"-{short}" in global_options_with_values:
-                    if offset == len(argument) - 1:
-                        if index + 1 >= len(command):
-                            raise ValueError(f"Cargo global option -{short} requires a value")
-                        index += 1
-                    break
-                if short not in "qv":
-                    break
-        index += 1
+        option = _cargo_global_option(command, index, global_options_with_values)
+        index += option[2] if option is not None else 1
     return None
 
 
+def _refuse_cargo_alias(alias, source):
+    if alias == "clippy":
+        raise ValueError(f"Cargo alias 'clippy' in {source} shadows the managed plugin; remove the alias")
+    raise ValueError(f"Cargo alias {alias!r} in {source} overrides a managed shorthand; "
+                     f"use 'cargo {_CARGO_SHORTHANDS[alias]}' explicitly or remove the alias")
 
-def _config_jobs(value, cwd, *, reject_clippy_alias=False):
-    """Read jobs from CLI config and optionally reject aliases that intercept Clippy."""
+
+def _config_jobs(value, cwd, *, reject_alias=None, optional=False):
+    """Read jobs from CLI config and optionally refuse managed alias overrides."""
     def check_alias(data, source):
         aliases = data.get("alias", {})
         if not isinstance(aliases, dict):
             raise ValueError(f"invalid Cargo alias table in {source}")
-        if "clippy" in aliases:
-            raise ValueError(f"Cargo alias 'clippy' in {source} shadows the managed plugin; remove the alias")
+        if reject_alias in aliases:
+            _refuse_cargo_alias(reject_alias, source)
 
     def from_file(path, parents, *, optional=False):
         check_operation()
@@ -761,7 +869,7 @@ def _config_jobs(value, cwd, *, reject_clippy_alias=False):
             if optional:
                 return None
             raise
-        if reject_clippy_alias:
+        if reject_alias is not None:
             check_alias(data, path)
         included_jobs = None
         include = data.get("include", [])
@@ -783,26 +891,27 @@ def _config_jobs(value, cwd, *, reject_clippy_alias=False):
         return build.get("jobs", included_jobs) if isinstance(build, dict) else included_jobs
 
     if isinstance(value, Path) or "=" not in value:
-        return from_file(cwd / value, ())
+        return from_file(cwd / value, (), optional=optional)
     data = tomllib.loads(value)
-    if reject_clippy_alias:
+    if reject_alias is not None:
         check_alias(data, "--config")
         if data.get("include"):
-            raise ValueError("cannot verify a Cargo include override before managed Clippy")
+            raise ValueError(f"cannot verify a Cargo include override before managed Cargo {reject_alias!r}")
     build = data.get("build", {})
     return build.get("jobs") if isinstance(build, dict) else None
 
 
 _DIRECT_CARGO_SHORTHANDS = {"b": "build", "c": "check", "d": "doc"}
+_CARGO_SHORTHANDS = {**_DIRECT_CARGO_SHORTHANDS, "r": "run", "t": "test", "rm": "remove"}
 _DIRECT_CARGO_BUILDS = {"build", "check", "rustc", "clippy", "doc"}
 
 
-def _check_clippy_alias(env, cwd):
-    # Clippy is an external Cargo subcommand, unlike build/check/etc. Cargo
-    # may let an alias shadow it, including injecting jobs or a -- separator
-    # ahead of the options we budgeted. Inspect the original dispatcher config.
-    if any(key.upper() == "CARGO_ALIAS_CLIPPY" for key in env):
-        raise ValueError("CARGO_ALIAS_CLIPPY shadows the managed plugin; remove the alias")
+def _check_cargo_alias(alias, env, cwd):
+    # Before rewriting a shorthand (or pinning Clippy), check the original
+    # alias lookup context rather than silently discarding its arguments.
+    env_key = f"CARGO_ALIAS_{alias.upper()}"
+    if any(key.upper() == env_key for key in env):
+        _refuse_cargo_alias(alias, env_key)
     if os.name == "nt":
         env = {key.upper(): value for key, value in env.items()}
     home = Path(env.get("USERPROFILE") or Path.home())
@@ -812,24 +921,62 @@ def _check_clippy_alias(env, cwd):
     for folder in dict.fromkeys(directories):
         legacy = folder / "config"
         config = legacy if legacy.is_file() else folder / "config.toml"
-        if config.is_file():
-            _config_jobs(config, cwd, reject_clippy_alias=True)
+        _config_jobs(config, cwd, reject_alias=alias, optional=True)
+
+
+def _check_budgeted_shorthands(command, env, cwd):
+    """A lane pins known Cargo commands; an alias must not bypass their options."""
+    from scripts.build.rust_build_status import _cargo_program_index
+
+    start = _cargo_program_index(command)
+    if start is None:
+        return
+    cargo = command[start:]
+    end = _direct_cargo_subcommand_index(cargo)
+    if end is None:
+        return
+    name = cargo[end]
+    if name not in _CARGO_SHORTHANDS:
+        return
+    cwd = Path.cwd() / cwd
+    config_overrides = []
+    i = 2 if cargo[1].startswith("+") else 1
+    while i < end:
+        parsed = _cargo_global_option(cargo, i, _CARGO_GLOBAL_OPTIONS_WITH_VALUES)
+        if parsed is None:
+            i += 1
+            continue
+        option, value, width = parsed
+        if option == "-C":
+            cwd /= value
+        elif option == "--config":
+            config_overrides.append(value)
+        i += width
+    cwd = Path(os.path.abspath(cwd))
+    _check_cargo_alias(name, env, cwd)
+    for value in config_overrides:
+        _config_jobs(value, cwd, reject_alias=name)
 
 
 def _cargo_budget_request(command, env, cwd):
     """Collect requested limits and locate the Cargo option insertion point."""
     result = list(command)
-    logical = os.cpu_count() or 1
-    # A caller's CARGO_BUILD_JOBS is not a cap: the pool overwrites it.
-    requested = _jobs_value(env[PREFIX + "MAX_JOBS"], logical) if env.get(PREFIX + "MAX_JOBS") else None
+    logical = host_logical_processor_count() or 1
+    requested = _environment_job_limit(env, logical)
+
+    def cap_at(value):
+        nonlocal requested
+        limit = _jobs_value(value, logical)
+        requested = limit if requested is None else min(requested, limit)
 
     if not result or Path(result[0]).stem.casefold() != "cargo":
         raise ValueError("managed direct compilation requires a Cargo executable")
     index = _direct_cargo_subcommand_index(result)
     if index is None:
         raise ValueError("managed Cargo resources require an explicit compilation subcommand")
-    # The shorthand spellings themselves may be redefined by Cargo aliases.
-    subcommand = _DIRECT_CARGO_SHORTHANDS.get(result[index], result[index])
+    name = result[index]
+    subcommand = _DIRECT_CARGO_SHORTHANDS.get(name, name)
+    reject_alias = name if name in _DIRECT_CARGO_SHORTHANDS or name == "clippy" else None
     if subcommand not in _DIRECT_CARGO_BUILDS:
         raise ValueError(f"managed Cargo resources cannot bound {result[index]!r}; select a direct Cargo compilation")
 
@@ -861,9 +1008,7 @@ def _cargo_budget_request(command, env, cwd):
                         value = result[i]
                         i += 1
                     if flag == "--jobs" and not global_options:
-                        # The pool sets build parallelism. A caller's flag is validated and dropped;
-                        # measured workloads cap it with CODEX_CARGO_BUILD_MAX_JOBS.
-                        _jobs_value(value, logical)
+                        cap_at(value)
                         continue
                     if flag == "--config":
                         configs.append((value, global_options))
@@ -879,7 +1024,7 @@ def _cargo_budget_request(command, env, cwd):
                         if not attached:
                             i += 1
                         if short == "j" and not global_options:
-                            _jobs_value(value, logical)
+                            cap_at(value)
                             if j > 1:
                                 rebuilt.append(token[:j])  # Keep switches before j, e.g. -qj2.
                         else:
@@ -899,18 +1044,17 @@ def _cargo_budget_request(command, env, cwd):
     rebuilt.append(subcommand)
     insert_at = len(rebuilt)
     collect(index + 1, len(result), global_options=False)
-    if subcommand == "clippy":
-        _check_clippy_alias(env, Path(os.path.abspath(cargo_cwd)))
+    if reject_alias is not None:
+        _check_cargo_alias(reject_alias, env, Path(os.path.abspath(cargo_cwd)))
     configured = None
     for config, before_subcommand in configs:  # Cargo merges overrides left to right.
-        value = _config_jobs(config, cargo_cwd, reject_clippy_alias=subcommand == "clippy" and before_subcommand)
+        value = _config_jobs(config, cargo_cwd, reject_alias=reject_alias if before_subcommand else None)
         if value is not None:
             configured = value
     if configured is not None:
         if type(configured) not in (int, str):
             raise ValueError("Cargo jobs must be an integer or 'default'")
-        limit = _jobs_value(configured, logical)
-        requested = limit if requested is None else min(requested, limit)
+        cap_at(configured)
     return rebuilt, insert_at, requested
 
 
@@ -980,7 +1124,7 @@ class BuildLease:
         reading = (memory.get("systemCpuIdle100ns"), memory.get("systemCpuTotal100ns"))
         if None in reading:
             return None  # Not host-wide on this machine: keep the even split.
-        idle = idle_processors(self.cpu_reading, reading, os.cpu_count() or 1)
+        idle = idle_processors(self.cpu_reading, reading, host_logical_processor_count() or 1)
         if self.cpu_reading is None or reading[1] > self.cpu_reading[1]:
             self.cpu_reading = reading
         return idle
@@ -1003,7 +1147,7 @@ class BuildLease:
             check_operation()
             coordination = contextlib.ExitStack()
             try:
-                coordination.enter_context(self.api.coordination(self.root))
+                coordination.enter_context(self.api.coordination(self.root, on_wait=self._heartbeat_waiter))
             except ResourceCoordinationTimeout as busy:
                 # A holder stalled past the grace: a refused pass, retried like
                 # the others (bounded by check_operation or the caller).
@@ -1057,7 +1201,7 @@ class BuildLease:
                         reason = "earlier_waiter"
                 if reason is None:
                     self.input_command = tuple(self.record["command"])
-                    self.input_env_jobs = self.env.get(PREFIX + "MAX_JOBS")
+                    self.input_env_jobs = (self.env.get("CARGO_BUILD_JOBS"), self.env.get(PREFIX + "MAX_JOBS"))
                     if direct_request is not None:
                         self.command, jobs = _apply_job_budget(direct_request, jobs)
                     else:
@@ -1069,6 +1213,7 @@ class BuildLease:
                     self.handle = self.api.exclusive(self.path.with_suffix(".lock"))
                     if self.handle is None:
                         raise RuntimeError("new resource lease unexpectedly exists")
+                    self.row["bootId"] = _boot_id()
                     write_json_atomic(self.path, self.row, exclusive=True)
                     self._dequeue()
                     _rebalance(self.api, rows + [self.row])
@@ -1147,7 +1292,7 @@ class BuildLease:
                 return
         try:
             if self.waiter_job_limit is None:
-                logical = os.cpu_count() or 1
+                logical = host_logical_processor_count() or 1
                 if direct_request is not None:
                     _, self.waiter_job_limit = _apply_job_budget(direct_request, logical)
                 else:
@@ -1159,6 +1304,17 @@ class BuildLease:
         except (OSError, ValueError) as error:
             # Without a ticket this request is simply unordered, as before.
             self.record["waiterError"] = f"{type(error).__name__}: {error}"
+
+    def _heartbeat_waiter(self):
+        # Only renew our published ticket; never create or rewrite a ticket
+        # outside coordination. Abandoned tickets still expire on schedule.
+        if self.waiter_cold is not None:
+            try:
+                os.utime(self.waiter_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                self.record["waiterError"] = f"{type(error).__name__}: {error}"
 
     def _dequeue(self):
         """Remove this request's arrival ticket; under coordination."""
@@ -1219,6 +1375,9 @@ class BuildLease:
         except ResourceCoordinationTimeout:
             self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
             return
+        except ResourceStateError as error:
+            self.record["poolObservationError"] = str(error)
+            rows, rate = None, None
         self._measure(rows, rate, job=terminal, observed_at=stopped_at)
 
     def _measure(self, rows, rate, *, job=None, observed_at=None):
@@ -1229,7 +1388,7 @@ class BuildLease:
             system = self.api.snapshot()
             previous = self.rows[-1] if self.rows else None
             percent = self.system_cpu.sample(system, previous["system"] if previous else None) if self.system_cpu else None
-            sample = {"elapsedSeconds": observed_at - self.started_at, "activeBuilds": len(rows),
+            sample = {"elapsedSeconds": observed_at - self.started_at, "activeBuilds": len(rows) if rows is not None else None,
                       "cpuRate": rate, "job": job, "system": system,
                       "paging": self.paging.sample() if self.paging else {"error": "not initialized"}}
             if previous is not None:
@@ -1286,8 +1445,12 @@ class BuildLease:
                 self.handle = None
                 if not quarantined:
                     self.path.with_suffix(".lock").unlink(missing_ok=True)
-                    rows, _ = _active(self.api, self.root)
-                    _rebalance(self.api, rows)
+                    try:
+                        rows, _ = _active(self.api, self.root)
+                    except ResourceStateError as error:
+                        self.record["poolObservationError"] = str(error)
+                    else:
+                        _rebalance(self.api, rows)
         except ResourceCoordinationTimeout:
             if quarantined:
                 # Runs while CleanupFailed propagates: raising would replace it
@@ -1388,21 +1551,21 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
         return _cargo_budget_request(command, env, cwd)
 
     def apply_priority(adjusted):
-        if not direct_cargo:
-            from scripts.build.rust_build_status import _cargo_subcommand_index
-
-            kwargs["creationflags"] = compiler_creation_flags(
-                adjusted, _cargo_subcommand_index, kwargs.get("creationflags", 0),
-            )
+        kwargs["creationflags"] = compiler_creation_flags(
+            adjusted, _direct_cargo_subcommand_index, kwargs.get("creationflags", 0),
+        )
 
     inherited = _inherited_lease(env) if lease is None else None
     if inherited is not None:
         if direct_cargo:
-            adjusted, jobs = _apply_job_budget(direct_request(), inherited["jobs"])
-            record["executedJobs"] = jobs
+            request = direct_request()
+            adjusted, jobs = _apply_job_budget(request, inherited["jobs"])
+            record["requestedJobs"] = request[2]
         else:
+            _check_budgeted_shorthands(command, env, cwd)
             adjusted, jobs = budget_command(command, inherited["jobs"], env)
-        record.update(status="inherited", jobs=jobs, parentJob=inherited["jobName"], executedCommand=adjusted)
+        record.update(status="inherited", jobs=jobs, executedJobs=jobs,
+                      parentJob=inherited["jobName"], executedCommand=adjusted)
         apply_priority(adjusted)
         if observe_output is not None:
             kwargs["on_poll"] = observe_output
@@ -1423,10 +1586,14 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
         if direct_cargo:
             # Config can change while queued. Tighten execution without changing
             # the admitted reservation and retain both counts in the receipt.
-            lease.command, jobs = _apply_job_budget(direct_request(), jobs)
-            record["executedJobs"] = jobs
-        elif tuple(command) != lease.input_command or env.get(PREFIX + "MAX_JOBS") != lease.input_env_jobs:
-            lease.command, _ = budget_command(command, jobs, env)
+            request = direct_request()
+            lease.command, jobs = _apply_job_budget(request, jobs)
+            record["requestedJobs"] = request[2]
+        else:
+            _check_budgeted_shorthands(command, env, cwd)
+            if tuple(command) != lease.input_command or (env.get("CARGO_BUILD_JOBS"), env.get(PREFIX + "MAX_JOBS")) != lease.input_env_jobs:
+                lease.command, jobs = budget_command(command, jobs, env)
+        record["executedJobs"] = jobs
         env.update({PREFIX + "LEASE": lease.token, PREFIX + "RESOURCE_ROOT": str(lease.root),
                     "CARGO_BUILD_JOBS": str(jobs)})
         record["executedCommand"] = lease.command

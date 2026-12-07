@@ -836,6 +836,7 @@ pub async fn thread_rollback(sess: &Arc<Session>, sub_id: String, num_turns: u32
 pub(super) const TOOL_HISTORY_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn cancel_startup_work(sess: &Arc<Session>) {
+    sess.startup_timing.record_session_cancellation();
     sess.startup_cancellation.cancel();
     if let Some(startup_prewarm) = sess.take_session_startup_prewarm().await {
         startup_prewarm.abort().await;
@@ -1089,6 +1090,8 @@ async fn shutdown_thread_persistence(
                 return Err(error);
             }
             sess.terminal_tasks.wait().await;
+            sess.request_capture_tasks.close();
+            sess.request_capture_tasks.wait().await;
             sess.wait_for_ordered_history_commits().await;
             let cleanup = match services {
                 ShutdownServicesObservation::Complete(result) => result,

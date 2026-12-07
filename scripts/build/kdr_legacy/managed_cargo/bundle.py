@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import threading
 import time
 from typing import Callable
 from typing import Iterator
@@ -68,6 +69,60 @@ def _build_unit_dir(path: Path, crate: str) -> Path | None:
     if path.parent.name == "out" and unit.parent.parent.name == "build" and path.stem == f"lib{crate}-{unit.name}":
         return unit
     return None
+
+
+@contextmanager
+def _follow_cargo_messages(path: Path) -> Iterator[None]:
+    """Observe the owned child spool while preserving it for receipt parsing."""
+    done = threading.Event()
+    errors: list[Exception] = []
+
+    def follow() -> None:
+        frame = bytearray()
+        terminal = False
+        try:
+            with path.open("rb") as stream:
+                while True:
+                    # Read after observing settlement so we drain any bytes
+                    # written between the previous EOF and the exit event.
+                    settled = done.is_set()
+                    if terminal:
+                        return
+                    else:
+                        data = stream.readline(64 * 1024)
+                        if data:
+                            frame.extend(data)
+                            if data.endswith(b"\n"):
+                                try:
+                                    message = json.loads(frame) if frame.startswith(b"{") else None
+                                except (ValueError, UnicodeError):
+                                    message = None
+                                frame.clear()
+                                if isinstance(message, dict):
+                                    terminal = message.get("reason") == "build-finished"
+                                    if message.get("reason") == "compiler-message":
+                                        rendered = (message.get("message") or {}).get("rendered")
+                                        if rendered:
+                                            sys.stderr.write(rendered)
+                                            sys.stderr.flush()
+                            continue
+                    if settled:
+                        return
+                    done.wait(0.025)
+        except Exception as error:
+            errors.append(error)
+
+    reader = threading.Thread(target=follow, name="cargo-message-follower", daemon=True)
+    reader.start()
+    try:
+        yield
+    finally:
+        done.set()
+        reader.join()
+        if errors:
+            if sys.exception() is None:
+                raise RuntimeError(f"could not relay Cargo output: {errors[0]}") from errors[0]
+            print(f"warning: could not relay Cargo output: {errors[0]}", file=sys.stderr)
 
 
 def _cargo_executables(
@@ -303,10 +358,19 @@ def rebuild_for_changed_inputs(run: Callable[..., int]) -> Callable[..., int]:
     return wrapper
 
 
+def _checked_chunks(stream) -> Iterator[bytes]:
+    while True:
+        check_operation()
+        chunk = stream.read(1 << 20)
+        if not chunk:
+            return
+        yield chunk
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
+        for chunk in _checked_chunks(stream):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -328,6 +392,7 @@ def freeze_bundle_publication(
         from rolloutdetect.benchmark_retention import (
             FILE_ATTRIBUTE_COMPRESSED, MIN_COMPRESS_FILE_BYTES, _compress_file, _file_identity,
         )
+    check_operation()
     bundle_dir.mkdir(parents=True, exist_ok=False)
     frozen = []
     try:
@@ -335,7 +400,9 @@ def freeze_bundle_publication(
             destination = bundle_dir / source.name
             if destination.exists():
                 raise ValueError(f"bundle artifact name collision: {source.name}")
-            shutil.copyfile(source, destination)
+            with source.open("rb") as src, destination.open("wb") as dst:
+                for chunk in _checked_chunks(src):
+                    dst.write(chunk)
             info = destination.stat()
             digest = _file_sha256(destination)
             if (compress_owned and info.st_size >= MIN_COMPRESS_FILE_BYTES
@@ -353,6 +420,7 @@ def freeze_bundle_publication(
                 "cargoPath": str(source),
             })
             os.chmod(destination, stat.S_IREAD)
+        check_operation()
         yield frozen
     except BaseException as error:
         # mkdir above reserved a new destination; never clean up a pre-existing bundle.
@@ -492,6 +560,8 @@ def _bundle_execution_identity(env, command, context, source):
             try:
                 if value not in linkers:
                     linkers[value] = _file_sha256(path)
+            except OperationDeadlineExceeded:
+                raise
             except OSError:
                 gaps.append(f"{key}: managed linker could not be authenticated")
     targets = [options[i + 1] for i, arg in enumerate(options[:-1]) if arg == "--target"]
@@ -710,6 +780,8 @@ def _recorded_file_match(path: Path, digest: object) -> dict[str, object]:
         if not stat.S_ISREG(observation.st_mode) or _observation_is_indirect(observation):
             return {"status": "unavailable", "reason": "not a regular, non-redirected file"}
         actual = _file_sha256(path)
+    except OperationDeadlineExceeded:
+        raise
     except OSError as error:
         return {"status": "unavailable", "reason": str(error)}
     return {"status": "match" if actual == digest else "mismatch",
@@ -905,6 +977,8 @@ def _verified_receipt(
                 return None
         _reuse_decision(decisions, "verified_bundle", "match", candidate=bundle, expected=key, observed=actual_key)
         return receipt
+    except OperationDeadlineExceeded:
+        raise
     except OSError as error:
         _reuse_decision(decisions, gate, "missing_evidence", candidate=candidate, expected=expected, observed=str(error))
     except (ValueError, KeyError, TypeError, AttributeError) as error:

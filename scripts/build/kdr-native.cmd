@@ -15,8 +15,10 @@ set "KDR_ROOT=%KDR_BUILD_CHECKOUT%"
 set "KDR_BUILD_CHECKOUT="
 set "KD4_TOOLCHAIN=%~dp0..\..\codex-rs\rust-toolchain.toml"
 set "KDR_STATE=%KDR_ROOT%\.local\builds\kdr-native"
-set "KDR_BOOT=%KDR_STATE%\bootstrap-v6.exe"
-if exist "%KDR_BOOT%" goto run
+rem v7 reserves exit 256 outside the native application's u8 exit codes.
+set "KDR_BOOT=%KDR_STATE%\bootstrap-v7.exe"
+set "KDR_REFRESHES=0"
+if exist "%KDR_BOOT%" goto run_published
 :compile
 if not exist "%KD4_TOOLCHAIN%" (
     >&2 echo KDR needs the sibling KD4 checkout's Rust toolchain file.
@@ -40,30 +42,52 @@ if not defined KDR_RUSTC (
     exit /b 1
 )
 if not exist "%KDR_STATE%\" mkdir "%KDR_STATE%" >nul 2>&1
-set "KDR_PENDING=%KDR_STATE%\bootstrap-%RANDOM%-%RANDOM%-%RANDOM%.exe"
-if exist "%KDR_PENDING%" exit /b 1
+rem The directory claim isolates rustc's generated objects as well as its exe.
+set "KDR_PENDING_DIR=%KDR_STATE%\bootstrap-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%KDR_PENDING_DIR%" >nul 2>&1
+if errorlevel 1 exit /b 1
+set "KDR_PENDING=%KDR_PENDING_DIR%\bootstrap.exe"
 set "KDR_CASE_TRACKER_SOURCE=%KDR_ROOT%\scripts\runtime\cases\tracker.rs"
-"%KDR_RUSTC%" --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
+set "KDR_BENCHMARK_POLICY_SOURCE=%KDR_ROOT%\scripts\runtime\benchmark_policy.rs"
+set "KDR_POLICY_CFG="
+if exist "%KDR_BENCHMARK_POLICY_SOURCE%" set "KDR_POLICY_CFG=--cfg kdr_benchmark_policy"
+set "KDR_RUNTIME_VERIFICATION_SOURCE=%KDR_ROOT%\scripts\runtime\verification"
+set "KDR_VERIFICATION_CFG="
+if exist "%KDR_RUNTIME_VERIFICATION_SOURCE%\mod.rs" set "KDR_VERIFICATION_CFG=--cfg kdr_runtime_verification"
+set "KDR_FRONTEND_IPC_SOURCE=%KDR_ROOT%\frontend\scripts\windows_ipc_qualification.rs"
+set "KDR_FRONTEND_IPC_CFG="
+if exist "%KDR_FRONTEND_IPC_SOURCE%" set "KDR_FRONTEND_IPC_CFG=--cfg kdr_frontend_ipc"
+set "KDR_REQUEST_CENSUS_SOURCE=%KDR_ROOT%\scripts\runtime\request_census.rs"
+set "KDR_REQUEST_CENSUS_CFG="
+if exist "%KDR_REQUEST_CENSUS_SOURCE%" set "KDR_REQUEST_CENSUS_CFG=--cfg kdr_request_census"
+"%KDR_RUSTC%" %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
 if errorlevel 1 goto compile_failed
 move /y "%KDR_PENDING%" "%KDR_BOOT%" >nul 2>&1
-if not exist "%KDR_PENDING%" goto run_published
+if not exist "%KDR_PENDING%" goto published_success
 rem An older launcher may still be mapped by another caller. Use our owned
 rem successor without touching the running image or running the build twice.
 "%KDR_PENDING%" "%KDR_ROOT%" %*
 set "KDR_RESULT=%ERRORLEVEL%"
 del "%KDR_PENDING%"
-exit /b %KDR_RESULT%
+rmdir "%KDR_PENDING_DIR%" 2>nul
+goto dispatch_done
+
+:published_success
+rmdir "%KDR_PENDING_DIR%" 2>nul
+goto run_published
 
 :compile_failed
 if exist "%KDR_PENDING%" del "%KDR_PENDING%"
+rmdir "%KDR_PENDING_DIR%" 2>nul
 exit /b 1
-
-:run
-"%KDR_BOOT%" "%KDR_ROOT%" --bootstrap-current
-if "%ERRORLEVEL%"=="253" goto compile
-if errorlevel 1 exit /b %ERRORLEVEL%
-goto run_published
 
 :run_published
 "%KDR_BOOT%" "%KDR_ROOT%" %*
-exit /b %ERRORLEVEL%
+set "KDR_RESULT=%ERRORLEVEL%"
+
+:dispatch_done
+if not "%KDR_RESULT%"=="256" exit /b %KDR_RESULT%
+set /a "KDR_REFRESHES+=1" >nul
+if %KDR_REFRESHES% lss 4 goto compile
+>&2 echo KDR bootstrap sources kept changing; the requested command did not run.
+exit /b 1

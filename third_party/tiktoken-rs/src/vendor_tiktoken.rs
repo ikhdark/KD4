@@ -358,6 +358,8 @@ pub struct CoreBPE {
     special_regex_tls: Vec<Regex>,
     special_token_lengths: Vec<usize>,
     is_o200k_pattern: bool,
+    is_builtin: bool,
+    max_ordinary_token_bytes: usize,
     sorted_token_bytes: Vec<Vec<u8>>,
 }
 
@@ -384,7 +386,9 @@ impl CoreBPE {
         );
         let (mut decoder, mut special_tokens_decoder) = (HashMap::default(), HashMap::default());
         decoder.reserve(encoder.len());
+        let mut max_ordinary_token_bytes = 0;
         for (bytes, &rank) in &encoder {
+            max_ordinary_token_bytes = max_ordinary_token_bytes.max(bytes.len());
             anyhow::ensure!(rank != Rank::MAX, "Ordinary token rank {rank} is reserved");
             anyhow::ensure!(
                 decoder.insert(rank, bytes.clone()).is_none(),
@@ -435,8 +439,34 @@ impl CoreBPE {
             special_regex_tls,
             special_token_lengths,
             is_o200k_pattern,
+            is_builtin: false,
+            max_ordinary_token_bytes,
             sorted_token_bytes,
         })
+    }
+
+    // Only the shipped pattern, ordinary vocabulary and special spellings
+    // may use the built-in unstable shortcuts. A matching regex alone is
+    // not sufficient for a caller-supplied encoding.
+    pub(crate) fn build_builtin(
+        encoder: HashMap<Vec<u8>, Rank>,
+        special_tokens_encoder: HashMap<String, Rank>,
+        pattern: &str,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (0..=u8::MAX).all(|byte| encoder.contains_key([byte].as_slice())),
+            "Built-in ordinary vocabularies must contain every single byte"
+        );
+        let mut bpe = Self::build(encoder, special_tokens_encoder, pattern)?;
+        bpe.is_builtin = true;
+        Ok(bpe)
+    }
+
+    pub(crate) fn ordinary_encoding_is_total(&self) -> bool {
+        // The adjusted o200k regex uses the regular engine and covers every
+        // scalar. Its bundled vocabulary can always fall back to byte tokens.
+        // Other built-ins can still report backtracking errors.
+        self.is_builtin && self.is_o200k_pattern
     }
 
     fn _get_tl_regex(&self) -> &Regex {
@@ -492,7 +522,8 @@ impl CoreBPE {
     fn visit_ordinary_spans(
         &self, text: &str, offset: usize, visit: impl FnMut(Rank, usize, usize, usize),
     ) -> Result<usize, EncodeError> {
-        self.visit_ordinary_spans_until(text, offset, visit, |_| false)
+        Ok(self.visit_ordinary_spans_until(text, offset, visit, None)?
+            .expect("uncapped visit cannot exceed the token limit"))
     }
 
     fn visit_ordinary_spans_until(
@@ -500,8 +531,8 @@ impl CoreBPE {
         text: &str,
         offset: usize,
         mut visit: impl FnMut(Rank, usize, usize, usize),
-        mut stop_after_piece: impl FnMut(usize) -> bool,
-    ) -> Result<usize, EncodeError> {
+        mut remaining: Option<&mut usize>,
+    ) -> Result<Option<usize>, EncodeError> {
         let mut end = 0;
         let mut last_piece_token_len = 0;
         let regex = self._get_tl_regex();
@@ -535,6 +566,14 @@ impl CoreBPE {
                 }
             }
             let piece = text[mat.start()..end].as_bytes();
+            // At this point the regex matched successfully. A complete byte
+            // vocabulary cannot fail to encode the piece, and no token can
+            // span more bytes than the longest ordinary token.
+            if self.is_builtin && remaining.as_deref().is_some_and(|limit| {
+                piece.len() > limit.saturating_mul(self.max_ordinary_token_bytes)
+            }) {
+                return Ok(None);
+            }
             last_piece_token_len = 0;
             if let Some(&rank) = self.encoder.get(piece) {
                 visit(rank, start, start, piece.len());
@@ -547,8 +586,11 @@ impl CoreBPE {
                     last_piece_token_len += 1;
                 })?;
             }
-            if stop_after_piece(last_piece_token_len) {
-                return Ok(last_piece_token_len);
+            if let Some(limit) = remaining.as_deref_mut() {
+                let Some(left) = limit.checked_sub(last_piece_token_len) else {
+                    return Ok(None);
+                };
+                *limit = left;
             }
         }
         if end != text.len() {
@@ -556,11 +598,11 @@ impl CoreBPE {
                 message: format!("Ordinary regex left unmatched text at byte {}", offset + end),
             });
         }
-        Ok(last_piece_token_len)
+        Ok(Some(last_piece_token_len))
     }
 
     /// Count ordinary tokens exactly through `limit`, returning
-    /// `limit.saturating_add(1)` when the completed pieces exceed it. Special
+    /// `limit.saturating_add(1)` when the count is proven to exceed it. Special
     /// token spellings are treated as literal text.
     ///
     /// # Panics
@@ -576,12 +618,17 @@ impl CoreBPE {
     pub fn try_ordinary_token_count_capped(
         &self, text: &str, limit: usize,
     ) -> Result<usize, EncodeError> {
-        let mut count = 0;
-        self.visit_ordinary_spans_until(text, 0, |_, _, _, _| {}, |piece_len| {
-            count += piece_len;
-            count > limit
-        })?;
-        Ok(count.min(limit.saturating_add(1)))
+        // Only a total encoder can skip matching the field entirely.
+        if self.ordinary_encoding_is_total()
+            && text.len() > limit.saturating_mul(self.max_ordinary_token_bytes)
+        {
+            return Ok(limit.saturating_add(1));
+        }
+        let mut remaining = limit;
+        match self.visit_ordinary_spans_until(text, 0, |_, _, _, _| {}, Some(&mut remaining))? {
+            Some(_) => Ok(limit - remaining),
+            None => Ok(limit.saturating_add(1)),
+        }
     }
 
     /// Count ordinary tokens, retaining decoded byte lengths only at the
@@ -738,6 +785,13 @@ impl CoreBPE {
     fn unstable_prefix(
         &self, text: &str, allowed_special: &HashSet<&str>, partial_special_start: Option<usize>,
     ) -> Result<(Vec<Rank>, usize, usize), EncodeError> {
+        if !self.is_builtin {
+            // Arbitrary lookahead can change even the first regex piece after
+            // an append. Encode and validate the whole input but commit none.
+            let (tokens, _) = self.encode(text, allowed_special)?;
+            return Ok((tokens, 0, 0));
+        }
+
         fn trailing_whitespace_start(text: &str) -> usize {
             text.trim_end_matches(char::is_whitespace).len()
         }
@@ -785,6 +839,10 @@ impl CoreBPE {
 
     /// Encode a stable prefix and suggest possible completions of its unstable suffix.
     ///
+    /// Tokenizers constructed with [Self::new] always return an empty stable
+    /// prefix. Their suggestions cover the whole input and use the configured
+    /// encoding on valid UTF-8 continuations.
+    ///
     /// # Panics
     /// Panics if the configured pattern or vocabulary cannot encode the input.
     /// Use [Self::try_encode_unstable] to handle this as an error.
@@ -821,9 +879,9 @@ impl CoreBPE {
             }
         }
 
-        // Find vocabulary entries that straddle each possible split. As before,
-        // the invalid-UTF-8 fallback is byte BPE and cannot apply regex splits.
-        for i in 0..unstable_bytes.len() {
+        // Longer suffixes cannot be a prefix of any ordinary token.
+        let candidate_start = unstable_bytes.len().saturating_sub(self.max_ordinary_token_bytes);
+        for i in candidate_start..unstable_bytes.len() {
             let prefix = &unstable_bytes[..i];
             let suffix = &unstable_bytes[i..];
             let point = self.sorted_token_bytes.partition_point(|x| x.as_slice() < suffix);
@@ -831,7 +889,7 @@ impl CoreBPE {
                 if !token.starts_with(suffix) {
                     break;
                 }
-                if i == 0 && allowed_special.is_empty() {
+                if self.is_builtin && i == 0 && allowed_special.is_empty() {
                     completions.insert(vec![self.encoder[token.as_slice()]]);
                     continue;
                 }
@@ -848,7 +906,12 @@ impl CoreBPE {
                     Ok(s) => self.visit_encoded_pieces(s, Some(allowed_special), |rank, _, width| {
                         retain(rank, width);
                     }).map(|_| ()),
-                    Err(_) => visit_byte_pair_ranks(&possibility, &self.encoder, &mut retain),
+                    // Preserve built-in byte completions. Custom encoders need
+                    // a valid UTF-8 continuation to apply their configured regex.
+                    Err(_) if self.is_builtin => {
+                        visit_byte_pair_ranks(&possibility, &self.encoder, &mut retain)
+                    }
+                    Err(_) => continue,
                 };
                 // A custom byte vocabulary/pattern can encode the actual input
                 // but not a hypothetical continuation. Don't emit that candidate.
@@ -859,16 +922,18 @@ impl CoreBPE {
         }
 
         // An added non-whitespace byte can introduce a split before trailing
-        // whitespace (e.g. the GPT-2 alternative \s+(?!\S)).
-        if let Some(last) = unstable_text.chars().next_back().filter(|c| c.is_whitespace()) {
-            let split = unstable_bytes.len() - last.len_utf8();
-            if split > 0 {
-                if let (Ok(mut prefix), Ok(suffix)) = (
-                    byte_pair_encode(&unstable_bytes[..split], &self.encoder),
-                    byte_pair_encode(&unstable_bytes[split..], &self.encoder),
-                ) {
-                    prefix.extend(suffix);
-                    completions.insert(prefix);
+        // whitespace in the built-in patterns (e.g. GPT-2's \s+(?!\S)).
+        if self.is_builtin {
+            if let Some(last) = unstable_text.chars().next_back().filter(|c| c.is_whitespace()) {
+                let split = unstable_bytes.len() - last.len_utf8();
+                if split > 0 {
+                    if let (Ok(mut prefix), Ok(suffix)) = (
+                        byte_pair_encode(&unstable_bytes[..split], &self.encoder),
+                        byte_pair_encode(&unstable_bytes[split..], &self.encoder),
+                    ) {
+                        prefix.extend(suffix);
+                        completions.insert(prefix);
+                    }
                 }
             }
         }

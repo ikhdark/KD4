@@ -645,6 +645,10 @@ impl CodeModeService {
                 Some(DeliveryObservation::CollectedTerminalStreams(handle)) if !result.failed => {
                     metrics.pending_delivery_observations.remove(&handle);
                 }
+                // The native partial read still owes exact byte coverage, registered
+                // in record_delivery_evidence. It is not a successful tool result,
+                // but it need not permanently poison this cell's final delivery.
+                Some(DeliveryObservation::ScopedArtifactRecovery) => {}
                 _ => metrics.delivery_blocked |= result.failed,
             }
         }
@@ -1118,6 +1122,13 @@ async fn call_nested_tool(
         semantic_outcome = ?outcome_context.outcome,
         exit_code = result_value.get("exit_code").and_then(JsonValue::as_i64),
         "owning tool classified nested result independently of transport completion");
+    let scoped_artifact_recovery = native_read_without_effects
+        && outcome_context.outcome == ToolOutputOutcome::Failure
+        && !recovery_only
+        && !failure_is_error
+        && !cancellation.token().is_cancelled()
+        && tool_name == ToolName::plain("read_tool_output")
+        && delivery_recovery::recoverable_command_log_byte_omissions(&result_value).is_some();
     let recovery = exec
         .session
         .services
@@ -1423,10 +1434,13 @@ async fn call_nested_tool(
             .flatten()
             .map(|projection| projection.to_string()),
         failure_identity: None,
-        delivery_observation: (no_dispatch_hooks && !nested_failed
-            && !cancellation.token().is_cancelled())
-            .then(|| collected_delivery_streams(&tool_name, &payload, &script_result))
-            .flatten(),
+        delivery_observation: if scoped_artifact_recovery && !cancellation.token().is_cancelled() {
+            Some(DeliveryObservation::ScopedArtifactRecovery)
+        } else {
+            (no_dispatch_hooks && !nested_failed && !cancellation.token().is_cancelled())
+                .then(|| collected_delivery_streams(&tool_name, &payload, &script_result))
+                .flatten()
+        },
         ordinal: packet_ordinal,
         call_id: nested_call_id.clone(),
         parent_call_id: parent_tool_call_id,
@@ -1436,6 +1450,8 @@ async fn call_nested_tool(
         output: retained_output,
         output_truncated: output_truncated || preview_truncated,
     };
+    let scoped_artifact_recovery = nested_result.delivery_observation
+        == Some(DeliveryObservation::ScopedArtifactRecovery);
     let post_context_failure = signal
         .as_ref()
         .and_then(|signal| signal.get("post_tool_context_error").or_else(|| signal.get("required_accounting_error")))
@@ -1500,6 +1516,7 @@ async fn call_nested_tool(
             result: producer_result.as_ref().unwrap_or(&result_value),
             settlement: dispatch_state.result_settlement(),
             canonical_artifact_required,
+            scoped_artifact_recovery,
         },
         &receipts,
     );

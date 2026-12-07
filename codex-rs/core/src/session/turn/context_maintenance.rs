@@ -343,6 +343,12 @@ async fn maybe_run_previous_model_inline_compact(
             .await,
     );
 
+    let downshift_window = turn_context.model_context_window().filter(|new_window| {
+        previous_model_turn_context.model_info.slug != turn_context.model_info.slug
+            && previous_model_turn_context
+                .model_context_window()
+                .is_some_and(|old_window| old_window > *new_window)
+    });
     if should_compact_for_comp_hash_change {
         let step_context = sess
             .capture_step_context(Arc::clone(&previous_model_turn_context))
@@ -377,6 +383,11 @@ async fn maybe_run_previous_model_inline_compact(
             cancellation_token,
         )
         .await?;
+        // Compatibility and a smaller window can require maintenance together.
+        // The compatibility reason takes precedence, not its fit contract.
+        if downshift_window.is_some() {
+            validate_downshift_compaction_budget(sess, turn_context, cancellation_token).await?;
+        }
         *completed_model_transition = Some(transition);
         tracing::debug!(target: "codex_core::session::turn",
             turn_id = %turn_context.sub_id,
@@ -389,10 +400,7 @@ async fn maybe_run_previous_model_inline_compact(
         return Ok(true);
     }
 
-    let Some(old_context_window) = previous_model_turn_context.model_context_window() else {
-        return Ok(false);
-    };
-    let Some(new_context_window) = turn_context.model_context_window() else {
+    let Some(new_context_window) = downshift_window else {
         return Ok(false);
     };
     let active_context_tokens = sess.get_total_token_usage().await;
@@ -410,10 +418,7 @@ async fn maybe_run_previous_model_inline_compact(
         }
         AutoCompactTokenLimitScope::BodyAfterPrefix => active_context_tokens >= new_context_window,
     };
-    let should_run = previous_model_limit_reached
-        && previous_model_turn_context.model_info.slug != turn_context.model_info.slug
-        && old_context_window > new_context_window;
-    if should_run {
+    if previous_model_limit_reached {
         let step_context = sess
             .capture_step_context(Arc::clone(&previous_model_turn_context))
             .await?;
@@ -447,6 +452,7 @@ async fn maybe_run_previous_model_inline_compact(
             cancellation_token,
         )
         .await?;
+        validate_downshift_compaction_budget(sess, turn_context, cancellation_token).await?;
         *completed_model_transition = Some(transition);
         tracing::debug!(target: "codex_core::session::turn",
             turn_id = %turn_context.sub_id,
@@ -459,6 +465,30 @@ async fn maybe_run_previous_model_inline_compact(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Check the committed history, which may have been produced by the previous
+/// model and augmented during installation. Pending planning and prepared
+/// admission still own the limits of the complete next request.
+async fn validate_downshift_compaction_budget(
+    sess: &Session,
+    turn_context: &TurnContext,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<()> {
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
+    }
+    let status = context_window::context_window_token_status(sess, turn_context).await;
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
+    }
+    if status.token_limit_reached {
+        return Err(CodexErr::Fatal(format!(
+            "Compaction did not bring the context below the token limit for {}. Reduce context or start a new task.",
+            turn_context.model_info.slug,
+        )));
+    }
+    Ok(())
 }
 
 /// Outputs first consumed by the newest generations stay inline as the active
@@ -527,7 +557,7 @@ async fn retire_consumed_tool_outputs_for_model_switch(
         crate::tool_history::PressureRetirementTrigger::ModelSwitch,
         observation.checkpoint_evidence(),
     );
-    let mut projected = history;
+    let mut projected = history.clone();
     projected.record_items(
         std::iter::once(&checkpoint),
         turn_context.model_info.truncation_policy.into(),
@@ -549,19 +579,22 @@ async fn retire_consumed_tool_outputs_for_model_switch(
         .calibrated_prompt_tokens(turn_context, before)
         .await
         .saturating_sub(sess.calibrated_prompt_tokens(turn_context, after).await);
-    if cancellation_token.is_cancelled() {
-        return;
-    }
-    if let Err(error) = sess
-        .record_conversation_items(turn_context, &[checkpoint])
+    drop(projected);
+    match sess
+        .record_retirement_checkpoint(turn_context, checkpoint, history, calibrated_saved, cancellation_token)
         .await
     {
-        warn!(target: "codex_core::session::turn", %error, "model-switch retirement was not recorded; leaving history unchanged");
-        observation.outcome = "publication_failed";
-        return;
+        Ok(true) => {}
+        Ok(false) => {
+            observation.outcome = "cancelled_or_stale";
+            return;
+        }
+        Err(error) => {
+            warn!(target: "codex_core::session::turn", %error, "model-switch retirement was not recorded; leaving history unchanged");
+            observation.outcome = "publication_failed";
+            return;
+        }
     }
-    sess.state.lock().await.proactive_retirement_rent_by_call.clear();
-    sess.discount_retired_context_tokens(calibrated_saved).await;
     sess.send_token_count_event(turn_context).await;
     observation.published = true;
     observation.outcome = "retired";
@@ -613,7 +646,11 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
     sess: &Session,
     turn_context: &TurnContext,
     delivered: Option<&[ResponseItem]>,
+    cancellation_token: &CancellationToken,
 ) -> bool {
+    if cancellation_token.is_cancelled() {
+        return false;
+    }
     let mut observation = RetirementAttemptObservation::new(
         sess,
         turn_context,
@@ -677,8 +714,6 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
         rent.values().copied().fold(0_u64, u64::saturating_add)
     };
     observation.selected_outputs = call_ids.len();
-    observation.estimate_available = true;
-    observation.estimated_saved_tokens = i64::try_from(saved).unwrap_or(i64::MAX);
     // Instructions and tool schemas stay cached across the rewrite; the clone
     // shares item storage, so estimating outside the lock copies nothing.
     let Some(history_tokens) = history.estimate_prepared_token_count_with_base_instructions(
@@ -700,6 +735,7 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
         "headroom_tokens":headroom,
         "carried_tokens":carried, "rewritten_tokens":rewritten,
         "charged_this_request_tokens":charged_this_request,
+        "selection_saved_tokens_estimate":saved,
         "cached_cost_numerator":CACHED_INPUT_COST_NUMERATOR,
         "cached_cost_denominator":CACHED_INPUT_COST_DENOMINATOR,
     });
@@ -723,13 +759,13 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
     let (ids, estimate, decisions) = history.pressure_retirement_later_cut(
         CONTEXT_PRESSURE_KEPT_GENERATIONS, excess, &call_ids[0], call_ids.len(),
     );
-    let (call_ids, saved) = if estimate >= excess && ids.len() <= call_ids.len() {
+    let call_ids = if !ids.is_empty() && estimate >= excess && ids.len() <= call_ids.len() {
         let project = |ids: &[String]| {
             let mut projected = history.clone();
             let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
                 ids,
                 crate::tool_history::PressureRetirementTrigger::Proactive,
-                serde_json::Value::Null,
+                history.reasoning_retirement_evidence(serde_json::Value::Null),
             );
             projected.record_items(
                 std::iter::once(&checkpoint),
@@ -757,8 +793,7 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
         {
             observation.output_decisions = decisions;
             observation.selected_outputs = ids.len();
-            let saved = saved.min(estimate);
-            observation.estimated_saved_tokens = i64::try_from(saved).unwrap_or(i64::MAX);
+            observation.supporting_state["selection_saved_tokens_estimate"] = saved.min(estimate).into();
             observation.supporting_state["later_cut"] = serde_json::json!({
                 "baseline_shared_prefix_items":baseline_prefix,
                 "shared_prefix_items":later_prefix,
@@ -767,32 +802,68 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
                 "carried_tokens":later_carried,
                 "rewritten_tokens_estimate":later_suffix,
             });
-            (ids, saved)
+            ids
         } else {
-            (call_ids, saved)
+            call_ids
         }
     } else {
-        (call_ids, saved)
+        call_ids
     };
-    drop(history);
     let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
         &call_ids,
         crate::tool_history::PressureRetirementTrigger::Proactive,
-        observation.checkpoint_evidence(),
+        history.reasoning_retirement_evidence(observation.checkpoint_evidence()),
     );
-    if let Err(error) = sess
-        .record_conversation_items(turn_context, &[checkpoint])
-        .await
-    {
-        // The limit-triggered path still owns this history later.
-        warn!(target: "codex_core::session::turn", %error, "proactive context retirement was not recorded; leaving history unchanged");
-        observation.outcome = "publication_failed";
+    // Selection prices individual outputs. Accounting must price the actual
+    // sampling rewrite, including the exact checkpoint we are about to publish.
+    let modalities = &turn_context.model_info.input_modalities;
+    let instructions = turn_context.base_instructions.as_ref();
+    let Some(before) = history.estimate_token_count(modalities, instructions) else {
+        observation.outcome = "estimate_unavailable";
+        return false;
+    };
+    let mut projected = history.clone();
+    projected.record_items(
+        std::iter::once(&checkpoint),
+        turn_context.model_info.truncation_policy.into(),
+    );
+    let Some(after) = projected.estimate_token_count(modalities, instructions) else {
+        observation.outcome = "estimate_unavailable";
+        return false;
+    };
+    let saved_tokens = {
+        let state = sess.state.lock().await;
+        let calibrate = |local| state.prompt_token_calibration.estimate(
+            &turn_context.config.model_provider_id,
+            &turn_context.model_info.slug,
+            local,
+        );
+        calibrate(before).saturating_sub(calibrate(after))
+    };
+    observation.estimate_available = true;
+    observation.estimated_saved_tokens = saved_tokens;
+    if saved_tokens <= 0 {
+        observation.outcome = "insufficient_reclaim";
         return false;
     }
-    sess.state.lock().await.proactive_retirement_rent_by_call.clear();
+    drop(projected);
+    match sess
+        .record_retirement_checkpoint(turn_context, checkpoint, history, saved_tokens, cancellation_token)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            observation.outcome = "cancelled_or_stale";
+            return false;
+        }
+        Err(error) => {
+            // The limit-triggered path still owns this history later.
+            warn!(target: "codex_core::session::turn", %error, "proactive context retirement was not recorded; leaving history unchanged");
+            observation.outcome = "publication_failed";
+            return false;
+        }
+    }
     observation.published = true;
-    let saved_tokens = i64::try_from(saved).unwrap_or(i64::MAX);
-    sess.discount_retired_context_tokens(saved_tokens).await;
     sess.send_token_count_event(turn_context).await;
     info!(target: "codex_core::session::turn",
         retired_outputs = call_ids.len(),
@@ -1059,7 +1130,7 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
         crate::tool_history::pressure_retirement_checkpoint(
             ids,
             crate::tool_history::PressureRetirementTrigger::ContextLimit,
-            obs.checkpoint_evidence(),
+            candidate.reasoning_retirement_evidence(obs.checkpoint_evidence()),
         )
     };
     let mut checkpoint = checkpoint_for(&call_ids, &observation);
@@ -1146,11 +1217,26 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
                             "baseline_rewritten_tokens_estimate": baseline_suffix,
                             "rewritten_tokens_estimate": trial_suffix,
                         });
-                        call_ids = ids;
-                        saved = trial_saved;
-                        observation.estimated_saved_tokens = saved;
-                        checkpoint = checkpoint_for(&call_ids, &observation);
-                        preferred = true;
+                        // The persisted evidence adds to the prompt too. Qualify
+                        // the exact checkpoint or leave the already-fitting baseline.
+                        let final_checkpoint = checkpoint_for(&ids, &observation);
+                        if let Some((_, final_after)) = prepare(&final_checkpoint) {
+                            let final_saved = calibrated_before.saturating_sub(
+                                sess.calibrated_prompt_tokens(turn_context, final_after).await,
+                            );
+                            if fits(final_saved) && final_saved >= saved.min(soft_reclaim as i64) {
+                                call_ids = ids;
+                                saved = final_saved;
+                                observation.estimated_saved_tokens = saved;
+                                checkpoint = final_checkpoint;
+                                preferred = true;
+                            }
+                        }
+                        if !preferred {
+                            observation.supporting_state.as_object_mut()
+                                .expect("retirement supporting state is an object")
+                                .remove("later_cut");
+                        }
                     }
                 }
             }
@@ -1160,14 +1246,13 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
             }
         }
     }
-    // The chosen checkpoint is owned; release the original snapshot before appending it.
-    drop(candidate);
-    match sess.record_conversation_items_unless_cancelled(
-        turn_context, &[checkpoint], cancellation_token,
+    drop(baseline_rewrite);
+    match sess.record_retirement_checkpoint(
+        turn_context, checkpoint, candidate, saved, cancellation_token,
     ).await {
         Ok(true) => {}
         Ok(false) => {
-            observation.outcome = "cancelled";
+            observation.outcome = "cancelled_or_stale";
             return false;
         }
         Err(error) => {
@@ -1176,10 +1261,7 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
             return false;
         }
     }
-    // The rewrite starts a new prefix, so proactive carrying restarts too.
     observation.published = true;
-    sess.state.lock().await.proactive_retirement_rent_by_call.clear();
-    sess.discount_retired_context_tokens(saved).await;
     sess.send_token_count_event(turn_context).await;
     // Publication can admit new history while persistence is awaited. Do not
     // spend the caller's one relief opportunity on an overflowing committed

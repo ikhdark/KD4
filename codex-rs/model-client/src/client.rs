@@ -772,7 +772,12 @@ impl ModelTokenReceipts {
         if self.token_count > 1 {
             self.max_inter_token_gap_us.get_or_insert(0);
         }
-        self.invalid |= count == 0 || self.token_count > 262_144
+        let ceiling = if self.basis == "provider_scoped_token_receipts_v1" {
+            codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS
+        } else {
+            262_144
+        };
+        self.invalid |= count == 0 || self.token_count > ceiling
             || now_us == u64::MAX || self.inter_token_stall_us == u64::MAX;
     }
 
@@ -788,7 +793,7 @@ impl ModelTokenReceipts {
         self.invalid |= packet.get("version").and_then(serde_json::Value::as_u64) != Some(1)
             || expected.is_none() || identity != expected || observation.response_id.as_deref() != expected
             || !reference.is_some_and(|value| !value.trim().is_empty() && value.len() <= 256)
-            || sequence != Some(scopes.next_sequence) || scopes.next_sequence > 262_144;
+            || sequence != Some(scopes.next_sequence) || scopes.next_sequence > codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS;
         if self.invalid {
             return;
         }
@@ -818,7 +823,9 @@ impl ModelTokenReceipts {
             Some("text") => 0, Some("reasoning") => 1, Some("tool") => 2,
             _ => { self.invalid = true; return; }
         };
-        if observation.phase != "scoped_output_tokens" || !count.is_some_and(|value| (1..=262_144).contains(&value)) {
+        if observation.phase != "scoped_output_tokens"
+            || !count.is_some_and(|value| (1..=codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS).contains(&value))
+        {
             self.invalid = true;
             return;
         }
@@ -1315,7 +1322,7 @@ impl ModelAttemptGuard {
         ) {
             warn!(target: "codex_core::client",
                 sampling_request_id = %self.sampling_request_id,
-                attempt_id = %self.attempt_id,
+                attempt_id = %physical_identity.physical_attempt_id,
                 cache_coverage_bps,
                 baseline_bps = MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS,
                 input_tokens,
@@ -1442,7 +1449,7 @@ impl ModelAttemptGuard {
                     .as_ref()
                     .and_then(|metadata| metadata.relevant_state_fingerprint.clone()),
                 sampling_request_id: self.sampling_request_id.clone(),
-                attempt_id: self.attempt_id.clone(),
+                attempt_id: physical_identity.physical_attempt_id.clone(),
                 retry_index: self.retry_index,
                 retry_reason: self.retry_reason,
                 outcome,
@@ -1531,7 +1538,7 @@ impl ModelAttemptGuard {
         }
         for receipt in self.measurements.stable_context_manifest.filtering_receipts() {
             tracing::info!(target: "codex_core::client", { event.name = "codex.stable_context.filtering_receipt",
-                sampling_request_id = %self.sampling_request_id, attempt_id = %self.attempt_id,
+                sampling_request_id = %self.sampling_request_id, attempt_id = %physical_identity.physical_attempt_id,
                 kind = receipt.kind.as_str(), semantic_id = %receipt.identity.semantic_id,
                 disposition = receipt.disposition.as_str(), active = receipt.active },
                 "sampling history filtering disposition (separate from assembled prompt)");
@@ -1540,7 +1547,7 @@ impl ModelAttemptGuard {
             self.session_telemetry
                 .model_context_component(&ModelContextComponentTelemetry {
                     sampling_request_id: self.sampling_request_id.clone(),
-                    attempt_id: self.attempt_id.clone(),
+                    attempt_id: physical_identity.physical_attempt_id.clone(),
                     retry_index: self.retry_index,
                     kind: component.kind.as_str().to_string(),
                     contract_version: component.identity.contract_version,
@@ -1733,6 +1740,13 @@ impl ModelAttemptState {
         match self {
             Self::Ready(attempt) => attempt.physical_response_identity(),
             Self::Pending(pending) => pending.essential.physical_response_identity(),
+        }
+    }
+
+    fn prepared_identity(&self) -> ResponseAttemptIdentity {
+        match self {
+            Self::Ready(attempt) => attempt.response_identity(),
+            Self::Pending(pending) => pending.identity.clone(),
         }
     }
 
@@ -3305,14 +3319,12 @@ impl ModelClient {
         Ok(())
     }
 
-    /// Start a retained capture without awaiting it. The returned owner aborts
-    /// the capture if the attempt is dropped, exactly like an inline await.
+    /// Start a retained capture through the session owner. This future is the
+    /// receipt waiter; dropping it must not revoke post-dispatch persistence.
     fn spawn_request_capture(&self, capture: RetainedRequestCapture) -> Option<PendingRequestCapture> {
         let callback = self.state.retained_capture.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).0.clone()?;
-        Some(AbortOnDropHandle::new(tokio::spawn(callback(
-            RetainedRequestEvidence::Full(Box::new(capture)),
-        ))))
+        Some(callback(RetainedRequestEvidence::Full(Box::new(capture))))
     }
 
     /// Retain an immutable prepared capture concurrently with dispatch; keep
@@ -5776,7 +5788,7 @@ impl ModelClientSession {
                             clock: attempt_clock.clone(),
                             turn_id: responses_metadata.turn_id.clone(),
                             retry_index,
-                            dispatched: AtomicBool::new(false),
+                            encoded_payload_receipt: OnceLock::new(),
                             highest_started_transport_attempt: StdMutex::new(None),
                             completed_transport_result: StdMutex::new(None),
                             readiness: StdMutex::new(transport_readiness_guard),
@@ -5842,6 +5854,7 @@ impl ModelClientSession {
                     let stream_result = client
                         .stream_request_with_payload_observer(&request, options, turn_timing.is_some(), {
                             let dispatched_identity = attempt_identity.clone();
+                            let request_telemetry = Arc::clone(&request_telemetry);
                             move |request_bytes, digest| {
                                 let dispatch = measurement_owner
                                     .lock()
@@ -5850,13 +5863,10 @@ impl ModelClientSession {
                                 *measurement_dispatch_for_callback
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
-                                if let Some(timing) = turn_timing.as_ref() && let Some(digest) = digest {
-                                    timing.record_model_request_payload_digest(
-                                        &dispatched_identity.sampling_request_id,
-                                        &dispatched_identity.physical_attempt_id,
-                                        digest,
-                                        request_bytes.len(),
-                                    );
+                                if let Some(digest) = digest
+                                    && let Some(context) = request_telemetry.model_request.as_ref()
+                                {
+                                    let _ = context.encoded_payload_receipt.set((digest, request_bytes.len()));
                                 }
                                 let _ = dispatched_request_for_callback.set(request_bytes);
                                 drop(serialization_timing_guard);
@@ -7479,6 +7489,7 @@ where
     S::Item: Into<codex_api::response_event_channel::ChargedResponseEvent<ApiError>> + Send + 'static,
 {
     let attempt_identity = attempt.as_ref().map(ModelAttemptState::response_identity);
+    let prepared_attempt_identity = attempt.as_ref().map(ModelAttemptState::prepared_identity);
     let attempt_clock = attempt.as_ref().map(ModelAttemptState::clock);
     let (tx_event, mut rx_event) =
         codex_api::response_event_channel::response_event_channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
@@ -7833,7 +7844,9 @@ where
                                 &selected_tools,
                             );
                         }
-                        session_telemetry.see_event_completed_failed(&mapped);
+                        // The mapped error is user-facing and can carry provider text.
+                        // Completion telemetry records failure, not that content.
+                        session_telemetry.see_event_completed_failed(&"model response failed");
                         let terminal_usage = mapped.terminal_usage().and_then(Clone::clone);
                         let response_id = mapped.terminal_response_id().map(str::to_owned);
                         finish_failed_model_attempt_with_usage(
@@ -7868,6 +7881,7 @@ where
         ResponseStream {
             rx_event,
             attempt_identity,
+            prepared_attempt_identity,
             consumer_dropped: consumer_dropped_for_stream,
             text_delivery,
             received_nonempty_text: false,
@@ -7878,15 +7892,13 @@ where
     )
 }
 
-type PendingRequestCapture = AbortOnDropHandle<Result<()>>;
+pub(crate) type PendingRequestCapture = futures::future::BoxFuture<'static, Result<()>>;
 
 /// Join an overlapped capture on paths that deliver no stream. A capture
 /// failure wins: on the sequential path it would have prevented dispatch.
 async fn join_request_capture(capture: Option<PendingRequestCapture>) -> Result<()> {
     match capture {
-        Some(capture) => capture.await.map_err(|error| {
-            CodexErr::Fatal(format!("context replay capture task failed: {error}"))
-        })?,
+        Some(capture) => capture.await,
         None => Ok(()),
     }
 }
@@ -8193,7 +8205,8 @@ struct ModelRequestTelemetryContext {
     clock: ModelAttemptClock,
     turn_id: Option<String>,
     retry_index: u32,
-    dispatched: AtomicBool,
+    // One digest for the single encoded body shared by all safe HTTP tries.
+    encoded_payload_receipt: OnceLock<(String, usize)>,
     // Lower transport attempts are sequential and monotonically numbered.
     // This watermark outlives capped diagnostic IDs, so duplicate callbacks
     // cannot re-register an evicted identity and inflate the additive total.
@@ -8357,7 +8370,6 @@ impl RequestTelemetry for ApiTelemetry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take(),
             );
-            context.dispatched.store(true, Ordering::Release);
             if transport_attempt == 0 {
                 context.clock.mark_dispatch_ready();
             } else {
@@ -8396,6 +8408,7 @@ impl RequestTelemetry for ApiTelemetry {
                 { event.name = "codex.model_transport_identity",
                 transport = "http",
                 sampling_request_id = %context.identity.sampling_request_id,
+                prepared_attempt_id = %context.identity.physical_attempt_id,
                 physical_attempt_id,
                 transport_attempt },
                 "model transport identity at HTTP entry"
@@ -8407,6 +8420,8 @@ impl RequestTelemetry for ApiTelemetry {
     }
 
     fn on_request_cancelled(&self, attempt: u64, duration: Duration) {
+        // Once a try has entered transport, cancellation does not prove it unsent.
+        self.record_http_payload_for_transport_attempt(attempt);
         self.record_request_outcome(
             attempt,
             None,
@@ -8515,6 +8530,13 @@ impl RequestTelemetry for ApiTelemetry {
                     failed: error.is_some(),
                 });
         }
+        // An encoded body is preparation evidence, not evidence of a send.
+        // Earlier safe-to-repeat tries proved that they did not send the request.
+        if !matches!(error, Some(TransportError::PreDispatch(_) | TransportError::ConnectionTimeout))
+            && !matches!(error, Some(TransportError::Connection(error)) if error.initial_request_not_sent())
+        {
+            self.record_http_payload_for_transport_attempt(attempt);
+        }
         // Successful headers leave the physical attempt open for the response stream.
         let physical_outcome =
             (error.is_some() || status.is_some_and(|status| status.as_u16() >= 400))
@@ -8524,6 +8546,21 @@ impl RequestTelemetry for ApiTelemetry {
 }
 
 impl ApiTelemetry {
+    fn record_http_payload_for_transport_attempt(&self, attempt: u64) {
+        if let Some(context) = self.model_request.as_ref()
+            && let Some(timing) = context.timing.as_ref()
+            && let Some((digest, byte_count)) = context.encoded_payload_receipt.get()
+            && *context.highest_started_transport_attempt.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) == Some(attempt)
+            && let Some(identity) = self.physical_transport_identity(attempt)
+        {
+            timing.record_model_request_payload_digest(
+                &identity.sampling_request_id, &identity.physical_attempt_id,
+                digest.clone(), *byte_count,
+            );
+        }
+    }
+
     fn record_request_outcome(
         &self,
         attempt: u64,
@@ -8533,8 +8570,9 @@ impl ApiTelemetry {
         physical_outcome: Option<&str>,
     ) {
         if let Some(context) = &self.model_request {
-            context.dispatched.store(false, Ordering::Release);
-            if let Some(timing) = &context.timing {
+            let entered = *context.highest_started_transport_attempt.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) == Some(attempt);
+            if entered && let Some(timing) = &context.timing {
                 timing.mark_model_request_attempt_ended();
                 if let Some(outcome) = physical_outcome
                     && let Some(identity) = self.physical_transport_identity(attempt)
@@ -8619,7 +8657,16 @@ impl SseTelemetry for ApiTelemetry {
         >,
         duration: Duration,
     ) {
-        self.session_telemetry.log_sse_event(result, duration);
+        // Decoder and carrier errors can contain provider data or URLs. Only
+        // report a bounded class; the API error path still receives the original.
+        let failure = match result {
+            Ok(Some(Err(EventStreamError::Utf8(_)))) => "invalid or truncated SSE UTF-8",
+            Ok(Some(Err(EventStreamError::Parser(_)))) => "invalid SSE framing",
+            Ok(Some(Err(EventStreamError::Transport(_)))) => "SSE transport error",
+            Err(_) => "idle timeout waiting for SSE",
+            Ok(_) => return,
+        };
+        self.session_telemetry.sse_event_failed(None, duration, &failure);
     }
 
     fn on_sse_event(&self, kind: &str, duration: Duration, error: Option<&dyn std::fmt::Display>) {
@@ -8628,8 +8675,10 @@ impl SseTelemetry for ApiTelemetry {
             && let Some(request) = self.model_request.as_ref()
         {
             request.clock.mark_first_provider_event();
+            let identity = self.physical_transport_identity(self.last_attempt.load(Ordering::Relaxed));
             tracing::info!(target: "codex_core::client", { event.name = "codex.model_transport_milestone",
                 sampling_request_id = %request.identity.sampling_request_id,
+                physical_attempt_id = identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
                 endpoint = "first_decoded_sse_event" }, "first provider body event");
         }
         self.session_telemetry

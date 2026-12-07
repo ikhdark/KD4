@@ -350,6 +350,109 @@
     return { kind: windowKind, start, end };
   }
 
+  // Byte ranges name their exact retained scope even when an earlier window
+  // exhausts the page. Complete the already-selected gaps without asking the
+  // model to interpret aggregate omission, re-read a prefix, or fill holes.
+  function commandByteScopes(selectors) {
+    if (selectors.length > 64 || !arrayEvery(selectors, s => s?.kind === "bytes" &&
+        Number.isSafeInteger(s.start) && Number.isSafeInteger(s.end) &&
+        s.start >= 0 && s.start < s.end)) return null;
+    const scopes = [];
+    for (const { start, end } of arrayMap(selectors, ({ start, end }) => ({ start, end }))
+        .sort((a, b) => a.start - b.start || a.end - b.end)) {
+      const last = scopes.at(-1);
+      if (last && start <= last.end) last.end = Math.max(last.end, end);
+      else arrayPush(scopes, { kind: "bytes", start, end });
+    }
+    return scopes.length > 1 ? scopes : null;
+  }
+
+  async function recoverCommandByteWindows(evidence, scopes, read, reject,
+    maxCalls = 64, maxBytes = 8 * 1024 * 1024) {
+    const { initial, pages } = evidence;
+    const { artifact_id, source_thread_id, canonical_sha256, canonical_bytes } = initial;
+    const matches = (selector, { start, end }) =>
+      selector?.kind === "bytes" && selector.start === start && selector.end === end;
+    let retained = 0;
+    function consume(packet, expected, partial) {
+      if (packet?.artifact_id !== artifact_id || packet.source_thread_id !== source_thread_id ||
+          packet.canonical_sha256 !== canonical_sha256 || packet.canonical_bytes !== canonical_bytes ||
+          packet.historical_authenticity !== "unverified" || packet.retained_artifact_complete !== true ||
+          packet.unavailable_ranges?.length || packet.continuation_stop ||
+          packet.delivered_selection_complete !== !partial || packet.results?.length !== expected.length)
+        reject("command-log byte windows changed identity or coverage");
+      retained += bytes(nativeStringify(packet));
+      if (retained > maxBytes) reject("command-log byte windows exceed the recovery limits");
+      const pending = [];
+      for (let index = 0; index < expected.length; ++index) {
+        const window = expected[index], row = packet.results[index];
+        if (!matches(row?.selector, window)) reject("command-log byte windows changed scope");
+        const { start, end } = window;
+        if (partial && row.status === "aggregate_omitted" && row.complete === false &&
+            row.canonical_range == null && row.exact_bytes == null &&
+            row.text == null && row.data_base64 == null && matches(row.continuation, window)) {
+          arrayPush(pending, window);
+          continue;
+        }
+        const range = row.canonical_range;
+        const next = range?.end;
+        if (row.status !== "ok" || range?.start !== start || !Number.isSafeInteger(next) ||
+            next <= start || next > end || row.exact_bytes !== next - start ||
+            (typeof row.text === "string") === (typeof row.data_base64 === "string") ||
+            row.complete !== (next === end) ||
+            (next === end ? row.continuation != null :
+              !partial || !matches(row.continuation, { start: next, end })))
+          reject("command-log byte windows did not deliver the exact range");
+        let length;
+        try {
+          length = typeof row.text === "string" ? bytes(row.text) :
+            Uint8Array.fromBase64(row.data_base64, { lastChunkHandling: "strict" }).length;
+        } catch (cause) {
+          evidence.cause = cause;
+          reject("command-log byte windows contain invalid encoded bytes");
+        }
+        if (length !== row.exact_bytes) reject("command-log byte windows have a mismatched byte count");
+        if (next !== end) arrayPush(pending, { kind: "bytes", start: next, end });
+      }
+      return pending;
+    }
+
+    // The native owner clamps byte ends to its retained EOF.
+    const bounded = scopes.map(scope => ({ ...scope, end: Math.min(scope.end, canonical_bytes) }));
+    if (bounded.some(({ start, end }) => start >= end)) reject("command-log byte window is outside the retained log");
+    const pending = consume(initial, bounded, true);
+    if (!pending.length) reject("command-log byte windows have no exact remainder");
+    const chunkSize = 128 * 1024; // Leave space for UTF-8 escaping and the receipt envelope.
+    let remaining = pending.reduce((total, { start, end }) => total + end - start, 0);
+    while (pending.length) {
+      if (Math.ceil(remaining / chunkSize) > maxCalls - pages.length || remaining > maxBytes - retained)
+        reject("command-log byte windows exceed the recovery limits");
+      const selectors = [];
+      let budget = chunkSize;
+      while (pending.length && budget > 0) {
+        const window = pending[0], count = Math.min(budget, window.end - window.start);
+        const end = window.start + count;
+        arrayPush(selectors, { ...window, end });
+        if (end === window.end) pending.shift();
+        else window.start = end;
+        budget -= count;
+      }
+      const max_bytes = chunkSize - budget;
+      let page;
+      try {
+        page = await read({ artifact_id, source_thread_id, selectors, max_bytes });
+      } catch (cause) {
+        evidence.cause = cause;
+        reject("command-log byte continuation failed; inspect its owner receipt");
+      }
+      arrayPush(pages, page);
+      consume(page, selectors, false);
+      remaining -= max_bytes;
+    }
+    evidence.selection_complete = true;
+    return evidence;
+  }
+
   const nextLf = Function.prototype.call.bind(String.prototype.indexOf);
   const sliceText = Function.prototype.call.bind(String.prototype.slice);
   // Index the exact delivered text without normalizing CRLF, Unicode, empty
@@ -623,6 +726,7 @@
       }
 
       const window = contiguousCommandWindow(requested);
+      const byteScopes = !window && !preserve_line_windows ? commandByteScopes(requested) : null;
       const read = capability("read_tool_output");
       const args = { artifact_id, source_thread_id, selectors: requested, max_bytes: initial_max_bytes };
       const initial = preserve_line_windows
@@ -680,6 +784,8 @@
           return withinLimit(await recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject, max_calls, max_bytes));
         }
       }
+      if (!stop && authenticity === "unverified" && initial.delivered_selection_complete === false && byteScopes)
+        return withinLimit(await recoverCommandByteWindows(evidence, byteScopes, read, reject, max_calls, max_bytes));
       if (initial.delivered_selection_complete !== false || authenticity !== "authenticated" ||
           stop?.resumable !== true || !["budget", "page_limit"].includes(stop.reason) ||
           !nativeIsArray(stop.remaining_selectors) || !stop.remaining_selectors.length ||

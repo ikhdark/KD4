@@ -191,6 +191,7 @@ struct SamplingToolOutcome {
     failure_repeats_unchanged_attempt: bool,
     canonical_artifact_required: bool,
     nested_in_code_mode: bool,
+    scoped_artifact_recovery: bool,
     code_mode_cell_id: Option<String>,
     wraps_nested_terminal: bool,
     tests_executed: bool,
@@ -276,6 +277,7 @@ impl SamplingToolOutcome {
             failure_repeats_unchanged_attempt: false,
             canonical_artifact_required: false,
             nested_in_code_mode: false,
+            scoped_artifact_recovery: false,
             code_mode_cell_id: None,
             wraps_nested_terminal: signal
                 .and_then(|signal| signal.get("nested_ordinal"))
@@ -474,6 +476,13 @@ impl DeterministicDispatchLedger {
     }
 }
 
+struct ExplicitCompletion {
+    ordinal: u64,
+    message: String,
+    text_tokens: usize,
+    delivery_verified: bool,
+}
+
 #[derive(Default)]
 struct SamplingRequestSignalState {
     runtime_semantics: HashMap<ToolName, crate::tools::registry::ToolSemanticCapabilities>,
@@ -502,7 +511,7 @@ struct SamplingRequestSignalState {
     saw_coordination: bool,
     direct_wait_agent_count: usize,
     direct_code_mode_exec_count: usize,
-    explicit_completion: Option<(u64, String, usize)>,
+    explicit_completion: Option<ExplicitCompletion>,
     artifact_handoff_completion: Option<(u64, String)>,
     conflicting_explicit_completions: bool,
     code_mode_nested_tool_count: usize,
@@ -654,6 +663,7 @@ pub(crate) struct CodeModeToolResult<'a> {
     pub(crate) result: &'a Value,
     pub(crate) settlement: Option<&'a ToolDispatchSettlement>,
     pub(crate) canonical_artifact_required: bool,
+    pub(crate) scoped_artifact_recovery: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1056,6 +1066,7 @@ impl SamplingRequestSignalCollector {
             result,
             settlement,
             canonical_artifact_required,
+            scoped_artifact_recovery,
         } = result;
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
         let plan = sampling_plan(signal);
@@ -1084,6 +1095,7 @@ impl SamplingRequestSignalCollector {
         }
         outcome.canonical_artifact_required = canonical_artifact_required;
         outcome.nested_in_code_mode = true;
+        outcome.scoped_artifact_recovery = scoped_artifact_recovery;
         outcome.code_mode_cell_id = Some(cell_id.to_string());
         let validation = self.validation_semantics(tool_name, &canonical.value);
         let semantics = self.runtime_semantics(tool_name);
@@ -1537,11 +1549,18 @@ impl SamplingRequestSignalCollector {
             if state
                 .explicit_completion
                 .as_ref()
-                .is_some_and(|(owner, _, _)| *owner != ordinal)
+                .is_some_and(|completion| completion.ordinal != ordinal)
             {
                 state.conflicting_explicit_completions = true;
             }
-            state.explicit_completion = Some((ordinal, message.to_string(), text_tokens));
+            state.explicit_completion = Some(ExplicitCompletion {
+                ordinal,
+                message: message.to_string(),
+                text_tokens,
+                delivery_verified: signal.as_ref().is_some_and(|signal| {
+                    signal["explicit_completion_delivery_verified"] == true
+                }),
+            });
         }
 
         if outcome.kind == SamplingToolOutcomeKind::Success
@@ -1672,7 +1691,12 @@ impl SamplingRequestSignalCollector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (ordinal, message, text_tokens) = state.explicit_completion.as_ref()?;
+        let ExplicitCompletion {
+            ordinal,
+            message,
+            text_tokens,
+            delivery_verified,
+        } = state.explicit_completion.as_ref()?;
         let admitted_cell = |outcome: &SamplingToolOutcome| {
             outcome.nested_in_code_mode
                 && outcome
@@ -1718,7 +1742,15 @@ impl SamplingRequestSignalCollector {
                     && outcome.compilation_evidence_reused
                     && outcome.background_process_id.is_none()
                     && admitted_cell(outcome);
-                (!successful_terminal && !consumed_process && !settled_reuse)
+                // Only the verified answer from this cell can use the cell
+                // owner's exact-range recovery proof. Keep the original read
+                // failure for accounting and other completion paths.
+                let settled_read = *delivery_verified
+                    && outcome.kind == SamplingToolOutcomeKind::Failure
+                    && outcome.scoped_artifact_recovery
+                    && outcome.background_process_id.is_none()
+                    && admitted_cell(outcome);
+                (!successful_terminal && !consumed_process && !settled_reuse && !settled_read)
                         // The cell owner admits nested evidence using recovered
                         // coverage, which survives empty-yield packet rollover.
                         || (outcome.canonical_artifact_required && !admitted_cell(outcome))

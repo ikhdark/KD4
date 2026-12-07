@@ -931,7 +931,6 @@ impl Codex {
             fast_mode_enabled,
             &model_info,
         );
-        let resumes_existing_rollout = matches!(&conversation_history, InitialHistory::Resumed(_));
         // Preserve the requested preference across metadata refreshes. Sampling
         // still filters unsupported tiers using the current model metadata.
         let service_tier = config.service_tier.clone();
@@ -1043,15 +1042,7 @@ impl Codex {
                 id: INITIAL_SUBMIT_ID.to_owned(),
                 msg: EventMsg::Warning(WarningEvent { message }),
             };
-            if resumes_existing_rollout {
-                // Configuration warnings are live-only on resume: persisting
-                // them appended to idle completed rollouts on every reload.
-                session.deliver_event_raw(event).await;
-            } else {
-                // The ordered writer retains this even before the lazy rollout
-                // exists; the normal persistence barrier will write it later.
-                session.send_event_raw(event).await;
-            }
+            session.send_event_raw(event).await;
         }
         let thread_id = session.thread_id;
 
@@ -2115,6 +2106,7 @@ impl Session {
     }
 
     async fn flush_rollout_with_durability(&self, durable: bool) -> std::io::Result<()> {
+        self.persist_startup_diagnostics().await?;
         crate::tools::command_output_artifact::sync_tool_output_artifacts(
             self.codex_home().await.as_path(),
             &self.thread_id.to_string(),
@@ -2413,9 +2405,8 @@ impl Session {
                     .filter(|model| *model != curr)
                 {
                     warn!("resuming session with different model: previous={prev}, current={curr}");
-                    // A resume-time configuration warning is live feedback, not a
-                    // new turn: leave persisted history and its mtime untouched.
-                    self.send_event_raw_with_persistence(
+                    // Retain the warning as a submission observation, not a new turn.
+                    self.send_event_raw(
                         Event {
                             id: turn_context.sub_id.clone(),
                             msg: EventMsg::Warning(WarningEvent {
@@ -2425,7 +2416,6 @@ impl Session {
                                 ),
                             }),
                         },
-                        /*persist*/ false,
                     )
                     .await;
                 }
@@ -2552,6 +2542,7 @@ impl Session {
     ) -> Option<PreviousTurnSettings> {
         let rollout_reconstruction::RolloutReconstruction {
             mut history,
+            reasoning_generations,
             plan,
             plan_lineage,
             mut previous_turn_settings,
@@ -2644,6 +2635,9 @@ impl Session {
             let mut state = self.state.lock().await;
             state.additional_context = additional_context;
             state.replace_history(history, reference_context_item);
+            for generation in reasoning_generations {
+                state.history.note_reasoning_generation(generation);
+            }
             if let Some(world_state) = world_state_baseline {
                 state.history.set_world_state_baseline(world_state);
             }
@@ -3036,9 +3030,9 @@ impl Session {
         };
         self.emit_config_changed_contributors(previous_config.as_ref(), new_config.as_ref());
         // Recoverable discovery warnings do not reject a usable registry, but
-        // newly rejected hook entries must be visible on the live thread.
+        // newly rejected hook entries are both live feedback and rollout evidence.
         for message in hook_warnings {
-            self.deliver_event_raw(Event {
+            self.send_event_raw(Event {
                 id: INITIAL_SUBMIT_ID.to_owned(),
                 msg: EventMsg::Warning(WarningEvent { message }),
             })
@@ -3890,9 +3884,13 @@ impl Session {
         persist: bool,
         publication_receipt: Option<&mut Option<EventMsg>>,
     ) {
-        // Normal history and opt-in activity share the ordered writer, but never append the
-        // same event twice. Activity remains observational and cannot enter model history.
-        if persist
+        // Rollout evidence is admitted before publication and independent of
+        // optional live-view replay and model context.
+        if persist && event.msg.is_rollout_diagnostic() {
+            if let Err(error) = self.append_dispatch_diagnostic(&event.id, &event.msg, None).await {
+                error!("failed to queue rollout diagnostic: {error:#}");
+            }
+        } else if persist
             && self
                 .live_thread()
                 .is_some_and(|live_thread| live_thread.should_persist_event(&event.msg))
@@ -3918,6 +3916,92 @@ impl Session {
         }
         self.deliver_event_raw_with_receipt(event, publication_receipt)
             .await;
+    }
+
+    async fn persist_startup_diagnostics(&self) -> std::io::Result<()> {
+        let Some(live_thread) = self.live_thread() else {
+            return Ok(());
+        };
+        let mut progress = self.persisted_startup_diagnostics.lock().await;
+        let observations = self.startup_timing.diagnostics_since(progress.0);
+        let runtime_journal = (!progress.1)
+            .then(codex_protocol::timing::observations::journal_identity)
+            .flatten()
+            .map(|identity| serde_json::json!({
+                "format": "runtime-observations-jsonl",
+                "pid": identity.pid,
+                "clock_id": identity.clock_id,
+                "lookup_root": "runtime/observations",
+                "scope": self.thread_id,
+            }));
+        if observations.is_empty() && runtime_journal.is_none() {
+            return Ok(());
+        }
+        let count = observations.len();
+        let journal_linked = runtime_journal.is_some();
+        let observations = observations.into_iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)?;
+        live_thread.append_items_ordered(&[RolloutItem::SessionDiagnostics(
+            codex_protocol::protocol::SessionDiagnosticsItem {
+                schema_version: 1,
+                thread_id: self.thread_id,
+                startup_id: self.startup_diagnostics_id,
+                first_observation_index: progress.0,
+                observations,
+                runtime_journal,
+            },
+        )]).await.map_err(std::io::Error::other)?;
+        progress.0 += count;
+        progress.1 |= journal_linked;
+        Ok(())
+    }
+
+    fn mcp_diagnostics(&self)
+        -> impl Fn(Event, Option<String>, std::time::SystemTime) -> codex_mcp::McpDiagnosticFuture + Send + Sync + 'static
+    {
+        let live_thread = self.live_thread().cloned();
+        let thread_id = self.thread_id;
+        move |event, parent_mcp_startup_attempt_id, observed_at| {
+            let live_thread = live_thread.clone();
+            Box::pin(async move {
+                if let Some(live_thread) = live_thread {
+                    // The MCP owner projects only redacted diagnostic fields before
+                    // invoking this callback. Its live event has independent custody.
+                    let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
+                        thread_id, observed_at.into(),
+                    );
+                    origin.event_id = (!event.id.is_empty()).then_some(event.id);
+                    origin.parent_mcp_startup_attempt_id = parent_mcp_startup_attempt_id;
+                    if let Err(error) = live_thread.append_diagnostic_event_ordered(&event.msg, origin).await {
+                        error!("failed to queue MCP diagnostic: {error:#}");
+                    }
+                }
+            })
+        }
+    }
+
+    async fn append_dispatch_diagnostic(
+        &self,
+        event_id: &str,
+        msg: &EventMsg,
+        physical_attempt_id: Option<&str>,
+    ) -> std::io::Result<()> {
+        let Some(live_thread) = self.live_thread() else {
+            return Ok(());
+        };
+        let mut origin = codex_protocol::protocol::DiagnosticOrigin::new(
+            self.thread_id,
+            chrono::Utc::now(),
+        );
+        origin.event_id = (!event_id.is_empty()).then(|| event_id.to_owned());
+        origin.physical_attempt_id = physical_attempt_id.map(str::to_owned);
+        let redacted = codex_mcp::redacted_mcp_diagnostic(msg);
+        live_thread
+            .append_diagnostic_event_ordered(redacted.as_ref().unwrap_or(msg), origin)
+            .await
+            .map_err(std::io::Error::other)
     }
 
     async fn deliver_event_raw(&self, event: Event) {
@@ -4032,10 +4116,9 @@ impl Session {
             .live_thread()
             .is_some_and(|thread| thread.should_persist_event(&msg))
         {
-            let items = [RolloutItem::EventMsg(msg.clone())];
             match tokio::time::timeout(
                 Duration::from_secs(5),
-                self.persist_rollout_items_ordered(&items),
+                self.append_dispatch_diagnostic(turn_id, &msg, None),
             )
             .await
             {
@@ -5447,19 +5530,26 @@ impl Session {
         turn_context: &TurnContext,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_if_current(turn_context, items, None, None)
+        self.record_conversation_items_if_current(turn_context, items, None, None, None)
             .await
             .map(|_| ())
     }
 
-    async fn record_conversation_items_unless_cancelled(
+    async fn record_retirement_checkpoint(
         &self,
         turn_context: &TurnContext,
-        items: &[ResponseItem],
+        checkpoint: ResponseItem,
+        source: ContextManager,
+        saved_tokens: i64,
         cancellation_token: &CancellationToken,
     ) -> std::io::Result<bool> {
-        self.record_conversation_items_if_current(turn_context, items, None, Some(cancellation_token))
-            .await
+        self.record_conversation_items_if_current(
+            turn_context,
+            &[checkpoint],
+            None,
+            Some(cancellation_token),
+            Some((source, saved_tokens)),
+        ).await
     }
 
     async fn record_conversation_items_if_current(
@@ -5468,6 +5558,7 @@ impl Session {
         items: &[ResponseItem],
         reconciled_final_epoch: Option<u64>,
         cancellation_token: Option<&CancellationToken>,
+        retirement: Option<(ContextManager, i64)>,
     ) -> std::io::Result<bool> {
         let items = self.prepare_conversation_items_for_history(turn_context, items);
         let gate = Arc::clone(&self.durable_history_commit_gate).acquire_owned();
@@ -5497,6 +5588,14 @@ impl Session {
         } else {
             None
         };
+        let retirement_savings = if let Some((source, saved)) = retirement {
+            if !self.state.lock().await.history.matches_retirement_source(&source) {
+                return Ok(false);
+            }
+            Some(saved)
+        } else {
+            None
+        };
         if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(false);
         }
@@ -5516,6 +5615,10 @@ impl Session {
             let mut state = session.state.lock().await;
             state.workflow_checkpoint.note_recorded_items(&items);
             state.record_items(items.iter(), truncation);
+            if let Some(saved) = retirement_savings {
+                state.proactive_retirement_rent_by_call.clear();
+                state.history.discount_retired_context_tokens(saved);
+            }
             Ok::<_, std::io::Error>(items)
         }).await.map_err(std::io::Error::other)??;
         Self::record_model_visible_tool_outputs(turn_context, &items).await;
@@ -6309,10 +6412,34 @@ impl Session {
         })?
     }
 
+    async fn send_response_diagnostic(
+        &self,
+        turn_context: &TurnContext,
+        msg: EventMsg,
+        attempt: Option<&crate::client_common::ResponseAttemptIdentity>,
+    ) {
+        if let Err(error) = self
+            .append_dispatch_diagnostic(
+                &turn_context.sub_id,
+                &msg,
+                attempt.map(|identity| identity.physical_attempt_id.as_str()),
+            )
+            .await
+        {
+            error!("failed to queue response diagnostic: {error:#}");
+        }
+        let post_dispatch = self
+            .send_event_before_post_dispatch(turn_context, msg, false, None)
+            .await;
+        self.finish_prepared_event_dispatch(turn_context, post_dispatch)
+            .await;
+    }
+
     async fn maybe_warn_on_server_model_mismatch(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
         server_model: String,
+        attempt: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> bool {
         let requested_model = &turn_context.model_info.slug;
         if server_model.eq_ignore_ascii_case(requested_model) {
@@ -6323,13 +6450,14 @@ impl Session {
         // A model name alone does not establish a reroute or its cause: the
         // provider may be reporting a canonical name for the requested alias.
         warn!("server reported model {server_model} while requested model was {requested_model}");
-        self.send_event(
+        self.send_response_diagnostic(
             turn_context,
             EventMsg::Warning(WarningEvent {
                 message: format!(
                     "The server reported model {server_model} for a request for {requested_model}."
                 ),
             }),
+            attempt,
         )
         .await;
         true
@@ -6339,10 +6467,12 @@ impl Session {
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
         verifications: Vec<ModelVerification>,
+        attempt: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) {
-        self.send_event(
+        self.send_response_diagnostic(
             turn_context,
             EventMsg::ModelVerification(ModelVerificationEvent { verifications }),
+            attempt,
         )
         .await;
     }
@@ -7515,6 +7645,27 @@ impl Session {
         Ok(())
     }
 
+    async fn record_completed_reasoning_generation(
+        &self,
+        generation: &crate::tool_history::ModelGenerationId,
+        sent: crate::context_manager::SamplingHistoryExtent,
+    ) {
+        let Ok(_permit) = self.durable_history_commit_gate.acquire().await else {
+            return;
+        };
+        let record = self.state.lock().await.history.completed_reasoning_generation(generation, sent);
+        if let Some(record) = record {
+            if let Err(error) = self
+                .persist_rollout_items_ordered(&[RolloutItem::ReasoningGeneration(record.clone())])
+                .await
+            {
+                warn!(%error, "could not retain completed reasoning generation");
+                return;
+            }
+            self.state.lock().await.history.note_reasoning_generation(record);
+        }
+    }
+
     /// Append rollout items through the authoritative writer without forcing an fsync-style
     /// barrier. The terminal finalizer owns the single durability barrier for the turn.
     pub(crate) async fn persist_rollout_items_ordered(
@@ -7652,6 +7803,7 @@ impl Session {
         &self,
         sampling_request_id: &str,
         physical_attempt_id: &str,
+        prepared_attempt_id: &str,
     ) -> std::io::Result<bool> {
         let (mut authoritative, world_state_snapshot, world_state_item, fragment_digests) = {
             let state = self.state.lock().await;
@@ -7659,7 +7811,7 @@ impl Session {
                 return Ok(false);
             };
             if candidate.bound_sampling_request_id.as_deref() != Some(sampling_request_id)
-                || candidate.bound_physical_attempt_id.as_deref() != Some(physical_attempt_id)
+                || candidate.bound_physical_attempt_id.as_deref() != Some(prepared_attempt_id)
             {
                 return Ok(false);
             }
@@ -7675,6 +7827,8 @@ impl Session {
             accepted_attempt: AcceptedAttemptProvenance {
                 sampling_request_id: sampling_request_id.to_string(),
                 physical_attempt_id: physical_attempt_id.to_string(),
+                prepared_attempt_id: (physical_attempt_id != prepared_attempt_id)
+                    .then(|| prepared_attempt_id.to_owned()),
             },
             fragment_digests,
         });
@@ -7697,7 +7851,7 @@ impl Session {
             .is_some_and(|live_candidate| {
                 live_candidate.bound_sampling_request_id.as_deref() == Some(sampling_request_id)
                     && live_candidate.bound_physical_attempt_id.as_deref()
-                        == Some(physical_attempt_id)
+                        == Some(prepared_attempt_id)
             })
         {
             state.clear_pending_context_baseline();
@@ -9352,7 +9506,7 @@ impl Session {
         reconciled_final_epoch: Option<u64>,
     ) -> std::io::Result<bool> {
         if !self.record_conversation_items_if_current(
-            turn_context, std::slice::from_ref(&response_item), reconciled_final_epoch, None,
+            turn_context, std::slice::from_ref(&response_item), reconciled_final_epoch, None, None,
         ).await? {
             return Ok(false);
         }

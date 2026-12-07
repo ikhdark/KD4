@@ -407,21 +407,26 @@ fn installed_launcher(excluded: Option<&Path>) -> Option<PathBuf> {
             // A recognized installation may be an ancestor of the selected
             // checkout. Check each resolved executable/module against both roots.
             let launcher = root.join(name);
-            // Match kdr.cmd's backend-first entrypoint selection. An unsafe or
-            // incomplete backend must not be accepted via the flat runtime.
-            let backend = root.join("backend");
-            let source = if backend.join("kdr/__main__.py").try_exists().ok()? {
-                &backend
-            } else {
-                &root
-            };
-            for path in [
+            // Match kdr.cmd's grouped-first entrypoint selection. An unsafe or
+            // incomplete grouped launcher must not be accepted via the flat runtime.
+            let grouped = root.join("scripts/backend");
+            let grouped_layout = grouped.join("kdr/__main__.py").try_exists().ok()?;
+            let source = if grouped_layout { &grouped } else { &root };
+            let mut sources = vec![
                 launcher.clone(),
                 source.join("kdr/__main__.py"),
                 source.join("kdr/__init__.py"),
                 source.join("rolloutdetect/__init__.py"),
                 source.join("rolloutdetect/source_path_repair.py"),
-            ] {
+            ];
+            if grouped_layout {
+                // The launcher adds this directory before importing rolloutdetect.
+                sources.extend(["kdr.py", "rolloutdetect.py", "scripts.py"].map(|name| {
+                    grouped.join("compat").join(name)
+                }));
+                sources.push(root.join("scripts/__init__.py"));
+            }
+            for path in sources {
                 let resolved = path.canonicalize().ok()?;
                 if !resolved.is_file()
                     || !resolved.starts_with(&root)
@@ -512,7 +517,8 @@ pub(crate) fn pending_kdr_diagnostics(cwd: &Path, thread_id: &str) -> Option<ser
             .find(|archive| {
                 let Some(root) = archive.parent() else { return false };
                 root.join("kdr.cmd").is_file()
-                    && root.join("backend/rolloutdetect/verification_capabilities.py").is_file()
+                    && (root.join("scripts/evidence/rolloutdetect/verification_capabilities.py").is_file()
+                        || root.join("backend/rolloutdetect/verification_capabilities.py").is_file())
                     && ordinary(archive, true)
             })
             .or_else(benchmark_results_location)?;

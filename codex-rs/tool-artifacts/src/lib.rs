@@ -1857,16 +1857,40 @@ pub async fn retain_external_rollout_ownership(
     thread_id: &str,
     path: &Path,
 ) -> std::io::Result<()> {
-    if path.starts_with(home.join(codex_rollout::SESSIONS_SUBDIR))
-        || path.starts_with(home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR))
+    let roots = [
+        home.join(codex_rollout::SESSIONS_SUBDIR),
+        home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR),
+    ];
+    // Newly allocated managed rollouts may not have a file or directory yet.
+    if roots.iter().any(|root| path.starts_with(root))
+        && !path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
     {
         return Ok(());
     }
     let marker = home
         .join("tool-output-residency")
         .join(format!("{thread_id}.external-rollout"));
-    let bytes = serde_json::to_vec(path).map_err(std::io::Error::other)?;
-    run_blocking_artifact_io(move || write_bytes_atomically(&marker, &bytes)).await
+    let path = path.to_path_buf();
+    run_blocking_artifact_io(move || {
+        // A resumed rollout can use a canonical Windows path (including
+        // verbatim prefixes) even when the configured home uses DOS spelling.
+        // Compare parents because the plain rollout may be materialized lazily.
+        if let Some(parent) = path.parent()
+            && let Ok(parent) = parent.canonicalize()
+            && roots.iter().any(|root| {
+                root.canonicalize()
+                    .is_ok_and(|root| parent.starts_with(root))
+            })
+        {
+            return Ok(());
+        }
+        // An unresolvable path does not prove home-local ownership.
+        let bytes = serde_json::to_vec(&path).map_err(std::io::Error::other)?;
+        write_bytes_atomically(&marker, &bytes)
+    })
+    .await
 }
 
 /// Flush artifacts before the rollout containing their references becomes

@@ -101,6 +101,16 @@ impl Provider {
         }
     }
 
+    pub(crate) fn uses_published_openai_output_limits(&self) -> bool {
+        // Published model capabilities apply to the public OpenAI API, not
+        // custom Responses-compatible endpoints that may reuse model names.
+        Url::parse(&self.base_url).is_ok_and(|url| {
+            matches!(url.scheme(), "https" | "wss")
+                && url.host_str() == Some("api.openai.com")
+                && url.port().is_none()
+        })
+    }
+
     pub fn is_azure_responses_endpoint(&self) -> bool {
         is_azure_responses_provider(&self.name, Some(&self.base_url))
     }

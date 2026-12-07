@@ -7,6 +7,7 @@ use codex_protocol::models::ContentItem;
 use codex_conversation::plan_store::RestoredPlanLineage;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use codex_protocol::protocol::SessionContextWindow;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -404,6 +405,7 @@ pub(crate) fn is_unified_exec_resume_invalidation(item: &ResponseItem) -> bool {
 #[derive(Debug)]
 pub(super) struct RolloutReconstruction {
     pub(super) history: Vec<ResponseItem>,
+    pub(super) reasoning_generations: Vec<codex_protocol::protocol::ReasoningGenerationItem>,
     pub(super) plan: Option<UpdatePlanArgs>,
     pub(super) plan_lineage: Option<RestoredPlanLineage>,
 
@@ -1286,7 +1288,13 @@ impl Session {
                         active_segment.plan_lineage = lineage;
                     }
                 }
-                RolloutItem::ContextReplay { .. } => {}
+                RolloutItem::ReasoningGeneration(_) => {
+                    active_segment
+                        .get_or_insert_with(ActiveReplaySegment::default)
+                        .history_effect_indexes
+                        .push(index);
+                }
+                RolloutItem::ContextReplay { .. } | RolloutItem::SessionDiagnostics(_) => {}
                 RolloutItem::AdditionalContextState { .. } => {
                     active_segment
                         .get_or_insert_with(ActiveReplaySegment::default)
@@ -1392,12 +1400,48 @@ impl Session {
         let mut additional_context_state = None;
         let mut repository_sources = None;
         let mut recovery_marker_retained = false;
+        let historical_generations = historical_reasoning_generation_starts(rollout_suffix);
+        let mut pending_historical_generation = None;
         for (offset, item) in rollout_suffix.iter().enumerate() {
             let index = rollout_suffix_start + offset;
             if discarded_history_effect_indexes.contains(&index) {
                 continue;
             }
             match item {
+                RolloutItem::SamplingBoundary(boundary) => {
+                    finish_historical_reasoning_generation(
+                        &mut history,
+                        pending_historical_generation.take(),
+                        boundary.turn_id.as_deref(),
+                    );
+                    if let Some(&(turn_id, attempt, ordinal)) =
+                        historical_generations.get(boundary.sampling_request_id.as_str())
+                        && attempt == boundary.physical_attempt_id
+                    {
+                        pending_historical_generation = Some((
+                            crate::tool_history::ModelGenerationId { turn_id: turn_id.to_owned(), ordinal },
+                            history.sampling_history_extent(),
+                        ));
+                    }
+                }
+                RolloutItem::ReasoningGeneration(record) => {
+                    // A native completion has the exact end, not the wider
+                    // interval to the next dispatch. Do not recover it twice.
+                    pending_historical_generation = None;
+                    if record.end == history.raw_items().len() {
+                        history.note_reasoning_generation(record.clone());
+                    }
+                }
+                RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
+                    finish_historical_reasoning_generation(
+                        &mut history,
+                        pending_historical_generation.take(),
+                        Some(&event.turn_id),
+                    );
+                }
+                RolloutItem::EventMsg(EventMsg::TurnStarted(_) | EventMsg::TurnAborted(_)) => {
+                    pending_historical_generation = None;
+                }
                 RolloutItem::AdditionalContextState {
                     version,
                     state,
@@ -1432,6 +1476,7 @@ impl Session {
                 }
                 RolloutItem::InterAgentCommunicationMetadata { .. } => {}
                 RolloutItem::Compacted(compacted) => {
+                    pending_historical_generation = None;
                     if let Some(replacement_history) = &compacted.replacement_history {
                         // This should actually never happen, because the reverse loop above (to build rollout_suffix)
                         // should stop before any compaction that has Some replacement_history
@@ -1460,13 +1505,14 @@ impl Session {
                     }
                 }
                 RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
+                    pending_historical_generation = None;
                     history.drop_last_n_user_turns(rollback.num_turns);
                 }
                 RolloutItem::EventMsg(_)
                 | RolloutItem::TurnContext(_)
                 | RolloutItem::WorldState(_)
                 | RolloutItem::ContextReplay { .. }
-                | RolloutItem::SamplingBoundary(_)
+                | RolloutItem::SessionDiagnostics(_)
                 | RolloutItem::ToolManifest(_)
                 | RolloutItem::SessionMeta(_) => {}
             }
@@ -1522,7 +1568,9 @@ impl Session {
                 RolloutItem::SessionMeta(_)
                 | RolloutItem::ToolManifest(_)
                 | RolloutItem::ContextReplay { .. }
+                | RolloutItem::SessionDiagnostics(_)
                 | RolloutItem::SamplingBoundary(_)
+                | RolloutItem::ReasoningGeneration(_)
                 | RolloutItem::ResponseItem(_)
                 | RolloutItem::InterAgentCommunication(_)
                 | RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -1540,6 +1588,7 @@ impl Session {
             previous_id: None,
             id: None,
         });
+        let reasoning_generations = history.reasoning_generations();
         let mut history = history.into_raw_items();
         history.retain(|item| !codex_rollout::is_rollout_reconstruction_notice(item));
         let recovery_history_index = history.len();
@@ -1648,6 +1697,7 @@ impl Session {
             .unwrap_or_else(|| crate::state::AdditionalContextStore::from_legacy_history(&history));
         RolloutReconstruction {
             history,
+            reasoning_generations,
             plan,
             plan_lineage,
 
@@ -1661,6 +1711,78 @@ impl Session {
             previous_window_id: window.previous_id,
             window_id: window.id,
         }
+    }
+}
+
+/// Index only unique, completed, single-attempt conversational requests.
+fn historical_reasoning_generation_starts<'a>(
+    items: &'a [RolloutItem],
+) -> HashMap<&'a str, (&'a str, &'a str, u32)> {
+    let mut boundaries = HashMap::new();
+    let mut terminals = HashMap::new();
+    for item in items {
+        match item {
+            RolloutItem::SamplingBoundary(boundary) => {
+                boundaries.entry(boundary.sampling_request_id.as_str())
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(boundary));
+            }
+            RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
+                terminals.entry(event.turn_id.as_str()).and_modify(|previous| *previous = None)
+                    .or_insert(Some(event));
+            }
+            _ => {}
+        }
+    }
+    let mut starts = HashMap::new();
+    for terminal in terminals.values().filter_map(|event| *event) {
+        let Some(timing) = terminal.timing.as_ref().filter(|timing| {
+            terminal.error.is_none() && timing.model_request_history_truncated != Some(true)
+        }) else { continue };
+        let mut request_ids = HashSet::new();
+        let mut duplicate_ids = HashSet::new();
+        let mut ordinals = HashSet::new();
+        let mut duplicate_ordinals = HashSet::new();
+        for request in &timing.model_requests {
+            if let Some(id) = request.sampling_request_id.as_deref() && !request_ids.insert(id) {
+                duplicate_ids.insert(id);
+            }
+            if !ordinals.insert(request.generation_index) {
+                duplicate_ordinals.insert(request.generation_index);
+            }
+        }
+        for request in &timing.model_requests {
+            use codex_protocol::protocol::{TurnTimingAttemptKind, TurnTimingGenerationReason};
+            let Some(id) = request.sampling_request_id.as_deref() else { continue };
+            let [attempt] = request.physical_attempt_ids.as_slice() else { continue };
+            let Some(Some(boundary)) = boundaries.get(id) else { continue };
+            if !id.is_empty()
+                && !attempt.is_empty()
+                && !duplicate_ids.contains(id)
+                && !duplicate_ordinals.contains(&request.generation_index)
+                && boundary.turn_id.as_deref() == Some(terminal.turn_id.as_str())
+                && boundary.physical_attempt_id == *attempt
+                && request.attempt_kind == TurnTimingAttemptKind::Primary
+                && request.generation_reason != TurnTimingGenerationReason::Compaction
+                && request.dispatch_ms.zip(request.completed_ms).is_some_and(|(start, end)| start <= end)
+            {
+                starts.insert(id, (terminal.turn_id.as_str(), attempt.as_str(), request.generation_index));
+            }
+        }
+    }
+    starts
+}
+
+fn finish_historical_reasoning_generation(
+    history: &mut ContextManager,
+    pending: Option<(crate::tool_history::ModelGenerationId, crate::context_manager::SamplingHistoryExtent)>,
+    turn_id: Option<&str>,
+) {
+    if let Some((id, start)) = pending
+        && turn_id == Some(id.turn_id.as_str())
+        && let Some(record) = history.completed_reasoning_generation(&id, start)
+    {
+        history.note_reasoning_generation(record);
     }
 }
 

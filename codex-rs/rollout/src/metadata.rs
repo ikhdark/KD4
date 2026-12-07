@@ -185,6 +185,8 @@ pub fn builder_from_items(
         | RolloutItem::ToolManifest(_)
         | RolloutItem::ContextReplay { .. }
         | RolloutItem::SamplingBoundary(_)
+        | RolloutItem::ReasoningGeneration(_)
+        | RolloutItem::SessionDiagnostics(_)
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
         | RolloutItem::Compacted(_)
@@ -618,6 +620,8 @@ fn metadata_record_needs_parse(line: &[u8]) -> bool {
         | b"compacted"
         | b"tool_manifest"
         | b"sampling_boundary"
+        | b"reasoning_generation"
+        | b"session_diagnostics"
         | b"context_replay"
         | b"inter_agent_communication"
         | b"inter_agent_communication_metadata"
@@ -644,7 +648,12 @@ pub(crate) fn rollout_record_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
     if let Some(origin) = rest.strip_prefix(br#","diagnostic_origin":{"id":""#) {
         let (_, origin) = take_string_field(origin, b"")?;
         let (_, origin) = take_string_field(origin, br#","thread_id":""#)?;
-        let (_, origin) = take_string_field(origin, br#","timestamp":""#)?;
+        let (_, mut origin) = take_string_field(origin, br#","timestamp":""#)?;
+        for key in [br#","event_id":""#.as_slice(), br#","physical_attempt_id":""#.as_slice()] {
+            if origin.starts_with(key) {
+                (_, origin) = take_string_field(origin, key)?;
+            }
+        }
         rest = origin.strip_prefix(b"}")?;
     }
     take_string_field(rest, br#","type":""#)

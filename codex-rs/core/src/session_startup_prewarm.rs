@@ -157,16 +157,16 @@ impl SessionStartupPrewarmHandle {
         let age_at_first_turn = started_at.elapsed();
 
         let resolution = if cancellation_token.is_cancelled() {
-            startup_timing.cutoff_speculative_prewarm("cancelled");
+            startup_timing.cutoff_router_prewarm("cancelled");
             task.abort();
             let _ = task.await;
             SessionStartupPrewarmResolution::Cancelled
         } else if task.is_finished() {
             Self::resolution_from_join_result(task.await, started_at)
         } else {
-            // A speculative startup request must never delay ordinary dispatch. Reuse it only
-            // when it has already completed; otherwise the regular turn owns the transport.
-            startup_timing.cutoff_speculative_prewarm("not_ready");
+            // Closing speculative router preparation must not end observation of the
+            // separately owned WebSocket dial, which the ordinary turn can still adopt.
+            startup_timing.cutoff_router_prewarm("not_ready");
             task.abort();
             drop(task);
             info!("startup websocket prewarm was not ready at first-turn handoff");

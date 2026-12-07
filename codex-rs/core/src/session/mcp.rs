@@ -643,7 +643,8 @@ impl Session {
             mcp_config.auth_keyring_backend_kind,
             auth_statuses,
             binding.approval_policy,
-            McpStartupOrigin::new(binding.sub_id.to_string(), refresh_id),
+            McpStartupOrigin::new(binding.sub_id.to_string(), refresh_id)
+                .with_diagnostics(self.mcp_diagnostics()),
             self.get_tx_event(),
             mcp_startup_cancellation_token.clone(),
             (*binding.permission_profile).clone(),

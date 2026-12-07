@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
@@ -20,6 +21,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use crate::McpAuthStatusEntry;
 use crate::codex_apps_cache::CodexAppsToolsCache;
@@ -458,6 +460,7 @@ pub struct McpConnectionManager {
     client_reuse_context: ClientReuseContext,
     shutdown_started: AtomicBool,
     shutdown_complete: tokio::sync::watch::Sender<bool>,
+    startup_diagnostics_complete: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -507,7 +510,7 @@ impl Drop for ShutdownCompletion {
 }
 
 async fn shutdown_clients_with_deadline<T, G, GFut, F, FFut>(
-    clients: Vec<T>,
+    clients: &[T],
     grace_period: Duration,
     graceful_shutdown: G,
     force_shutdown: F,
@@ -520,7 +523,7 @@ async fn shutdown_clients_with_deadline<T, G, GFut, F, FFut>(
 {
     let mut shutdowns = JoinSet::new();
     let mut graceful_clients = HashMap::new();
-    for client in &clients {
+    for client in clients {
         let abort_handle = shutdowns.spawn(graceful_shutdown(client.clone()));
         graceful_clients.insert(abort_handle.id(), client.clone());
     }
@@ -603,10 +606,15 @@ impl StartupTerminalStatus {
     }
 }
 
+pub type McpDiagnosticFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(crate) type McpDiagnostics =
+    Arc<dyn Fn(Event, Option<String>, SystemTime) -> McpDiagnosticFuture + Send + Sync>;
+
 /// Submission and optional queued-refresh attribution for one manager startup.
 pub struct McpStartupOrigin {
     submit_id: String,
     refresh_id: Option<String>,
+    diagnostics: Option<McpDiagnostics>,
 }
 
 impl McpStartupOrigin {
@@ -614,7 +622,20 @@ impl McpStartupOrigin {
         Self {
             submit_id,
             refresh_id,
+            diagnostics: None,
         }
+    }
+
+    /// Admit redacted startup and progress diagnostics before live channel
+    /// delivery, without re-publishing their events. Reconnects supply the
+    /// parent MCP startup attempt ID separately from the live event payload.
+    /// All observations carry the producer's capture time.
+    pub fn with_diagnostics(
+        mut self,
+        record: impl Fn(Event, Option<String>, SystemTime) -> McpDiagnosticFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.diagnostics = Some(Arc::new(record));
+        self
     }
 }
 
@@ -842,8 +863,10 @@ impl McpConnectionManager {
         let McpStartupOrigin {
             submit_id: startup_submit_id,
             refresh_id,
+            diagnostics,
         } = startup_origin.into();
         let startup_attempt_id = new_mcp_startup_attempt_id();
+        let mut terminal_observations = Vec::new();
         let static_chatgpt_auth_provider = auth
             .filter(|auth| auth.uses_codex_backend())
             .map(codex_model_provider::auth_provider_from_auth);
@@ -879,6 +902,7 @@ impl McpConnectionManager {
             client_reuse_context,
             shutdown_started: AtomicBool::new(false),
             shutdown_complete: tokio::sync::watch::channel(false).0,
+            startup_diagnostics_complete: tokio::sync::watch::channel(diagnostics.is_none()).0,
         };
         for (server_name, server) in mcp_servers
             .into_iter()
@@ -935,6 +959,7 @@ impl McpConnectionManager {
             let _ = emit_update(
                 startup_submit_id.as_str(),
                 &tx_event,
+                diagnostics.as_ref(),
                 McpStartupUpdateEvent {
                     server: server_name.clone(),
                     startup_attempt_id: Some(startup_attempt_id.clone()),
@@ -998,15 +1023,20 @@ impl McpConnectionManager {
             };
             let auth_server = server.clone();
             let status_auth_check = status_auth_checks.and_then(|checks| checks.get(&server_name));
+            let (initial_live_update, live_update_complete) = tokio::sync::watch::channel(false);
+            let initial_live_update = ShutdownCompletion(initial_live_update);
             let async_managed_client = AsyncManagedClient::new(
                 server_name.clone(),
                 codex_home.clone(),
                 startup_submit_id.clone(),
+                startup_attempt_id.clone(),
+                live_update_complete,
                 server,
                 store_mode,
                 keyring_backend_kind,
                 cancel_token.clone(),
                 tx_event.clone(),
+                diagnostics.clone(),
                 elicitation_requests.clone(),
                 codex_apps_tools_cache_context,
                 Arc::clone(&tool_plugin_provenance),
@@ -1031,6 +1061,7 @@ impl McpConnectionManager {
                 .clients
                 .insert(server_name.clone(), async_managed_client.clone());
             let tx_event = tx_event.clone();
+            let diagnostics = diagnostics.clone();
             let submit_id = startup_submit_id.clone();
             let server_attempt_id = startup_attempt_id.clone();
             let server_refresh_id = refresh_id.clone();
@@ -1039,6 +1070,8 @@ impl McpConnectionManager {
             let auth = auth.cloned();
             let auth_codex_home = codex_home.clone();
             let auth_runtime_context = runtime_context.clone();
+            let (terminal, observation) = tokio::sync::oneshot::channel();
+            terminal_observations.push(observation);
             join_set.spawn(async move {
                 let mut outcome = async_managed_client.initial_startup_result().await;
                 // Discovery is diagnostic only: the transport performs actual
@@ -1087,27 +1120,41 @@ impl McpConnectionManager {
                     },
                 };
 
-                let _ = emit_update(
-                    submit_id.as_str(),
-                    &tx_event,
-                    McpStartupUpdateEvent {
+                let event = Event {
+                    id: submit_id,
+                    msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
                         server: server_name.clone(),
                         startup_attempt_id: Some(server_attempt_id),
                         refresh_id: server_refresh_id,
                         status: status.as_update(),
+                    }),
+                };
+                record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
+                let _ = terminal.send((server_name, status));
+                // Recover even when the live consumer is stalled. The live Ready
+                // update still waits for the initial terminal update to be offered.
+                tokio::join!(
+                    async {
+                        let _ = crate::event_queue::send_event(&tx_event, event).await;
+                        drop(initial_live_update);
                     },
-                )
-                .await;
-
-                if should_reconnect {
-                    async_managed_client.reconnect_failed_startup().await;
-                }
-
-                (server_name, status)
+                    async {
+                        if should_reconnect {
+                            async_managed_client.reconnect_failed_startup().await;
+                        }
+                    },
+                );
             });
         }
+        let startup_diagnostics_complete =
+            ShutdownCompletion(manager.startup_diagnostics_complete.clone());
         tokio::spawn(async move {
-            let outcomes = join_set.join_all().await;
+            let outcomes = futures::future::join_all(terminal_observations).await;
+            let Ok(outcomes) = outcomes.into_iter().collect::<Result<Vec<_>, _>>() else {
+                // A panicked observer cannot yield a complete summary.
+                warn!("MCP startup observer did not report a terminal result");
+                return;
+            };
             let mut summary = McpStartupCompleteEvent {
                 startup_attempt_id: Some(startup_attempt_id),
                 refresh_id,
@@ -1131,14 +1178,16 @@ impl McpConnectionManager {
                     }
                 }
             }
-            let _ = crate::event_queue::send_event(
-                &tx_event,
-                Event {
-                    id: startup_submit_id,
-                    msg: EventMsg::McpStartupComplete(summary),
-                },
-            )
-            .await;
+            let event = Event {
+                id: startup_submit_id,
+                msg: EventMsg::McpStartupComplete(summary),
+            };
+            record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
+            // Writer retirement need not wait for a stalled live consumer.
+            drop(startup_diagnostics_complete);
+            // Preserve update-before-summary order on the live event stream.
+            let _ = join_set.join_all().await;
+            let _ = crate::event_queue::send_event(&tx_event, event).await;
         });
         manager
     }
@@ -1277,6 +1326,7 @@ impl McpConnectionManager {
             },
             shutdown_started: AtomicBool::new(false),
             shutdown_complete: tokio::sync::watch::channel(false).0,
+            startup_diagnostics_complete: tokio::sync::watch::channel(true).0,
         }
     }
 
@@ -1369,14 +1419,22 @@ impl McpConnectionManager {
         }
         let clients = self.clients.values().cloned().collect::<Vec<_>>();
         let completion = ShutdownCompletion(self.shutdown_complete.clone());
+        let mut startup_diagnostics = self.startup_diagnostics_complete.subscribe();
         // Keep cleanup alive if an interrupt cancels the refresh that requested it.
         let shutdown_task = tokio::spawn(async move {
             let _completion = completion;
             shutdown_clients_with_deadline(
-                clients,
+                &clients,
                 Duration::from_secs(2),
                 |client| async move { client.shutdown().await },
                 |client| async move { client.force_shutdown().await },
+            )
+            .await;
+            let _ = startup_diagnostics.wait_for(|recorded| *recorded).await;
+            futures::future::join_all(
+                clients
+                    .iter()
+                    .map(AsyncManagedClient::wait_for_reconnect_diagnostics),
             )
             .await;
         });
@@ -2696,16 +2754,87 @@ fn chatgpt_auth_provider_for_server(
 async fn emit_update(
     submit_id: &str,
     tx_event: &Sender<Event>,
+    diagnostics: Option<&McpDiagnostics>,
     update: McpStartupUpdateEvent,
 ) -> Result<(), crate::event_queue::SendEventError> {
-    crate::event_queue::send_event(
-        tx_event,
-        Event {
-            id: submit_id.to_string(),
-            msg: EventMsg::McpStartupUpdate(update),
-        },
-    )
-    .await
+    let event = Event {
+        id: submit_id.to_owned(),
+        msg: EventMsg::McpStartupUpdate(update),
+    };
+    record_mcp_diagnostic(diagnostics, &event, None, SystemTime::now()).await;
+    crate::event_queue::send_event(tx_event, event).await
+}
+
+pub(crate) async fn record_mcp_diagnostic(
+    diagnostics: Option<&McpDiagnostics>,
+    event: &Event,
+    parent_mcp_startup_attempt_id: Option<&str>,
+    observed_at: SystemTime,
+) {
+    if let Some(record) = diagnostics
+        && let Some(msg) = redacted_mcp_diagnostic(&event.msg)
+    {
+        record(
+            Event {
+                id: event.id.clone(),
+                msg,
+            },
+            parent_mcp_startup_attempt_id.map(str::to_owned),
+            observed_at,
+        )
+        .await;
+    }
+}
+
+/// Persist only explicit MCP diagnostic fields. Transport-generated errors
+/// and progress notes may contain URLs, credentials, or server output.
+pub fn redacted_mcp_diagnostic(event: &EventMsg) -> Option<EventMsg> {
+    const REDACTED_FAILURE: &str = "MCP startup failed";
+    match event {
+        EventMsg::McpStartupUpdate(update) => {
+            let status = match &update.status {
+                McpStartupStatus::Starting => McpStartupStatus::Starting,
+                McpStartupStatus::Ready => McpStartupStatus::Ready,
+                McpStartupStatus::Failed { reason, .. } => McpStartupStatus::Failed {
+                    error: REDACTED_FAILURE.to_owned(),
+                    reason: *reason,
+                },
+                McpStartupStatus::Cancelled => McpStartupStatus::Cancelled,
+            };
+            Some(EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
+                server: update.server.clone(),
+                startup_attempt_id: update.startup_attempt_id.clone(),
+                refresh_id: update.refresh_id.clone(),
+                status,
+            }))
+        }
+        EventMsg::McpStartupComplete(summary) => {
+            Some(EventMsg::McpStartupComplete(McpStartupCompleteEvent {
+                startup_attempt_id: summary.startup_attempt_id.clone(),
+                refresh_id: summary.refresh_id.clone(),
+                ready: summary.ready.clone(),
+                cancelled: summary.cancelled.clone(),
+                failed: summary
+                    .failed
+                    .iter()
+                    .map(|failure| McpStartupFailure {
+                        server: failure.server.clone(),
+                        error: REDACTED_FAILURE.to_owned(),
+                        reason: failure.reason,
+                    })
+                    .collect(),
+            }))
+        }
+        EventMsg::McpToolCallProgress(progress) => Some(EventMsg::McpToolCallProgress(
+            codex_protocol::protocol::McpToolCallProgressEvent {
+                call_id: progress.call_id.clone(),
+                message: "MCP tool progress".to_owned(),
+                progress: progress.progress.filter(|value| value.is_finite()),
+                total: progress.total.filter(|value| value.is_finite()),
+            },
+        )),
+        _ => None,
+    }
 }
 
 fn mcp_startup_failure_reason(

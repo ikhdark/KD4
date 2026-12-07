@@ -839,7 +839,9 @@ impl ThreadHistoryBuilder {
             RolloutItem::InterAgentCommunicationMetadata { .. }
             | RolloutItem::ToolManifest(_)
             | RolloutItem::ContextReplay { .. }
+            | RolloutItem::SessionDiagnostics(_)
             | RolloutItem::SamplingBoundary(_)
+            | RolloutItem::ReasoningGeneration(_)
             | RolloutItem::TurnContext(_)
             | RolloutItem::WorldState(_)
             | RolloutItem::AdditionalContextState { .. }

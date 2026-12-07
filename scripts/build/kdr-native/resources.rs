@@ -6,10 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +27,8 @@ const COORDINATION_GRACE: Duration = Duration::from_secs(10);
 const CLEANUP_GRACE: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_millis(250);
 const REPARSE: u32 = 0x400;
+const OPEN_REPARSE_POINT: u32 = 0x00200000;
+const WAITER_ACTIVE_GRACE: Duration = COORDINATION_GRACE.saturating_add(Duration::from_secs(2));
 const CREATE_SUSPENDED: u32 = 0x4;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -166,15 +168,6 @@ impl FileTime {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn CreateFileW(
-        path: *const u16,
-        access: u32,
-        sharing: u32,
-        security: Handle,
-        disposition: u32,
-        flags: u32,
-        template: Handle,
-    ) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
     fn CreateJobObjectW(security: Handle, name: *const u16) -> Handle;
     fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> Handle;
@@ -246,6 +239,11 @@ unsafe extern "system" {
     fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: Handle, size: u32, returned: *mut u32) -> i32;
+}
+
 #[link(name = "psapi")]
 unsafe extern "system" {
     fn GetPerformanceInfo(info: *mut PerformanceInfo, cb: u32) -> i32;
@@ -299,7 +297,7 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(buf)
 }
 
-fn token() -> io::Result<String> {
+pub(crate) fn token() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     let status = unsafe { BCryptGenRandom(null_mut(), bytes.as_mut_ptr(), 16, 2) };
     if status != 0 {
@@ -341,24 +339,51 @@ fn safe_directory(root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)
 }
 
-fn exclusive(path: &Path) -> io::Result<Option<OwnedHandle>> {
-    let path = wide(path.as_os_str())?;
-    let handle = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            0xc0000000,
-            0,
-            null_mut(),
-            4,
-            0x00200080,
-            null_mut(),
-        )
-    };
-    match OwnedHandle::from_win(handle) {
-        Ok(handle) => Ok(Some(handle)),
+fn verify_direct_file(file: &File, path: &Path) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE != 0 {
+        return Err(invalid(format!("not a direct resource file: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn exclusive(path: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => {
+            verify_direct_file(&file, path)?;
+            Ok(Some(file))
+        }
         Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn boot_id() -> Option<&'static str> {
+    // SystemBootEnvironmentInformation starts with the kernel boot GUID.
+    // Unsupported/failed queries prove nothing and cannot release custody.
+    static BOOT_ID: OnceLock<Option<String>> = OnceLock::new();
+    BOOT_ID.get_or_init(|| {
+        let mut information = [0u64; 8];
+        let mut returned = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                90,
+                information.as_mut_ptr().cast(),
+                size_of::<[u64; 8]>() as u32,
+                &mut returned,
+            )
+        };
+        (status >= 0 && returned >= 16 && information[..2] != [0, 0])
+            .then(|| format!("{:016x}{:016x}", information[0], information[1]))
+    }).as_deref()
 }
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -395,7 +420,7 @@ fn register_control_handler() -> io::Result<()> {
     }
 }
 
-fn coordination(root: &Path, grace: Duration, cancellable: bool) -> io::Result<OwnedHandle> {
+fn coordination(root: &Path, grace: Duration, cancellable: bool) -> io::Result<File> {
     let started = Instant::now();
     let mut delay = Duration::from_micros(18_000 + u64::from(std::process::id() % 17) * 250);
     let path = root.join("coordination.lock");
@@ -478,7 +503,7 @@ fn set_rate(job: &OwnedHandle, rate: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     let mut r = String::from("\"");
     for c in s.chars() {
         match c {
@@ -650,10 +675,42 @@ impl<'a> Json<'a> {
     }
 }
 
-struct Fields<'a>(BTreeMap<String, &'a str>);
+#[cfg(kdr_runtime_verification)]
+pub(crate) fn json_text(raw: &str) -> io::Result<String> {
+    let mut input = Json(raw);
+    let value = input.string()?;
+    input.space();
+    if !input.0.is_empty() {
+        return Err(invalid("trailing JSON string data"));
+    }
+    Ok(value)
+}
+
+#[cfg(any(kdr_runtime_verification, kdr_request_census))]
+pub(crate) fn json_array(raw: &str) -> io::Result<Vec<&str>> {
+    let mut input = Json(raw);
+    let mut values = Vec::new();
+    input.expect('[')?;
+    if !input.take(']') {
+        loop {
+            values.push(input.value(0)?);
+            if input.take(']') {
+                break;
+            }
+            input.expect(',')?;
+        }
+    }
+    input.space();
+    if !input.0.is_empty() {
+        return Err(invalid("trailing JSON array data"));
+    }
+    Ok(values)
+}
+
+pub(crate) struct Fields<'a>(BTreeMap<String, &'a str>);
 
 impl<'a> Fields<'a> {
-    fn parse(raw: &'a str) -> io::Result<Self> {
+    pub(crate) fn parse(raw: &'a str) -> io::Result<Self> {
         let mut input = Json(raw);
         let mut fields = BTreeMap::new();
         input.expect('{')?;
@@ -677,7 +734,7 @@ impl<'a> Fields<'a> {
         Ok(Self(fields))
     }
 
-    fn raw(&self, key: &str) -> io::Result<&'a str> {
+    pub(crate) fn raw(&self, key: &str) -> io::Result<&'a str> {
         self.0
             .get(key)
             .copied()
@@ -813,6 +870,13 @@ fn pool_owner(repo: &Path) -> PathBuf {
 
 fn resource_root(repo: &Path, env: &Env) -> io::Result<PathBuf> {
     if let Some(root) = setting(env, "RESOURCE_ROOT") {
+        let root = Path::new(root);
+        if !root.is_absolute() {
+            return Err(invalid(format!(
+                "{PREFIX}RESOURCE_ROOT must be an absolute path (got {})",
+                root.display()
+            )));
+        }
         return std::path::absolute(root);
     }
     let main = pool_owner(repo);
@@ -926,6 +990,7 @@ impl Policy {
         let sibling = kd4.join("scripts/build/build-resources.toml");
         let legacy_sibling = kd4.join("codex-rs/rust-settings/build-resources.toml");
         let mut defaults = BTreeMap::new();
+        let mut source = None;
         for path in [local, legacy_local, sibling, legacy_sibling] {
             match fs::read_to_string(&path) {
                 Ok(toml) => {
@@ -941,11 +1006,14 @@ impl Policy {
                         })?;
                         let key = key.trim();
                         let raw = value.trim();
+                        let digits = raw.strip_prefix('+').unwrap_or(raw);
                         if key.is_empty()
                             || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                            || !raw
-                                .bytes()
-                                .all(|c| c.is_ascii_digit() || c == b'_' || c == b'+')
+                            || digits.is_empty()
+                            || digits.len() > 1 && digits.starts_with('0')
+                            || digits.split('_').any(|part| {
+                                part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())
+                            })
                         {
                             return Err(invalid(format!(
                                 "invalid build policy in {}",
@@ -962,31 +1030,48 @@ impl Policy {
                             )));
                         }
                     }
+                    source = Some(path);
                     break;
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if e.kind() == ErrorKind::NotFound {
+                        match fs::symlink_metadata(&path) {
+                            Err(meta) if meta.kind() == ErrorKind::NotFound => continue,
+                            _ => {}
+                        }
+                    }
+                    return Err(io::Error::new(e.kind(), format!(
+                        "cannot read Cargo resource policy {}: {e}",
+                        path.display()
+                    )));
+                }
             }
         }
         let mut values = [0u64; 8];
         for (i, (_, name, default)) in POLICY_KEYS.into_iter().enumerate() {
             let fallback = if i == 1 { values[0] } else { default };
+            let mut label = format!("{PREFIX}{name}");
             let value = match setting(env, name) {
-                Some(raw) => raw
-                    .to_str()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        invalid(format!("{PREFIX}{name} is outside its supported range"))
-                    })?,
-                None => defaults.get(name).copied().unwrap_or(fallback),
+                Some(raw) => raw.to_str().and_then(|s| s.trim().parse::<u64>().ok()),
+                None => {
+                    if let Some(value) = defaults.get(name) {
+                        label = format!("{name} in {}", source.as_ref().unwrap().display());
+                        Some(*value)
+                    } else {
+                        Some(fallback)
+                    }
+                }
             };
-            values[i] = if i >= 3 {
-                value
-                    .checked_mul(1024 * 1024)
-                    .ok_or_else(|| invalid(format!("{name} byte count overflow")))?
-            } else {
-                value
-            };
+            values[i] = value
+                .filter(|value| *value != 0 && (i != 2 || *value <= 100))
+                .and_then(|value| {
+                    if i >= 3 {
+                        value.checked_mul(1024 * 1024)
+                    } else {
+                        Some(value)
+                    }
+                })
+                .ok_or_else(|| invalid(format!("{label} is outside its supported range")))?;
         }
         Self::from_values(values)
     }
@@ -1053,19 +1138,30 @@ struct Row {
 
 impl Row {
     fn read(path: &Path, token: &str) -> io::Result<Self> {
-        let raw = fs::read_to_string(path)?;
+        Self::read_with_boot_id(path, token).map(|(row, _)| row)
+    }
+
+    fn read_with_boot_id(path: &Path, token: &str) -> io::Result<(Self, Option<String>)> {
+        let file = OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(path)?;
+        verify_direct_file(&file, path)?;
+        let mut raw = String::new();
+        file.take(65_537).read_to_string(&mut raw)?;
+        if raw.len() > 65_536 {
+            return Err(invalid("oversized build resource lease"));
+        }
         let fields = Fields::parse(&raw)?;
         let request = Request::read(&fields)?;
         let name = Json(fields.raw("jobName")?).string()?;
         let jobs = fields.number("jobs")?;
         let reserved = fields.number("reservedBytes")?;
-        if name != format!("{JOB_PREFIX}{token}") || jobs == 0 {
-            return Err(invalid(format!(
-                "unrecognized build resource state: {}",
-                path.display()
-            )));
+        if name != format!("{JOB_PREFIX}{token}") || jobs == 0
+            || reserved < request.reservation(jobs)
+        {
+            return Err(invalid("invalid build resource job or reservation"));
         }
-        Ok(Self {
+        let boot = fields.0.get("bootId").and_then(|s| Json(s).string().ok())
+            .filter(|id| valid_token(id));
+        let row = Self {
             token: token.to_owned(),
             request,
             jobs,
@@ -1075,20 +1171,29 @@ impl Row {
                 .get("admittedAt")
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|s| s.is_finite()),
-            quarantined: fields
-                .0
-                .get("quarantined")
-                .is_some_and(|&raw| raw != "false" && raw != "null"),
-        })
+            quarantined: match fields.0.get("quarantined").copied() {
+                None | Some("false" | "null") => false,
+                Some("true") => true,
+                Some(_) => return Err(invalid("invalid build resource quarantine flag")),
+            },
+        };
+        Ok((row, boot))
     }
 
     fn name(&self) -> String {
         format!("{JOB_PREFIX}{}", self.token)
     }
 
+    fn for_accounting(mut self) -> Self {
+        if self.quarantined {
+            self.admitted = None; // Do not assume settlement of unused reservations.
+        }
+        self
+    }
+
     fn json(&self) -> String {
         format!(
-            "{{\"schemaVersion\":1,\"pid\":{},\"jobName\":{},\"cold\":{},\"jobs\":{},\"reservedBytes\":{},\"admittedAt\":{},\"quarantined\":{},\"policy\":{}}}\n",
+            "{{\"schemaVersion\":1,\"pid\":{},\"jobName\":{},\"cold\":{},\"jobs\":{},\"reservedBytes\":{},\"admittedAt\":{},\"quarantined\":{},\"policy\":{},\"bootId\":{}}}\n",
             std::process::id(),
             json_string(&self.name()),
             self.request.cold,
@@ -1096,15 +1201,23 @@ impl Row {
             self.reserved,
             self.admitted.unwrap_or(0.0),
             self.quarantined,
-            self.request.policy.json()
+            self.request.policy.json(),
+            boot_id().map(json_string).unwrap_or_else(|| "null".to_owned())
         )
     }
 }
 
+// Called with coordination held. Reconcile valid rows independently; unknown
+// reservations block new admission and any rate change based on an incomplete pool.
 fn active(root: &Path) -> io::Result<(Vec<Row>, bool)> {
-    let mut paths = fs::read_dir(root)?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut paths = Vec::new();
+    let mut issues = Vec::new();
+    for entry in fs::read_dir(root)? {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(error) => issues.push(format!("{}: {error}", root.display())),
+        }
+    }
     paths.sort_unstable();
     let mut rows = Vec::new();
     let mut reclaimed = false;
@@ -1115,40 +1228,52 @@ fn active(root: &Path) -> io::Result<(Vec<Row>, bool)> {
         {
             continue;
         }
-        let token = path
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .filter(|s| valid_token(s))
-            .ok_or_else(|| {
-                invalid(format!(
-                    "unrecognized build resource state; refusing to reclaim {}",
-                    path.display()
-                ))
-            })?;
-        let row = Row::read(&path, token)?;
-        if row.quarantined {
-            return Err(failure(format!(
-                "unconfirmed build cleanup; inspect {}",
-                path.display()
-            )));
+        match reconcile_row(&path) {
+            Ok(Some(row)) => rows.push(row),
+            Ok(None) => reclaimed = true,
+            Err(error) => issues.push(format!("{}: {error}", path.display())),
         }
-        let lock = path.with_extension("lock");
-        let Some(lease) = exclusive(&lock)? else {
-            rows.push(row);
-            continue;
-        };
-        if let Some(job) = open_job(&row.name())? {
-            if read_job::<Accounting>(&job, JOB_BASIC_ACCOUNTING)?.active != 0 {
-                rows.push(row);
-                continue;
-            }
-        }
-        remove(&path)?;
-        drop(lease);
-        remove(&lock)?;
-        reclaimed = true;
+    }
+    if !issues.is_empty() {
+        return Err(failure(format!(
+            "unknown Cargo resource reservations; retained and refusing new admission: {}",
+            issues.join("; ")
+        )));
     }
     Ok((rows, reclaimed))
+}
+
+fn reconcile_row(path: &Path) -> io::Result<Option<Row>> {
+    let token = path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .filter(|s| valid_token(s))
+        .ok_or_else(|| invalid("unrecognized Cargo resource lease filename"))?;
+    let (row, _) = Row::read_with_boot_id(path, token)?;
+    let lock = path.with_extension("lock");
+    let Some(lease) = exclusive(&lock)? else {
+        return Ok(Some(row.for_accounting()));
+    };
+    // The producer can atomically publish quarantine without coordination
+    // while holding the lease. Only the locked reread can authorize recovery.
+    let (row, recorded_boot) = Row::read_with_boot_id(path, token)?;
+    match open_job(&row.name())? {
+        Some(job) if read_job::<Accounting>(&job, JOB_BASIC_ACCOUNTING)?.active != 0 => {
+            return Ok(Some(row.for_accounting()));
+        }
+        None if row.quarantined
+            && !recorded_boot.as_deref().zip(boot_id()).is_some_and(|(old, now)| old != now) =>
+        {
+            // A vanished name after last-handle close does not prove an
+            // unconfirmed process tree exited. Keep legacy/same-boot rows.
+            return Ok(Some(row.for_accounting()));
+        }
+        _ => {}
+    }
+    remove(path)?;
+    drop(lease);
+    remove(&lock)?;
+    Ok(None)
 }
 
 fn pool_rate(rows: &[Row]) -> u32 {
@@ -1395,9 +1520,16 @@ fn older_waiters(
             .unwrap_or_default();
         if age > Duration::from_secs(60) {
             let _ = remove(&path);
-        } else if path < own && age <= Duration::from_secs(1) {
+        } else if path < own && age <= WAITER_ACTIVE_GRACE {
             let verdict = fs::read_to_string(&path).and_then(|raw| {
                 let fields = Fields::parse(&raw)?;
+                if age > Duration::from_secs(1)
+                    && fields.0.get("coordinationWaiter").copied() != Some("true")
+                {
+                    // Unmarked foreign tickets can be lane-blocked even if
+                    // their process still exists; preserve their short window.
+                    return Err(invalid("inactive foreign Cargo resource waiter"));
+                }
                 let limit = if fields.0.contains_key("jobLimit") {
                     fields.number("jobLimit")?
                 } else {
@@ -1455,7 +1587,11 @@ fn subcommand(args: &[OsString]) -> io::Result<Option<usize>> {
         if !token.starts_with('-') {
             return Ok(Some(i));
         }
-        if matches!(token.as_ref(), "--color" | "--config" | "-C" | "-Z") {
+        let short_value = token.strip_prefix('-').and_then(|short| {
+            let option = short.trim_start_matches(['q', 'v', 'h', 'V']);
+            matches!(option, "C" | "Z").then_some(option)
+        });
+        if matches!(token.as_ref(), "--color" | "--config") || short_value.is_some() {
             i += 1;
             if i == args.len() {
                 return Err(invalid(format!(
@@ -1474,6 +1610,15 @@ fn budget(
     jobs: u64,
     logical: u64,
 ) -> io::Result<Vec<OsString>> {
+    budget_with_count(program, args, jobs, logical).map(|(argv, _)| argv)
+}
+
+fn budget_with_count(
+    program: &OsStr,
+    args: &[OsString],
+    mut jobs: u64,
+    logical: u64,
+) -> io::Result<(Vec<OsString>, u64)> {
     let stem = Path::new(program)
         .file_stem()
         .and_then(OsStr::to_str)
@@ -1511,17 +1656,16 @@ fn budget(
         ));
     }
     let Some(index) = subcommand(&args[offset..])? else {
-        return Ok(args.to_vec());
+        return Ok((args.to_vec(), jobs));
     };
     let index = offset + index;
     let cmd = args[index].to_string_lossy();
     let command = match cmd.as_ref() {
-        "b" => "build",
-        "c" => "check",
-        "d" => "doc",
-        "r" => "run",
-        "t" => "test",
-        "rm" => "remove",
+        "b" | "c" | "d" | "r" | "t" | "rm" => {
+            return Err(invalid(format!(
+                "managed native Cargo cannot authenticate alias {cmd:?}; use the full built-in command"
+            )));
+        }
         other => other,
     };
     let mut adjusted = args[..index].to_vec();
@@ -1532,7 +1676,7 @@ fn budget(
         | "read-manifest" | "remove" | "report" | "search" | "tree" | "uninstall" | "update"
         | "vendor" | "verify-project" | "version" | "yank" => {
             adjusted.extend_from_slice(&args[index + 1..]);
-            return Ok(adjusted);
+            return Ok((adjusted, jobs));
         }
         "build" | "check" | "rustc" | "rustdoc" | "fix" | "doc" | "run" | "test" | "bench"
         | "package" | "install" | "publish" => {}
@@ -1545,7 +1689,7 @@ fn budget(
         }
     }
     adjusted.push("--jobs".into());
-    adjusted.push(jobs.to_string().into());
+    adjusted.push(OsString::new());
     let mut i = index + 1;
     while i < args.len() {
         let arg = &args[i];
@@ -1585,13 +1729,13 @@ fn budget(
         }
         if text == "--jobs" || text == "-j" {
             i += 1;
-            jobs_value(
+            jobs = jobs.min(jobs_value(
                 args.get(i)
                     .ok_or_else(|| invalid(format!("{text} requires a Cargo job count")))?,
                 logical,
-            )?;
+            )?);
         } else if let Some(count) = text.strip_prefix("--jobs=") {
-            jobs_value(OsStr::new(count), logical)?;
+            jobs = jobs.min(jobs_value(OsStr::new(count), logical)?);
         } else if let Some(short) = text.strip_prefix('-') {
             let prefix = short
                 .bytes()
@@ -1603,16 +1747,16 @@ fn budget(
                 }
                 if count.is_empty() {
                     i += 1;
-                    jobs_value(
+                    jobs = jobs.min(jobs_value(
                         args.get(i)
                             .ok_or_else(|| invalid(format!("{text} requires a Cargo job count")))?,
                         logical,
-                    )?;
+                    )?);
                 } else {
-                    jobs_value(
+                    jobs = jobs.min(jobs_value(
                         OsStr::new(count.strip_prefix('=').unwrap_or(count)),
                         logical,
-                    )?;
+                    )?);
                 }
             } else {
                 adjusted.push(arg.clone());
@@ -1622,7 +1766,8 @@ fn budget(
         }
         i += 1;
     }
-    Ok(adjusted)
+    adjusted[index + 2] = jobs.to_string().into();
+    Ok((adjusted, jobs))
 }
 
 struct Attributes {
@@ -1756,6 +1901,8 @@ struct Child {
 
 enum Launch {
     Cargo,
+    #[cfg(kdr_runtime_verification)]
+    KdrVerification,
     #[cfg(test)]
     Fixture { hidden_console: bool },
 }
@@ -1803,8 +1950,23 @@ impl Child {
         stdout: Option<&File>,
         launch: Launch,
     ) -> io::Result<Self> {
+        Self::spawn_with_stderr(job, program, args, cwd, env, stdout, None, launch)
+    }
+
+    fn spawn_with_stderr(
+        job: &OwnedHandle,
+        program: &OsStr,
+        args: &[OsString],
+        cwd: Option<&Path>,
+        env: &Env,
+        stdout: Option<&File>,
+        stderr: Option<&File>,
+        launch: Launch,
+    ) -> io::Result<Self> {
         let (priority_class, hidden_test_console) = match launch {
             Launch::Cargo => (BELOW_NORMAL_PRIORITY_CLASS, false),
+            #[cfg(kdr_runtime_verification)]
+            Launch::KdrVerification => (0, false),
             #[cfg(test)]
             Launch::Fixture { hidden_console } => (0, hidden_console),
         };
@@ -1839,7 +2001,7 @@ impl Child {
         let input = File::open("NUL")?;
         let stdin = duplicate(input.as_raw_handle())?;
         let stdout = output_handle((-11i32) as u32, stdout)?;
-        let stderr = output_handle((-12i32) as u32, None)?;
+        let stderr = output_handle((-12i32) as u32, stderr)?;
         let mut handles = [stdin.0, stdout.0, stderr.0];
         let mut jobs = [job.0];
         // Associate at CreateProcess, not after spawn: abrupt bootstrap death
@@ -1982,12 +2144,70 @@ fn stop(job: &OwnedHandle, child: &Child) -> io::Result<()> {
     }
 }
 
+#[cfg(kdr_runtime_verification)]
+pub(crate) fn capture_verification(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    settings: &[(&str, OsString)],
+    logs: [&File; 2],
+    timeout: Duration,
+    limit: u64,
+) -> io::Result<u32> {
+    let env = settings
+        .iter()
+        .map(|(key, value)| (key.to_ascii_uppercase(), value.clone()))
+        .collect();
+    let job = create_job(None)?;
+    let child = Child::spawn_with_stderr(
+        &job,
+        program.as_os_str(),
+        args,
+        Some(cwd),
+        &env,
+        Some(logs[0]),
+        Some(logs[1]),
+        Launch::KdrVerification,
+    )?;
+    child.resume()?;
+    let start = Instant::now();
+    let mut code = None;
+    loop {
+        let settled = code.is_some() && read_job::<Accounting>(&job, JOB_BASIC_ACCOUNTING)?.active == 0;
+        // Sample after checking settlement so the final writes cannot race
+        // this measurement and escape the capture limit.
+        if logs[0].metadata()?.len() > limit || logs[1].metadata()?.len() > limit {
+            if !settled {
+                stop(&job, &child)?;
+            }
+            return Err(invalid("KDR verification output limit exceeded"));
+        }
+        if let Some(exit) = code {
+            if settled {
+                return Ok(exit);
+            }
+            sleep(Duration::from_millis(20));
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            stop(&job, &child)?;
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "KDR verification command exceeded its deadline",
+            ));
+        }
+        if code.is_none() {
+            code = child.wait(remaining.min(Duration::from_millis(20)))?;
+        }
+    }
+}
+
 struct Lease {
     root: PathBuf,
     token: String,
     ticket: Option<PathBuf>,
     prune_at: Option<Instant>,
-    lock: Option<OwnedHandle>,
+    lock: Option<File>,
     row: Option<Row>,
 }
 
@@ -2020,6 +2240,7 @@ impl Lease {
                 Err(e) => return Err(e),
             };
             let (mut rows, reclaimed) = active(&self.root)?;
+            record.quarantines(&self.root, &rows);
             let wall = unix_seconds();
             let memory = Memory::sample()?;
             let after = system_times();
@@ -2107,7 +2328,7 @@ impl Lease {
             }
             if let Some(path) = &self.ticket {
                 let payload = format!(
-                    "{{\"schemaVersion\":1,\"pid\":{},\"cold\":{},\"policy\":{},\"jobLimit\":{limit}}}\n",
+                    "{{\"schemaVersion\":1,\"pid\":{},\"cold\":{},\"policy\":{},\"jobLimit\":{limit},\"coordinationWaiter\":true}}\n",
                     std::process::id(),
                     own.cold,
                     own.policy.json()
@@ -2155,7 +2376,14 @@ impl Lease {
                 }
                 if self.lock.take().is_some() && !quarantine {
                     remove(&path.with_extension("lock"))?;
-                    rebalance(&active(&self.root)?.0)?;
+                    // Our tree and lease are settled. Another row's damage
+                    // cannot retroactively invalidate that confirmed release.
+                    if let Err(error) = active(&self.root).and_then(|(rows, _)| {
+                        record.quarantines(&self.root, &rows);
+                        rebalance(&rows)
+                    }) {
+                        record.observation_error(&error);
+                    }
                 }
             }
             Err(e) => {
@@ -2233,6 +2461,27 @@ impl Record {
         self.field(name, json_string(&error.to_string()));
     }
 
+    fn observation_error(&mut self, error: &io::Error) {
+        let message = json_string(&error.to_string());
+        if self.fields.get("measurementError") != Some(&message) {
+            eprintln!("Cargo resource observation degraded: {error}");
+            self.field("measurementError", message);
+        }
+    }
+
+    fn quarantines(&mut self, root: &Path, rows: &[Row]) {
+        let paths: Vec<_> = rows.iter().filter(|row| row.quarantined).map(|row| {
+            json_string(&root.join(format!("{}.json", row.token)).to_string_lossy())
+        }).collect();
+        if !paths.is_empty() {
+            let reserved = format!("[{}]", paths.join(","));
+            if self.fields.get("quarantinedLeases") != Some(&reserved) {
+                eprintln!("retaining unconfirmed Cargo resource reservations: {reserved}");
+                self.field("quarantinedLeases", reserved);
+            }
+        }
+    }
+
     fn wait(&mut self, reason: &'static str, started: Instant, progress: &mut Instant) {
         if self.reasons.insert(reason) || progress.elapsed() >= Duration::from_secs(60) {
             eprintln!(
@@ -2261,6 +2510,7 @@ impl Record {
                 Err(e) => return Err(e),
             };
             let (rows, reclaimed) = active(root)?;
+            self.quarantines(root, &rows);
             let expected = pool_rate(&rows);
             let mut rate = read_job::<[u32; 2]>(job, JOB_CPU_RATE)?;
             if reclaimed || rate != [JOB_CPU_HARD_CAP, expected] {
@@ -2449,7 +2699,7 @@ impl Operation<'_> {
                 // stalled coordination owner is not a reason to skip this.
                 let _guard = coordination(root, COORDINATION_GRACE, true)?;
                 let rows = active(root)?.0;
-                if !rows.iter().any(|row| row.name() == *name) {
+                if !rows.iter().any(|row| row.name() == *name && !row.quarantined) {
                     return Err(failure(
                         "admitted Cargo resource lease disappeared before job resume",
                     ));
@@ -2465,7 +2715,11 @@ impl Operation<'_> {
                 if let Some((root, _, record)) = &mut telemetry {
                     if sampled.is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(500))
                     {
-                        record.sample(root, job, started, false)?;
+                        if let Err(error) = record.sample(root, job, started, false) {
+                            // A shared observation failure is not evidence
+                            // that this already-owned process tree must stop.
+                            record.observation_error(&error);
+                        }
                         sampled = Some(Instant::now());
                     }
                 }
@@ -2500,7 +2754,7 @@ impl Operation<'_> {
                 Err(e) => record.note("measurementError", &e),
             }
             if let Err(e) = record.sample(root, job, started, true) {
-                record.note("measurementError", &e);
+                record.observation_error(&e);
             }
         }
         match cleanup {
@@ -2530,7 +2784,7 @@ pub fn run(
     run_with_settlement(repo_root, command, cold, stdout).0
 }
 
-/// Returns whether the process tree and associated release/receipt were settled.
+/// Separately reports whether no process started or the owned tree settled.
 /// An interrupted execution can release disposable input only after confirmation.
 pub fn run_with_settlement(
     repo_root: &Path,
@@ -2538,7 +2792,9 @@ pub fn run_with_settlement(
     cold: bool,
     stdout: Option<&File>,
 ) -> (io::Result<u32>, bool) {
-    let mut settled = false;
+    // No target user exists yet. Each owned spawn path replaces this with
+    // the observed process-custody result, including unconfirmed cleanup.
+    let mut settled = true;
     let outcome = run_inner(repo_root, command, cold, stdout, &mut settled);
     (outcome, settled)
 }
@@ -2558,10 +2814,11 @@ fn run_inner(
     let repo = std::path::absolute(repo_root)?;
     let mut env = environment(command)?;
     let root = resource_root(&repo, &env)?;
+    env.insert(format!("{PREFIX}RESOURCE_ROOT"), root.as_os_str().to_owned());
     let args: Vec<_> = command.get_args().map(OsStr::to_owned).collect();
     let logical = host_count();
     let limit = job_limit(&env, logical)?;
-    let _ = budget(command.get_program(), &args, 1, logical)?; // Validate before waiting.
+    let (_, limit) = budget_with_count(command.get_program(), &args, limit, logical)?;
     if let Some(parent) = inherited(&root, &env)? {
         let jobs = parent.jobs.min(limit);
         let args = budget(command.get_program(), &args, jobs, logical)?;
@@ -2574,11 +2831,7 @@ fn run_inner(
             stdout,
         }
         .execute(&job, None);
-        *settled = !quarantined
-            && (result.is_ok()
-                || result
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == ErrorKind::Interrupted));
+        *settled = !quarantined;
         return result;
     }
 
@@ -2630,10 +2883,6 @@ fn run_inner(
         let args = budget(command.get_program(), &args, row.jobs, logical)?;
         env.insert("CARGO_BUILD_JOBS".into(), row.jobs.to_string().into());
         env.insert(format!("{PREFIX}LEASE"), row.token.clone().into());
-        env.insert(
-            format!("{PREFIX}RESOURCE_ROOT"),
-            lease.root.as_os_str().to_owned(),
-        );
         let name = row.name();
         record.field("jobName", json_string(&name));
         record.field("jobs", row.jobs);
@@ -2676,13 +2925,9 @@ fn run_inner(
         }
     }
     let receipt = record.publish(&receipt_path);
-    *settled = !quarantine
-        && release.is_ok()
-        && receipt.is_ok()
-        && (outcome.is_ok()
-            || outcome
-                .as_ref()
-                .is_err_and(|e| e.kind() == ErrorKind::Interrupted));
+    // Setup and publication failure are not evidence of a live process.
+    // Only the owning Job's cleanup can leave the target unconfirmed.
+    *settled = !quarantine;
     match outcome {
         Ok(code) => {
             release?;

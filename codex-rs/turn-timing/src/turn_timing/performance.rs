@@ -136,6 +136,7 @@ impl TurnTimingState {
                 "turn_clock_not_process_monotonic"
             })});
         let journal_enabled = observations::enabled();
+        let mut archive = detail_archive::ArchiveProducer::default();
         let mut state = self.state();
         let after_terminal = state.completed_snapshot.is_some();
         let scope = if journal_enabled { self.observation_scope.get() } else { None };
@@ -151,6 +152,16 @@ impl TurnTimingState {
                 capture.transport_intervals.push(row);
             } else {
                 capture.dropped_transport_intervals = capture.dropped_transport_intervals.saturating_add(1);
+                state.archive_model_record(&mut archive, || {
+                    let observation = make_row();
+                    if scope.is_some() {
+                        journal_row = Some(observation.clone());
+                    }
+                    detail_archive::ArchiveEvent::ModelTransportObservation {
+                        observation_kind: "transport_interval",
+                        observation,
+                    }
+                });
             }
         }
         drop(state);
@@ -211,18 +222,31 @@ impl TurnTimingState {
         provenance: &str,
         unavailable: Option<&str>,
     ) {
+        let mut archive = detail_archive::ArchiveProducer::default();
         let mut state = self.state();
         if state.completed_snapshot.is_some() {
             return;
         }
         let capture = &mut state.measurements.performance;
-        if capture.transport_phases.len() >= LIMIT {
-            capture.dropped_transport_phases = capture.dropped_transport_phases.saturating_add(1);
-            return;
-        }
-        capture.transport_phases.push(json!({"samplingRequestId":request, "physicalAttemptId":attempt,
+        let make_row = || json!({"samplingRequestId":request, "physicalAttemptId":attempt,
             "phase":phase, "durationNs":duration.and_then(|duration| u64::try_from(duration.as_nanos()).ok()),
-            "wireBytes":wire_bytes, "provenance":provenance, "unavailableReason":unavailable}));
+            "wireBytes":wire_bytes, "provenance":provenance, "unavailableReason":unavailable});
+        if capture.transport_phases.len() < LIMIT {
+            capture.transport_phases.push(make_row());
+        } else {
+            capture.dropped_transport_phases = capture.dropped_transport_phases.saturating_add(1);
+            let observed_at_ns = codex_protocol::timing::process_monotonic_ns_at(std::time::Instant::now())
+                .and_then(|at| u64::try_from(at).ok());
+            state.archive_model_record(&mut archive, || {
+                let mut observation = make_row();
+                observation["observedAtNs"] = json!(observed_at_ns);
+                observation["clockDomainId"] = json!(codex_protocol::timing::process_clock_domain_id());
+                detail_archive::ArchiveEvent::ModelTransportObservation {
+                    observation_kind: "transport_phase",
+                    observation,
+                }
+            });
+        }
     }
 
     pub fn record_connection_observation(
@@ -234,6 +258,7 @@ impl TurnTimingState {
         started: std::time::Instant,
         preconnect: Option<Value>,
     ) {
+        let mut archive = detail_archive::ArchiveProducer::default();
         let mut state = self.state();
         if state.completed_snapshot.is_some() {
             return;
@@ -251,20 +276,30 @@ impl TurnTimingState {
                 .checked_sub(start.time.monotonic_ns)
         });
         let capture = &mut state.measurements.performance;
-        if capture.connections.len() >= LIMIT {
+        let ordinal = (capture.connections.len() as u64).saturating_add(capture.dropped_connections);
+        let make_row = || {
+            let mut observation = json!({"id":format!("connection-{ordinal}"),
+                "samplingRequestId":request, "physicalAttemptId":attempt, "connectionId":connection,
+                "kind":kind, "startedMs":start.map(|at| at as f64 / 1e6),
+                "completedMs":end.map(|at| at as f64 / 1e6)});
+            if let Some(setup) = preconnect {
+                // Absolute timestamps can predate this turn. The socket identity
+                // connects the measurements; they are not a request's exclusive time.
+                observation["preconnect"] = setup;
+            }
+            observation
+        };
+        if capture.connections.len() < LIMIT {
+            capture.connections.push(make_row());
+        } else {
             capture.dropped_connections = capture.dropped_connections.saturating_add(1);
-            return;
+            state.archive_model_record(&mut archive, || {
+                detail_archive::ArchiveEvent::ModelTransportObservation {
+                    observation_kind: "connection",
+                    observation: make_row(),
+                }
+            });
         }
-        let mut observation = json!({"id":format!("connection-{}", capture.connections.len()),
-            "samplingRequestId":request, "physicalAttemptId":attempt, "connectionId":connection,
-            "kind":kind, "startedMs":start.map(|at| at as f64 / 1e6),
-            "completedMs":end.map(|at| at as f64 / 1e6)});
-        if let Some(setup) = preconnect {
-            // Absolute timestamps can predate this turn. The socket identity
-            // connects the measurements; they are not a request's exclusive time.
-            observation["preconnect"] = setup;
-        }
-        capture.connections.push(observation);
     }
 }
 

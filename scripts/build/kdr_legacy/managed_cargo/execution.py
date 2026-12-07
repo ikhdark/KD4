@@ -44,12 +44,15 @@ from .build_context import (
     cargo_build_context,
     cargo_lane_native_output_path,
     cargo_lane_root_for_build,
+    cargo_needs_native_output_preflight,
+    CargoConfigurationChanged,
     RUST_MIN_STACK_BYTES,
 )
 from .bundle import (
     _bundle_execution_identity,
     _cache_evidence_summary,
     _cargo_executables,
+    _follow_cargo_messages,
     _compiled_input_drift,
     _file_sha256,
     _index_published_bundle,
@@ -107,6 +110,7 @@ from .reservation import (
     reserve_cargo_lane,
 )
 from .source_tree import (
+    AdmittedSourceUnavailable,
     _capture_build_source,
     _mirror_slot_distance,
     _mirror_state_path,
@@ -152,6 +156,10 @@ def _preflight_build_storage(directory: Path, *, bytes_needed: int = 1) -> None:
     free = shutil.disk_usage(_build_storage_volume(directory)).free
     if free < bytes_needed:
         raise ValueError(f"insufficient build output space for {directory}: {free} free, need {bytes_needed} bytes")
+
+
+class _PrelaunchCargoConfigurationRetry(CompiledInputsChanged):
+    """A proven configuration conflict eligible for bounded re-admission."""
 
 
 @rebuild_for_changed_inputs
@@ -263,6 +271,8 @@ def run_in_cargo_lane(
     resource_lease = None
     producer = None
     destination_owner = None
+    late_bundle_lookup = None
+    bundle_handoff = None
     pin = None
     operation_error = None
     reuse_decisions: list[dict[str, object]] = []
@@ -294,6 +304,21 @@ def run_in_cargo_lane(
         if timing_path is not None:
             message += ". Use a new --timing-json path for any retry; this attempt keeps its receipt"
         return ValueError(message)
+
+    def require_prelaunch_configuration(root, env, snapshot, *, phase, cwd=None):
+        try:
+            _require_same_cargo_configuration(
+                root, command, env, snapshot, phase=phase, cwd=cwd,
+            )
+        except CargoConfigurationChanged as error:
+            if requires_source_provenance or len(source_rebuilds) >= FROZEN_SOURCE_REBUILDS:
+                raise
+            # Use the same retry budget as source drift. The next attempt
+            # starts only after this attempt settles its lane, leases, and
+            # receipt. Keep the named destination's source pin under custody.
+            raise _PrelaunchCargoConfigurationRetry(
+                error.paths, f"Cargo configuration changed {phase}", None,
+            ) from error
 
     try:
         if not repo_root.is_dir():
@@ -505,16 +530,7 @@ def run_in_cargo_lane(
             def lookup():
                 return _lookup_indexed_bundles(key, legacy, reuse_decisions)
 
-            reuse = lookup()
-            if reuse is None:
-                producer = _observe_bundle_producer(key, frozen_evidence)
-                # Only completed work is shareable. A cancellation can remove
-                # an in-flight producer regardless of any other callers.
-                reuse = lookup()
-            if reuse is None:
-                reuse, scanned = _recover_managed_bundle(key, legacy, reuse_decisions)
-                frozen_evidence["managedStoreScannedReceipts"] = scanned
-            if reuse is not None:
+            def reuse_completed_bundle(reuse):
                 if freeze_bundle_dir is not None:
                     receipt = reuse[1]
                     members = (*receipt["binaries"], *receipt.get("linkArtifacts", ()))
@@ -543,11 +559,11 @@ def run_in_cargo_lane(
                     finally:
                         if timing_evidence is not None:
                             timing_evidence["captureMs"] += (time.perf_counter() - capture_started) * 1000
+                    require_prelaunch_configuration(
+                        repo_root, child_env, config_snapshot, phase="during frozen-bundle handoff; reuse refused",
+                    )
                     if not unchanged:
                         raise RuntimeError("source changed during frozen-bundle handoff; reuse refused")
-                    _require_same_cargo_configuration(
-                        repo_root, command, child_env, config_snapshot, phase="during frozen-bundle handoff; reuse refused",
-                    )
                     return {"root": source_root_identity(repo_root.resolve()), "manifestSha256": source_summary["sha256"]}
 
                 bundle_dir, binaries = _reuse_bundle(
@@ -567,6 +583,20 @@ def run_in_cargo_lane(
                     _report_bundle_receipt(bundle_dir)
                 except OSError as error:
                     record["bundleDiagnosticError"] = str(error)
+
+            late_bundle_lookup = lookup
+            bundle_handoff = reuse_completed_bundle
+            reuse = lookup()
+            if reuse is None:
+                producer = _observe_bundle_producer(key, frozen_evidence)
+                # Only completed work is shareable. A cancellation can remove
+                # an in-flight producer regardless of any other callers.
+                reuse = lookup()
+            if reuse is None:
+                reuse, scanned = _recover_managed_bundle(key, legacy, reuse_decisions)
+                frozen_evidence["managedStoreScannedReceipts"] = scanned
+            if reuse is not None:
+                reuse_completed_bundle(reuse)
                 return 0
             if frozen_evidence.get("activeProducer") == "independently_owned":
                 print(
@@ -692,9 +722,8 @@ def run_in_cargo_lane(
         lane_wait_started = time.perf_counter()
         # Kept in the receipt even when the wait ends without a lane.
         record["laneReservation"] = {}
-        # These Cargo commands execute their consumers inside the owned job.
-        # A build (even a frozen executable copy) and build-only test/bench
-        # modes can hand off lane-resident executables or runtime inputs.
+        # Only qualified checks use disposable-cache retention. Ordinary test
+        # and benchmark invocations keep the same warm artifacts as builds.
         output_options = {"--no-run", "--message-format", "--target-dir", "--out-dir", "--artifact-dir",
                           "--config", "--build-plan", "--unit-graph"}
         keeps_cargo_outputs = (
@@ -705,9 +734,8 @@ def run_in_cargo_lane(
         )
 
         def final_lane_consumer(target: Path) -> bool:
-            # Reached only after the supervised Cargo job and its normal
-            # settlement have ended, including a drained nonzero exit.
-            return (not disposable_check or record["status"] == "complete") and (
+            # A disposable check must settle successfully and leave no timing output in the lane.
+            return record["status"] == "complete" and (
                 timing_path is None or not timing_path.resolve().is_relative_to(target)
             )
 
@@ -724,15 +752,13 @@ def run_in_cargo_lane(
                 lane_root or cargo_lanes_root(owner_root), seed_base, build_context,
             ) is not None,
             progress=record["laneReservation"],
-            final_consumer=(final_lane_consumer
-                            if disposable_check or (subcommand in {"test", "t", "bench"} and not keeps_cargo_outputs)
-                            else None),
+            final_consumer=final_lane_consumer if disposable_check else None,
             retain_disposable_cache=disposable_check,
         ) as (resolved_lane, target_dir):
             record["laneAdmissionMs"] = (time.perf_counter() - lane_wait_started) * 1000
             if manages_cargo:
-                _require_same_cargo_configuration(
-                    repo_root, command, child_env, config_snapshot, phase="during lane admission; Cargo was not started",
+                require_prelaunch_configuration(
+                    repo_root, child_env, config_snapshot, phase="during lane admission; Cargo was not started",
                 )
             phases = record["laneReservation"]["phaseMs"]
             retry_wait = record["laneReservation"]["retryWaitMsByOutcome"]
@@ -749,10 +775,36 @@ def run_in_cargo_lane(
             # warm rebuilds never pay for a snapshot.
             lane_started_cold = cold_build
             record.update(resolvedLane=resolved_lane, targetDir=str(target_dir))
-            record["nativeOutputPathPreflight"] = {
-                "representativeOutput": str(cargo_lane_native_output_path(target_dir, command, build_context)),
-                "maxUtf16Units": 259,
-            }
+            reservation = record["laneReservation"]
+            if late_bundle_lookup is not None and (
+                reservation["passes"] or reservation["coordinationGraceExpiries"]
+                or frozen_evidence.get("activeProducer") == "independently_owned"
+            ):
+                # A completed producer can publish while this request owns no
+                # capacity. Recheck the same identity before touching the lane's
+                # artifacts or launching Cargo; do not join a live producer.
+                reuse = late_bundle_lookup()
+                if reuse is None:
+                    # Preserve lookup coverage if a completed producer could not
+                    # register its receipt in the advisory SQLite index.
+                    reuse, scanned = _recover_managed_bundle(key, legacy, reuse_decisions)
+                    frozen_evidence["managedStoreScannedReceiptsAfterAdmission"] = scanned
+                if reuse is not None:
+                    if resource_lease is not None:
+                        # No child will use the grant. Release it before the
+                        # readback and artifact copy, without a failure receipt.
+                        resource_lease.finish()
+                        record["resources"].update(status="complete", outcome="reused_without_launch")
+                    bundle_handoff(reuse)
+                    frozen_evidence["hitAfterLaneAdmission"] = True
+                    return 0
+            record["nativeOutputPathPreflight"] = (
+                {
+                    "representativeOutput": str(cargo_lane_native_output_path(target_dir, command, build_context)),
+                    "maxUtf16Units": 259,
+                }
+                if cargo_needs_native_output_preflight(command) else {"status": "not_applicable"}
+            )
             record["sourceRoot"] = source_root_identity(repo_root)
             # A queued build may have lost its destination while it waited.
             if freeze_bundle_dir is not None:
@@ -781,10 +833,19 @@ def run_in_cargo_lane(
                                     f"({record['laneSeed']['seedMs']} ms)",
                                     file=sys.stderr,
                                 )
-                    except (OSError, ValueError) as seed_error:
+                    except BaseException as seed_error:
                         record["laneSeed"] = {"error": repr(seed_error)}
                         if seed_started:
-                            lane_seed.clear_partial_seed(target_dir, build_root, state_path)
+                            try:
+                                # No Cargo process owns this partial seed;
+                                # settle it before releasing the lane.
+                                lane_seed.clear_partial_seed(target_dir, build_root, state_path)
+                            except OSError as cleanup_error:
+                                seed_error.add_note(f"Could not clear partial lane seed: {cleanup_error}")
+                                raise seed_error from cleanup_error
+                        if (isinstance(seed_error, OperationDeadlineExceeded)
+                                or not isinstance(seed_error, (OSError, ValueError))):
+                            raise
                     cold_build = not _is_warm_lane_dir(target_dir) or _lane_cache_affinity(
                         _read_lane_build_context(target_dir), build_context) == 2
                 if resource_lease is not None and cold_build and not resource_lease.cold:
@@ -799,12 +860,22 @@ def run_in_cargo_lane(
                 except (OSError, ValueError):
                     state = {}
                 not_before_ns = state.get("lastBuildEndedNs", 0) if isinstance(state, dict) else 0
-                mirror = sync_source_mirror(
-                    repo_root, build_root,
-                    not_before_ns=not_before_ns if isinstance(not_before_ns, int) else 0,
-                    materialize_internal_file_links=materialize_internal_file_links,
-                    source_manifest=source, seal_capture=True,
-                )
+                try:
+                    mirror = sync_source_mirror(
+                        repo_root, build_root,
+                        not_before_ns=not_before_ns if isinstance(not_before_ns, int) else 0,
+                        materialize_internal_file_links=materialize_internal_file_links,
+                        source_manifest=source, seal_capture=True,
+                    )
+                except AdmittedSourceUnavailable as error:
+                    if requires_source_provenance or len(source_rebuilds) >= FROZEN_SOURCE_REBUILDS:
+                        raise
+                    # Retry only after this attempt unwinds all owners. The
+                    # next run captures a fresh plan and reallocates admission.
+                    if pin is not None:
+                        pin.unlink(missing_ok=True)
+                    raise CompiledInputsChanged(
+                        [error.relative], "admitted bytes no longer available before Cargo", None) from error
                 source.contents.clear()
                 mirror_entries = mirror.pop("entries")
                 record["sourceMirror"] = mirror
@@ -859,6 +930,11 @@ def run_in_cargo_lane(
                 observed = {(source_root / path.relative_to(mirror_root) if path.is_relative_to(mirror_root) else path):
                             observation[0] for path, observation in launch_config_snapshot.items()}
                 if expected != observed:
+                    # A stable relocation mismatch is not a retry trigger.
+                    # Re-admit only if the original configuration also moved.
+                    require_prelaunch_configuration(
+                        repo_root, child_env, config_snapshot, phase="during relocation; Cargo was not started",
+                    )
                     raise RuntimeError("effective Cargo configuration differs after relocation; Cargo was not started")
             messages_path = None
             structured_diagnostics = timing_path is not None
@@ -873,7 +949,9 @@ def run_in_cargo_lane(
                     messages_path.open("x", encoding="utf-8")
                     if messages_path is not None
                     else open(os.devnull, "w", encoding="utf-8")
-                ) as messages:
+                ) as messages, ExitStack() as output_stack:
+                    if messages_path is not None and structured_diagnostics:
+                        output_stack.enter_context(_follow_cargo_messages(messages_path))
                     cache_reuse["cargoFreshness"].update(
                         status="not_observed", cause="Cargo freshness reasons were not captured",
                     )
@@ -891,8 +969,8 @@ def run_in_cargo_lane(
                         # the proof, builds again, or refuses.
                         record["sourceChangedBeforeCargo"] = True
                     if manages_cargo:
-                        _require_same_cargo_configuration(
-                            build_root, command, launch_env, launch_config_snapshot, cwd=child_cwd,
+                        require_prelaunch_configuration(
+                            build_root, launch_env, launch_config_snapshot, cwd=child_cwd,
                             phase="before launch; Cargo was not started",
                         )
                     cargo_started = time.perf_counter()
@@ -907,10 +985,10 @@ def run_in_cargo_lane(
                             lane_wait_ms=record["laneWaitMs"], lease=resource_lease,
                             observe_units=observe_units,
                         ).returncode
+                        record["cargoExitCode"] = code
+                        record["exitCode"] = code
                     finally:
                         record["cargoMs"] = (time.perf_counter() - cargo_started) * 1000
-                record["cargoExitCode"] = code
-                record["exitCode"] = code
                 if code == 0 and manages_cargo:
                     # Do not publish lane settings, a seed, or a reusable
                     # receipt if Cargo could have read a different generation.
@@ -925,7 +1003,7 @@ def run_in_cargo_lane(
                         link_crates=record_link_crates if code == 0 else (), link_artifacts=link_artifacts,
                         require_completed_build=code == 0 and (freeze_bundle_dir is not None or observe_units),
                         detailed_units=observe_units, errors=compiler_errors,
-                        render_diagnostics=structured_diagnostics)
+                        render_diagnostics=False)
                     if messages_path is not None else []
                 )
                 if code != 0:
@@ -1116,13 +1194,21 @@ def run_in_cargo_lane(
             finally:
                 cleanup_error = None
                 if messages_path is not None:
-                    try:
-                        messages_path.unlink(missing_ok=True)
-                    except BaseException as error:
-                        if cargo_attempt_error is None:
+                    if cargo_attempt_error is not None and not isinstance(
+                        cargo_attempt_error, _PrelaunchCargoConfigurationRetry,
+                    ):
+                        record["retainedCargoMessages"] = str(messages_path)
+                        cargo_attempt_error.add_note(f"Cargo message log retained: {messages_path}")
+                    else:
+                        try:
+                            messages_path.unlink(missing_ok=True)
+                        except OSError as error:
+                            record["retainedCargoMessages"] = str(messages_path)
+                            if cargo_attempt_error is not None:
+                                cargo_attempt_error.add_note(f"Could not remove unused Cargo message log: {error!r}")
+                            print(f"warning: Cargo message log retained: {messages_path}: {error}", file=sys.stderr)
+                        except BaseException as error:
                             cleanup_error = error
-                        else:
-                            cargo_attempt_error.add_note(f"Cargo message log retained after cleanup failed: {error!r}")
                 if state_path is not None:
                     # Later rewrites must postdate this build's compilations.
                     # Entries let the next snapshot pick its nearest slot.
@@ -1145,20 +1231,21 @@ def run_in_cargo_lane(
             if code == 0 and seed_enabled and state_path is not None:
                 # Still reserved: no Cargo process can change the lane mid-snapshot.
                 try:
-                    with lane_seed.template_lease(target_dir.parent, seed_base, build_context) as template:
-                        refresh = template is None or (
-                            lane_started_cold
-                            and lane_seed.template_age_seconds(template) >= lane_seed_refresh_seconds()
-                        )
-                    if refresh:
-                        record["laneSeedTemplate"] = lane_seed.snapshot_template(
-                            lane=target_dir, mirror=build_root,
-                            mirror_state=json.loads(state_path.read_text(encoding="utf-8")),
-                            build_context=build_context, lane_root=target_dir.parent, base_lane=seed_base,
-                        )
+                    refresh_after = lane_seed_refresh_seconds() if lane_started_cold else None
+                    snapshot = lane_seed.snapshot_template(
+                        lane=target_dir, mirror=build_root,
+                        mirror_state=json.loads(state_path.read_text(encoding="utf-8")),
+                        build_context=build_context, lane_root=target_dir.parent, base_lane=seed_base,
+                        refresh_after_seconds=refresh_after,
+                    )
+                    if snapshot is not None:
+                        record["laneSeedTemplate"] = snapshot
+                except OperationDeadlineExceeded:
+                    raise
                 except (OSError, ValueError, KeyError) as template_error:
                     record["laneSeedTemplate"] = {"error": repr(template_error)}
                     print(f"warning: lane seed template not refreshed: {template_error}", file=sys.stderr)
+                    check_operation()
             record["status"] = "complete" if code == 0 else "failed"
             return code
     except KeyboardInterrupt as error:
@@ -1268,3 +1355,6 @@ def run_in_cargo_lane(
             retain_settlement_error("Cargo lane timing could not be saved", error)
         if settlement_error is not None:
             raise settlement_error
+        if isinstance(primary, _PrelaunchCargoConfigurationRetry) and getattr(primary, "__notes__", ()):
+            # A retry must not conceal failures settling the previous attempt.
+            raise RuntimeError(f"{primary.basis}; previous attempt could not settle cleanly") from primary

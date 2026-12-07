@@ -29,6 +29,60 @@ function Set-CodexRustSccacheEnvironment {
     $env:SCCACHE_CACHE_SIZE = Get-CodexRustSccacheCacheSize
 }
 
+function Get-CodexRustProcessEnvironmentSnapshot {
+    param([string[]]$Names)
+
+    # Enumerate instead of looking up each value: older .NET can return null
+    # for an existing Win32 variable whose value is empty. Use case-insensitive
+    # entries because a Windows process can inherit a differently cased key.
+    $snapshot = @{}
+    foreach ($name in $Names) { $snapshot[$name] = $null }
+    foreach ($entry in [Environment]::GetEnvironmentVariables("Process").GetEnumerator()) {
+        if ($snapshot.ContainsKey($entry.Key)) { $snapshot[$entry.Key] = $entry.Value }
+    }
+    return $snapshot
+}
+
+function Restore-CodexRustProcessEnvironment {
+    param([hashtable]$Snapshot)
+
+    $current = Get-CodexRustProcessEnvironmentSnapshot -Names @($Snapshot.Keys)
+    foreach ($name in $Snapshot.Keys) {
+        $value = $Snapshot[$name]
+        if ($value -ceq $current[$name]) { continue }
+        try {
+            if ($null -eq $value) {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
+            }
+            elseif ($value -ceq "" -and $PSVersionTable.PSVersion -lt [version]"7.5") {
+                # PowerShell/.NET before 7.5 removes empty values on assignment.
+                # Restore existing empty entries via the same Win32 API as KDR.
+                if (-not ("CodexRust.NativeEnvironment" -as [type])) {
+                    Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace CodexRust {
+    public static class NativeEnvironment {
+        [DllImport("kernel32.dll", EntryPoint = "SetEnvironmentVariableW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool Set(string name, string value);
+    }
+}
+'@
+                }
+                if (-not [CodexRust.NativeEnvironment]::Set($name, "")) {
+                    throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+                }
+            }
+            else {
+                [Environment]::SetEnvironmentVariable($name, $value, "Process")
+            }
+        }
+        catch {
+            Write-Warning "Could not restore process environment variable '${name}': $($_.Exception.Message)" -WarningAction Continue
+        }
+    }
+}
+
 function Set-CodexRustDirectCompilerEnvironment {
     foreach ($name in @("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")) {
         $value = [Environment]::GetEnvironmentVariable($name, "Process")

@@ -211,6 +211,9 @@ pub enum ClientEvent {
     /// Close the addressed logical stream. A missing stream ID only addresses
     /// the legacy stream, if one exists for this client.
     ClientClosed,
+    /// Local only: retire a route whose segmented upload could not be accepted.
+    #[serde(skip)]
+    ReassemblyRejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

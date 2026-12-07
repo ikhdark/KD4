@@ -226,9 +226,10 @@ cargo-fetch:
 release package:
     python (Join-Path $env:KD4_JUST_ROOT "scripts/common/process_owner.py") -- cargo build --profile release -p {{ package }}; exit $LASTEXITCODE
 
+# Use "--" instead of a lane name to select it from the Cargo command.
 [windows]
 cargo-lane lane *args:
-    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ lane }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @$lane = $args[1]; if ($lane -eq "--") { $lane = "auto" }; python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane $lane --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 cargo-lane-isolated-home lane *args:

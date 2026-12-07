@@ -17,6 +17,7 @@ use crate::response_event_channel::response_event_channel;
 use crate::responses_stream::ResponsesEventError;
 use crate::responses_stream::ResponsesEventInterpreter;
 use crate::responses_stream::ResponsesStreamMetadata;
+use crate::responses_stream::ScopedTokenReceiptLimit;
 use crate::responses_stream::json_headers_to_http_headers;
 use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
@@ -740,6 +741,7 @@ pub struct ResponsesWebsocketConnection {
     // TODO (pakrym): is this the right place for timeout?
     idle_timeout: Duration,
     metadata: ResponsesStreamMetadata,
+    uses_published_openai_output_limits: bool,
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
 }
 
@@ -768,6 +770,7 @@ impl ResponsesWebsocketConnection {
             stream: Arc::new(Mutex::new(Some(stream))),
             idle_timeout,
             metadata,
+            uses_published_openai_output_limits: false,
             telemetry,
         }
     }
@@ -933,7 +936,13 @@ impl ResponsesWebsocketConnection {
         let retired = Arc::clone(&self.retired);
         let idle_timeout = self.idle_timeout;
         let response_idle_timeout = response_idle_timeout.unwrap_or(idle_timeout);
-        let metadata = self.metadata.clone();
+        let mut metadata = self.metadata.clone();
+        // Interpret receipts against this request, not the reused handshake model.
+        let ResponsesWsRequest::ResponseCreate(payload) = request;
+        let published_model = self
+            .uses_published_openai_output_limits
+            .then_some(payload.model.as_str());
+        metadata.scoped_receipt_limit = ScopedTokenReceiptLimit::for_request(published_model, None);
         let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
         let telemetry = request_telemetry.or_else(|| self.telemetry.clone());
         // The serialized size is not known without traversing the request (an
@@ -1258,6 +1267,8 @@ impl ResponsesWebsocketClient {
             telemetry,
         );
         connection.dispatch_auth = Some(self.auth.clone());
+        connection.uses_published_openai_output_limits =
+            self.provider.uses_published_openai_output_limits();
         Ok(connection)
     }
 

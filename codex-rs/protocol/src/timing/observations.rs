@@ -1,17 +1,19 @@
-//! Opt-in, content-free owner observations that can outlive a core turn.
+//! Content-free owner observations that can outlive a core turn.
 //! Unlike the numeric client probe, this lane preserves exact string identities
 //! and causal references. A receipt is not a provider or paint observation.
 //! Runtime-async receipts acknowledge admission only. Confirm evidence by
 //! finding the exact event in the journal; don't count a missing event as an
 //! observed outcome. Scope binding reports whether the writer was available.
 //! A gap reports a lost tail when it can be written; I/O failure or process
-//! exit can leave an unconfirmed tail without a gap.
+//! exit can leave an unconfirmed tail without a gap. A standalone normal drain
+//! can wait for admitted async rows without putting I/O on the producer path.
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -38,18 +40,18 @@ const OVERFLOW_RESERVE: usize = 1024;
 
 // One atomic reserves the global receipt sequence and a bounded async lane
 // ticket together. A ticket orders rows even if a producer is descheduled
-// before sending. Keep the two lane cursors and close bits below the sequence.
+// before sending. Keep the two lane cursors and close/drain bits below the sequence.
 const CURSOR_BITS: u32 = 9;
 const QUEUE_CAPACITY: usize = 1 << (CURSOR_BITS - 1);
 const CURSOR_MASK: u64 = (1 << CURSOR_BITS) - 1;
-const LANE_BITS: u32 = CURSOR_BITS + 1;
+const LANE_BITS: u32 = CURSOR_BITS + 2;
 const SEQUENCE_SHIFT: u32 = 2 * LANE_BITS;
 const SEQUENCE_STEP: u64 = 1 << SEQUENCE_SHIFT;
 const NO_LOSS: u64 = u64::MAX;
 static SEQUENCER: AtomicU64 = AtomicU64::new(0);
 
 fn next_sequence() -> Option<u64> {
-    // At 44 bits, the sequence limit is far beyond the total events that
+    // At 42 bits, the sequence limit is far beyond the total events that
     // can fit in a process's bounded journal segments.
     SEQUENCER
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
@@ -79,6 +81,10 @@ impl AsyncLane {
 
     fn close_bit(self) -> u64 {
         1 << (self.shift() + CURSOR_BITS)
+    }
+
+    fn drain_bit(self) -> u64 {
+        self.close_bit() << 1
     }
 }
 
@@ -141,6 +147,15 @@ impl AsyncHandoffState {
         }
     }
 
+    fn request_drain(&self) {
+        let close = self.lane.close_bit();
+        // Never overwrite a loss close, including one whose winning producer
+        // hasn't yet published the loss timestamp.
+        let _ = SEQUENCER.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state & close == 0).then_some(state | close | self.lane.drain_bit())
+        });
+    }
+
     fn publish_loss(&self, at_ns: u64) {
         self.first_loss_ns.store(at_ns.min(NO_LOSS - 1), Ordering::Release);
     }
@@ -150,9 +165,51 @@ struct AsyncHandoff<T> {
     sender: mpsc::SyncSender<(u64, T)>,
     state: Arc<AsyncHandoffState>,
     worker: thread::Thread,
+    completion: Mutex<mpsc::Receiver<()>>,
 }
 
-impl<T> AsyncHandoff<T> {
+impl<T: Send + 'static> AsyncHandoff<T> {
+    fn spawn(
+        lane: AsyncLane,
+        name: &str,
+        write: impl FnOnce(AsyncReader<T>) + Send + 'static,
+    ) -> Option<Self> {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (completion_sender, completion) = mpsc::channel();
+        let state = Arc::new(AsyncHandoffState::new(lane));
+        let worker_state = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                // The last sender drops only as the writer exits. Channel
+                // closure is repeatable evidence, unlike a consumed message.
+                let _completion = completion_sender;
+                write(AsyncReader::new(receiver, Arc::clone(&worker_state)));
+                worker_state.writer_stopped.store(true, Ordering::Release);
+            })
+            .ok()?;
+        Some(Self {
+            sender,
+            state,
+            worker: worker.thread().clone(),
+            completion: Mutex::new(completion),
+        })
+    }
+
+    fn request_drain(&self) {
+        self.state.request_drain();
+        self.worker.unpark();
+    }
+
+    fn wait_for_stop(&self, timeout: Duration) -> bool {
+        self.completion.try_lock().is_ok_and(|completion| {
+            matches!(
+                completion.recv_timeout(timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            )
+        })
+    }
+
     fn available(&self) -> bool {
         self.state.available()
     }
@@ -226,6 +283,9 @@ impl<T> AsyncReader<T> {
             if packed & self.state.lane.close_bit() != 0
                 && self.state.lane.tail(packed) == self.head
             {
+                if packed & self.state.lane.drain_bit() != 0 {
+                    return AsyncRead::Closed;
+                }
                 let loss = self.state.first_loss_ns.load(Ordering::Acquire);
                 if loss != NO_LOSS {
                     return AsyncRead::Loss(loss);
@@ -269,10 +329,10 @@ struct JournalSelection {
 
 static APP_SERVER_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
 
-/// The standalone app-server owns recording from startup. Inherit an explicit
-/// destination from existing isolated recording workloads; absence of these
-/// variables (or a path alone) cannot disable or redirect automatic recording.
-pub fn configure_app_server(codex_home: &Path) {
+/// A process owning a single runtime home records automatically. Inherit an
+/// authorized explicit destination; a path alone does not redirect recording.
+/// Shared embedded-runtime handles must not select or drain this process lane.
+pub fn configure_process(codex_home: &Path) {
     let _ = APP_SERVER_SELECTION.get_or_init(|| {
         let override_dir = legacy_selection()
             .directory
@@ -316,6 +376,23 @@ fn journal_directory() -> Option<&'static Path> {
         return None;
     }
     Some(directory)
+}
+
+/// Identifies the local producer, not a particular successful observation.
+#[derive(Clone, Copy, Debug)]
+pub struct JournalIdentity {
+    pub pid: u32,
+    pub clock_id: &'static str,
+}
+
+/// A path-free locator for the selected journal family. Appending this
+/// identity to a rollout neither opens journal files nor confirms retention.
+pub fn journal_identity() -> Option<JournalIdentity> {
+    journal_directory()?;
+    Some(JournalIdentity {
+        pid: std::process::id(),
+        clock_id: super::process_clock_domain_id(),
+    })
 }
 
 fn journal() -> Option<&'static Journal> {
@@ -569,10 +646,11 @@ impl PreparedRow {
 
     fn finish(
         &mut self,
-        lane: &Lane,
         target: &LaneTarget<'_>,
         sequence: u64,
         receipt: &Receipt,
+        lane_seq: u64,
+        segment: Segment<'_>,
     ) -> Option<()> {
         let Some(prefix_len) = self.prefix_len else {
             self.buffer.too_large = true;
@@ -587,13 +665,10 @@ impl PreparedRow {
             id: &receipt.id,
             seq: sequence,
             journal_lane: target.name,
-            lane_seq: lane.sequence.checked_add(1)?,
+            lane_seq,
             at_ns: receipt.ordered_at_ns,
             occurred_at_ns: receipt.at_ns,
-            segment: target.rollover.then_some(Segment {
-                journal_segment: lane.segment,
-                previous_segment_last_id: lane.previous_segment_last_id.as_deref(),
-            }),
+            segment: target.rollover.then_some(segment),
         };
         let fields = serde_json::to_vec(&order).ok()?;
         if self.buffer.write_all(&fields[1..]).is_err() && !self.buffer.too_large {
@@ -634,33 +709,23 @@ impl Lane {
         target: &LaneTarget<'_>,
         unavailable_lanes: &[&'static str],
     ) -> Option<()> {
-        row.finish(self, target, sequence, receipt)?;
-        let mut rollover_failed = false;
-        if target.rollover && !row.buffer.too_large
-            && !self.fits(row.buffer.bytes.len(), OVERFLOW_RESERVE, target.limit)
-            && self.segment + 1 < MAX_SEGMENTS
-        {
-            let path = target.directory.join(format!(
-                "runtime-{}-{}{}-part{:06}.jsonl",
-                std::process::id(), super::process_clock_domain_id(), target.suffix, self.segment + 1
-            ));
-            if let Ok(file) = OpenOptions::new().write(true).create_new(true).open(path) {
-                self.file = file;
-                self.segment += 1;
-                self.bytes = 0;
-                self.sequence = 0;
-                self.previous_segment_last_id = self.last_id.clone();
-                row.finish(self, target, sequence, receipt)?;
-            } else {
-                rollover_failed = true;
-            }
-        }
-        let len = row.buffer.bytes.len();
-        if row.buffer.too_large || !self.fits(len, OVERFLOW_RESERVE, target.limit) {
-            let reason = if row.buffer.too_large { "row_too_large" }
-                else if rollover_failed { "rollover_create_failed" }
-                else if target.rollover { "segment_limit" }
-                else { "byte_limit" };
+        self.finish_row(&mut row, target, sequence, receipt)?;
+        let reason = if row.buffer.too_large {
+            Some("row_too_large")
+        } else if self.fits(row.buffer.bytes.len(), OVERFLOW_RESERVE, target.limit) {
+            None
+        } else if !target.rollover {
+            Some("byte_limit")
+        } else if self.sequence == 0 {
+            // An oversized first row cannot link a successor to an empty file.
+            Some("row_exceeds_segment_capacity")
+        } else if self.segment + 1 >= MAX_SEGMENTS {
+            Some("segment_limit")
+        } else {
+            self.try_rollover(&mut row, target, sequence, receipt).err()
+        };
+        if let Some(reason) = reason {
+            let len = row.buffer.bytes.len();
             if target.suffix == RUNTIME_ASYNC_SUFFIX {
                 // An admission ID never identifies a replacement gap record.
                 let _ = self.write_handoff_gap(receipt.at_ns, reason, target);
@@ -682,6 +747,69 @@ impl Lane {
             return None;
         }
         self.append(row.buffer.bytes, receipt, target.limit)
+    }
+
+    fn finish_row(
+        &self,
+        row: &mut PreparedRow,
+        target: &LaneTarget<'_>,
+        sequence: u64,
+        receipt: &Receipt,
+    ) -> Option<()> {
+        row.finish(
+            target,
+            sequence,
+            receipt,
+            self.sequence.checked_add(1)?,
+            Segment {
+                journal_segment: self.segment,
+                previous_segment_last_id: self.previous_segment_last_id.as_deref(),
+            },
+        )
+    }
+
+    fn try_rollover(
+        &mut self,
+        row: &mut PreparedRow,
+        target: &LaneTarget<'_>,
+        sequence: u64,
+        receipt: &Receipt,
+    ) -> Result<(), &'static str> {
+        let next = self.segment + 1;
+        row.finish(
+            target,
+            sequence,
+            receipt,
+            1,
+            Segment {
+                journal_segment: next,
+                previous_segment_last_id: self.last_id.as_deref(),
+            },
+        )
+        .ok_or("row_serialization_failed")?;
+        // Check the fully linked next-segment encoding before creating a
+        // file. A rejected row leaves its gap in the last retained segment.
+        if row.buffer.too_large {
+            return Err("row_too_large");
+        }
+        if row.buffer.bytes.len() + OVERFLOW_RESERVE > target.limit {
+            return Err("row_exceeds_segment_capacity");
+        }
+        let path = target.directory.join(format!(
+            "runtime-{}-{}{}-part{next:06}.jsonl",
+            std::process::id(), super::process_clock_domain_id(), target.suffix
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|_| "rollover_create_failed")?;
+        self.file = file;
+        self.segment = next;
+        self.bytes = 0;
+        self.sequence = 0;
+        self.previous_segment_last_id = self.last_id.clone();
+        Ok(())
     }
 
     fn fits(&self, len: usize, reserve: usize, limit: usize) -> bool {
@@ -716,7 +844,7 @@ impl Lane {
         self.stopped = true;
         let facts = EventFacts::new("capture_overflow", ["", "", ""], data, unavailable_lanes);
         let mut row = PreparedRow::new(&facts)?;
-        row.finish(self, target, sequence, receipt)?;
+        self.finish_row(&mut row, target, sequence, receipt)?;
         if row.buffer.too_large {
             return None;
         }
@@ -777,27 +905,10 @@ pub fn prepare_runtime_async_lane() -> bool {
             let directory = journal_directory()?.to_path_buf();
             let _ = super::process_clock_domain_id();
             let rollover = rollover_enabled();
-            let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-            let state = Arc::new(AsyncHandoffState::new(AsyncLane::Runtime));
-            let worker_state = Arc::clone(&state);
-            let worker = thread::Builder::new()
-                .name("runtime-async-observations".into())
-                .spawn(move || {
-                    if let Some(lane) = Lane::open(&directory, RUNTIME_ASYNC_SUFFIX) {
-                        write_runtime_async_lane(
-                            lane,
-                            &directory,
-                            rollover,
-                            AsyncReader::new(receiver, Arc::clone(&worker_state)),
-                        );
-                    }
-                    worker_state.writer_stopped.store(true, Ordering::Release);
-                })
-                .ok()?;
-            Some(RuntimeAsyncSink {
-                sender,
-                state,
-                worker: worker.thread().clone(),
+            RuntimeAsyncSink::spawn(AsyncLane::Runtime, "runtime-async-observations", move |reader| {
+                if let Some(lane) = Lane::open(&directory, RUNTIME_ASYNC_SUFFIX) {
+                    write_runtime_async_lane(lane, &directory, rollover, reader);
+                }
             })
         })
         .as_ref()
@@ -1010,26 +1121,33 @@ pub fn prepare_terminal_lane() -> bool {
             // Even the first producer can read the initialized process clock.
             let _ = super::process_clock_domain_id();
             let rollover = rollover_enabled();
-            let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-            let state = Arc::new(AsyncHandoffState::new(AsyncLane::Terminal));
-            let worker_state = Arc::clone(&state);
-            let worker = thread::Builder::new()
-                .name("terminal-observations".into())
-                .spawn(move || {
-                    let _ = write_terminal_lane(
-                        directory, rollover, AsyncReader::new(receiver, Arc::clone(&worker_state)),
-                    );
-                    worker_state.writer_stopped.store(true, Ordering::Release);
-                })
-                .ok()?;
-            Some(TerminalSink {
-                sender,
-                state,
-                worker: worker.thread().clone(),
+            TerminalSink::spawn(AsyncLane::Terminal, "terminal-observations", move |reader| {
+                let _ = write_terminal_lane(directory, rollover, reader);
             })
         })
         .as_ref()
         .is_some_and(TerminalSink::available)
+}
+
+/// Close admission and wait for both already-prepared journal writers, using
+/// one shared time budget. Use only after the standalone server's normal
+/// drain, when it will not accept more work. A stopped writer may have hit
+/// an I/O failure; only retained rows confer observation evidence.
+pub fn drain_after_normal_shutdown(timeout: Duration) -> bool {
+    let started = Instant::now();
+    let runtime = RUNTIME_ASYNC.get().and_then(Option::as_ref);
+    let terminal = TERMINAL.get().and_then(Option::as_ref);
+    if let Some(sink) = runtime {
+        sink.request_drain();
+    }
+    if let Some(sink) = terminal {
+        sink.request_drain();
+    }
+    let runtime_stopped =
+        runtime.is_none_or(|sink| sink.wait_for_stop(timeout.saturating_sub(started.elapsed())));
+    let terminal_stopped =
+        terminal.is_none_or(|sink| sink.wait_for_stop(timeout.saturating_sub(started.elapsed())));
+    runtime_stopped && terminal_stopped
 }
 
 fn terminal_sink() -> Option<&'static TerminalSink> {

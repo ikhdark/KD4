@@ -36,7 +36,7 @@ impl Session {
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
         let result = self
-            .record_token_usage_with_context(turn_context, token_usage, false, identity)
+            .record_token_usage_with_context(turn_context, token_usage, false, identity, None)
             .await;
         self.send_token_count_with_attempt(turn_context, identity.zip(token_usage))
             .await;
@@ -60,8 +60,9 @@ impl Session {
         turn_context: &TurnContext,
         token_usage: Option<&TokenUsage>,
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+        sent_history: Option<crate::context_manager::SamplingHistoryExtent>,
     ) -> CodexResult<()> {
-        self.record_token_usage_with_context(turn_context, token_usage, true, identity)
+        self.record_token_usage_with_context(turn_context, token_usage, true, identity, sent_history)
             .await
     }
 
@@ -72,7 +73,7 @@ impl Session {
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
         let result = self
-            .record_token_usage_with_context(turn_context, token_usage, false, identity)
+            .record_token_usage_with_context(turn_context, token_usage, false, identity, None)
             .await;
         self.send_token_count_with_attempt(turn_context, identity.zip(token_usage))
             .await;
@@ -168,6 +169,7 @@ impl Session {
         token_usage: Option<&TokenUsage>,
         update_context: bool,
         attempt_identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+        sent_history: Option<crate::context_manager::SamplingHistoryExtent>,
     ) -> CodexResult<()> {
         if let Some(token_usage) = token_usage {
             // Release the timing lock before acquiring session state.
@@ -213,6 +215,7 @@ impl Session {
                     state.update_token_info_from_usage(
                         token_usage,
                         turn_context.model_context_window(),
+                        sent_history,
                     );
                     if !valid_anchor
                         && let Some(estimated) = state
@@ -394,22 +397,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    /// Outputs retired to recovery pins leave every later prompt, but the
-    /// provider's last usage still counts them until the next request. Remove
-    /// the estimated saving so compaction pressure reflects the next prompt.
-    pub(crate) async fn discount_retired_context_tokens(&self, retired_tokens: i64) {
-        let mut state = self.state.lock().await;
-        let Some(mut info) = state.token_info() else {
-            return;
-        };
-        info.estimated_context_tokens = Some(
-            info.context_tokens()
-                .saturating_sub(retired_tokens.max(0))
-                .max(0),
-        );
-        state.set_token_info(Some(info));
     }
 
     pub(crate) async fn recompute_token_usage(&self, turn_context: &TurnContext) {

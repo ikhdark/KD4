@@ -4,22 +4,41 @@ mod case_tracker {
     include!(env!("KDR_CASE_TRACKER_SOURCE"));
 }
 mod artifact_retention;
+#[cfg(kdr_benchmark_policy)]
+mod benchmark_policy {
+    include!(env!("KDR_BENCHMARK_POLICY_SOURCE"));
+}
 mod environment;
+#[cfg(kdr_frontend_ipc)]
+mod frontend_ipc {
+    include!(env!("KDR_FRONTEND_IPC_SOURCE"));
+}
 mod private_home;
 mod resources;
+#[cfg(kdr_request_census)]
+mod request_census {
+    include!(env!("KDR_REQUEST_CENSUS_SOURCE"));
+}
 mod scratch_path;
+#[cfg(kdr_runtime_verification)]
+mod runtime_verification {
+    include!(concat!(env!("KDR_RUNTIME_VERIFICATION_SOURCE"), "/mod.rs"));
+}
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The copy of the build inputs inside the kept build target.
@@ -53,23 +72,45 @@ fn build_lock(path: &Path) -> io::Result<File> {
     }
 }
 
+fn direct_source_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    check_direct_source(path, &metadata)?;
+    Ok(metadata)
+}
+
+fn check_direct_source(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other(format!(
+            "native build source cannot use a reparse point: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn collect_sources(root: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
-    if !root.is_dir() {
+    if !direct_source_metadata(root)?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("missing source {}", root.display()),
         ));
     }
+    collect_tree(root, found)
+}
+
+fn collect_tree(root: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        let path = entry.path();
+        let metadata = entry.metadata()?;
+        if metadata.is_dir() && matches!(entry.file_name().to_str(), Some(".git" | "target")) {
             continue;
         }
-        if file_type.is_dir() && !matches!(entry.file_name().to_str(), Some(".git" | "target")) {
-            collect_sources(&entry.path(), found)?;
-        } else if file_type.is_file() {
-            found.push(entry.path());
+        check_direct_source(&path, &metadata)?;
+        if metadata.is_dir() {
+            collect_tree(&path, found)?;
+        } else if metadata.is_file() {
+            found.push(path);
         }
     }
     Ok(())
@@ -295,12 +336,13 @@ fn identify(
     root: &Path,
     kd4: &Path,
     vendor: Option<&Path>,
+    recipe: &str,
     extra: &[&str],
     snapshot: Option<&Path>,
 ) -> io::Result<Inputs> {
     let mut attempts = 0;
     loop {
-        match identify_once(root, kd4, vendor, extra, snapshot) {
+        match identify_once(root, kd4, vendor, recipe, extra, snapshot) {
             // A listed file can be gone before it is read, as with another
             // session's temporary save file. List again.
             Err(e) if e.kind() == io::ErrorKind::NotFound && attempts < 5 => attempts += 1,
@@ -313,6 +355,7 @@ fn identify_once(
     root: &Path,
     kd4: &Path,
     vendor: Option<&Path>,
+    recipe: &str,
     extra: &[&str],
     snapshot: Option<&Path>,
 ) -> io::Result<Inputs> {
@@ -330,7 +373,9 @@ fn identify_once(
     paths.push(root.join("mobile_capture/scripts/capture_status.rs"));
     // These paths are specified by KDR's own manifest. Registry packages
     // come from the checkout-local mirror when configured, or Cargo's offline cache.
-    let manifest = fs::read_to_string(&manifests[0])?;
+    direct_source_metadata(&manifests[0])?;
+    let manifest_bytes = read_settled(&manifests[0])?;
+    let manifest = std::str::from_utf8(&manifest_bytes).map_err(io::Error::other)?;
     let mut patches = false;
     let mut above = climb(Path::new(NATIVE_BUILD_SOURCE));
     collect_sources(&root.join(NATIVE_BUILD_SOURCE), &mut paths)?;
@@ -367,9 +412,20 @@ fn identify_once(
         prune_snapshot(base, &copies.iter().flatten().map(|p| file_key(p)).collect())?;
     }
     let mut hash = checksum::Sha256::new()?;
+    // Earlier bootstraps could leave a partial final directory. Version the
+    // generation namespace instead of adopting or deleting any such directory.
+    hash.update(b"KDR native image v3\0")?;
+    hash.update(recipe.as_bytes())?;
     let mut in_place = Vec::new();
     for (path, copy) in paths.into_iter().zip(copies) {
-        let bytes = read_settled(&path)?;
+        if !manifests[2..].contains(&path) && vendor != Some(path.as_path()) {
+            direct_source_metadata(&path)?;
+        }
+        let bytes = if path == manifests[0] {
+            manifest_bytes.clone()
+        } else {
+            read_settled(&path)?
+        };
         hash.update(path.as_os_str().as_encoded_bytes())?;
         hash.update(&[0])?;
         hash.update(&(bytes.len() as u64).to_le_bytes())?;
@@ -425,7 +481,90 @@ fn maintain_targets(state: &Path) {
     }
 }
 
-fn cargo_for(root: &Path, kd4: &Path, vendor: Option<&Path>, args: &[&str]) -> io::Result<Command> {
+/// Compiler inputs inherited by Cargo, after the native owner applies its
+/// wrapper/linker policy. Do not hash caller argv or bridge/control variables.
+fn cargo_recipe_env(cargo: &Command) -> BTreeMap<String, OsString> {
+    fn relevant(name: &str) -> bool {
+        matches!(
+            name,
+            "PATH" | "PATHEXT" | "LIB" | "LIBPATH" | "INCLUDE" | "LINK" | "_LINK_"
+                | "CC" | "CXX" | "AR" | "CFLAGS" | "CXXFLAGS" | "CPPFLAGS"
+                | "RUSTFLAGS" | "RUSTDOCFLAGS" | "CARGO" | "CARGO_HOME" | "CARGO_INCREMENTAL"
+                | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_ENCODED_RUSTDOCFLAGS"
+                | "NODEFAULTCURRENTDIRECTORYINEXEPATH"
+        ) || ["RUSTC", "RUSTDOC", "RUSTUP_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_"]
+            .iter()
+            .any(|&prefix| name.starts_with(prefix))
+            && !matches!(
+                name,
+                "CARGO_BUILD_TARGET" | "CARGO_BUILD_BUILD_DIR" | "CARGO_TARGET_DIR" | "CARGO_BUILD_JOBS"
+            )
+    }
+
+    let mut inputs: BTreeMap<_, _> = env::vars_os()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?.to_ascii_uppercase();
+            relevant(&name).then_some((name, value))
+        })
+        .collect();
+    for (name, value) in cargo.get_envs() {
+        let Some(name) = name.to_str().map(str::to_ascii_uppercase) else {
+            continue;
+        };
+        if relevant(&name) {
+            match value {
+                Some(value) => {
+                    inputs.insert(name, value.to_owned());
+                }
+                None => {
+                    inputs.remove(&name);
+                }
+            }
+        }
+    }
+    inputs
+}
+
+fn hash_recipe_field(hash: &mut checksum::Sha256, value: &OsStr) -> io::Result<()> {
+    let bytes = value.as_encoded_bytes();
+    hash.update(&(bytes.len() as u64).to_le_bytes())?;
+    hash.update(bytes)
+}
+
+/// Capture the Cargo configuration visible above the private snapshot and
+/// in the Cargo home. The shared and explicit vendor config are source inputs.
+fn cargo_recipe(state: &Path, cargo: &Command) -> io::Result<String> {
+    let env = cargo_recipe_env(cargo);
+    let home = match env.get("CARGO_HOME").filter(|value| !value.is_empty()) {
+        Some(path) => {
+            let path = Path::new(path);
+            path.is_absolute().then(|| path.to_path_buf())
+        }
+        None => env::home_dir().map(|path| path.join(".cargo")),
+    };
+    let mut hash = checksum::Sha256::new()?;
+    hash.update(&(env.len() as u64).to_le_bytes())?;
+    for (key, value) in &env {
+        hash_recipe_field(&mut hash, OsStr::new(key))?;
+        hash_recipe_field(&mut hash, value)?;
+    }
+    for directory in state.ancestors().map(|path| path.join(".cargo")).chain(home) {
+        for name in ["config", "config.toml"] {
+            let path = directory.join(name);
+            let bytes = match read_settled(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            hash_recipe_field(&mut hash, path.as_os_str())?;
+            hash.update(&(bytes.len() as u64).to_le_bytes())?;
+            hash.update(&bytes)?;
+        }
+    }
+    Ok(hex(hash.finish()?))
+}
+
+fn cargo_for(root: &Path, kd4: &Path, vendor: Option<&Path>) -> io::Result<Command> {
     let mut cargo = Command::new("cargo.exe");
     cargo
         .current_dir(root)
@@ -436,7 +575,7 @@ fn cargo_for(root: &Path, kd4: &Path, vendor: Option<&Path>, args: &[&str]) -> i
     if let Some(vendor) = vendor {
         cargo.arg("--config").arg(vendor);
     }
-    cargo.args(args);
+    cargo.args(["build", "--locked", "--bin", "kdr-native"]);
     environment::compiler_env(&mut cargo);
     Ok(cargo)
 }
@@ -455,8 +594,11 @@ fn cargo_in_target<T>(
     use_output: impl FnOnce(u32) -> io::Result<T>,
 ) -> io::Result<T> {
     let outputs = target.join(OUTPUTS);
-    // Admission budgets a first build in an empty target as a cold one.
-    let cold = !outputs.join("debug").is_dir();
+    // Cargo may create debug/ before building anything. Require the native
+    // artifact from a completed compile before claiming warm admission.
+    let cold = !fs::symlink_metadata(outputs.join("debug/kdr-native.exe")).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() != 0 && metadata.file_attributes() & 0x400 == 0
+    });
     // The result locator corresponds to this invocation, not an inherited
     // target triple or build-dir elsewhere. Keep Cargo's host selection.
     cargo
@@ -480,8 +622,8 @@ fn cargo_in_target<T>(
             return Err(error);
         }
         Err(error) => {
-            // An error includes unconfirmed job shutdown and receipt failures.
-            // Do not reuse the target or claim that it is safe to delete.
+            // The resource owner could not confirm settlement. Do not reuse
+            // the target or claim that it is safe to delete.
             if let Err(mark) = artifact_retention::abandon_warm_target(target) {
                 eprintln!("KDR Cargo target record ({}): {mark}", target.display());
             }
@@ -518,8 +660,8 @@ fn retained(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
-    // This also recovers a managed publication interrupted before the image
-    // became visible. Unrecognized or nonempty directories are never adopted.
+    // A Run generation interrupted during retirement may still have its
+    // record. The retention owner reclaims only a recognized, idle generation.
     artifact_retention::release_generation(&dir)?;
     Ok(None)
 }
@@ -531,8 +673,11 @@ fn binary(
 ) -> io::Result<Image> {
     let kd4 = environment::kd4_root(root);
     // A published executable needs no build, so it does not wait for one.
-    let live = identify(root, &kd4, vendor_config(&kd4)?.as_deref(), &[], None)?.identity;
-    if let Some(found) = retained(state, kind, &live)? {
+    let vendor = vendor_config(&kd4)?;
+    let command = cargo_for(root, &kd4, vendor.as_deref())?;
+    let recipe = cargo_recipe(state, &command)?;
+    let inputs = identify(root, &kd4, vendor.as_deref(), &recipe, &[], None)?;
+    if let Some(found) = retained(state, kind, &inputs.identity)? {
         return Ok(found);
     }
     let _lock = build_lock(&state.join("native-publish.lock"))?;
@@ -563,6 +708,38 @@ fn fresh_outputs(target: &Path, inputs: &Inputs) -> io::Result<()> {
     }
 }
 
+/// The final directory is the commit point. Keep partial files inside the
+/// private Cargo output, where readers and generation sweepers cannot see
+/// them, including if this process is terminated before the rename.
+fn publish_generation(
+    kind: artifact_retention::Generation,
+    dir: &Path,
+    outputs: &Path,
+    mut input: File,
+) -> io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let staging = outputs.join(format!("publish-{}-{nanos}.tmp", std::process::id()));
+    kind.create(&staging)?;
+    let publish = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(staging.join("kdr-native.exe"))?;
+        io::copy(&mut input, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, dir)
+    })();
+    if publish.is_err() {
+        // This invocation just created and validated this private directory.
+        let _ = fs::remove_dir_all(&staging);
+    }
+    publish
+}
+
 /// One build from a snapshot. None when the inputs Cargo reads in place
 /// changed while it ran.
 fn build(
@@ -578,24 +755,21 @@ fn build(
     let prepared: io::Result<_> = (|| {
         let vendor = vendor_config(kd4)?;
         let snapshot = target.join(SNAPSHOT);
-        let inputs = identify(root, kd4, vendor.as_deref(), &[], Some(&snapshot))?;
+        let mut cargo = cargo_for(root, kd4, vendor.as_deref())?;
+        let recipe = cargo_recipe(state, &cargo)?;
+        let inputs = identify(root, kd4, vendor.as_deref(), &recipe, &[], Some(&snapshot))?;
         // Another caller may have published these inputs while this one
         // waited for the lock.
         let found = retained(state, kind, &inputs.identity)?;
         if found.is_none() {
             fresh_outputs(&target, &inputs)?;
         }
-        let cargo = cargo_for(
-            &inputs.package,
-            kd4,
-            vendor.as_deref(),
-            &["build", "--locked", "--bin", "kdr-native"],
-        )?;
-        Ok((inputs, found, cargo))
+        cargo.current_dir(&inputs.package);
+        Ok((inputs, found, cargo, recipe))
     })();
-    let (inputs, cargo) = match prepared {
-        Ok((inputs, None, cargo)) => (inputs, cargo),
-        Ok((_, found, _)) => {
+    let (inputs, cargo, recipe) = match prepared {
+        Ok((inputs, None, cargo, recipe)) => (inputs, cargo, recipe),
+        Ok((_, found, _, _)) => {
             release_target(&target);
             return Ok(found);
         }
@@ -610,29 +784,16 @@ fn build(
         if code != 0 {
             return Err(io::Error::other(BuildFailed(code)));
         }
-        if !inputs.in_place_unchanged() {
+        if !inputs.in_place_unchanged()
+            || cargo_recipe(state, &cargo_for(root, kd4, vendor_config(kd4)?.as_deref())?)?
+                != recipe
+        {
             return Ok(None);
         }
         let _generations = build_lock(&state.join("native-generation.lock"))?;
-        let mut input = File::open(target.join(OUTPUTS).join("debug/kdr-native.exe"))?;
-        kind.create(&dir)?;
-        let staging = dir.join(format!("publish-{}.tmp", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)?;
-        let write = (|| {
-            io::copy(&mut input, &mut file)?;
-            file.flush()?;
-            file.sync_all()
-        })();
-        drop(file);
-        let publish = write.and_then(|()| fs::rename(&staging, &hit));
-        if publish.is_err() {
-            let _ = fs::remove_file(staging);
-            let _ = artifact_retention::release_generation(&dir);
-        }
-        publish?;
+        let outputs = target.join(OUTPUTS);
+        let input = File::open(outputs.join("debug/kdr-native.exe"))?;
+        publish_generation(kind, &dir, &outputs, input)?;
         maintain_generations(state, Some(&dir));
         let lease = artifact_retention::acquire(&hit)?;
         Ok(Some((hit, lease)))
@@ -789,6 +950,44 @@ fn bridged_args() -> io::Result<(Vec<OsString>, usize)> {
     ))
 }
 
+fn benchmark_policy_is_current(root: &Path) -> bool {
+    let source = root.join("scripts/runtime/benchmark_policy.rs");
+    #[cfg(kdr_benchmark_policy)]
+    return fs::read(source)
+        .is_ok_and(|actual| actual == include_bytes!(env!("KDR_BENCHMARK_POLICY_SOURCE")));
+    // Older checkouts still use the other bootstrap commands.
+    #[cfg(not(kdr_benchmark_policy))]
+    return source.try_exists().is_ok_and(|exists| !exists);
+}
+
+fn runtime_verifier_is_current(root: &Path) -> bool {
+    #[cfg(kdr_runtime_verification)]
+    return runtime_verification::sources_current(root);
+    #[cfg(not(kdr_runtime_verification))]
+    return root
+        .join("scripts/runtime/verification/mod.rs")
+        .try_exists()
+        .is_ok_and(|exists| !exists);
+}
+
+fn frontend_ipc_is_current(root: &Path) -> bool {
+    let source = root.join("frontend/scripts/windows_ipc_qualification.rs");
+    #[cfg(kdr_frontend_ipc)]
+    return fs::read(source)
+        .is_ok_and(|actual| actual == include_bytes!(env!("KDR_FRONTEND_IPC_SOURCE")));
+    #[cfg(not(kdr_frontend_ipc))]
+    return source.try_exists().is_ok_and(|exists| !exists);
+}
+
+fn request_census_is_current(root: &Path) -> bool {
+    let source = root.join("scripts/runtime/request_census.rs");
+    #[cfg(kdr_request_census)]
+    return fs::read(source)
+        .is_ok_and(|actual| actual == include_bytes!(env!("KDR_REQUEST_CENSUS_SOURCE")));
+    #[cfg(not(kdr_request_census))]
+    return source.try_exists().is_ok_and(|exists| !exists);
+}
+
 fn bootstrap_is_current(root: &Path) -> bool {
     let files: &[(&str, &[u8])] = &[
         (
@@ -805,6 +1004,10 @@ fn bootstrap_is_current(root: &Path) -> bool {
         fs::read(root.join(NATIVE_BUILD_SOURCE).join(name)).is_ok_and(|actual| actual == *expected)
     }) && fs::read(root.join("scripts/runtime/cases/tracker.rs"))
         .is_ok_and(|actual| actual == include_bytes!(env!("KDR_CASE_TRACKER_SOURCE")))
+        && benchmark_policy_is_current(root)
+        && runtime_verifier_is_current(root)
+        && frontend_ipc_is_current(root)
+        && request_census_is_current(root)
 }
 
 fn main() -> ExitCode {
@@ -812,11 +1015,28 @@ fn main() -> ExitCode {
     if let Some(root) = args.first()
         && !bootstrap_is_current(Path::new(root))
     {
-        return ExitCode::from(253);
+        // Application results below are restricted to u8. This launcher-only
+        // signal means no command began and can be retried without replaying it.
+        std::process::exit(256);
     }
     let result = (|| -> io::Result<i32> {
         match &args[..] {
             [_, check] if check == "--bootstrap-current" => Ok(0),
+            #[cfg(kdr_request_census)]
+            [_, option] if option == "--request-census" => {
+                request_census::command()?;
+                Ok(0)
+            }
+            #[cfg(kdr_benchmark_policy)]
+            [_, option] if option == "--benchmark-policy" => {
+                benchmark_policy::command()?;
+                Ok(0)
+            }
+            #[cfg(kdr_frontend_ipc)]
+            [_, option, router, client] if option == "--frontend-ipc-router" => {
+                frontend_ipc::command(router, client)?;
+                Ok(0)
+            }
             [_, option, action] if option == "--case-tracker" => {
                 let action = action.to_str().ok_or_else(|| io::Error::other("invalid tracker action"))?;
                 case_tracker::command(action).map_err(io::Error::other)?;
@@ -825,6 +1045,10 @@ fn main() -> ExitCode {
             [root, option, action @ ..] if option == "--private-home" => {
                 private_home::command(Path::new(root), action)?;
                 Ok(0)
+            }
+            #[cfg(kdr_runtime_verification)]
+            [root, option] if option == "--verify-runtime" => {
+                runtime_verification::command(Path::new(root))
             }
             [root, option] if option == "--expired-cargo-lanes" => {
                 artifact_retention::report_expired_cargo_lanes(

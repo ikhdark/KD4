@@ -611,6 +611,9 @@ pub async fn run_main(
         // Both executable entry points await run_main on the arg0-owned main
         // thread, not the spawned async supervisor.
         codex_protocol::timing::client_probe::seal_after_normal_drain();
+        if !codex_protocol::timing::observations::drain_after_normal_shutdown(Duration::from_secs(2)) {
+            warn!("runtime observation journal drain was not confirmed");
+        }
     }
     Ok(())
 }
@@ -650,7 +653,7 @@ async fn run_main_owned(
     let codex_home = tokio::task::spawn_blocking(find_codex_home)
         .await
         .map_err(std::io::Error::other)??;
-    codex_protocol::timing::observations::configure_app_server(codex_home.as_path());
+    codex_protocol::timing::observations::configure_process(codex_home.as_path());
     #[cfg(debug_assertions)]
     let stall_capture = if runtime_options.dev_stall_capture {
         if !matches!(&transport, AppServerTransport::Stdio)

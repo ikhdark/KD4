@@ -31,6 +31,7 @@ const MAX_REMOTE_CONTROL_CLIENTS: usize = 4096;
 const REMOTE_CONTROL_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub(crate) const REMOTE_CONTROL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const UNKNOWN_PONG_REPLAY_TTL: Duration = Duration::from_secs(30);
 /// Most unacknowledged data envelopes one stream may have in flight. With one,
 /// every message waited a relay round trip for the previous ACK and a busy
 /// session outran its phone. The window starts at one and widens by one per
@@ -161,7 +162,6 @@ pub(crate) struct ClientTracker {
     // The (client, stream) pair is still the replay key. A legacy unknown
     // heartbeat must not allocate another sequence identity for the same client.
     unknown_legacy_stream_id: StreamId,
-    active_clients_tx: watch::Sender<bool>,
     join_set: JoinSet<(ClientId, StreamId, ConnectionId)>,
     // A physical socket can end after joining a writer but before committing
     // earlier ingress on its route. Retain that retirement with the clients.
@@ -171,6 +171,7 @@ pub(crate) struct ClientTracker {
     data_lane: OutboundLane,
     status_lane: OutboundLane,
     unknown_replay: Arc<tokio::sync::Semaphore>,
+    unknown_expiry: Option<tokio_util::task::AbortOnDropHandle<()>>,
     transport_event_tx: ControlReserveSender<TransportEvent>,
     replay_retired_tx: watch::Sender<()>,
     // Unlike the child below, this is not cancelled by tracker-only shutdown.
@@ -190,7 +191,6 @@ impl ClientTracker {
             clients: HashMap::new(),
             legacy_stream_ids: HashMap::new(),
             unknown_legacy_stream_id: StreamId::new_random(),
-            active_clients_tx: watch::channel(false).0,
             join_set: JoinSet::new(),
             stopped_writers: HashSet::new(),
             cleanup: JoinSet::new(),
@@ -198,6 +198,7 @@ impl ClientTracker {
             data_lane: OutboundLane::new(server_event_tx, super::REPLAY_BYTE_BUDGET),
             status_lane: OutboundLane::new(server_status_tx, super::STATUS_REPLAY_BYTE_BUDGET),
             unknown_replay: Arc::new(tokio::sync::Semaphore::new(1)),
+            unknown_expiry: None,
             transport_event_tx,
             replay_retired_tx,
             transport_shutdown_token: shutdown_token.clone(),
@@ -249,23 +250,6 @@ impl ClientTracker {
         &self.stopped_writers
     }
 
-    pub(super) fn active_clients(&self) -> watch::Receiver<bool> {
-        self.active_clients_tx.subscribe()
-    }
-
-    pub(super) fn has_active_clients(&self) -> bool {
-        !self.clients.is_empty()
-    }
-
-    fn publish_active_clients(&self) {
-        let active = self.has_active_clients();
-        self.active_clients_tx.send_if_modified(|previous| {
-            let changed = *previous != active;
-            *previous = active;
-            changed
-        });
-    }
-
     pub(crate) async fn shutdown(&mut self) {
         self.shutdown_token.cancel();
         self.close_all_clients().await;
@@ -306,7 +290,6 @@ impl ClientTracker {
             self.spawn_connection_closed(key, client.connection_id);
         }
         self.replay_retired_tx.send_replace(());
-        self.publish_active_clients();
     }
 
     // A streamless legacy operation may alias the assigned ID. Explicit
@@ -530,29 +513,7 @@ impl ClientTracker {
                     return Ok(IngressEffect::Ready);
                 }
 
-                // Unknown heartbeats are best effort. Waiting here would prevent the
-                // reader from handling ACKs that free outbound capacity.
-                let Some(cost) = super::status_replay_byte_cost(&client_id, &stream_id) else { return Ok(IngressEffect::Ready) };
-                let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return Ok(IngressEffect::Ready) };
-                let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return Ok(IngressEffect::Ready) };
-                let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return Ok(IngressEffect::Ready) };
-                let _ = self.data_lane.sender.try_send(QueuedServerEnvelope {
-                    event: ServerEvent::Pong {
-                        status: PongStatus::Unknown,
-                    },
-                    prepared: None,
-                    message_observation_id: None,
-                    client_id,
-                    stream_id,
-                    write_complete_tx: None,
-                    delivery_failure: None,
-                    replay_credit: Arc::new(super::ReplayCredit {
-                        _stream: Some(unknown),
-                        _global: slot,
-                        _bytes: bytes,
-                        attempted_frames: std::sync::atomic::AtomicUsize::new(0),
-                    }),
-                });
+                self.send_unknown(client_id, stream_id);
                 Ok(IngressEffect::Ready)
             }
             ClientEvent::ClientClosed => Ok(if self.close_client(&client_key, "peer_closed") {
@@ -560,6 +521,45 @@ impl ClientTracker {
             } else {
                 IngressEffect::Ready
             }),
+            ClientEvent::ReassemblyRejected => {
+                let closed = self.close_client(&client_key, "reassembly_capacity");
+                self.send_unknown(client_id, stream_id);
+                Ok(if closed { IngressEffect::Closing(client_key) } else { IngressEffect::Ready })
+            }
+        }
+    }
+
+    fn send_unknown(&mut self, client_id: ClientId, stream_id: StreamId) {
+        // Unknown heartbeats are best effort. Waiting here would prevent the
+        // reader from handling ACKs that free outbound capacity.
+        let Some(cost) = super::status_replay_byte_cost(&client_id, &stream_id) else { return };
+        let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return };
+        let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return };
+        let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return };
+        let expired = self.shutdown_token.child_token();
+        if self.data_lane.sender.try_send(QueuedServerEnvelope {
+            event: ServerEvent::Pong {
+                status: PongStatus::Unknown,
+            },
+            prepared: None,
+            message_observation_id: None,
+            client_id,
+            stream_id,
+            write_complete_tx: None,
+            delivery_failure: Some(expired.clone()),
+            replay_credit: Arc::new(super::ReplayCredit {
+                _stream: Some(unknown),
+                _global: slot,
+                _bytes: bytes,
+                attempted_frames: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }).is_ok() {
+            let retired = self.replay_retired_tx.clone();
+            self.unknown_expiry = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                tokio::time::sleep(UNKNOWN_PONG_REPLAY_TTL).await;
+                expired.cancel();
+                retired.send_modify(|()| {});
+            })));
         }
     }
 
@@ -592,7 +592,6 @@ impl ClientTracker {
         ));
         client.last_activity_at = Instant::now();
         self.clients.insert(key.clone(), client);
-        self.publish_active_clients();
         if is_legacy {
             self.legacy_stream_ids.insert(client_id, stream_id);
         }
@@ -757,7 +756,6 @@ impl ClientTracker {
         {
             self.legacy_stream_ids.remove(&client_key.0);
         }
-        self.publish_active_clients();
         Some(client)
     }
 

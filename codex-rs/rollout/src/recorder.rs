@@ -147,6 +147,7 @@ pub enum RolloutRecorderParams {
 pub enum DiagnosticOriginSource {
     Unknown,
     Fresh(ThreadId),
+    Captured(DiagnosticOrigin),
     Copied(DiagnosticOrigins),
 }
 
@@ -163,6 +164,8 @@ impl DiagnosticOriginSource {
         match self {
             Self::Unknown => None,
             Self::Fresh(thread_id) => Some(DiagnosticOrigin::new(*thread_id, timestamp)),
+            Self::Captured(origin) if index == 0 => Some(origin.clone()),
+            Self::Captured(_) => None,
             Self::Copied(origins) => origins.get(&index).cloned(),
         }
     }
@@ -1296,7 +1299,17 @@ impl RolloutRecorder {
         origins: &DiagnosticOriginSource,
         offset: usize,
     ) -> std::io::Result<()> {
-        let enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        let mut enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        if matches!(origins, DiagnosticOriginSource::Captured(_))
+            && self.writer_task.pending_bytes.available_permits() < admission_bytes as usize
+        {
+            // No part of this observation has been admitted. Drain the existing
+            // prefix through the same owner and retry admission once; do not
+            // duplicate an observation after an uncertain write.
+            drop(enqueue_guard);
+            self.persist().await?;
+            enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        }
         self.enqueue_sized_items(items.iter().cloned(), admission_bytes, origins, offset, enqueue_guard)
             .await
     }
@@ -1323,7 +1336,15 @@ impl RolloutRecorder {
                 // Capture once, here: this is when the caller produced these
                 // records, and it is the only point that still knows.
                 items: {
-                    let captured_at = OffsetDateTime::now_utc();
+                    let captured_at = match origins {
+                        DiagnosticOriginSource::Captured(origin) => {
+                            let nanos = i128::from(origin.timestamp.timestamp()) * 1_000_000_000
+                                + i128::from(origin.timestamp.timestamp_subsec_nanos());
+                            OffsetDateTime::from_unix_timestamp_nanos(nanos)
+                                .unwrap_or_else(|_| OffsetDateTime::now_utc())
+                        }
+                        _ => OffsetDateTime::now_utc(),
+                    };
                     let origin_timestamp = chrono::DateTime::from_timestamp_millis(
                         captured_at.unix_timestamp() * 1_000 + i64::from(captured_at.millisecond()),
                     );

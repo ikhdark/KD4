@@ -1,10 +1,10 @@
 use super::RemoteControlServiceDeferred;
 use super::diagnostic_remote_control_url;
-use super::pairing_unavailable_error;
 use super::protocol::RemoteControlPairingStatusRequest;
 use super::protocol::RemoteControlTarget;
 use super::protocol::StartRemoteControlPairingRequest;
 use super::protocol::StartRemoteControlPairingResponse;
+use super::server_api::RemoteControlDeadline;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
@@ -57,11 +57,71 @@ pub(super) fn is_missing_remote_app_server(error: &io::Error) -> bool {
 
 // A generic routing 404 is not evidence that the selected server was removed.
 pub(super) fn response_reports_missing_remote_app_server(status: StatusCode, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct MissingServerResponse {
+        detail: String,
+    }
+
     status == StatusCode::NOT_FOUND
-        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
-            value.get("detail").and_then(serde_json::Value::as_str)
-                == Some(REMOTE_APP_SERVER_NOT_FOUND_DETAIL)
-        })
+        && body.len() <= REMOTE_CONTROL_RESPONSE_READ_MAX_BYTES
+        && body
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            == Some(b'{')
+        && serde_json::from_slice::<MissingServerResponse>(body)
+            .is_ok_and(|response| response.detail == REMOTE_APP_SERVER_NOT_FOUND_DETAIL)
+}
+
+#[derive(Debug)]
+enum PairingCredentialError {
+    Unavailable,
+    Rejected(String),
+}
+
+impl fmt::Display for PairingCredentialError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => formatter
+                .write_str("remote control pairing is unavailable until enrollment completes"),
+            Self::Rejected(diagnostic) => formatter.write_str(diagnostic),
+        }
+    }
+}
+
+impl std::error::Error for PairingCredentialError {}
+
+pub(super) fn pairing_error_requires_server_token_refresh(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<PairingCredentialError>())
+}
+
+pub(super) fn pairing_error_rejected_server_token(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<PairingCredentialError>()),
+        Some(PairingCredentialError::Rejected(_))
+    )
+}
+
+#[derive(Debug)]
+pub(super) struct ExpiredPairingCode;
+
+impl fmt::Display for ExpiredPairingCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("remote control pairing code expired before it could be returned")
+    }
+}
+
+impl std::error::Error for ExpiredPairingCode {}
+
+pub(super) fn ensure_pairing_code_unexpired(expires_at: i64) -> io::Result<()> {
+    if expires_at <= OffsetDateTime::now_utc().unix_timestamp() {
+        return Err(io::Error::new(ErrorKind::TimedOut, ExpiredPairingCode));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +133,7 @@ pub(super) struct RemoteControlEnrollment {
     pub(super) server_name: String,
     pub(super) remote_control_token: Option<String>,
     pub(super) expires_at: Option<OffsetDateTime>,
-    pub(super) next_refresh_at: Option<OffsetDateTime>,
+    pub(super) next_refresh_at: Option<RemoteControlDeadline>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,15 +167,7 @@ impl RemoteControlEnrollment {
         request_state: &super::RemoteControlEnrollmentState,
         request: StartRemoteControlPairingRequest,
     ) -> io::Result<RemoteControlPairingStartResponse> {
-        if self.server_token_refresh_requirement()
-            == RemoteControlServerTokenRefreshRequirement::Required
-        {
-            return Err(pairing_unavailable_error());
-        }
-        let remote_control_token = self
-            .remote_control_token
-            .as_deref()
-            .ok_or_else(pairing_unavailable_error)?;
+        let remote_control_token = self.pairing_server_token()?;
 
         request_state.admit_request()?;
         let response = client
@@ -135,7 +187,7 @@ impl RemoteControlEnrollment {
         let headers = response.headers().clone();
         let status = response.status();
         let retry_at = request_state.record_retry_after(status, &headers);
-        let body = read_remote_control_response_body_for_status(response)
+        let body = read_remote_control_enrollment_response_body(response)
             .await
             .map_err(|err| {
                 io::Error::other(format!(
@@ -201,6 +253,7 @@ impl RemoteControlEnrollment {
                 )
             })?
             .unix_timestamp();
+        ensure_pairing_code_unexpired(expires_at)?;
 
         Ok(RemoteControlPairingStartResponse {
             pairing_code,
@@ -217,15 +270,7 @@ impl RemoteControlEnrollment {
         request_state: &super::RemoteControlEnrollmentState,
         request: RemoteControlPairingStatusRequest,
     ) -> io::Result<RemoteControlPairingStatusResponse> {
-        if self.server_token_refresh_requirement()
-            == RemoteControlServerTokenRefreshRequirement::Required
-        {
-            return Err(pairing_unavailable_error());
-        }
-        let remote_control_token = self
-            .remote_control_token
-            .as_deref()
-            .ok_or_else(pairing_unavailable_error)?;
+        let remote_control_token = self.pairing_server_token()?;
 
         request_state.admit_request()?;
         let response = client
@@ -245,7 +290,7 @@ impl RemoteControlEnrollment {
         let headers = response.headers().clone();
         let status = response.status();
         let retry_at = request_state.record_retry_after(status, &headers);
-        let body = read_remote_control_response_body_for_status(response)
+        let body = read_remote_control_enrollment_response_body(response)
             .await
             .map_err(|err| {
                 io::Error::other(format!(
@@ -287,6 +332,19 @@ impl RemoteControlEnrollment {
         Ok(response)
     }
 
+    fn pairing_server_token(&self) -> io::Result<&str> {
+        if self.server_token_refresh_requirement()
+            != RemoteControlServerTokenRefreshRequirement::Required
+            && let Some(token) = self.remote_control_token.as_deref()
+        {
+            return Ok(token);
+        }
+        Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            PairingCredentialError::Unavailable,
+        ))
+    }
+
     pub(super) fn server_token_refresh_requirement(
         &self,
     ) -> RemoteControlServerTokenRefreshRequirement {
@@ -319,7 +377,9 @@ impl RemoteControlEnrollment {
         if expires_at > now + time::Duration::seconds(REMOTE_CONTROL_SERVER_TOKEN_REFRESH_SKEW_SECS)
             || self
                 .next_refresh_at
-                .is_some_and(|next_refresh_at| next_refresh_at > now)
+                .is_some_and(|deadline| {
+                    !deadline.remaining_at(now, tokio::time::Instant::now()).is_zero()
+                })
         {
             return RemoteControlServerTokenRefreshRequirement::NotNeeded;
         }
@@ -343,6 +403,8 @@ fn pairing_http_error(
         RemoteControlServiceDeferred::from_response(retry_at, diagnostic)
     } else if response_reports_missing_remote_app_server(status, body) {
         MissingRemoteAppServer::io_error(diagnostic)
+    } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        io::Error::new(error_kind, PairingCredentialError::Rejected(diagnostic))
     } else {
         io::Error::new(error_kind, diagnostic)
     }
@@ -481,8 +543,19 @@ pub(super) async fn update_persisted_remote_control_enrollment(
     }
 }
 
-// Error headers determine recovery. Diagnostics must neither delay it for the
-// request's entire budget nor replace its status with an unrelated body error.
+// Enrollment and pairing consume the full bounded body to distinguish a
+// deleted server from a generic 404. These requests have a total HTTP timeout,
+// including the body; a read error must leave the original 404 unclassified.
+pub(super) async fn read_remote_control_enrollment_response_body(
+    response: codex_http_client::HttpResponse,
+) -> io::Result<Vec<u8>> {
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(read_remote_control_response_body(response).await.unwrap_or_default());
+    }
+    read_remote_control_response_body_for_status(response).await
+}
+
+// For other statuses, body reads are best-effort diagnostics, not recovery input.
 pub(super) async fn read_remote_control_response_body_for_status(
     mut response: codex_http_client::HttpResponse,
 ) -> io::Result<Vec<u8>> {
@@ -491,7 +564,7 @@ pub(super) async fn read_remote_control_response_body_for_status(
     }
     let diagnostics = async {
         let mut body = Vec::new();
-        // A partial body is neither a reliable diagnostic nor a service discriminator.
+        // Only report the size of a complete diagnostic body.
         while let Some(chunk) = response.chunk().await.ok()? {
             if chunk.len() > REMOTE_CONTROL_RESPONSE_BODY_MAX_BYTES - body.len() {
                 return None;

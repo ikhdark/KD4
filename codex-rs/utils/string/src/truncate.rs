@@ -1,11 +1,25 @@
 //! Utilities for truncating large chunks of output while preserving a prefix
 //! and suffix on UTF-8 boundaries.
 
+use std::fmt::Write as _;
+
 const APPROX_BYTES_PER_TOKEN: usize = 4;
+const TOKEN_MARKER_PREFIX: &str = "…approximately ";
+const TOKEN_MARKER_SUFFIX: &str = " tokens truncated…";
 
 /// Retain at most `max_bytes` bytes of source content, plus a character-count marker.
 pub fn truncate_middle_chars(s: &str, max_bytes: usize) -> String {
-    truncate_with_byte_estimate(s, max_bytes, /*use_tokens*/ false)
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    if max_bytes == 0 {
+        return format_char_truncation_marker(s.chars().count());
+    }
+    let (left_budget, right_budget) = split_budget(max_bytes);
+    let (left, right) = split_boundaries(s, left_budget, right_budget);
+    let removed_chars = s[left.len()..s.len() - right.len()].chars().count();
+    let marker = format_char_truncation_marker(removed_chars);
+    assemble_truncated_output(left, right, &marker)
 }
 
 /// Apply the same byte budget and character-count marker to borrowed parts,
@@ -48,7 +62,7 @@ pub fn truncate_middle_chars_from_parts(parts: &[&str], max_bytes: usize) -> Str
     let removed_chars = parts.iter().map(|part| part.chars().count()).sum::<usize>()
         - prefix.chars().count()
         - suffix.chars().count();
-    let marker = format_truncation_marker(false, removed_chars as u64);
+    let marker = format_char_truncation_marker(removed_chars);
     assemble_truncated_output(&prefix, &suffix, &marker)
 }
 
@@ -73,10 +87,7 @@ pub fn truncate_middle_with_token_budget(s: &str, max_tokens: usize) -> (String,
     // The marker's cost does not scale with retained content, so reserve it
     // before sizing the retained ends from the input's average density. A count
     // derived from the whole input bounds the marker actually emitted.
-    let marker_tokens = approx_token_count(&format_truncation_marker(
-        /*use_tokens*/ true,
-        approx_tokens_from_byte_count(s.len()),
-    ));
+    let marker_tokens = token_byte_estimate(token_marker_len(total_tokens));
     let content_tokens = max_tokens.saturating_sub(marker_tokens);
     // Scale by the retained ends' observed density, which can differ from the
     // input average in either direction.
@@ -85,10 +96,10 @@ pub fn truncate_middle_with_token_budget(s: &str, max_tokens: usize) -> (String,
     };
     let mut content_bytes = (s.len().saturating_mul(content_tokens) / total_token_count)
         .min(approx_bytes_for_tokens(content_tokens));
-    let mut underfilled: Option<(usize, String)> = None;
+    let mut underfilled: Option<(usize, TokenTruncation<'_>)> = None;
     for attempt in 0usize.. {
-        let truncated = truncate_with_byte_estimate(s, content_bytes, /*use_tokens*/ true);
-        let tokens = approx_token_count(&truncated);
+        let truncated = TokenTruncation::new(s, content_bytes);
+        let tokens = token_byte_estimate(truncated.output_len());
         if tokens <= max_tokens {
             // Ends sparser than the average leave budget unused. Retry once from
             // the rescaled size, keeping this fit in case the retry retains less.
@@ -99,8 +110,10 @@ pub fn truncate_middle_with_token_budget(s: &str, max_tokens: usize) -> (String,
                 continue;
             }
             return match underfilled {
-                Some((fit_bytes, fit)) if fit_bytes >= content_bytes => (fit, Some(total_tokens)),
-                _ => (truncated, Some(total_tokens)),
+                Some((fit_bytes, fit)) if fit_bytes >= content_bytes => {
+                    (fit.render(), Some(total_tokens))
+                }
+                _ => (truncated.render(), Some(total_tokens)),
             };
         }
         if content_bytes == 0 {
@@ -116,48 +129,44 @@ pub fn truncate_middle_with_token_budget(s: &str, max_tokens: usize) -> (String,
         };
         content_bytes = rescale(content_bytes, tokens).min(content_bytes - minimum_step);
     }
-    let fit = underfilled.map_or_else(String::new, |(_, fit)| fit);
+    let fit = underfilled.map_or_else(String::new, |(_, fit)| fit.render());
     (fit, Some(total_tokens))
 }
 
-fn truncate_with_byte_estimate(s: &str, max_bytes: usize, use_tokens: bool) -> String {
-    if s.is_empty() {
-        return String::new();
+struct TokenTruncation<'a> {
+    left: &'a str,
+    right: &'a str,
+    removed_tokens: u64,
+}
+
+impl<'a> TokenTruncation<'a> {
+    fn new(s: &'a str, max_bytes: usize) -> Self {
+        let (left_budget, right_budget) = split_budget(max_bytes);
+        let (left, right) = split_boundaries(s, left_budget, right_budget);
+        let removed_tokens = approx_tokens_from_byte_count(s.len() - left.len() - right.len());
+        Self {
+            left,
+            right,
+            removed_tokens,
+        }
     }
 
-    if max_bytes == 0 {
-        return format_truncation_marker(
-            use_tokens,
-            removed_units(
-                use_tokens,
-                s.len(),
-                if use_tokens { 0 } else { s.chars().count() },
-            ),
-        );
+    fn output_len(&self) -> usize {
+        self.left.len() + token_marker_len(self.removed_tokens) + self.right.len()
     }
 
-    if s.len() <= max_bytes {
-        return s.to_string();
+    fn render(self) -> String {
+        let mut output = String::with_capacity(self.output_len() + 1);
+        output.push_str(self.left);
+        let removed_tokens = self.removed_tokens;
+        write!(
+            output,
+            "{TOKEN_MARKER_PREFIX}{removed_tokens}{TOKEN_MARKER_SUFFIX}"
+        )
+        .expect("writing to a String cannot fail");
+        output.push_str(self.right);
+        output
     }
-
-    let total_bytes = s.len();
-    let (left_budget, right_budget) = split_budget(max_bytes);
-    let (left, right) = split_boundaries(s, left_budget, right_budget);
-    let removed_chars = if use_tokens {
-        0
-    } else {
-        s[left.len()..s.len() - right.len()].chars().count()
-    };
-    let marker = format_truncation_marker(
-        use_tokens,
-        removed_units(
-            use_tokens,
-            total_bytes - left.len() - right.len(),
-            removed_chars,
-        ),
-    );
-
-    assemble_truncated_output(left, right, &marker)
 }
 
 /// Estimate tokens as UTF-8 bytes divided by four, rounded up.
@@ -248,20 +257,13 @@ fn split_budget(budget: usize) -> (usize, usize) {
     (left, budget - left)
 }
 
-fn format_truncation_marker(use_tokens: bool, removed_count: u64) -> String {
-    if use_tokens {
-        format!("…approximately {removed_count} tokens truncated…")
-    } else {
-        format!("…{removed_count} chars truncated…")
-    }
+fn token_marker_len(removed_tokens: u64) -> usize {
+    let digits = removed_tokens.checked_ilog10().unwrap_or(0) as usize + 1;
+    TOKEN_MARKER_PREFIX.len() + digits + TOKEN_MARKER_SUFFIX.len()
 }
 
-fn removed_units(use_tokens: bool, removed_bytes: usize, removed_chars: usize) -> u64 {
-    if use_tokens {
-        approx_tokens_from_byte_count(removed_bytes)
-    } else {
-        u64::try_from(removed_chars).unwrap_or(u64::MAX)
-    }
+fn format_char_truncation_marker(removed_chars: usize) -> String {
+    format!("…{removed_chars} chars truncated…")
 }
 
 fn assemble_truncated_output(prefix: &str, suffix: &str, marker: &str) -> String {

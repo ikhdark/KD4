@@ -28,6 +28,7 @@ use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
+use codex_protocol::protocol::ReasoningGenerationItem;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnContextItem;
@@ -44,6 +45,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Write;
@@ -71,6 +73,7 @@ pub struct PreparedHistoryPolicy {
 /// (`CONTEXT_PRESSURE_KEPT_GENERATIONS`). Failed-summary retirement keeps fewer
 /// outputs inline but writes the same checkpoint, so it keeps this window too.
 const PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS: usize = 3;
+const MAX_REASONING_RECEIPTS_PER_CHECKPOINT: usize = 128;
 
 #[derive(Debug)]
 struct PreparedPromptItemsAppend {
@@ -192,6 +195,14 @@ pub struct SamplingReplaySnapshot {
 pub struct PreparedPromptInput {
     projection: PreparedHistoryProjection,
     replay_snapshot: SamplingReplaySnapshot,
+    history_extent: SamplingHistoryExtent,
+}
+
+/// Canonical history position at sampling preparation, before projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplingHistoryExtent {
+    history_version: u64,
+    item_count: usize,
 }
 
 // Cache the prepared projection without pinning the canonical transcript or ledger.
@@ -210,6 +221,10 @@ struct PreparedHistoryProjection {
 }
 
 impl PreparedPromptInput {
+    pub fn history_extent(&self) -> SamplingHistoryExtent {
+        self.history_extent
+    }
+
     pub fn sampling_replay_snapshot(&self) -> SamplingReplaySnapshot {
         self.replay_snapshot.clone()
     }
@@ -502,9 +517,11 @@ pub struct ContextManager {
     /// bytes are retained by this cache.
     tool_result_token_counts: Arc<StdMutex<HashMap<usize, u64>>>,
     token_info: Option<TokenUsageInfo>,
-    /// A history replacement invalidates the server's active-context count, not
-    /// the usage receipts or cumulative billing totals.
-    server_context_invalidated: bool,
+    /// Provider overflow is stronger evidence than a local projected count.
+    forced_context_floor: Option<i64>,
+    /// End of the canonical prefix acknowledged by the last live receipt.
+    /// History replacement and legacy restore leave this position unknown.
+    acknowledged_model_end: Option<usize>,
     /// Reference context snapshot used for diffing and producing model-visible
     /// settings update items.
     ///
@@ -518,6 +535,8 @@ pub struct ContextManager {
     realized_context_baseline: RealizedContextBaseline,
     /// World state most recently appended to model-visible history.
     world_state_baseline: Option<Arc<WorldStateSnapshot>>,
+    /// Ranges admitted from completed model streams in this canonical history.
+    completed_reasoning_generations: Arc<VecDeque<ReasoningGenerationItem>>,
     /// When `pressure_reasoning_retirement` is enabled, sampling prompts leave out
     /// reasoning older than the generations the latest context-pressure
     /// retirement kept. Stored history keeps every item.
@@ -541,9 +560,11 @@ impl ContextManager {
             token_info: TokenUsageInfo::new_or_append(
                 &None, &None, /*model_context_window*/ None,
             ),
-            server_context_invalidated: false,
+            forced_context_floor: None,
+            acknowledged_model_end: None,
             realized_context_baseline: RealizedContextBaseline::Unknown,
             world_state_baseline: None,
+            completed_reasoning_generations: Arc::default(),
             pressure_reasoning_retirement: false,
         }
     }
@@ -553,7 +574,11 @@ impl ContextManager {
     }
 
     pub fn token_info(&self) -> Option<TokenUsageInfo> {
-        self.token_info.clone()
+        let mut info = self.token_info.clone()?;
+        if let Some(floor) = self.forced_context_floor {
+            info.estimated_context_tokens = Some(info.context_tokens().max(floor));
+        }
+        Some(info)
     }
 
     pub fn set_token_info(&mut self, info: Option<TokenUsageInfo>) {
@@ -615,12 +640,25 @@ impl ContextManager {
     }
 
     pub fn set_token_usage_full(&mut self, context_window: i64) {
+        let context_window = self.forced_context_floor.unwrap_or(0).max(context_window);
+        self.forced_context_floor = Some(context_window);
         match &mut self.token_info {
             Some(info) => info.fill_to_context_window(context_window),
             None => {
                 self.token_info = Some(TokenUsageInfo::full_context_window(context_window));
             }
         }
+    }
+
+    /// Apply a measured retirement reduction without erasing independent usage receipts.
+    pub fn discount_retired_context_tokens(&mut self, retired_tokens: i64) {
+        let Some(mut info) = self.token_info() else {
+            return;
+        };
+        let reduce = |tokens: i64| tokens.saturating_sub(retired_tokens.max(0)).max(0);
+        self.forced_context_floor = self.forced_context_floor.map(reduce);
+        info.estimated_context_tokens = Some(reduce(info.context_tokens()));
+        self.token_info = Some(info);
     }
 
     /// `items` is ordered from oldest to newest.
@@ -737,7 +775,6 @@ impl ContextManager {
         self.advance_item_token_estimates_for_append(
             previous_revision,
             preserved_policy,
-            append_start,
         );
     }
 
@@ -777,12 +814,14 @@ impl ContextManager {
         stable_context_target: StableContextTarget,
     ) -> PreparedPromptInput {
         // Consumption/failure state can advance without changing prompt bytes.
+        let history_extent = self.sampling_history_extent();
         let replay_snapshot = self.sampling_replay_snapshot();
         let policy = self.prepared_history_policy(input_modalities, stable_context_target);
         let projection = self.prepare_history_projection(policy);
         PreparedPromptInput {
             projection,
             replay_snapshot,
+            history_extent,
         }
     }
 
@@ -818,23 +857,22 @@ impl ContextManager {
         if let Some(metrics) = codex_otel::global() {
             let _ = metrics.counter("codex.history.prepared_cache", 1, &[("result", "miss")]);
         }
+        if policy.pressure_reasoning_retirement {
+            // Check each proof against canonical positions before normalizing
+            // or editing the sampling-only array. Legacy checkpoints have no
+            // proof and never cause speculative reasoning eviction.
+            let retired = retired_reasoning_indices(&self.items);
+            if !retired.is_empty() {
+                let mut index = 0;
+                Arc::make_mut(&mut self.items).retain(|_| {
+                    let keep = !retired.contains(&index);
+                    index += 1;
+                    keep
+                });
+            }
+        }
         if stable_context_target != StableContextTarget::Sampling {
             evict_resolved_reasoning(Arc::make_mut(&mut self.items));
-        }
-        if policy.pressure_reasoning_retirement
-            && let Some(boundary) = pressure_retired_reasoning_boundary(&self.items)
-        {
-            // The latest context-pressure retirement already rewrote this
-            // prompt's prefix; reasoning from the generations it retired goes
-            // with it. Their calls and outputs stay. Projection only: the
-            // boundary moves only with a new retirement checkpoint, which
-            // already ends prepared-history appends, so prefixes stay stable.
-            let mut index = 0;
-            Arc::make_mut(&mut self.items).retain(|item| {
-                let keep = index >= boundary || !matches!(item, ResponseItem::Reasoning { .. });
-                index += 1;
-                keep
-            });
         }
         // Provider-held assistant calls and their outputs must remain verbatim
         // until an explicit reset. Compact plan history only for reset prompts.
@@ -1209,6 +1247,108 @@ impl ContextManager {
     /// Identity of destructive history changes, independent of append-only growth.
     pub fn history_version(&self) -> u64 {
         self.history_version
+    }
+
+    /// Whether a prepared retirement still describes this live history and ledger.
+    pub fn matches_retirement_source(&self, source: &Self) -> bool {
+        self.history_version == source.history_version
+            && self.projection_revision == source.projection_revision
+            && self.pressure_reasoning_retirement == source.pressure_reasoning_retirement
+            && Arc::ptr_eq(&self.items, &source.items)
+            && Arc::ptr_eq(&self.tool_history, &source.tool_history)
+            && Arc::ptr_eq(&self.completed_reasoning_generations, &source.completed_reasoning_generations)
+            && self.token_info == source.token_info
+            && self.acknowledged_model_end == source.acknowledged_model_end
+            && self.forced_context_floor == source.forced_context_floor
+    }
+
+    /// Prepare evidence only after all required output items have committed.
+    /// A stale extent cannot bind provider reasoning across a history rewrite.
+    pub fn completed_reasoning_generation(
+        &self,
+        generation: &ModelGenerationId,
+        sent: SamplingHistoryExtent,
+    ) -> Option<ReasoningGenerationItem> {
+        if sent.history_version != self.history_version {
+            return None;
+        }
+        let record = ReasoningGenerationItem {
+            turn_id: generation.turn_id.clone(),
+            generation: generation.ordinal,
+            start: sent.item_count,
+            end: self.items.len(),
+            reasoning_sha256: reasoning_span_digest(&self.items, sent.item_count, self.items.len())?,
+        };
+        self.can_add_reasoning_generation(&record).then_some(record)
+    }
+
+    fn can_add_reasoning_generation(&self, record: &ReasoningGenerationItem) -> bool {
+        let generations = &self.completed_reasoning_generations;
+        !record.turn_id.is_empty()
+            && generations.back().is_none_or(|last| record.start >= last.end)
+            && !generations.iter().rev().take_while(|last| last.turn_id == record.turn_id)
+                .any(|last| last.generation >= record.generation)
+    }
+
+    pub fn note_reasoning_generation(&mut self, record: ReasoningGenerationItem) -> bool {
+        if !self.can_add_reasoning_generation(&record)
+            || reasoning_span_digest(&self.items, record.start, record.end).as_deref()
+                != Some(record.reasoning_sha256.as_str())
+        {
+            return false;
+        }
+        let generations = Arc::make_mut(&mut self.completed_reasoning_generations);
+        generations.push_back(record);
+        // Empty spans still count toward the working set, but do not need to
+        // survive after they age out of it. Nonempty spans are bounded by history.
+        let old = generations.len().saturating_sub(PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS);
+        if old > 0 && let Some(index) = generations.iter().take(old).position(|entry| entry.start == entry.end) {
+            generations.remove(index);
+        }
+        true
+    }
+
+    pub fn reasoning_generations(&self) -> Vec<ReasoningGenerationItem> {
+        self.completed_reasoning_generations.iter().cloned().collect()
+    }
+
+    /// Add position- and content-bound retirement receipts to the existing
+    /// checkpoint evidence. Do not emit new receipts for unqualified history.
+    pub fn reasoning_retirement_evidence(&self, mut lifecycle: serde_json::Value) -> serde_json::Value {
+        if !self.pressure_reasoning_retirement {
+            return lifecycle;
+        }
+        let eligible = self.completed_reasoning_generations.len()
+            .saturating_sub(PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS);
+        if eligible == 0 {
+            return lifecycle;
+        }
+        let already_retired = retired_reasoning_indices(&self.items);
+        let receipts = self.completed_reasoning_generations.iter().take(eligible)
+            .flat_map(|entry| entry.start..entry.end)
+            .filter(|index| !already_retired.contains(index))
+            .filter_map(|index| {
+                let fingerprint = reasoning_fingerprint(self.items.get(index)?)?;
+                Some((index, fingerprint))
+            })
+            .take(MAX_REASONING_RECEIPTS_PER_CHECKPOINT)
+            .collect::<Vec<_>>();
+        if !receipts.is_empty() {
+            if lifecycle.is_null() {
+                lifecycle = serde_json::Value::Object(Default::default());
+            }
+            if let Some(lifecycle) = lifecycle.as_object_mut() {
+                lifecycle.insert("retired_reasoning".into(), serde_json::json!(receipts));
+            }
+        }
+        lifecycle
+    }
+
+    pub fn sampling_history_extent(&self) -> SamplingHistoryExtent {
+        SamplingHistoryExtent {
+            history_version: self.history_version,
+            item_count: self.items.len(),
+        }
     }
 
     pub fn raw_items(&self) -> &[ResponseItem] {
@@ -1604,9 +1744,10 @@ impl ContextManager {
         items.retain(is_api_message);
         Arc::make_mut(&mut self.tool_history).retain_for_history(&items);
         self.items = Arc::new(items);
-        // Initial reconstruction may still seed its first persisted receipt.
-        // An existing receipt describes the input before this replacement.
-        self.server_context_invalidated = self.token_info.is_some();
+        // Existing receipts describe the input before this replacement.
+        self.forced_context_floor = None;
+        self.acknowledged_model_end = None;
+        self.completed_reasoning_generations = Arc::default();
         self.history_version = self.history_version.saturating_add(1);
         self.invalidate_prepared_history();
         self.world_state_baseline = None;
@@ -1650,31 +1791,58 @@ impl ContextManager {
         cut_idx =
             self.trim_pre_turn_context_updates(&snapshot, first_instruction_turn_idx, cut_idx);
 
+        let surviving_generations = self.reasoning_generations();
         self.replace(snapshot[..cut_idx].to_vec());
+        for generation in surviving_generations {
+            self.note_reasoning_generation(generation);
+        }
     }
 
     pub fn update_token_info(
         &mut self,
         usage: &TokenUsage,
         model_context_window: Option<i64>,
+        sent_history: Option<SamplingHistoryExtent>,
     ) {
         self.token_info = TokenUsageInfo::new_or_append(
             &self.token_info,
             &Some(usage.clone()),
             model_context_window,
         );
-        self.server_context_invalidated = false;
+        self.acknowledged_model_end = None;
+        if usage.known_total().is_some() {
+            self.forced_context_floor = None;
+            self.acknowledged_model_end =
+                sent_history.and_then(|sent| self.acknowledged_sampling_end(sent));
+        }
+    }
+
+    fn acknowledged_sampling_end(&self, sent: SamplingHistoryExtent) -> Option<usize> {
+        if sent.history_version != self.history_version {
+            return None;
+        }
+        let appended = self.items.get(sent.item_count..)?;
+        let response_end = appended
+            .iter()
+            .take_while(|item| is_model_generated_item(item))
+            .count();
+        // If locally injected items interleave with the response, no single
+        // prefix describes the receipt. Use the complete local projection.
+        if appended[response_end..].iter().any(is_model_generated_item) {
+            return None;
+        }
+        Some(sent.item_count + response_end)
     }
 
     // These are local items added after the most recent model-emitted item.
     // They are not reflected in `last_token_usage.total_tokens`.
     fn items_after_last_model_generated_item(&self) -> &[ResponseItem] {
-        let start = self
-            .items
-            .iter()
-            .rposition(is_model_generated_item)
-            .map_or(self.items.len(), |index| index.saturating_add(1));
+        let start = self.last_model_generated_end().unwrap_or(self.items.len());
         &self.items[start..]
+    }
+
+    fn last_model_generated_end(&self) -> Option<usize> {
+        self.items.iter().rposition(is_model_generated_item).map(|index| index + 1)
     }
 
     /// Returns the active model-visible context estimate. Resolved reasoning is
@@ -1695,8 +1863,7 @@ impl ContextManager {
         base_instructions: &BaseInstructions,
         input_modalities: &[InputModality],
     ) -> i64 {
-        let items_after_last_model_generated = self.items_after_last_model_generated_item();
-        if self.requires_local_context_estimate() {
+        if self.forced_context_floor.is_some() || self.requires_local_context_estimate() {
             // Server usage is stale across an instruction boundary, so estimate
             // the whole history that sampling will actually send.
             return self
@@ -1704,7 +1871,8 @@ impl ContextManager {
                     input_modalities,
                     base_instructions,
                 )
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(self.forced_context_floor.unwrap_or(0));
         }
 
         let last_tokens = self
@@ -1712,34 +1880,24 @@ impl ContextManager {
             .as_ref()
             .map(TokenUsageInfo::context_tokens)
             .unwrap_or(0);
-        let tail_start = self.items.len() - items_after_last_model_generated.len();
-        let items_after_last_model_generated_tokens = self
+        let tail_start = self.acknowledged_model_end.unwrap_or(self.items.len());
+        let unacknowledged_tokens = self
             .estimate_indexed_items_token_count_cached(
-                items_after_last_model_generated
+                self.items[tail_start..]
                     .iter()
                     .enumerate()
                     .map(|(index, item)| (tail_start + index, item)),
                 ItemTokenEstimateProjection::Raw,
             );
-        last_tokens.saturating_add(items_after_last_model_generated_tokens)
+        last_tokens.saturating_add(unacknowledged_tokens)
     }
 
     fn requires_local_context_estimate(&self) -> bool {
-        if self.server_context_invalidated {
+        let Some(tail_start) = self.acknowledged_model_end else {
             return true;
-        }
-        let local_tail_contains_instruction_boundary = self
-            .items
-            .iter()
-            .rposition(is_model_generated_item)
-            .map_or_else(
-                || self.items.iter().any(is_user_turn_boundary),
-                |last_model_generated| {
-                    self.items[last_model_generated.saturating_add(1)..]
-                        .iter()
-                        .any(is_user_turn_boundary)
-                },
-            );
+        };
+        let local_tail_contains_instruction_boundary =
+            self.items[tail_start..].iter().any(is_user_turn_boundary);
         local_tail_contains_instruction_boundary
             || self
                 .token_info
@@ -1765,8 +1923,8 @@ impl ContextManager {
             base_instructions,
             projection,
         );
-        let active = if self.requires_local_context_estimate() {
-            committed.unwrap_or(0)
+        let active = if self.forced_context_floor.is_some() || self.requires_local_context_estimate() {
+            committed.unwrap_or(0).max(self.forced_context_floor.unwrap_or(0))
         } else {
             self.get_total_token_usage_for_modalities(base_instructions, input_modalities)
         };
@@ -2149,12 +2307,8 @@ impl ContextManager {
         &self,
         previous_revision: u64,
         preserved_policy: Option<PreparedHistoryPolicy>,
-        append_start: usize,
     ) {
-        let new_raw_tail = self.items[append_start..]
-            .iter()
-            .rposition(is_model_generated_item)
-            .map(|index| append_start + index + 1);
+        let raw_tail_start = self.acknowledged_model_end;
         let mut estimates = self
             .item_token_estimates
             .lock()
@@ -2167,9 +2321,8 @@ impl ContextManager {
                 continue;
             }
             if namespace.projection_kind == 0 {
-                // Raw positions survive every append. Discard entries outside
-                // the raw tail when its last-model-item boundary advances.
-                if let Some(tail_start) = new_raw_tail {
+                // Only an accepted live receipt can advance the acknowledged tail.
+                if let Some(tail_start) = raw_tail_start {
                     item_estimates.retain(|index, _| *index >= tail_start);
                 }
             } else if !preserved_policy.is_some_and(|policy| {
@@ -2727,7 +2880,10 @@ fn parse_base64_image_data_url<'a>(
     checkpoint: &impl Fn() -> serde_json::Result<()>,
 ) -> serde_json::Result<Option<&'a str>> {
     let Some(data) = url.get("data:".len()..) else { return Ok(None) };
-    if !url.as_bytes()[.."data:".len()].eq_ignore_ascii_case(b"data:") {
+    if !url.as_bytes()[.."data:".len()].eq_ignore_ascii_case(b"data:")
+        || !data.as_bytes().get(.."image/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"image/"))
+    {
         return Ok(None);
     }
     let mut mime_end = None;
@@ -2760,6 +2916,23 @@ fn estimate_original_image_bytes(
     image_url: &str,
     checkpoint: &impl Fn() -> serde_json::Result<()>,
 ) -> serde_json::Result<Option<i64>> {
+    checkpoint()?;
+    let payload = match parse_base64_image_data_url(image_url, checkpoint)? {
+        Some(payload) => payload,
+        None => {
+            tracing::trace!(target: "codex_core::context_manager::history", "skipping original-detail estimate for non-base64 image data URL");
+            return Ok(None);
+        }
+    };
+    let max_encoded_len = MAX_PROMPT_IMAGE_SOURCE_BYTES
+        .saturating_add(2)
+        .saturating_div(3)
+        .saturating_mul(4);
+    if payload.len() > max_encoded_len {
+        tracing::trace!(target: "codex_core::context_manager::history",
+            payload_bytes = payload.len(), "skipping oversized original-detail image estimate");
+        return Ok(None);
+    }
     let mut hasher = Sha256::new();
     for chunk in image_url.as_bytes().chunks(IMAGE_MEASUREMENT_CHUNK_BYTES) {
         checkpoint()?;
@@ -2770,22 +2943,6 @@ fn estimate_original_image_bytes(
         return Ok(estimate);
     }
     let estimate = (|| {
-        let payload = match parse_base64_image_data_url(image_url, checkpoint)? {
-            Some(payload) => payload,
-            None => {
-                tracing::trace!(target: "codex_core::context_manager::history", "skipping original-detail estimate for non-base64 image data URL");
-                return Ok(None);
-            }
-        };
-        let max_encoded_len = MAX_PROMPT_IMAGE_SOURCE_BYTES
-            .saturating_add(2)
-            .saturating_div(3)
-            .saturating_mul(4);
-        if payload.len() > max_encoded_len {
-            tracing::trace!(target: "codex_core::context_manager::history",
-                payload_bytes = payload.len(), "skipping oversized original-detail image estimate");
-            return Ok(None);
-        }
         let mut bytes = Vec::with_capacity(payload.len().saturating_div(4).saturating_mul(3));
         let mut chunks = payload.as_bytes().chunks(IMAGE_MEASUREMENT_CHUNK_BYTES).peekable();
         while let Some(chunk) = chunks.next() {
@@ -3025,36 +3182,54 @@ fn evict_resolved_reasoning(items: &mut Vec<ResponseItem>) {
     });
 }
 
-/// Start of the oldest generation whose reasoning the latest context-pressure
-/// retirement keeps: the newest generations before its checkpoint, each a run
-/// of consecutive model-generated items. `None` without such a checkpoint or
-/// without an older generation to leave out.
-fn pressure_retired_reasoning_boundary(items: &[ResponseItem]) -> Option<usize> {
-    let checkpoint = items.iter().rposition(|item| {
-        matches!(item, ResponseItem::Message { role, content, .. }
-            if role == "developer"
-                && matches!(content.as_slice(),
-                    [codex_protocol::models::ContentItem::InputText { text }]
-                        if crate::tool_history::is_reasoning_retirement_checkpoint_text(text)))
-    })?;
-    let mut generations = 0usize;
-    let mut in_generation = false;
-    let mut boundary = None;
-    for (index, item) in items[..checkpoint].iter().enumerate().rev() {
-        if !is_model_generated_item(item) {
-            in_generation = false;
+fn reasoning_fingerprint(item: &ResponseItem) -> Option<String> {
+    if !matches!(item, ResponseItem::Reasoning { .. }) {
+        return None;
+    }
+    let mut sha = Sha256::new();
+    serde_json::to_writer(crate::digest_writer::DigestWriter(&mut sha), item).ok()?;
+    Some(hex::encode(sha.finalize()))
+}
+
+fn reasoning_span_digest(items: &[ResponseItem], start: usize, end: usize) -> Option<String> {
+    let mut sha = Sha256::new();
+    sha.update(b"kd4.reasoning-generation.v1");
+    for (offset, item) in items.get(start..end)?.iter().enumerate() {
+        if matches!(item, ResponseItem::Reasoning { .. }) {
+            sha.update((offset as u64).to_be_bytes());
+            let fingerprint = reasoning_fingerprint(item)?;
+            sha.update(fingerprint.as_bytes());
+        }
+    }
+    Some(hex::encode(sha.finalize()))
+}
+
+/// Checkpoints are native durable receipts, not hints inferred from neighboring
+/// model items. A stale, shifted, or legacy proof cannot evict an item.
+fn retired_reasoning_indices(items: &[ResponseItem]) -> HashSet<usize> {
+    let mut retired = HashSet::new();
+    for (checkpoint, item) in items.iter().enumerate() {
+        let ResponseItem::Message { role, content, .. } = item else { continue };
+        if role != "developer" {
             continue;
         }
-        if !in_generation {
-            in_generation = true;
-            generations += 1;
-            if generations > PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS {
-                return boundary;
+        let [ContentItem::InputText { text }] = content.as_slice() else { continue };
+        if !text.contains("\"retired_reasoning\"") {
+            continue;
+        }
+        let Some(proofs) = crate::tool_history::pressure_reasoning_receipts(text) else { continue };
+        for proof in proofs.iter().take(MAX_REASONING_RECEIPTS_PER_CHECKPOINT) {
+            let Some(index) = proof.get(0).and_then(serde_json::Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < checkpoint && !retired.contains(&i)) else { continue };
+            let Some(expected) = proof.get(1).and_then(serde_json::Value::as_str)
+                .filter(|hash| hash.len() == 64) else { continue };
+            if reasoning_fingerprint(&items[index]).as_deref() == Some(expected) {
+                retired.insert(index);
             }
         }
-        boundary = Some(index);
     }
-    None
+    retired
 }
 
 /// End of a task established by authoritative terminal evidence, if available.

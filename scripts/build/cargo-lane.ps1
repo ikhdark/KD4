@@ -609,13 +609,14 @@ function Invoke-CargoLanePrune {
             }
         }
 
-        $previousActiveNames = $env:CODEX_CARGO_LANE_ACTIVE_NAMES
-        $previousLanesRoot = $env:CODEX_CARGO_LANES_ROOT
-        $env:CODEX_CARGO_LANE_ACTIVE_NAMES = ($active | Select-Object -Unique) -join ";"
-        $env:CODEX_CARGO_LANES_ROOT = $LanesRoot
+        $previousPruneEnvironment = Get-CodexRustProcessEnvironmentSnapshot -Names @(
+            "CODEX_CARGO_LANE_ACTIVE_NAMES", "CODEX_CARGO_LANES_ROOT"
+        )
         $pruneSucceeded = $false
         $pruneFailure = $null
         try {
+            $env:CODEX_CARGO_LANE_ACTIVE_NAMES = ($active | Select-Object -Unique) -join ";"
+            $env:CODEX_CARGO_LANES_ROOT = $LanesRoot
             $scriptPath = Join-Path $RepoRoot "scripts\build\rust_build_status.py"
             $python = Get-Command python -ErrorAction SilentlyContinue
             if ($null -eq $python) {
@@ -634,8 +635,7 @@ function Invoke-CargoLanePrune {
             $pruneFailure = $_.Exception.Message
         }
         finally {
-            $env:CODEX_CARGO_LANE_ACTIVE_NAMES = $previousActiveNames
-            $env:CODEX_CARGO_LANES_ROOT = $previousLanesRoot
+            Restore-CodexRustProcessEnvironment -Snapshot $previousPruneEnvironment
         }
         if ($pruneSucceeded) {
             [IO.File]::WriteAllText($stampPath, (Get-Date).ToUniversalTime().ToString("o"))
@@ -1176,7 +1176,17 @@ finally {
 }
 Initialize-CargoLanesRoot -RepoRoot $repoRoot -LanesRoot $cargoLanesRoot
 $excludedLaneNames = @(Get-ExcludedCargoLaneNames)
-$previousLaneTargetDir = $env:CODEX_CARGO_LANE_TARGET_DIR
+$previousLaneEnvironment = Get-CodexRustProcessEnvironmentSnapshot -Names @(
+    "CODEX_CARGO_LANE_TARGET_DIR",
+    "RUST_MIN_STACK",
+    "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+    "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER",
+    "CARGO_HOME",
+    "PATH",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_TARGET_DIR"
+)
 $didPushLocation = $false
 # OS observations may become idle while waiting for coordination. Reservation
 # rechecks their locks; only explicit administrative exclusions stay excluded.
@@ -1197,6 +1207,8 @@ try {
         Write-Warning "Requested Cargo lane '$requestedLane' is busy; using '$resolvedLane'."
     }
     Update-CargoLaneLastUsed -TargetDir $targetDir
+    # Keep routine cleanup hourly-throttled; use target-prune when an
+    # unusually large build requires immediate disk-budget enforcement.
     try {
         $stamp = Join-Path $cargoLanesRoot ".gc-stamp"
         $retry = Join-Path $cargoLanesRoot ".gc-retry"
@@ -1321,15 +1333,20 @@ try {
 }
 finally {
     try {
-        Update-CargoLaneLastUsed -TargetDir $targetDir
+        Update-CargoLaneLastUsed -TargetDir $reservation.TargetDir
+    }
+    catch {
+        Write-Warning "Could not update Cargo lane last-used time: $($_.Exception.Message)" -WarningAction Continue
     }
     finally {
-        $env:CODEX_CARGO_LANE_TARGET_DIR = $previousLaneTargetDir
-        if ($null -ne $reservation -and $null -ne $reservation.Stream) {
-            $reservation.Stream.Dispose()
+        try {
+            if ($null -ne $reservation.Stream) {
+                $reservation.Stream.Dispose()
+            }
         }
-        # Keep routine cleanup hourly-throttled; use target-prune when an
-        # unusually large build requires immediate disk-budget enforcement.
-        if ($didPushLocation) { Pop-Location }
+        finally {
+            try { Restore-CodexRustProcessEnvironment -Snapshot $previousLaneEnvironment }
+            finally { if ($didPushLocation) { Pop-Location } }
+        }
     }
 }

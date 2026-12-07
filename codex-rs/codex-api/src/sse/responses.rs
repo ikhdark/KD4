@@ -6,6 +6,7 @@ use crate::response_event_channel::response_event_channel;
 use crate::responses_stream::ResponsesEventError;
 use crate::responses_stream::ResponsesEventInterpreter;
 use crate::responses_stream::ResponsesStreamMetadata;
+use crate::responses_stream::ScopedTokenReceiptLimit;
 use crate::telemetry::SseCleanupOutcome;
 use crate::telemetry::SsePollPhase;
 use crate::telemetry::SseTelemetry;
@@ -176,16 +177,24 @@ pub(crate) fn spawn_response_stream_with_dialect(
     telemetry: Option<Arc<dyn SseTelemetry>>,
     turn_state: Option<Arc<OnceLock<String>>>,
     ollama_single_summary: bool,
+    scoped_receipt_limit: ScopedTokenReceiptLimit,
 ) -> ResponseStream {
     let mut metadata = ResponsesStreamMetadata::from_headers(&stream_response.headers);
     metadata.ollama_single_summary = ollama_single_summary;
+    metadata.scoped_receipt_limit = scoped_receipt_limit;
     metadata.apply_turn_state(turn_state.as_deref());
     let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
     let (tx_event, rx_event) = response_event_channel::<ApiError>(1600);
     tokio::spawn(
         timing.scope(async move {
             for event in metadata.initial_events() {
-                if tx_event.send(Ok(event)).await.is_err() {
+                if let Err(error) = tx_event.send(Ok(event)).await {
+                    let outcome = if matches!(error, ApiError::ProviderFailure { .. }) {
+                        SseCleanupOutcome::ProtocolError
+                    } else {
+                        SseCleanupOutcome::ConsumerCancelled
+                    };
+                    release_sse_carrier(stream_response.bytes, outcome, telemetry.as_deref());
                     return;
                 }
             }
@@ -208,6 +217,20 @@ pub(crate) fn spawn_response_stream_with_dialect(
     }
 }
 
+fn release_sse_carrier(
+    carrier: impl Sized,
+    outcome: SseCleanupOutcome,
+    telemetry: Option<&dyn SseTelemetry>,
+) {
+    // Only release the carrier on an early exit; don't charge error delivery
+    // or a later drain to this cleanup duration.
+    let start = telemetry.map(|_| Instant::now());
+    drop(carrier);
+    if let Some((telemetry, start)) = telemetry.zip(start) {
+        telemetry.on_sse_cleanup(outcome, start.elapsed());
+    }
+}
+
 async fn process_sse_with_metadata(
     stream: ByteStream,
     tx_event: ResponseEventSender<ApiError>,
@@ -223,13 +246,7 @@ async fn process_sse_with_metadata(
     let mut received_payload_bytes = 0_usize;
     let mut progress_deadline = Instant::now() + idle_timeout;
     let release_carrier = |stream, outcome| {
-        // Error delivery and provider polling are separate phases. Non-success
-        // paths do not drain; their cleanup is only releasing the carrier.
-        let release_start = telemetry.as_ref().map(|_| Instant::now());
-        drop(stream);
-        if let Some((t, start)) = telemetry.as_ref().zip(release_start) {
-            t.on_sse_cleanup(outcome, start.elapsed());
-        }
+        release_sse_carrier(stream, outcome, telemetry.as_deref());
     };
 
     loop {
@@ -303,7 +320,7 @@ async fn process_sse_with_metadata(
                         SseCleanupOutcome::TransportError,
                     ),
                 };
-                debug!("SSE Error: {error:#}");
+                debug!(outcome = outcome.as_str(), "SSE poll failed");
                 let _ = tx_event.send(Err(error)).await;
                 release_carrier(stream, outcome);
                 return;
@@ -331,12 +348,7 @@ async fn process_sse_with_metadata(
 
         received_events = received_events.saturating_add(1);
         received_payload_bytes = received_payload_bytes.saturating_add(sse.data.len());
-        let event_name_end = sse
-            .event
-            .char_indices()
-            .nth(128)
-            .map_or(sse.event.len(), |(index, _)| index);
-        let event_name = &sse.event[..event_name_end];
+        let event_name = crate::responses_stream::diagnostic_event_kind(&sse.event);
         trace!(event = %event_name, payload_bytes = sse.data.len(), "SSE event");
 
         let interpretation_start = telemetry.as_ref().map(|_| Instant::now());
@@ -369,7 +381,7 @@ async fn process_sse_with_metadata(
             }
             Err(ResponsesEventError::Api(error)) => {
                 if let Some((t, start)) = telemetry.as_ref().zip(interpretation_start) {
-                    t.on_sse_event(event_name, start.elapsed(), Some(&error));
+                    t.on_sse_event(event_name, start.elapsed(), Some(&"provider response error"));
                 }
                 let _ = tx_event.send(Err(error)).await;
                 release_carrier(stream, SseCleanupOutcome::ResponseError);

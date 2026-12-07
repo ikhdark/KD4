@@ -2,6 +2,7 @@
 
 use crate::outgoing_message::OutgoingMessage;
 use codex_app_server_protocol_types::DynamicToolCallOutputContentItem;
+use codex_app_server_protocol_types::PatchChangeKind;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ThreadItem;
 use serde_json::Value;
@@ -15,7 +16,13 @@ const FIELD_MARKER_SUFFIX: &str =
 const AGGREGATE_MARKER: &str =
     "\n[Phone preview: additional text omitted; full output remains in Desktop and saved history.]";
 
-type TextVisitor<'a> = dyn FnMut(&mut String) + 'a;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Plain,
+    UnifiedDiff,
+}
+
+type TextVisitor<'a> = dyn FnMut(&mut String, TextKind) + 'a;
 
 fn utf8_prefix(value: &str, mut end: usize) -> usize {
     while !value.is_char_boundary(end) {
@@ -24,11 +31,66 @@ fn utf8_prefix(value: &str, mut end: usize) -> usize {
     end
 }
 
+// Oversized diff previews stop at a complete hunk, including a no-newline
+// marker if present. Omission prose is not unified diff syntax.
+fn complete_diff_prefix(value: &str, limit: usize) -> usize {
+    fn count(range: &str, sign: char) -> Option<usize> {
+        let range = range.strip_prefix(sign)?;
+        let (start, lines) = range.split_once(',').unwrap_or((range, "1"));
+        let _: usize = start.parse().ok()?;
+        lines.parse().ok()
+    }
+
+    let mut offset = 0;
+    let mut safe_end = 0;
+    let mut hunk: Option<(usize, usize)> = None;
+    for line in value[..utf8_prefix(value, limit)].split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        offset += line.len();
+        if let Some((old, new)) = &mut hunk {
+            match line.as_bytes().first() {
+                Some(b' ') if *old > 0 && *new > 0 => { *old -= 1; *new -= 1; }
+                Some(b'-') if *old > 0 => *old -= 1,
+                Some(b'+') if *new > 0 => *new -= 1,
+                Some(b'\\') if line.starts_with("\\ No newline at end of file") => {}
+                _ => break,
+            }
+            if *old == 0 && *new == 0 {
+                // Do not cut just before a marker and change its line ending.
+                let rest = &value[offset..];
+                let end = if rest.starts_with("\\ No newline at end of file") {
+                    rest.find('\n').map_or(value.len(), |newline| offset + newline + 1)
+                } else {
+                    offset
+                };
+                if end > limit {
+                    break;
+                }
+                safe_end = end;
+                hunk = None;
+            }
+        } else if line.starts_with("@@ ") {
+            let mut parts = line.split_ascii_whitespace().skip(1);
+            hunk = (|| Some((count(parts.next()?, '-')?, count(parts.next()?, '+')?)))();
+            if hunk.is_none() || parts.next() != Some("@@") {
+                break;
+            }
+        }
+    }
+    safe_end
+}
+
 /// Return the retained source bytes and total preview bytes, including any marker.
-fn field_size(value: &str, remaining: usize) -> (usize, usize) {
+fn field_size(value: &str, remaining: usize, kind: TextKind) -> (usize, usize) {
     let limit = REMOTE_PREVIEW_FIELD_BYTES.min(remaining);
     if value.len() <= limit {
         return (value.len(), value.len());
+    }
+    if kind == TextKind::UnifiedDiff {
+        let end = complete_diff_prefix(value, limit);
+        return (end, end);
     }
     // Keep the established per-field prefix and count when that preview fits.
     let end = utf8_prefix(value, limit.saturating_sub(128));
@@ -44,9 +106,9 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
     // fits. This pass only visits allowlisted strings and never clones them.
     let mut available = Some(limit);
     let mut needs_preview = false;
-    visit(&mut |value| {
+    visit(&mut |value, kind| {
         if let Some(remaining) = available {
-            let (end, bytes) = field_size(value, remaining);
+            let (end, bytes) = field_size(value, remaining, kind);
             needs_preview |= end < value.len();
             available = remaining.checked_sub(bytes);
         }
@@ -57,16 +119,18 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
 
     let mut marker = available.is_none().then_some(AGGREGATE_MARKER);
     let mut remaining = limit - marker.map_or(0, str::len);
-    visit(&mut |value| {
-        let (end, bytes) = field_size(value, remaining);
+    visit(&mut |value, kind| {
+        let (end, bytes) = field_size(value, remaining, kind);
         if bytes <= remaining {
             remaining -= bytes;
             let omitted = value.len() - end;
             if omitted != 0 {
                 value.truncate(end);
-                value.push_str(&format!(
-                    "{FIELD_MARKER_PREFIX}{omitted}{FIELD_MARKER_SUFFIX}"
-                ));
+                if kind == TextKind::Plain {
+                    value.push_str(&format!(
+                        "{FIELD_MARKER_PREFIX}{omitted}{FIELD_MARKER_SUFFIX}"
+                    ));
+                }
                 value.shrink_to_fit();
             }
         } else if let Some(marker) = marker.take() {
@@ -88,7 +152,7 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
 
 fn field(value: &mut Value, name: &str, visit: &mut TextVisitor<'_>) {
     if let Some(Value::String(value)) = value.get_mut(name) {
-        visit(value);
+        visit(value, TextKind::Plain);
     }
 }
 
@@ -117,7 +181,16 @@ fn item(value: &mut Value, visit: &mut TextVisitor<'_>) {
         Some("fileChange") => {
             if let Some(changes) = value.get_mut("changes").and_then(Value::as_array_mut) {
                 for change in changes {
-                    field(change, "diff", visit);
+                    let kind = if change.pointer("/kind/type").and_then(Value::as_str) == Some("update")
+                        && change.pointer("/kind/movePath").is_none_or(Value::is_null)
+                    {
+                        TextKind::UnifiedDiff
+                    } else {
+                        TextKind::Plain
+                    };
+                    if let Some(Value::String(diff)) = change.get_mut("diff") {
+                        visit(diff, kind);
+                    }
                 }
             }
         }
@@ -176,12 +249,13 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
             ..
         } => {
             for value in [aggregated_output, stdout, stderr].into_iter().flatten() {
-                visit(value);
+                visit(value, TextKind::Plain);
             }
         }
         ThreadItem::FileChange { changes, .. } => {
             for change in changes {
-                visit(&mut change.diff);
+                let kind = typed_diff_kind(&change.kind);
+                visit(&mut change.diff, kind);
             }
         }
         ThreadItem::DynamicToolCall {
@@ -190,7 +264,7 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
         } => {
             for part in parts {
                 if let DynamicToolCallOutputContentItem::InputText { text } = part {
-                    visit(text);
+                    visit(text, TextKind::Plain);
                 }
             }
         }
@@ -202,6 +276,15 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
     }
 }
 
+fn typed_diff_kind(kind: &PatchChangeKind) -> TextKind {
+    match kind {
+        PatchChangeKind::Update { move_path: None, .. } => TextKind::UnifiedDiff,
+        // Add/delete contain plain file content, and moves include prose from
+        // the item builder. Preserve their existing text preview contract.
+        _ => TextKind::Plain,
+    }
+}
+
 /// Compact a remote connection's own display notification before staging.
 pub fn preview_remote_notification(message: &mut OutgoingMessage) {
     let OutgoingMessage::AppServerNotification(notification) = message else {
@@ -210,13 +293,14 @@ pub fn preview_remote_notification(message: &mut OutgoingMessage) {
     preview(NOTICE_TEXT_BYTES, |visit| match notification {
         ServerNotification::ItemStarted(notice) => typed_item(&mut notice.item, visit),
         ServerNotification::ItemCompleted(notice) => typed_item(&mut notice.item, visit),
-        ServerNotification::TurnDiffUpdated(notice) => visit(&mut notice.diff),
+        ServerNotification::TurnDiffUpdated(notice) => visit(&mut notice.diff, TextKind::UnifiedDiff),
         ServerNotification::FileChangePatchUpdated(notice) => {
             for change in &mut notice.changes {
-                visit(&mut change.diff);
+                let kind = typed_diff_kind(&change.kind);
+                visit(&mut change.diff, kind);
             }
         }
-        ServerNotification::CommandExecutionOutputDelta(notice) => visit(&mut notice.delta),
+        ServerNotification::CommandExecutionOutputDelta(notice) => visit(&mut notice.delta, TextKind::Plain),
         _ => {}
     });
 }

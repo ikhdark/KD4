@@ -28,7 +28,7 @@ pub fn r50k_base() -> Result<CoreBPE> {
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 50256);
 
-    let bpe = CoreBPE::new(
+    let bpe = CoreBPE::build_builtin(
         encoder,
         special_tokens,
         "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s",
@@ -53,7 +53,7 @@ pub fn p50k_base() -> Result<CoreBPE> {
     let mut special_tokens = HashMap::default();
     special_tokens.insert(String::from(ENDOFTEXT), 50256);
 
-    let bpe = CoreBPE::new(
+    let bpe = CoreBPE::build_builtin(
         encoder,
         special_tokens,
         "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s",
@@ -81,7 +81,7 @@ pub fn p50k_edit() -> Result<CoreBPE> {
     special_tokens.insert(String::from(FIM_MIDDLE), 50282);
     special_tokens.insert(String::from(FIM_SUFFIX), 50283);
 
-    let bpe = CoreBPE::new(
+    let bpe = CoreBPE::build_builtin(
         encoder,
         special_tokens,
         "'(?:[sdmt]|ll|ve|re)| ?\\p{L}++| ?\\p{N}++| ?[^\\s\\p{L}\\p{N}]++|\\s++$|\\s+(?!\\S)|\\s",
@@ -110,7 +110,7 @@ pub fn cl100k_base() -> Result<CoreBPE> {
     special_tokens.insert(String::from(FIM_SUFFIX), 100260);
     special_tokens.insert(String::from(ENDOFPROMPT), 100276);
 
-    let bpe = CoreBPE::new(
+    let bpe = CoreBPE::build_builtin(
         encoder,
         special_tokens,
         "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}++|\\p{N}{1,3}+| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*+|\\s++$|\\s*[\\r\\n]|\\s+(?!\\S)|\\s",
@@ -152,7 +152,7 @@ pub fn o200k_base() -> Result<CoreBPE> {
     special_tokens.insert(String::from(ENDOFTEXT), 199999);
     special_tokens.insert(String::from(ENDOFPROMPT), 200018);
 
-    let bpe = CoreBPE::new(encoder, special_tokens, O200K_BASE_PAT_STR)?;
+    let bpe = CoreBPE::build_builtin(encoder, special_tokens, O200K_BASE_PAT_STR)?;
     Ok(bpe)
 }
 
@@ -193,6 +193,6 @@ pub fn o200k_harmony() -> Result<CoreBPE> {
         special_tokens.insert(format!("<|reserved_{}|>", i), i);
     }
 
-    let bpe = CoreBPE::new(encoder, special_tokens, O200K_BASE_PAT_STR)?;
+    let bpe = CoreBPE::build_builtin(encoder, special_tokens, O200K_BASE_PAT_STR)?;
     Ok(bpe)
 }

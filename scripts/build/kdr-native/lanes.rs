@@ -812,6 +812,8 @@ fn stamp(path: &Path) -> io::Result<()> {
 impl LaneRoot {
     /// Queue until a same-family lane can be reserved, or the caller cancels.
     /// 'base' has already been source-qualified by the caller.
+    /// The owning launcher must resolve authenticated inherited custody before
+    /// calling this queue. Excluded names only govern candidate eligibility.
     pub fn reserve(
         &self,
         base: &str,
@@ -873,6 +875,7 @@ impl LaneRoot {
     ) -> io::Result<Option<(String, PathBuf, File, File)>> {
         let mut preferred = Vec::new();
         let mut in_use = 0;
+        let mut quarantined = Vec::new();
         for entry in fs::read_dir(&self.path)? {
             cancel(cancelled)?;
             let entry = entry?;
@@ -886,19 +889,28 @@ impl LaneRoot {
             if !real_dir(&path) {
                 continue;
             }
-            if let Some(cap) = cap
-                && (present(&path.join(QUARANTINE))
-                    || busy(&path.join(ACTIVE_LOCK))
-                    || cargo_busy(&path))
-            {
-                in_use += 1;
-                if in_use >= cap {
-                    return Ok(None);
+            let quarantine = path.join(QUARANTINE);
+            let has_quarantine = present(&quarantine);
+            if let Some(cap) = cap {
+                if busy(&path.join(ACTIVE_LOCK)) || cargo_busy(&path) {
+                    in_use += 1;
+                    if in_use >= cap {
+                        return Ok(None); // Real or unobservable lock occupancy fills the cap.
+                    }
+                } else if has_quarantine {
+                    quarantined.push(quarantine);
                 }
             }
-            if warm(&path) {
+            if !has_quarantine && warm(&path) {
                 preferred.push((last_use(&path), name));
             }
+        }
+        if cap.is_some_and(|cap| in_use + quarantined.len() >= cap) {
+            // An unlocked target can still have descendants that are not
+            // taking Cargo locks. Legacy marker text gives no custody proof.
+            return Err(io::Error::other(format!(
+                "Cargo lane family {base} is at capacity with unconfirmed cleanup; verify the owning process trees before recovering these markers: {quarantined:?}"
+            )));
         }
         preferred.sort_by(|(a_time, a_name), (b_time, b_name)| {
             b_time

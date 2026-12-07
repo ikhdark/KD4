@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 const STARTUP_TIMING_SCHEMA_VERSION: u16 = 3;
+const FIRST_TRANSPORT_BOUNDARY: &str = "first_client_transport_attempt_entry";
 
 /// Debug timeline of one startup-path operation: `RUST_LOG=codex_startup_phase=debug`.
 pub struct StartupPhaseLog {
@@ -54,8 +55,8 @@ impl StartupPhaseLog {
 }
 const MAX_STARTUP_LIFECYCLE_EVENTS: u32 = 128;
 
-#[derive(Debug, serde::Serialize)]
-struct StartupLifecycleEvent {
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StartupLifecycleEvent {
     version: u16,
     process_id: u32,
     clock_id: String,
@@ -69,6 +70,18 @@ struct StartupLifecycleEvent {
     reason: Option<String>,
     physical_attempt_id: Option<String>,
     tool_preparation_active: bool,
+}
+
+/// Bounded startup observations, independent of the process log filter.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum StartupDiagnostic {
+    Lifecycle(StartupLifecycleEvent),
+    FirstTransportSnapshot {
+        startup_timing_boundary: &'static str,
+        #[serde(flatten)]
+        snapshot: StartupTimingSnapshot,
+    },
 }
 
 impl StartupLifecycleEvent {
@@ -131,7 +144,7 @@ impl Drop for StartupToolPreparationGuard {
         let event = {
             let mut inner = self.0.inner();
             inner.tool_preparation_active = inner.tool_preparation_active.saturating_sub(1);
-            inner.lifecycle_event(self.0.clock.sample(), "tools_preparation_ended", None, None, None)
+            inner.lifecycle_event(self.0.clock.sample(), "tools_preparation_ended", None, None, None, None)
         };
         if let Some(event) = event { event.trace(); }
     }
@@ -175,35 +188,56 @@ pub enum StartupPhase {
     ExecutorReadiness,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct StartupPhaseTiming {
+    #[serde(rename = "startup_session_initialization_ns")]
     pub session_initialization_ns: u128,
+    #[serde(rename = "startup_transport_preconnect_ns")]
     pub transport_preconnect_ns: u128,
+    #[serde(rename = "startup_prewarm_preparation_ns")]
     pub prewarm_preparation_ns: u128,
     /// Always zero: startup no longer sends a prewarm request. Kept because
     /// schema-3 consumers require `startup_prewarm_request_ns`.
+    #[serde(rename = "startup_prewarm_request_ns")]
     pub prewarm_request_ns: u128,
+    #[serde(rename = "startup_first_turn_wait_ns")]
     pub first_turn_prewarm_wait_ns: u128,
+    #[serde(rename = "startup_executor_readiness_ns")]
     pub executor_readiness_ns: u128,
+    #[serde(rename = "startup_preconnect_preparation_overlap_ns")]
     pub preconnect_preparation_overlap_ns: u128,
+    #[serde(rename = "startup_preconnect_executor_overlap_ns")]
     pub preconnect_executor_overlap_ns: u128,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct StartupTimingSnapshot {
+    #[serde(rename = "startup_timing_schema_version")]
     pub schema_version: u16,
+    #[serde(rename = "startup_timing_correlation_id")]
     pub correlation_id: String,
+    #[serde(rename = "startup_timing_started_at_unix_ms")]
     pub started_at_unix_ms: i64,
+    #[serde(rename = "startup_timing_completed_at_unix_ms")]
     pub completed_at_unix_ms: i64,
+    #[serde(rename = "startup_timing_duration_ns")]
     pub inclusive_duration_ns: u128,
+    #[serde(rename = "startup_timing_profile_valid")]
     pub profile_valid: bool,
+    #[serde(rename = "startup_prewarm_status")]
     pub prewarm_status: Option<String>,
+    #[serde(rename = "startup_prewarm_cancel_requested")]
     pub prewarm_cancel_requested: bool,
     /// Aggregate of the initial selected environments, not process-manager allocation.
+    #[serde(rename = "startup_executor_status")]
     pub executor_status: &'static str,
+    #[serde(flatten)]
     pub phases: StartupPhaseTiming,
+    #[serde(rename = "startup_timing_invalid_transition_count")]
     pub invalid_transition_count: u32,
+    #[serde(rename = "startup_timing_clock_regression_count")]
     pub clock_regression_count: u32,
+    #[serde(rename = "startup_timing_saturation_count")]
     pub saturation_count: u32,
 }
 
@@ -212,7 +246,7 @@ impl StartupTimingSnapshot {
         tracing::trace!(
             target: "codex_core::session::turn",
             startup_timing_schema_version = self.schema_version,
-            startup_timing_boundary = "first_client_transport_attempt_entry",
+            startup_timing_boundary = FIRST_TRANSPORT_BOUNDARY,
             startup_timing_correlation_id = %self.correlation_id,
             startup_timing_started_at_unix_ms = self.started_at_unix_ms,
             startup_timing_completed_at_unix_ms = self.completed_at_unix_ms,
@@ -265,6 +299,7 @@ struct StartupTimingInner {
     correlation_id: String,
     lifecycle_clock_id: String,
     lifecycle_sequence: u32,
+    diagnostics: Vec<StartupDiagnostic>,
     tool_preparation_active: u32,
     started: ClockSample,
     last_monotonic_ns: u128,
@@ -273,6 +308,7 @@ struct StartupTimingInner {
     phases: StartupPhaseTiming,
     prewarm_status: Option<String>,
     prewarm_cancel_requested: bool,
+    session_cancellation_observed: bool,
     executor_status: &'static str,
     invalid_transition_count: u32,
     clock_regression_count: u32,
@@ -297,6 +333,7 @@ impl StartupTimingState {
                 correlation_id,
                 lifecycle_clock_id: uuid::Uuid::new_v4().to_string(),
                 lifecycle_sequence: 0,
+                diagnostics: Vec::new(),
                 tool_preparation_active: 0,
                 started,
                 last_monotonic_ns: started.monotonic_ns,
@@ -305,6 +342,7 @@ impl StartupTimingState {
                 phases: StartupPhaseTiming::default(),
                 prewarm_status: None,
                 prewarm_cancel_requested: false,
+                session_cancellation_observed: false,
                 executor_status: "not_observed",
                 invalid_transition_count: 0,
                 clock_regression_count: 0,
@@ -345,16 +383,32 @@ impl StartupTimingState {
         }
     }
 
-    fn record_lifecycle(&self, kind: &'static str, connection: Option<&str>, owner: Option<&str>, reason: Option<&str>) {
-        let event = self.inner().lifecycle_event(self.clock.sample(), kind, connection, owner, reason);
-        if let Some(event) = event { event.trace(); }
+    /// Return observations after the caller's accepted append watermark.
+    /// Reads do not retire records, so a failed append can retry the same prefix.
+    pub fn diagnostics_since(&self, offset: usize) -> Vec<StartupDiagnostic> {
+        self.inner().diagnostics.get(offset..).unwrap_or_default().to_vec()
+    }
+
+    fn record_lifecycle(
+        &self,
+        kind: &'static str,
+        connection: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        let event =
+            self.inner()
+                .lifecycle_event(self.clock.sample(), kind, connection, owner, reason, None);
+        if let Some(event) = event {
+            event.trace();
+        }
     }
 
     pub fn begin_tool_preparation(self: &Arc<Self>) -> StartupToolPreparationGuard {
         let event = {
             let mut inner = self.inner();
             inner.tool_preparation_active = inner.tool_preparation_active.saturating_add(1);
-            inner.lifecycle_event(self.clock.sample(), "tools_preparation_started", None, None, None)
+            inner.lifecycle_event(self.clock.sample(), "tools_preparation_started", None, None, None, None)
         };
         if let Some(event) = event { event.trace(); }
         StartupToolPreparationGuard(Arc::clone(self))
@@ -367,16 +421,16 @@ impl StartupTimingState {
             let connection_id = uuid::Uuid::new_v4().to_string();
             let owner_id = uuid::Uuid::new_v4().to_string();
             let event = inner.lifecycle_event(self.clock.sample(), "connection_ready", Some(&connection_id), Some(&owner_id),
-                Some(if speculative { "speculative" } else { "ordinary" }));
+                Some(if speculative { "speculative" } else { "ordinary" }), None);
             (connection_id, owner_id, event)
         };
         if let Some(event) = event { event.trace(); }
         Some(StartupConnectionObservation { timing: Arc::clone(self), connection_id, owner_id, release_reason: "owner_dropped" })
     }
 
-    /// Close speculative observation at handoff without awaiting task cleanup.
-    /// Late task starts/drops are harmless; required phases remain strict.
-    pub fn cutoff_speculative_prewarm(&self, status: &str) {
+    /// Close router preparation at handoff without awaiting task cleanup.
+    /// The transport dial has a separate owner and can still be in progress.
+    pub fn cutoff_router_prewarm(&self, status: &'static str) {
         let mut inner = self.inner();
         if inner.completed_snapshot.is_some() || inner.prewarm_cancel_requested {
             return;
@@ -384,10 +438,30 @@ impl StartupTimingState {
         inner.advance(self.clock.sample().monotonic_ns);
         inner.prewarm_cancel_requested = true;
         inner.prewarm_status = Some(status.to_string());
-        inner.active.transport_preconnect = 0;
         inner.active.prewarm_preparation = 0;
-        let event = inner.lifecycle_event(self.clock.sample(), "cancellation_requested", None, None, Some(status));
+        let event = inner.lifecycle_event(self.clock.sample(), "cancellation_requested", None, None, Some(status), None);
         drop(inner);
+        if let Some(event) = event { event.trace(); }
+    }
+
+    /// Observe shutdown even when no transport attempt will freeze a snapshot.
+    /// This is a cancellation request, not proof that cleanup has finished.
+    pub fn record_session_cancellation(&self) {
+        let event = {
+            let mut inner = self.inner();
+            if inner.session_cancellation_observed || inner.completed_snapshot.is_some() {
+                return;
+            }
+            inner.session_cancellation_observed = true;
+            inner.lifecycle_event(
+                self.clock.sample(),
+                "cancellation_requested",
+                None,
+                None,
+                Some("session_shutdown"),
+                None,
+            )
+        };
         if let Some(event) = event { event.trace(); }
     }
 
@@ -400,16 +474,32 @@ impl StartupTimingState {
 
     /// Client transport-attempt entry is not proof of successful send or provider receipt.
     /// Speculative generate=false traffic must not call this boundary.
-    pub fn freeze_at_first_transport_attempt(&self, connection_id: Option<&str>, transport: &str, attempt_id: Option<&str>) {
+    pub fn freeze_at_first_transport_attempt(
+        &self,
+        connection_id: Option<&str>,
+        transport: &str,
+        attempt_id: Option<&str>,
+    ) {
         let (snapshot, event) = {
             let mut inner = self.inner();
             if inner.completed_snapshot.is_some() {
                 return;
             }
             let sample = self.clock.sample();
-            let mut event = inner.lifecycle_event(sample, "first_transport_attempt", connection_id, None, Some(transport));
-            if let Some(event) = &mut event { event.physical_attempt_id = attempt_id.map(str::to_owned); }
-            (inner.complete(sample), event)
+            let event = inner.lifecycle_event(
+                sample,
+                "first_transport_attempt",
+                connection_id,
+                None,
+                Some(transport),
+                attempt_id,
+            );
+            let snapshot = inner.complete(sample);
+            inner.diagnostics.push(StartupDiagnostic::FirstTransportSnapshot {
+                startup_timing_boundary: FIRST_TRANSPORT_BOUNDARY,
+                snapshot: snapshot.clone(),
+            });
+            (snapshot, event)
         };
         if let Some(event) = event { event.trace(); }
         snapshot.trace_frozen_at_first_model_send();
@@ -434,13 +524,21 @@ impl Drop for StartupTimingGuard {
 }
 
 impl StartupTimingInner {
-    fn lifecycle_event(&mut self, sample: ClockSample, kind: &'static str, connection: Option<&str>, owner: Option<&str>, reason: Option<&str>) -> Option<StartupLifecycleEvent> {
+    fn lifecycle_event(
+        &mut self,
+        sample: ClockSample,
+        kind: &'static str,
+        connection: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        physical_attempt_id: Option<&str>,
+    ) -> Option<StartupLifecycleEvent> {
         // One explicit overflow marker; late cleanup remains observable after the frozen
         // duration snapshot, but cannot create an unbounded per-session event stream.
         if self.lifecycle_sequence > MAX_STARTUP_LIFECYCLE_EVENTS { return None; }
         let sequence = self.lifecycle_sequence;
         self.lifecycle_sequence += 1;
-        Some(StartupLifecycleEvent {
+        let event = StartupLifecycleEvent {
             version: 1,
             process_id: std::process::id(),
             clock_id: self.lifecycle_clock_id.clone(),
@@ -452,14 +550,16 @@ impl StartupTimingInner {
             connection_id: connection.map(str::to_owned),
             owner_id: owner.map(str::to_owned),
             reason: reason.map(str::to_owned),
-            physical_attempt_id: None,
+            physical_attempt_id: physical_attempt_id.map(str::to_owned),
             tool_preparation_active: self.tool_preparation_active > 0,
-        })
+        };
+        self.diagnostics.push(StartupDiagnostic::Lifecycle(event.clone()));
+        Some(event)
     }
 
     fn begin_phase(&mut self, now_ns: u128, phase: StartupPhase) -> bool {
         if self.completed_snapshot.is_some()
-            || (self.prewarm_cancel_requested && phase.is_speculative())
+            || (self.prewarm_cancel_requested && phase == StartupPhase::PrewarmPreparation)
         {
             return false;
         }
@@ -475,7 +575,7 @@ impl StartupTimingInner {
 
     fn end_phase(&mut self, now_ns: u128, phase: StartupPhase) {
         if self.completed_snapshot.is_some()
-            || (self.prewarm_cancel_requested && phase.is_speculative())
+            || (self.prewarm_cancel_requested && phase == StartupPhase::PrewarmPreparation)
         {
             return;
         }
@@ -580,7 +680,7 @@ impl StartupTimingInner {
             profile_valid: self.invalid_transition_count == 0
                 && self.clock_regression_count == 0
                 && self.saturation_count == 0,
-            prewarm_status: if speculative_active {
+            prewarm_status: if speculative_active && !self.prewarm_cancel_requested {
                 Some("in_progress_at_cutoff".to_string())
             } else {
                 self.prewarm_status.clone()
@@ -607,12 +707,6 @@ impl StartupTimingInner {
 
     fn invalid_transition(&mut self) {
         self.invalid_transition_count = self.invalid_transition_count.saturating_add(1);
-    }
-}
-
-impl StartupPhase {
-    fn is_speculative(self) -> bool {
-        matches!(self, Self::TransportPreconnect | Self::PrewarmPreparation)
     }
 }
 

@@ -246,6 +246,7 @@ fn rollout_filter_decisions(
             | RolloutItem::Compacted(_)
             | RolloutItem::ContextReplay { .. }
             | RolloutItem::SamplingBoundary(_)
+            | RolloutItem::ReasoningGeneration(_)
             | RolloutItem::AdditionalContextState { .. }
             | RolloutItem::ResponseItem(_) if retained && instruction_start.is_none() => {
                 replay_effects.push(index);

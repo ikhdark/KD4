@@ -213,6 +213,8 @@ impl PersistedThreadSettingsReducer {
             | RolloutItem::ToolManifest(_)
             | RolloutItem::ContextReplay { .. }
             | RolloutItem::SamplingBoundary(_)
+            | RolloutItem::ReasoningGeneration(_)
+            | RolloutItem::SessionDiagnostics(_)
             | RolloutItem::ResponseItem(_)
             | RolloutItem::InterAgentCommunication(_)
             | RolloutItem::InterAgentCommunicationMetadata { .. }

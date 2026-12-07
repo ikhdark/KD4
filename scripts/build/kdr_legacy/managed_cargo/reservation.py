@@ -682,8 +682,11 @@ def _reservation_pass(
         at_capacity = max_active_lanes is not None and in_use >= max_active_lanes
         quarantined = [candidate.path for candidate in present
                        if (candidate.path / ".lane-cleanup-unconfirmed").exists()]
-        if quarantined and (at_capacity or len(quarantined) == len(existing) +
-                            len(set(slot_names).difference(candidate.name for candidate in existing))):
+        if quarantined and (
+            (max_active_lanes is not None and len(quarantined) >= max_active_lanes)
+            or len(quarantined) == len(existing) +
+                len(set(slot_names).difference(candidate.name for candidate in existing))
+        ):
             raise RuntimeError(
                 "Cargo lane admission blocked by unconfirmed cleanup; inspect descendants before "
                 "clearing quarantine: " + ", ".join(map(str, sorted(quarantined)))

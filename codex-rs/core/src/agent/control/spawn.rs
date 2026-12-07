@@ -516,6 +516,8 @@ fn keep_forked_rollout_item(item: &RolloutItem, preserve_reference_context_item:
         | RolloutItem::AdditionalContextState { .. }
         | RolloutItem::ContextReplay { .. }
         | RolloutItem::SamplingBoundary(_)
+        | RolloutItem::ReasoningGeneration(_)
+        | RolloutItem::SessionDiagnostics(_)
         | RolloutItem::EventMsg(_)
         | RolloutItem::SessionMeta(_) => true,
     }

@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from threading import Lock
 import time
 import tomllib
 from typing import Callable
@@ -31,6 +32,7 @@ from scripts.common.atomic_json import write_bytes_atomic, write_json_atomic
 from scripts.common.owned_files import owned_file
 
 from .cargo_command import _cargo_subcommand_index
+from .locking import _try_acquire_binary_file_lock
 from .paths import (
     _is_warm_lane_dir,
     _lane_path_observation,
@@ -625,6 +627,7 @@ class _RustEdgeCache:
         self.entries: dict[str, list] | None = None
         self.added: dict[str, list] = {}
         self.path: Path | None = None
+        self.lock = Lock()
 
     def _load(self) -> dict[str, list]:
         if self.entries is None:
@@ -642,35 +645,58 @@ class _RustEdgeCache:
         return self.entries
 
     def edges(self, data: bytes) -> list[tuple[str, str | None, tuple[str, ...] | None]]:
-        entries = self._load()
         digest = hashlib.sha256(data).hexdigest()
-        try:
-            return [(name, value, None if scope is None else tuple(scope))
-                    for name, value, scope in entries[digest]]
-        except (KeyError, TypeError, ValueError):
-            pass  # Absent or unreadable entry.
-        found = list(_rust_input_edges(data.decode("utf-8", "replace").replace("\r\n", "\n")))
-        entries[digest] = self.added[digest] = [
-            [name, value, None if scope is None else list(scope)] for name, value, scope in found]
-        return found
+        with self.lock:
+            entries = self._load()
+            try:
+                return [(name, value, None if scope is None else tuple(scope))
+                        for name, value, scope in entries[digest]]
+            except (KeyError, TypeError, ValueError):
+                pass  # Absent or unreadable entry.
+            found = list(_rust_input_edges(data.decode("utf-8", "replace").replace("\r\n", "\n")))
+            entries[digest] = self.added[digest] = [
+                [name, value, None if scope is None else list(scope)] for name, value, scope in found]
+            return found
 
     def flush(self) -> None:
-        """Publish new entries, merged with what other processes published meanwhile."""
-        if not self.added or self.path is None:
-            return
-        try:
+        """Serialize the read/merge/replace transaction, not just the write."""
+        with self.lock:
+            if not self.added or self.path is None:
+                return
+            # The lock has a stable name and inode across cache replacements.
+            lock_path = self.path.with_suffix(".lock")
             try:
-                stored = json.loads(self.path.read_bytes())
-            except (OSError, ValueError):
-                stored = {}
-            if not isinstance(stored, dict) or len(stored) + len(self.added) > self.LIMIT:
-                stored = {}
-            stored.update(self.added)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            write_bytes_atomic(self.path, json.dumps(stored, separators=(",", ":")).encode("utf-8"))
-            self.added = {}
-        except (OSError, ValueError, TypeError):
-            pass  # The cache only saves time; a failed write costs the next capture a scan.
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return
+            deadline = time.monotonic() + 5
+            while True:
+                check_operation()
+                try:
+                    lease = _try_acquire_binary_file_lock(lock_path)
+                except OSError:
+                    return  # Advisory only; keep the pending entries for a later flush.
+                if lease is not None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.05, remaining))
+            try:
+                with lease:
+                    try:
+                        stored = json.loads(self.path.read_bytes())
+                    except (FileNotFoundError, ValueError):
+                        stored = {}
+                    if not isinstance(stored, dict):
+                        stored = {}
+                    stored.update(self.added)
+                    if len(stored) > self.LIMIT:
+                        stored = self.added
+                    write_bytes_atomic(self.path, json.dumps(stored, separators=(",", ":")).encode("utf-8"))
+                    self.added = {}
+            except (OSError, ValueError, TypeError):
+                pass  # A failed publication leaves the pending entries available for retry.
 
 
 _RUST_EDGE_CACHE = _RustEdgeCache()
@@ -1022,8 +1048,36 @@ def _source_manifest(
     for owner, selected in manifest.build_scripts:
         if ((root / owner).parent / selected).is_file():
             manifest.reuse_gaps.append(f"{owner}: build-script consumed files/environment are not closure authenticated")
+    _require_matching_source_observation(root, files, manifest, materialize_internal_file_links)
     _RUST_EDGE_CACHE.flush()
     return manifest
+
+
+def _require_matching_source_observation(
+    root: Path, captured: Mapping[str, Path], manifest: _SourceManifest,
+    materialize_internal_file_links: bool,
+) -> None:
+    """Reject observed inventory or byte drift, without asserting an atomic snapshot."""
+    def recheck_inventory() -> dict[str, Path]:
+        files = source_tree_files(root, materialize_internal_file_links=materialize_internal_file_links)
+        if files != captured:
+            changed = sorted(files.keys() ^ captured.keys()
+                             or (relative for relative in files if files[relative] != captured[relative]))
+            raise RuntimeError(f"source inventory changed during capture validation: {changed[0]}")
+        return files
+
+    # A single pass can read the old version of one path and the new version of
+    # another. Repeat the full byte observation before returning a capture, even
+    # when Windows file stamps match. Equal observations are not a filesystem
+    # snapshot and cannot detect all coordinated concurrent edits.
+    for relative, _, before, digest, _, _, changed in _observed_source_files(root, recheck_inventory()):
+        if (changed or digest != manifest.entries[relative]
+                or before != manifest.stamps.get(relative, before)):
+            raise RuntimeError(f"source changed during capture validation: {relative}")
+    recheck_inventory()
+    for relative, stamp in manifest.uncaptured_modules.items():
+        if not _source_stamp_matches(root / relative, stamp):
+            raise RuntimeError(f"uncaptured source candidate changed during capture validation: {relative}")
 
 
 def source_tree_manifest(root: Path, *, materialize_internal_file_links: bool = False) -> dict[str, object]:
@@ -1095,6 +1149,25 @@ def _posix_parents(relative: str) -> Iterator[str]:
         yield relative
 
 
+class AdmittedSourceUnavailable(RuntimeError):
+    """A sealed capture cannot recover an input at its admitted digest."""
+
+    def __init__(self, relative: str, reason: str = "source changed before Cargo; admitted bytes are unavailable"):
+        self.relative = relative
+        super().__init__(f"{reason}: {relative}")
+
+
+@contextmanager
+def _open_mirror_input(root: Path, relative: str, path: Path, *, seal_capture: bool):
+    try:
+        with _open_source_input(root, relative, path) as handle:
+            yield handle
+    except (FileNotFoundError, NotADirectoryError) as error:
+        if not seal_capture:
+            raise
+        raise AdmittedSourceUnavailable(relative) from error
+
+
 def sync_source_mirror(
     source_root: Path, mirror_root: Path, *, not_before_ns: int = 0,
     materialize_internal_file_links: bool = False,
@@ -1105,11 +1178,10 @@ def sync_source_mirror(
     Unchanged files keep their mirror mtimes; changed files are rewritten after
     `not_before_ns` (the lane's last build end), so Cargo sees them as newer
     than every artifact compiled from earlier mirror content.
-    A bounded invocation-local cache may supply the exact bytes already hashed;
-    re-enumeration and stamps reject changed paths. Stamps never stand in for
-    content identity: cached bytes are compared/copied, not just cached hashes.
-    Sealed builds copy the admitted paths, including any retained original bytes,
-    and refuse uncached inputs that cannot be recovered at their admitted digest.
+    A live synchronization reads current bytes, never reusing retained bytes
+    on the strength of matching file stamps, and checks a second observation.
+    A sealed synchronization copies the admitted paths, including any retained
+    original bytes, and refuses uncached inputs not recoverable at their digest.
     """
     started = time.perf_counter()
     if source_manifest is not None and source_manifest.mirror_gaps:
@@ -1175,18 +1247,25 @@ def sync_source_mirror(
     reused_files = reused_bytes = 0
     for relative in sorted(wanted):
         path = source.get(relative)
-        cached = source_manifest.contents.get(relative) if source_manifest is not None else None
+        cached = source_manifest.contents.get(relative) if seal_capture else None
         data = None
         digest = None
-        if cached is not None and (seal_capture or (path == cached[0] and _source_stamp_matches(path, cached[1]))):
+        if cached is not None:
             source_stamp, data = cached[1:]
             digest = source_manifest.entries[relative]
             reused_files += 1
             reused_bytes += len(data)
         else:
             if path is None:
-                raise RuntimeError(f"admitted source is no longer available before Cargo: {relative}")
-            source_stamp = _source_file_stamp(path)
+                raise AdmittedSourceUnavailable(relative, "admitted source is no longer available before Cargo")
+            try:
+                source_stamp = _source_file_stamp(path)
+            except (FileNotFoundError, NotADirectoryError) as error:
+                if not seal_capture:
+                    raise
+                raise AdmittedSourceUnavailable(relative) from error
+        if not seal_capture:
+            manifest.stamps[relative] = source_stamp
         size = source_stamp[3]
         mode = _source_mode(source_manifest.stamps[relative][2] if seal_capture else source_stamp[2])
         admitted_digest = source_manifest.entries[relative] if seal_capture else None
@@ -1197,12 +1276,14 @@ def sync_source_mirror(
             target_stamp = None
         if target_stamp is not None and target_stamp[3] == size:
             if digest is None:
-                with _open_source_input(source_root, relative, path) as handle:
+                with _open_mirror_input(source_root, relative, path, seal_capture=seal_capture) as handle:
                     digest, read_size = _stream_source_content(handle, size)
                 if read_size != size or not _source_stamp_matches(path, source_stamp):
+                    if seal_capture:
+                        raise AdmittedSourceUnavailable(relative)
                     raise RuntimeError(f"source changed during mirror synchronization: {relative}")
             if seal_capture and digest != admitted_digest:
-                raise RuntimeError(f"source changed before Cargo; admitted bytes are unavailable: {relative}")
+                raise AdmittedSourceUnavailable(relative)
             try:
                 with target.open("rb") as handle:
                     matching = _stream_source_content(handle, size) == (digest, size)
@@ -1221,14 +1302,16 @@ def sync_source_mirror(
                 if data is not None:
                     output.write(data)
                 else:
-                    with _open_source_input(source_root, relative, path) as handle:
+                    with _open_mirror_input(source_root, relative, path, seal_capture=seal_capture) as handle:
                         copied_digest, copied_size = _stream_source_content(handle, size, output)
                     if (copied_size != size or (digest is not None and copied_digest != digest)
                             or not _source_stamp_matches(path, source_stamp)):
+                        if seal_capture:
+                            raise AdmittedSourceUnavailable(relative)
                         raise RuntimeError(f"source changed while copying to the mirror: {relative}")
                     digest = copied_digest
             if seal_capture and digest != admitted_digest:
-                raise RuntimeError(f"source changed before Cargo; admitted bytes are unavailable: {relative}")
+                raise AdmittedSourceUnavailable(relative)
             os.replace(temporary, target)
             temporary = None  # The owned temporary name was consumed by replace.
         finally:
@@ -1243,6 +1326,8 @@ def sync_source_mirror(
     while written and (remaining_ns := floor_ns - time.time_ns()) > 0:
         check_operation()
         time.sleep(min(remaining_ns / 1_000_000_000, 0.05))
+    if not seal_capture:
+        _require_matching_source_observation(source_root, source, manifest, materialize_internal_file_links)
     return {
         "root": str(mirror_root),
         **manifest.summary(),

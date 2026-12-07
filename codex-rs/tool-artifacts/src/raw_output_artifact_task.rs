@@ -991,6 +991,17 @@ pub async fn read_command_log_cancellable(
         }
         let status: serde_json::Value = serde_json::from_slice(&status)
             .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
+        // This checksum is a producer claim, not verification of selected bytes.
+        // Without a well-formed identity or with a recorded gap, completeness
+        // cannot be established even when the requested bytes are available.
+        let claimed_sha256 = status["sha256"].as_str().filter(|sha256| {
+            status["bytes"].as_u64() == Some(metadata.len())
+                && sha256.len() == 64
+                && sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+        let capture_complete = status["complete"] == true
+            && claimed_sha256.is_some()
+            && status["ceiling"].is_null();
         // A log that stopped at its ceiling ends mid-stream; every read says so.
         let ceiling = status["ceiling"].as_object().map(|gap| {
             let omitted = gap.get("omitted_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -1088,7 +1099,7 @@ pub async fn read_command_log_cancellable(
                             return Err(super::ReadToolOutputError::Io("command log changed during search".into()));
                         }
                         search_snapshot = Some(super::CommandSearchSnapshot::new(
-                            bytes, status["complete"] == true && status["bytes"].as_u64() == Some(metadata.len()),
+                            bytes, capture_complete,
                         ));
                     }
                     let snapshot = search_snapshot.as_ref().expect("snapshot prepared");
@@ -1114,8 +1125,6 @@ pub async fn read_command_log_cancellable(
                     });
                     continue;
                 }
-                let coverage_complete = status["complete"] == true
-                    && status["bytes"].as_u64() == Some(metadata.len());
                 let capacity = |frame: &super::ToolOutputSelectorResult| {
                     frame.value.as_ref().map_or(remaining, |value| serde_json::to_vec(value)
                         .map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
@@ -1132,7 +1141,7 @@ pub async fn read_command_log_cancellable(
                         }
                         let mut line_index = lookup_command_log_index(&identity);
                         let page = super::structured::select_positioned_jsonl(
-                            selector.clone(), coverage_complete, cancellation, capacity,
+                            selector.clone(), capture_complete, cancellation, capacity,
                             |start_row| position_command_jsonl_reader(
                                 file, cancellation, start_row, identity.bytes, &mut line_index,
                             ).map_err(|error| format!("row read failed: {error}")),
@@ -1143,14 +1152,14 @@ pub async fn read_command_log_cancellable(
                     } else {
                         super::structured::select_cancellable(
                             BufReader::new(CommandLogReader { file, cancellation }), selector.clone(),
-                            coverage_complete, cancellation, capacity,
+                            capture_complete, cancellation, capacity,
                         )
                     }
                 } else {
                     let file = File::open(&path).map_err(io_error)?;
                     super::structured::select_cancellable(
                         BufReader::new(CommandLogReader { file, cancellation }), selector.clone(),
-                        coverage_complete, cancellation, capacity,
+                        capture_complete, cancellation, capacity,
                     )
                 };
                 check_cancelled()?;
@@ -1393,17 +1402,13 @@ pub async fn read_command_log_cancellable(
         if let Some(identity) = identity { retain_command_log_index(identity, line_index); }
         let mut response = serde_json::json!({
             "artifact_id":artifact_id,
-            "canonical_sha256":if status["bytes"].as_u64() == Some(metadata.len()) {
-                status["sha256"].clone()
-            } else {
-                serde_json::Value::Null
-            },
+            "canonical_sha256":claimed_sha256,
             "canonical_bytes":metadata.len(),
             "historical_authenticity":"unverified",
             "complete":results.iter().all(|r| r["complete"] == true),
             "delivered_selection_complete":results.iter().all(|r| r["complete"] == true),
             "retained_bytes":metadata.len(),
-            "retained_artifact_complete":status["complete"] == true && status["bytes"].as_u64() == Some(metadata.len()),
+            "retained_artifact_complete":capture_complete,
             "results":results,
         });
         // Bytes the sink received directly after a full retained prefix and did

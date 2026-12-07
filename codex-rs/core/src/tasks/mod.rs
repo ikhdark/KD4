@@ -2194,12 +2194,7 @@ impl Session {
         }
         let mut archived_timing = timing_snapshot.protocol_timing();
         turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing, turn_context.config.ephemeral).await;
-        let mut timing = crate::turn_timing::retain_turn_timing_details(
-            archived_timing,
-            &turn_context.config.codex_home,
-            &self.thread_id.to_string(),
-        )
-        .await;
+        let mut timing = archived_timing;
         if let TurnTerminalOutcome::Completed { result } = &finalization.outcome {
             timing.stop_cause = result.stop_cause;
             timing.completion_assessment = result.completion_assessment.clone();
@@ -2223,6 +2218,12 @@ impl Session {
                 turn_context.turn_timing_state.accepted_final_request(message);
         }
         crate::turn_timing::attach_wall_clock_profile(&mut timing);
+        let mut timing = crate::turn_timing::retain_turn_timing_details(
+            timing,
+            &turn_context.config.codex_home,
+            &self.thread_id.to_string(),
+        )
+        .await;
         if let Some(disposition) = turn_context.extension_data.get::<codex_protocol::protocol::TurnTaskDisposition>() {
             timing.completion_assessment.get_or_insert_with(Default::default)
                 .task_disposition = Some((*disposition).clone());
@@ -2700,13 +2701,14 @@ impl Session {
             .complete_snapshot(&self.thread_id.to_string(), &turn_context.sub_id);
         let mut archived_timing = timing_snapshot.protocol_timing();
         turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing, turn_context.config.ephemeral).await;
-        let mut timing = crate::turn_timing::retain_turn_timing_details(
-            archived_timing,
+        let mut timing = archived_timing;
+        crate::turn_timing::attach_wall_clock_profile(&mut timing);
+        let timing = crate::turn_timing::retain_turn_timing_details(
+            timing,
             &turn_context.config.codex_home,
             &self.thread_id.to_string(),
         )
         .await;
-        crate::turn_timing::attach_wall_clock_profile(&mut timing);
         let event = if let Some(reason) = finalization.abort_reason.clone() {
             EventMsg::TurnAborted(TurnAbortedEvent {
                 turn_id: Some(turn_context.sub_id.clone()),

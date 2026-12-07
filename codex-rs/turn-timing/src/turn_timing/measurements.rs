@@ -157,12 +157,14 @@ impl Capture {
         })));
     }
 
-    pub(super) fn logical_request(&mut self) {
+    pub(super) fn logical_request(&mut self) -> u64 {
         self.enabled = true;
         self.actual_logical_requests = self.actual_logical_requests.saturating_add(1);
+        self.actual_logical_requests
     }
 
-    pub(super) fn dispatch(&mut self, request: &str, attempt: &str, at_ms: u64, retry: bool) {
+    /// Returns false when the canonical measurement inventory has no slot.
+    pub(super) fn dispatch(&mut self, request: &str, attempt: &str, at_ms: u64, retry: bool) -> bool {
         self.enabled = true;
         self.actual_attempts = self.actual_attempts.saturating_add(1);
         if self.annotations.get("next").is_some_and(|row| row["afterRequestId"].as_str() != Some(request))
@@ -181,7 +183,7 @@ impl Capture {
         }
         if self.attempts.len() >= LIMIT {
             self.dropped_attempts = self.dropped_attempts.saturating_add(1);
-            return;
+            return false;
         }
         self.attempts.insert(attempt.to_owned(), json!({
             "request_id":request, "attempt_id":attempt, "parent_request_id":null,
@@ -192,6 +194,11 @@ impl Capture {
             "recovery_event_id":if retry { Some(format!("retry:{attempt}")) } else { None },
             "recovery_evidence_ref":if retry { Some(format!("native:dispatch:{attempt}")) } else { None }
         }));
+        true
+    }
+
+    pub(super) fn attempt_may_have_spilled(&self, attempt: &str) -> bool {
+        self.dropped_attempts != 0 && !self.attempts.contains_key(attempt)
     }
 
     pub(super) fn finish(&mut self, attempt: &str, at_ms: u64, outcome: &str, progress: bool, usage: Option<&TokenUsage>) {
@@ -205,13 +212,7 @@ impl Capture {
             row["native_actionable_output_observed"] = json!(progress);
             row["retention_status"] = json!("complete");
             if let Some(usage) = usage {
-                row["input_tokens"] = json!(usage.known_input());
-                row["cached_tokens"] = json!(usage.known_cached_input());
-                row["output_tokens"] = json!(usage.known_output());
-                row["reasoning_tokens"] = json!(usage.known_reasoning_output());
-                if usage.known_output() == Some(0) {
-                    row["no_output"] = json!(true);
-                }
+                Self::fill_attempt_usage(row, usage);
             }
         }
     }
@@ -220,24 +221,36 @@ impl Capture {
         &mut self, request: &str, attempt: &str, usage: &TokenUsage,
     ) {
         let Some(row) = self.attempts.get_mut(attempt) else { return; };
-        if row["request_id"].as_str() != Some(request) || row.get("input_tokens").is_some() {
-            return;
+        if row["request_id"].as_str() == Some(request) {
+            Self::fill_attempt_usage(row, usage);
         }
-        row["input_tokens"] = json!(usage.known_input());
-        row["cached_tokens"] = json!(usage.known_cached_input());
-        row["output_tokens"] = json!(usage.known_output());
-        row["reasoning_tokens"] = json!(usage.known_reasoning_output());
-        if usage.known_output() == Some(0) {
+    }
+
+    fn fill_attempt_usage(row: &mut Value, usage: &TokenUsage) {
+        for (field, observed) in [
+            ("input_tokens", usage.known_input()),
+            ("cached_tokens", usage.known_cached_input()),
+            ("output_tokens", usage.known_output()),
+            ("reasoning_tokens", usage.known_reasoning_output()),
+        ] {
+            if row[field].is_null() {
+                row[field] = json!(observed);
+            }
+        }
+        if row["output_tokens"].as_u64() == Some(0) {
             row["no_output"] = json!(true);
         }
     }
 
-    pub(super) fn first_token(&mut self, attempt: &str, elapsed_ns: u128) {
-        if let Some(row) = self.attempts.get_mut(attempt) {
+    pub(super) fn first_token(&mut self, request: &str, attempt: &str, elapsed_ns: u128) {
+        if let Some(row) = self.attempts.get_mut(attempt)
+            && row["request_id"].as_str() == Some(request)
+        {
             // Keep the same millisecond precision as dispatch and completion.
             let seconds = (elapsed_ns / NANOS_PER_MILLISECOND) as f64 / 1000.0;
             if row["no_output"] != true
                 && row["start_time"].as_f64().is_some_and(|start| start <= seconds)
+                && row["first_token_time"].as_f64().is_none_or(|first| seconds < first)
             {
                 row["first_token_time"] = json!(seconds);
             }
@@ -549,29 +562,35 @@ impl Capture {
 pub struct ModelRequestOwnerGuard {
     timing: Arc<TurnTimingState>,
     generation: Option<u32>,
+    prior_request_sequence: u64,
 }
 
 impl Drop for ModelRequestOwnerGuard {
     fn drop(&mut self) {
-        self.timing.record_sampling_future_end(self.generation);
+        self.timing.record_sampling_future_end(self.generation, self.prior_request_sequence);
     }
 }
 
 impl TurnTimingState {
     pub fn begin_model_request_owner(self: &Arc<Self>) -> ModelRequestOwnerGuard {
-        let generation = self.state().current_generation_index;
-        ModelRequestOwnerGuard { timing: Arc::clone(self), generation }
+        let state = self.state();
+        ModelRequestOwnerGuard {
+            timing: Arc::clone(self),
+            generation: state.current_generation_index,
+            prior_request_sequence: state.measurements.actual_logical_requests,
+        }
     }
 
-    fn record_sampling_future_end(&self, generation: Option<u32>) {
+    fn record_sampling_future_end(&self, generation: Option<u32>, prior_request_sequence: u64) {
         let sample = self.clock.sample();
         let mut state = self.state();
         let end_ms = state
-            .elapsed_since_start(sample.time.monotonic_ns)
+            .event_offset_ns(sample.time.monotonic_ns)
             .map(u128_to_u64_ms);
         state.measurements.request_owner_end_count = state.measurements.request_owner_end_count.saturating_add(1);
         let closure = state.model_requests.last()
-            .filter(|request| Some(request.generation_index) == generation)
+            .filter(|request| Some(request.generation_index) == generation
+                && request.logical_request_sequence.checked_sub(1) == Some(prior_request_sequence))
             .and_then(|request| Some((request.sampling_request_id.clone()?, json!({
                 "samplingRequestId":request.sampling_request_id,
                 "physicalAttemptIds":request.physical_attempt_ids,
@@ -911,9 +930,6 @@ impl TurnTimingState {
         hash: String,
     ) {
         let mut state = self.state();
-        if state.completed_snapshot.is_some() {
-            return;
-        }
         let Some(request) = state.model_requests.iter_mut().rev().find(|request| {
             request.sampling_request_id.as_deref() == Some(sampling_request_id)
                 && request
@@ -927,6 +943,7 @@ impl TurnTimingState {
             return;
         }
         request.logical_context_sha256 = Some(hash.clone());
+        state.refresh_completed_request_diagnostics(sampling_request_id);
         drop(state);
         if self.runtime_async_observations_enabled() {
             self.observe_runtime_queued(
@@ -1154,9 +1171,51 @@ impl TurnTimingState {
     }
 
     pub fn record_model_attempt_outcome(&self, attempt: &str, outcome: &str, progress: bool, usage: Option<&TokenUsage>) {
+        let outcome = match outcome {
+            "success" => "success",
+            "failed" => "failed",
+            "cancelled" => "cancelled",
+            _ => return,
+        };
+        let observed = self.clock.sample().time.monotonic_ns;
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
-        if let Some(at_ms) = state.elapsed_since_start(self.clock.sample().time.monotonic_ns) {
-            state.measurements.finish(attempt, u128_to_u64_ms(at_ms), outcome, progress, usage);
+        let Some(elapsed_ns) = state.event_offset_ns(observed) else { return; };
+        let at_ms = u128_to_u64_ms(elapsed_ns);
+        let may_have_spilled = state.measurements.attempt_may_have_spilled(attempt);
+        let late = if state.completed_snapshot.is_some() {
+            let row = state.measurements.attempts.get(attempt);
+            (may_have_spilled || row.is_some_and(|row| row["outcome"].is_null())).then(|| {
+                row.and_then(|row| row["request_id"].as_str()).map(str::to_owned)
+            })
+        } else { None };
+        state.measurements.finish(attempt, at_ms, outcome, progress, usage);
+        if let Some(snapshot) = state.completed_snapshot.as_mut()
+            && elapsed_ns <= snapshot.profile.inclusive_duration_ns
+        {
+            snapshot.profile.measurements.finish(attempt, at_ms, outcome, progress, usage);
+        }
+        if may_have_spilled && state.completed_snapshot.is_none() {
+            state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptOutcome {
+                physical_attempt_id: attempt.to_owned(), at_ms, outcome,
+                native_actionable_output_observed: progress, usage: usage.cloned(),
+            });
+        }
+        drop(state);
+        // A completed snapshot may already be serialized and its spill lane
+        // sealed. Keep the first missing outcome in the linked process journal,
+        // without reopening the turn or attributing it to the current request.
+        if let Some(sampling_request_id) = late
+            && self.runtime_async_observations_enabled()
+        {
+            self.observe_runtime_queued("late_model_attempt_outcome", attempt, json!({
+                "sampling_request_id": sampling_request_id,
+                "physical_attempt_id": attempt,
+                "observed_offset_ns": u64::try_from(elapsed_ns).ok(),
+                "outcome": outcome,
+                "native_actionable_output_observed": progress,
+                "usage": usage.map(TurnTimingProviderTokenUsage::from),
+            }));
         }
     }
 

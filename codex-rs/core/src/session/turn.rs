@@ -1576,6 +1576,7 @@ pub(crate) fn run_turn<'a>(
                             sess.as_ref(),
                             turn_context.as_ref(),
                             client_session.effective_history().map(Arc::as_ref),
+                            &cancellation_token,
                         )
                         .await
                     {
@@ -4073,6 +4074,7 @@ fn try_run_sampling_request<'a>(
     turn_diff_tracker: SharedTurnDiffTracker,
     prompt: &'a Prompt,
     generation_id: &'a ModelGenerationId,
+    prepared_history: crate::context_manager::SamplingHistoryExtent,
     preparation_timing_guard: &'a mut Option<TurnTimingGuard>,
     pending_tool_manifest: Arc<Mutex<Option<codex_protocol::protocol::ToolManifestItem>>>,
     authoring_epoch: u64,
@@ -4081,6 +4083,10 @@ fn try_run_sampling_request<'a>(
     attempt_progress: &'a mut SamplingAttemptProgress,
 ) -> impl std::future::Future<Output = CodexResult<SamplingRequestResult>> + 'a {
     Box::pin(async move {
+        // A physical retry can reuse a request prepared before a partial
+        // response appended history. Do not attach usage to that newer prefix.
+        let generation_history_start = sess.state.lock().await.history.sampling_history_extent();
+        let sent_history = (generation_history_start == prepared_history).then_some(prepared_history);
         let mut active_without_pending_passes = 0_u8;
         let next_sample_reason =
             hold_sampling_readiness_for_ordered_prefix(reconcile_turn_progress(
@@ -4553,6 +4559,9 @@ fn try_run_sampling_request<'a>(
         let attempt_identity = stream
             .as_ref()
             .and_then(|stream| stream.attempt_identity().cloned());
+        let prepared_attempt = stream
+            .as_ref()
+            .and_then(|stream| stream.prepared_attempt_identity().cloned());
         sess.bind_rate_limit_account(&turn_context, client_session.dispatched_account().cloned())
             .await;
         let mut in_flight: FuturesOrdered<BoxFuture<'static, InFlightToolResult>> =
@@ -4686,13 +4695,14 @@ fn try_run_sampling_request<'a>(
             record_turn_ttft_metric(&turn_context, &event);
 
             if !context_baseline_committed && let Some(identity) = attempt_identity.as_ref() {
+                let prepared = prepared_attempt.as_ref().unwrap_or(identity);
                 let context_baseline_was_bound = bound_context_attempts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
                     .any(|(sampling_request_id, physical_attempt_id)| {
-                        sampling_request_id == &identity.sampling_request_id
-                            && physical_attempt_id == &identity.physical_attempt_id
+                        sampling_request_id == &prepared.sampling_request_id
+                            && physical_attempt_id == &prepared.physical_attempt_id
                     });
                 if !context_baseline_was_bound {
                     // Unchanged world state does not stage a context candidate. Avoid taking the
@@ -4703,6 +4713,7 @@ fn try_run_sampling_request<'a>(
                         .commit_context_baseline_candidate(
                             &identity.sampling_request_id,
                             &identity.physical_attempt_id,
+                            &prepared.physical_attempt_id,
                         )
                         .await
                     {
@@ -4933,7 +4944,9 @@ fn try_run_sampling_request<'a>(
                         .server_model_warning_emitted
                         .load(Ordering::Relaxed)
                         && sess
-                            .maybe_warn_on_server_model_mismatch(&turn_context, server_model)
+                            .maybe_warn_on_server_model_mismatch(
+                                &turn_context, server_model, attempt_identity.as_ref(),
+                            )
                             .await
                     {
                         turn_context
@@ -4946,7 +4959,7 @@ fn try_run_sampling_request<'a>(
                         .model_verification_emitted
                         .swap(true, Ordering::Relaxed)
                     {
-                        sess.emit_model_verification(&turn_context, verifications)
+                        sess.emit_model_verification(&turn_context, verifications, attempt_identity.as_ref())
                             .await;
                     }
                 }
@@ -4965,7 +4978,9 @@ fn try_run_sampling_request<'a>(
                     // Scope suppression to this response, not across retries or turns.
                     if last_safety_buffering.as_ref() != Some(&update) {
                         last_safety_buffering = Some(update.clone());
-                        sess.send_event(&turn_context, EventMsg::SafetyBuffering(update))
+                        sess.send_response_diagnostic(
+                            &turn_context, EventMsg::SafetyBuffering(update), attempt_identity.as_ref(),
+                        )
                             .await;
                     }
                 }
@@ -5023,13 +5038,19 @@ fn try_run_sampling_request<'a>(
                             }
                         }
                     }
-                    // Missing usage must describe the committed response prefix.
-                    // Tools still execute concurrently; auxiliary delivery is joined below.
-                    if token_usage.is_none()
-                        && let Err(error) = response_item_recorder.flush_required().await
-                    {
-                        cancellation_token.cancel();
-                        break Err(error);
+                    // Anchor usage only after the response prefix is
+                    // published. Tool execution and auxiliary work still overlap.
+                    let (acknowledged_history, publication_error) =
+                        match response_item_recorder.flush_required().await {
+                            Ok(()) => (sent_history, None),
+                            Err(error) if token_usage.is_some() => (None, Some(error)),
+                            Err(error) => {
+                                cancellation_token.cancel();
+                                break Err(error);
+                            }
+                        };
+                    if publication_error.is_none() {
+                        sess.record_completed_reasoning_generation(generation_id, generation_history_start).await;
                     }
                     // Train using the prepared content recipe; timing diagnostics
                     // continue to reject ambiguous attempts and missing metadata.
@@ -5045,8 +5066,14 @@ fn try_run_sampling_request<'a>(
                             &turn_context,
                             token_usage.as_ref(),
                             attempt_identity.as_ref(),
+                            acknowledged_history,
                         )
                         .await;
+                    // Consumption is still billable if history publication failed.
+                    if let Some(error) = publication_error {
+                        cancellation_token.cancel();
+                        break Err(error);
+                    }
                     should_emit_token_count = true;
                     completed_sampling_usage = token_usage;
                     should_emit_turn_diff = true;

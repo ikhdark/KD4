@@ -15,9 +15,15 @@ import uuid
 
 if __package__ in (None, ""):
     owner = Path(__file__).resolve()
-    source_root = (owner.parents[4] / "KDR" / "backend"
-                   if owner.parent.name == "kdr_legacy" else owner.parents[2])
-    sys.path.insert(0, str(source_root))
+    if owner.parent.name == "kdr_legacy":
+        checkout = owner.parents[4] / "KDR"
+        launcher = checkout / "scripts" / "backend"
+        if (launcher / "kdr" / "__init__.py").is_file():
+            sys.path[:0] = [str(checkout), str(launcher)]
+        else:
+            sys.path.insert(0, str(checkout / "backend"))
+    else:
+        sys.path.insert(0, str(owner.parents[2]))
 
 from scripts.build import rust_build_status as cargo
 from scripts.build.managed_cargo.bundle import bundle_lookup_inputs, indexed_bundle_locations
@@ -99,6 +105,11 @@ def _prepare(source, pair, changes, whole_checkout):
 
 
 def source_state(pair):
+    sources, _ = _capture_source_state(pair)
+    return sources
+
+
+def _capture_source_state(pair):
     declaration = load(pair / "pair.json")
     require(declaration.get("format") == PAIR_FORMAT,
             "unsupported controlled A/B declaration; prepare a new mode-aware pair")
@@ -114,7 +125,7 @@ def source_state(pair):
     expected = set(declaration["changes"])
     require(set(delta) == expected, f"treatment mismatch: undeclared {sorted(set(delta) - expected)}, "
             f"unchanged {sorted(expected - set(delta))}; no controlled build started")
-    return {"baseline": left.summary(), "candidate": right.summary(), "treatment": delta}
+    return {"baseline": left.summary(), "candidate": right.summary(), "treatment": delta}, (left, right)
 
 
 def plan_for(pair, *, allow_missing=False):
@@ -332,7 +343,14 @@ def automatic_baseline(pair, plan, declaration):
             if candidate is not None and proof["files"].keys() != candidate[1]["files"].keys():
                 continue
             pin = baseline_pin(binary, plan, proof)
-            matches.setdefault(pin["receipt_sha256"], (pin, proof))
+            # Source is already bound by bundle_receipt. Donors for that
+            # same source must agree on the recorded controls and all members,
+            # not just the selected executables or a receipt's locator/digest.
+            # Cross-arm compatibility can compare partial environment inventories;
+            # it is not an equivalence relation for grouping donors.
+            identity = json.dumps((proof["profile"], proof["files"]), sort_keys=True)
+            # folders are ordered by locator; retain the first fully verified pin.
+            matches.setdefault(identity, (pin, proof))
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"Not reusing {folder}: {error}", file=sys.stderr)
     if not matches:
@@ -353,14 +371,19 @@ def build(pair, packages, profile, executable, *, host=None, source_mirror="alwa
         return _build(pair, packages, profile, executable, host, source_mirror, baseline_from, declaration)
 
 
-def common_source_mirror(pair, command):
+def common_source_mirror(pair, command, manifests):
     """Resolve one relocation policy for both new arms before sealing the plan."""
+    gaps = [f"{arm}: {'; '.join(manifest.mirror_gaps)}"
+            for arm, manifest in zip(ARMS, manifests) if manifest.mirror_gaps]
+    if gaps:
+        print(f"Using both isolated source trees without relocation ({'; '.join(gaps)}).", file=sys.stderr)
+        return "never"
     mirrors_root = cargo.source_mirrors_root()
     for arm in ARMS:
         source = pair / arm
         with chdir(source / "codex-rs"):
             reason = cargo._source_mirror_skip_reason(
-                "always", command=command, repo_root=source, external=True,
+                "auto", command=command, repo_root=source, external=True,
                 mirrors_root=mirrors_root, source_lane=None, freeze_requested=True,
             )
             if reason is None:
@@ -382,13 +405,16 @@ def _build(pair, packages, profile, executable, host, source_mirror, baseline_fr
     command = ["cargo", "build", "--locked", "--offline", "--profile", profile, "--bins"]
     for package in packages:
         command += ["--package", package]
-    plan = {"command": command, "executable": executable, "sources": source_state(pair)}
+    sources, manifests = _capture_source_state(pair)
+    plan = {"command": command, "executable": executable, "sources": sources}
     if host is not None:
         plan["host"] = host
     path = pair / "build.json"
     existing = load(path) if path.exists() else None
     if source_mirror is None:
-        source_mirror = existing.get("source_mirror", "always") if existing is not None else common_source_mirror(pair, command)
+        source_mirror = (existing.get("source_mirror", "always") if existing is not None
+                         else common_source_mirror(pair, command, manifests))
+    del manifests
     if source_mirror != "always":
         plan["source_mirror"] = source_mirror
     if baseline_from is not None:

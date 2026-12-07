@@ -82,47 +82,81 @@ def release_managed_lane_cache(
     repo_root: Path, path: Path, generation: tuple[int, ...] | None, *, settled_token: bytes | None = None,
 ) -> None:
     """Reclaim only the final consumer's generation, not other idle lanes."""
-    trash = None
+    _release_managed_lane_caches(repo_root, path.parent, [(path, generation, settled_token)])
+
+
+def _warn_lane_release(path: Path, trash: Path | None, error: Exception) -> None:
+    retained = f" (deferred at {trash})" if trash is not None and trash.exists() else ""
+    print(f"warning: Cargo lane release cleanup incomplete for {path}{retained}: {error}", file=sys.stderr)
+
+
+def _release_managed_lane_caches(
+    repo_root: Path, lane_root: Path,
+    candidates: Sequence[tuple[Path, tuple[int, ...] | None, bytes | None]],
+) -> None:
+    """Observe activity once, then detach under the existing per-lane guards."""
+    if not candidates:
+        return
+    detached: list[tuple[Path, Path]] = []
+    activity = None
     try:
         check_operation()
-        root = validate_cargo_lanes_root(repo_root, lane_root=path.parent)
+        root = validate_cargo_lanes_root(repo_root, lane_root=lane_root)
         root_observation = _lane_path_observation(root)
-        if root_observation is None or root != path.parent or generation is None:
+        if root_observation is None or root != lane_root:
             return
-        if is_indirect_directory(path) or _lane_prune_generation(path) != generation or not _lane_cache_entries(path):
-            return
-        # This wrapper has finished using the lane; other processes still count.
-        processes = [process for process in active_rust_processes() if process.pid != os.getpid()]
-        snapshot = BuildStatusSnapshot.collect(repo_root=repo_root, processes=processes, lane_root=root)
-        if snapshot.process_scan_error is not None:
-            raise RustProcessScanError(snapshot.process_scan_error)
-        if path.name in snapshot.active_lanes:
-            return
-        coordinator = _lane_path_observation(root / ".lane-coordination.lock")
-        if not _direct_file(coordinator):
-            raise CargoLanesRootValidationError(f"not a direct lane coordinator in {root}")
-        with cargo_lane_coordination_lock(root, purpose="lane release", timeout_seconds=0.0):
-            current_root = _lane_path_observation(validate_cargo_lanes_root(repo_root, lane_root=root))
-            if (current_root is None or not os.path.samestat(root_observation, current_root)
-                    or is_indirect_directory(path) or _lane_prune_generation(path) != generation
-                    or _lane_path_observation(path / ".lane-cleanup-unconfirmed") is not None
-                    or cargo_lock_is_busy(path) or lane_active_lock_is_held(path)):
-                return
-            if settled_token is not None:
-                stamp = path / LANE_LAST_USED_STAMP
-                info = _lane_path_observation(stamp)
-                if (not _direct_file(info) or info.st_nlink != 1 or info.st_size > 128
-                        or stamp.read_bytes().splitlines()[-1:] != [LANE_RELEASE_TAG + settled_token]):
-                    return
-            timestamp = time.strftime("%Y%m%d%H%M%S", time.gmtime())
-            trash = path.with_name(f"{path.name}.trash-{timestamp}{uuid.uuid4().int % 1000:03d}")
-            if not _detach_expendable_lane_cache(path, trash):
-                return
-        # Do not chmod files that may be hardlinked into retained seed/output state.
-        shutil.rmtree(trash)
+        for path, generation, settled_token in candidates:
+            check_operation()
+            trash = None
+            try:
+                if (path.parent != root or generation is None or is_indirect_directory(path)
+                        or _lane_prune_generation(path) != generation or not _lane_cache_entries(path)):
+                    continue
+                if activity is None:
+                    # This wrapper has finished using a released lane; other processes still count.
+                    try:
+                        processes = [process for process in active_rust_processes() if process.pid != os.getpid()]
+                        activity = BuildStatusSnapshot.collect(
+                            repo_root=repo_root, processes=processes, lane_root=root,
+                        )
+                    except OSError as error:
+                        raise RustProcessScanError(f"cannot observe lane activity: {error}") from error
+                    if activity.process_scan_error is not None:
+                        raise RustProcessScanError(activity.process_scan_error)
+                if path.name in activity.active_lanes:
+                    continue
+                coordinator = _lane_path_observation(root / ".lane-coordination.lock")
+                if not _direct_file(coordinator):
+                    raise CargoLanesRootValidationError(f"not a direct lane coordinator in {root}")
+                with cargo_lane_coordination_lock(root, purpose="lane release", timeout_seconds=0.0):
+                    current_root = _lane_path_observation(validate_cargo_lanes_root(repo_root, lane_root=root))
+                    if (current_root is None or not os.path.samestat(root_observation, current_root)
+                            or is_indirect_directory(path) or _lane_prune_generation(path) != generation
+                            or _lane_path_observation(path / ".lane-cleanup-unconfirmed") is not None
+                            or cargo_lock_is_busy(path) or lane_active_lock_is_held(path)):
+                        continue
+                    if settled_token is not None:
+                        stamp = path / LANE_LAST_USED_STAMP
+                        info = _lane_path_observation(stamp)
+                        if (not _direct_file(info) or info.st_nlink != 1 or info.st_size > 128
+                                or stamp.read_bytes().splitlines()[-1:] != [LANE_RELEASE_TAG + settled_token]):
+                            continue
+                    timestamp = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+                    trash = path.with_name(f"{path.name}.trash-{timestamp}{uuid.uuid4().int % 1000:03d}")
+                    if _detach_expendable_lane_cache(path, trash):
+                        detached.append((path, trash))
+            except (CargoLanesRootValidationError, OSError) as error:
+                _warn_lane_release(path, trash, error)
     except (CargoLanesRootValidationError, OSError, RustProcessScanError) as error:
-        retained = f" (deferred at {trash})" if trash is not None and trash.exists() else ""
-        print(f"warning: Cargo lane release cleanup incomplete for {path}{retained}: {error}", file=sys.stderr)
+        _warn_lane_release(candidates[0][0] if len(candidates) == 1 else lane_root, None, error)
+    finally:
+        # Do not age the activity observation by walking detached trees between
+        # candidates. Never chmod files that may share retained hardlinks.
+        for path, trash in detached:
+            try:
+                shutil.rmtree(trash)
+            except OSError as error:
+                _warn_lane_release(path, trash, error)
 
 
 def release_expired_managed_lane_caches(repo_root: Path) -> None:
@@ -138,16 +172,17 @@ def release_expired_managed_lane_caches(repo_root: Path) -> None:
             [str(launcher), "--expired-cargo-lanes"], check=True, timeout=30,
             env=dict(os.environ, KDR_BUILD_CHECKOUT=str(STORAGE_CHECKOUT)), stdout=subprocess.PIPE,
         )
-        candidates = []
+        records = []
         for record in result.stdout.splitlines():
             name, token = record.split(b"\t")
             if re.fullmatch(rb"[0-9a-f]{32}", token) is None:
                 raise ValueError("invalid native Cargo retention record")
-            candidates.append((root / _safe_lane_name(name.decode("ascii")), token))
-        for path, token in candidates:
-            if not is_indirect_directory(path):
-                release_managed_lane_cache(repo_root, path, _lane_prune_generation(path),
-                                           settled_token=token)
+            records.append((root / _safe_lane_name(name.decode("ascii")), token))
+        candidates = [
+            (path, _lane_prune_generation(path), token)
+            for path, token in records if not is_indirect_directory(path)
+        ]
+        _release_managed_lane_caches(repo_root, root, candidates)
     except (CargoLanesRootValidationError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"warning: KDR idle Cargo lane retention incomplete: {error}", file=sys.stderr)
 

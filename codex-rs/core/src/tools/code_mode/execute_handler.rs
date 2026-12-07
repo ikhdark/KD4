@@ -177,6 +177,9 @@ pub(super) fn attach_delivery_decision(
                 .as_mut()
                 .and_then(serde_json::Value::as_object_mut)
             {
+                // Unlike a sealed-receipt handoff, this answer passed the cell owner's
+                // command and artifact settlement checks.
+                signal.insert("explicit_completion_delivery_verified".into(), true.into());
                 signal.insert("explicit_completion_message".into(), delivery.text.into());
                 signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
                 return;

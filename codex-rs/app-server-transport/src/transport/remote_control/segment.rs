@@ -6,10 +6,12 @@ use super::protocol::ServerEvent;
 use super::protocol::StreamId;
 use base64::DecodeSliceError;
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use sha2::Digest as _;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -29,6 +31,7 @@ struct ClientSegmentAssembly {
     next_segment_id: usize,
     last_chunk_seen_at: Instant,
     replaces_incomplete: bool,
+    prefix_cursor: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,17 +41,101 @@ struct ClientSegmentMetadata {
     message_size_bytes: usize,
 }
 
+// Exact relay delivery identities outlive logical sequence resets. Use fixed
+// digests so a stalled frontier cannot retain arbitrary cursor payloads.
+type CursorKey = [u8; 32];
+const MAX_UNCOMMITTED_INBOUND_CURSORS: usize = 65_536;
+const MAX_REJECTED_ROUTES: usize = 4096;
+
+fn cursor_key(cursor: &str) -> CursorKey {
+    sha2::Sha256::digest(cursor).into()
+}
+
+#[derive(Default)]
+pub(super) struct InboundReplay {
+    entries: HashMap<CursorKey, ReplayEntry>,
+    seen: VecDeque<(usize, CursorKey)>,
+}
+
+struct ReplayEntry {
+    admitted: Arc<AtomicBool>,
+    seen: bool,
+    // Ordinary reconnect still lets the tracker reopen a stopped route
+    // when its initialize is replayed. Capacity rollover retires that route.
+    allow_initialize_replay: bool,
+}
+
+impl InboundReplay {
+    pub(super) fn retire_initializes(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.allow_initialize_replay = false;
+        }
+    }
+
+    fn start_socket(&mut self) {
+        self.seen.clear();
+        self.entries.retain(|_, entry| {
+            entry.seen = false;
+            entry.admitted.load(Ordering::Acquire)
+        });
+    }
+
+    pub(super) fn observe(
+        &mut self, cursor: &str, ordinal: usize, previous_ordinal: usize, initialize: bool,
+    ) -> io::Result<bool> {
+        let key = cursor_key(cursor);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            let allow_replay = initialize && entry.allow_initialize_replay;
+            if !entry.seen {
+                self.seen.push_back((if allow_replay { ordinal } else { previous_ordinal }, key));
+                entry.seen = true;
+            }
+            return Ok(allow_replay);
+        }
+        if self.entries.len() == MAX_UNCOMMITTED_INBOUND_CURSORS {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "remote control uncommitted replay identity capacity exhausted"));
+        }
+        self.entries.insert(key, ReplayEntry {
+            admitted: Arc::new(AtomicBool::new(false)),
+            seen: true,
+            allow_initialize_replay: initialize,
+        });
+        self.seen.push_back((ordinal, key));
+        Ok(true)
+    }
+
+    pub(super) fn admission(&self, cursor: &str) -> Option<Arc<AtomicBool>> {
+        self.entries.get(&cursor_key(cursor)).map(|entry| Arc::clone(&entry.admitted))
+    }
+
+    pub(super) fn commit(&mut self, ordinal: usize) {
+        while self.seen.front().is_some_and(|(seen, _)| *seen <= ordinal) {
+            if let Some((_, key)) = self.seen.pop_front() {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ClientSegmentReassembler {
+    pub(super) replay: InboundReplay,
+    rejected: HashMap<(ClientId, StreamId), (u64, Option<CursorKey>)>,
+    // If even the small rejection ledger fills, treat orphan suffixes as
+    // rejected instead of letting them restart unrelated accepted uploads.
+    reject_orphan_suffixes: bool,
     assemblies: HashMap<(ClientId, StreamId), ClientSegmentAssembly>,
     // A socket can end after its last chunk but before application admission.
     // Retain completion custody across reconnect until the receive frontier commits.
-    completed: HashMap<(ClientId, StreamId, u64), CompletedClientAssembly>,
+    completed: HashMap<u64, CompletedClientAssembly>,
+    next_completion_id: u64,
     reserved_bytes: usize,
 }
 
 struct CompletedClientAssembly {
+    route: (ClientId, StreamId),
     metadata: ClientSegmentMetadata,
+    prefix_cursor: Option<Arc<str>>,
     body: CompletedClientSegment,
     // Once a replay prefix has arrived on this socket, the global frontier
     // must not pass it until the terminal fragment arrives in wire order.
@@ -57,6 +144,7 @@ struct CompletedClientAssembly {
 
 #[derive(Clone)]
 pub(super) struct CompletedClientSegment {
+    pub(super) id: u64,
     pub(super) raw: Arc<Vec<u8>>,
     pub(super) initialize_cursor: Option<Arc<str>>,
     pub(super) replaces_incomplete: bool,
@@ -66,6 +154,8 @@ pub(super) enum ClientSegmentObservation {
     Forward(Box<ClientEnvelope>),
     Reassembled(Box<ClientEnvelope>, CompletedClientSegment),
     Pending,
+    Reject(Box<ClientEnvelope>),
+    Discarded(Option<String>),
     RestartRequired(Box<ClientEnvelope>),
     Dropped,
 }
@@ -139,16 +229,30 @@ impl ClientSegmentReassembler {
             return ClientSegmentObservation::Dropped;
         }
 
-        if let Some(completed) = self.completed.get_mut(&(
-            envelope.client_id.clone(),
-            stream_id.clone(),
-            metadata.seq_id,
-        )) {
-            if completed.metadata != metadata {
-                return ClientSegmentObservation::Dropped;
-            }
+        // Sequence numbers can be reused across same-stream initialize. Only
+        // reuse bytes for the same relay fragment, not matching size metadata.
+        let cursor = envelope.cursor.as_deref();
+        if let Some(cursor) = cursor
+            && let Some(completed) = self.completed.values_mut().find(|completed| {
+                completed.route.0 == envelope.client_id
+                    && completed.route.1 == stream_id
+                    && completed.metadata == metadata
+                    && (if segment_id == 0 && segment_count > 1 {
+                        completed.prefix_cursor.as_deref() == Some(cursor)
+                    } else if segment_id + 1 == segment_count {
+                        completed.body.initialize_cursor.as_deref() == Some(cursor)
+                    } else {
+                        completed.replay_prefix_seen_at.is_some()
+                            && !self.assemblies.contains_key(&(envelope.client_id.clone(), stream_id.clone()))
+                    })
+            })
+        {
             if segment_id + 1 < metadata.segment_count {
-                let _ = completed.replay_prefix_seen_at.get_or_insert_with(Instant::now);
+                if let Some(at) = &mut completed.replay_prefix_seen_at {
+                    *at = Instant::now();
+                } else {
+                    completed.replay_prefix_seen_at = Some(Instant::now());
+                }
                 return ClientSegmentObservation::Pending;
             }
             completed.replay_prefix_seen_at = None;
@@ -160,6 +264,22 @@ impl ClientSegmentReassembler {
 
         let now = Instant::now();
         let key = (envelope.client_id.clone(), stream_id.clone());
+        let prefix_cursor = envelope.cursor.as_deref().map(cursor_key);
+        if let Some(&(rejected_seq, rejected_prefix)) = self.rejected.get(&key) {
+            if segment_id == 0 {
+                if rejected_seq == metadata.seq_id && rejected_prefix == prefix_cursor && prefix_cursor.is_some() {
+                    return ClientSegmentObservation::Reject(Box::new(envelope));
+                }
+                self.rejected.remove(&key);
+            } else if rejected_seq == metadata.seq_id {
+                return ClientSegmentObservation::Discarded(envelope.cursor);
+            }
+        }
+        if segment_id == 0 {
+            for completed in self.completed.values_mut().filter(|completed| completed.route == key) {
+                completed.replay_prefix_seen_at = None;
+            }
+        }
         let replaces_incomplete = segment_id == 0
             && self.assemblies.get(&key).is_some_and(|assembly| assembly.metadata != metadata);
         if replaces_incomplete {
@@ -169,16 +289,25 @@ impl ClientSegmentReassembler {
         }
         if !self.assemblies.contains_key(&key) {
             if segment_id != 0 {
-                return ClientSegmentObservation::RestartRequired(Box::new(envelope));
+                return if self.reject_orphan_suffixes {
+                    ClientSegmentObservation::Reject(Box::new(envelope))
+                } else {
+                    ClientSegmentObservation::RestartRequired(Box::new(envelope))
+                };
             }
             if message_size_bytes
                 > REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_BYTES.saturating_sub(self.reserved_bytes)
                 || self.assemblies.len() + self.completed.len()
                     >= REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_COUNT
             {
-                // Never evict another stream's live prefix to admit this one.
-                // The reader can restart from the committed relay frontier.
-                return ClientSegmentObservation::RestartRequired(Box::new(envelope));
+                // Retire only the overloaded route and consume its suffixes;
+                // retrying the same interleaved prefixes cannot free capacity.
+                if self.rejected.len() < MAX_REJECTED_ROUTES {
+                    self.rejected.insert(key, (metadata.seq_id, prefix_cursor));
+                } else {
+                    self.reject_orphan_suffixes = true;
+                }
+                return ClientSegmentObservation::Reject(Box::new(envelope));
             }
             // Reserve the declared final size, not just the currently decoded
             // prefix. Independent streams share the existing aggregate ceiling.
@@ -191,6 +320,7 @@ impl ClientSegmentReassembler {
                     next_segment_id: 0,
                     last_chunk_seen_at: now,
                     replaces_incomplete,
+                    prefix_cursor: envelope.cursor.as_deref().map(Arc::from),
                 },
             );
         }
@@ -248,6 +378,7 @@ impl ClientSegmentReassembler {
                             }
                         } else {
                             AssemblyUpdate::Complete(CompletedClientSegment {
+                                id: self.next_completion_id,
                                 raw: Arc::new(std::mem::take(&mut assembly.raw)),
                                 initialize_cursor: envelope.cursor.as_deref().map(Arc::from),
                                 replaces_incomplete: assembly.replaces_incomplete,
@@ -284,11 +415,14 @@ impl ClientSegmentReassembler {
             }
             AssemblyUpdate::Complete(raw) => {
                 // Transfer the reservation; completed bytes are still retained.
-                self.assemblies.remove(&key);
+                let prefix_cursor = self.assemblies.remove(&key).and_then(|assembly| assembly.prefix_cursor);
+                self.next_completion_id += 1;
                 self.completed.insert(
-                    (key.0, key.1, metadata.seq_id),
+                    raw.id,
                     CompletedClientAssembly {
+                        route: key,
                         metadata,
+                        prefix_cursor,
                         body: raw.clone(),
                         replay_prefix_seen_at: None,
                     },
@@ -309,11 +443,16 @@ impl ClientSegmentReassembler {
             // A streamless legacy envelope may address this client's assigned stream.
             None => self.assemblies.keys().any(|(assembling_client, _)| client == assembling_client),
         };
-        assembling || self.completed.iter().any(|((current_client, current_stream, _), completed)| {
+        assembling || self.completed.values().any(|completed| {
             completed.replay_prefix_seen_at.is_some()
-                && current_client == client
-                && stream.is_none_or(|stream| current_stream == stream)
+                && &completed.route.0 == client
+                && stream.is_none_or(|stream| &completed.route.1 == stream)
         })
+    }
+
+    pub(super) fn chunk_activity(&self, route: &(ClientId, StreamId)) -> Option<Instant> {
+        self.assemblies.get(route).filter(|assembly| assembly.next_segment_id != 0)
+            .map(|assembly| assembly.last_chunk_seen_at)
     }
 
     pub(super) fn has_expired_assembly(&self) -> bool {
@@ -324,9 +463,17 @@ impl ClientSegmentReassembler {
     }
 
     pub(super) fn start_socket(&mut self) {
-        for completed in self.completed.values_mut() {
+        self.replay.start_socket();
+        self.completed.retain(|_, completed| {
+            if completed.body.initialize_cursor.is_none() {
+                // Without a stable terminal cursor, decode a fresh replay
+                // instead of guessing which same-sequence body it represents.
+                self.reserved_bytes -= completed.body.raw.len();
+                return false;
+            }
             completed.replay_prefix_seen_at = None;
-        }
+            true
+        });
     }
 
     pub(super) fn restart_incomplete(&mut self) {
@@ -335,8 +482,8 @@ impl ClientSegmentReassembler {
         }
     }
 
-    pub(super) fn commit_completed(&mut self, client_id: &ClientId, stream_id: &StreamId, seq_id: u64) {
-        if let Some(completed) = self.completed.remove(&(client_id.clone(), stream_id.clone(), seq_id)) {
+    pub(super) fn commit_completed(&mut self, id: u64) {
+        if let Some(completed) = self.completed.remove(&id) {
             self.reserved_bytes -= completed.body.raw.len();
         }
     }
@@ -347,12 +494,12 @@ impl ClientSegmentReassembler {
 
     pub(super) fn invalidate_stream(&mut self, client_id: &ClientId, stream_id: &StreamId) {
         self.remove_assembly(client_id, stream_id);
-        self.completed.retain(|(client, stream, _), completed| {
-            if client == client_id && stream == stream_id {
-                self.reserved_bytes -= completed.body.raw.len();
-                false
-            } else { true }
-        });
+        // Retire the prefix, not the separately owned completed delivery.
+        for completed in self.completed.values_mut() {
+            if &completed.route.0 == client_id && &completed.route.1 == stream_id {
+                completed.replay_prefix_seen_at = None;
+            }
+        }
     }
 
     pub(super) fn should_ignore_chunk(

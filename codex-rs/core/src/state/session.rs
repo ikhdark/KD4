@@ -398,8 +398,9 @@ impl SessionState {
         &mut self,
         usage: &TokenUsage,
         model_context_window: Option<i64>,
+        sent_history: Option<crate::context_manager::SamplingHistoryExtent>,
     ) {
-        self.history.update_token_info(usage, model_context_window);
+        self.history.update_token_info(usage, model_context_window, sent_history);
     }
 
     pub(crate) fn ensure_auto_compact_window_server_prefill_from_usage(

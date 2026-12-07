@@ -102,7 +102,9 @@ fn apply_non_setting_rollout_item(metadata: &mut ThreadMetadata, item: &RolloutI
         RolloutItem::Compacted(_)
         | RolloutItem::ToolManifest(_)
         | RolloutItem::ContextReplay { .. }
-        | RolloutItem::SamplingBoundary(_) => {}
+        | RolloutItem::SamplingBoundary(_)
+        | RolloutItem::ReasoningGeneration(_)
+        | RolloutItem::SessionDiagnostics(_) => {}
         RolloutItem::WorldState(_) | RolloutItem::AdditionalContextState { .. } => {}
     }
 }
@@ -131,6 +133,8 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
         | RolloutItem::ToolManifest(_)
         | RolloutItem::ContextReplay { .. }
         | RolloutItem::SamplingBoundary(_)
+        | RolloutItem::ReasoningGeneration(_)
+        | RolloutItem::SessionDiagnostics(_)
         | RolloutItem::WorldState(_)
         | RolloutItem::AdditionalContextState { .. } => false,
     }

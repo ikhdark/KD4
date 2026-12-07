@@ -444,12 +444,31 @@ impl LiveThread {
         raw_items: &[RolloutItem],
         diagnostic_origins: DiagnosticOrigins,
     ) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(raw_items, false, false, Some(diagnostic_origins))
-            .await
+        self.append_items_with_durability(
+            raw_items,
+            false,
+            false,
+            Some(DiagnosticOriginSource::Copied(diagnostic_origins)),
+        )
+        .await
     }
 
-    /// Capture one explicitly enabled diagnostic observation through the existing ordered
-    /// writer. No per-delta flush: the normal terminal barrier owns durability.
+    /// Append one diagnostic without losing its original event timestamp and dispatch ID.
+    pub async fn append_diagnostic_event_ordered(
+        &self,
+        event: &EventMsg,
+        origin: codex_protocol::protocol::DiagnosticOrigin,
+    ) -> ThreadStoreResult<()> {
+        self.append_items_with_durability(
+            &[RolloutItem::EventMsg(event.clone())],
+            false,
+            false,
+            Some(DiagnosticOriginSource::Captured(origin)),
+        )
+        .await
+    }
+
+    /// Capture an optional live-view mirror through the same ordered writer.
     pub async fn append_activity_event_ordered(&self, event: &EventMsg) -> ThreadStoreResult<()> {
         if !is_rollout_activity_event(event) {
             return Ok(());
@@ -471,7 +490,7 @@ impl LiveThread {
         raw_items: &[RolloutItem],
         durable: bool,
         capture_activity: bool,
-        copied_origins: Option<DiagnosticOrigins>,
+        origins: Option<DiagnosticOriginSource>,
     ) -> ThreadStoreResult<()> {
         // Empty appends are intentionally ignored rather than represented as zero-sized batches.
         if raw_items.is_empty() {
@@ -497,17 +516,18 @@ impl LiveThread {
         if items.is_empty() {
             return Ok(());
         }
-        let git_origin = if copied_origins.is_some() {
+        let git_origin = if matches!(&origins, Some(DiagnosticOriginSource::Copied(_))) {
             ThreadGitInfoOrigin::HistoricalFill
         } else {
             ThreadGitInfoOrigin::LiveObservation
         };
-        let origins = match copied_origins {
+        let origins = match origins {
             None => DiagnosticOriginSource::Fresh(self.thread_id),
-            Some(origins) if origins.is_empty() || items.len() == raw_items.len() => {
+            Some(DiagnosticOriginSource::Copied(origins))
+                if origins.is_empty() || items.len() == raw_items.len() => {
                 DiagnosticOriginSource::Copied(origins)
             }
-            Some(mut origins) => {
+            Some(DiagnosticOriginSource::Copied(mut origins)) => {
                 let mut retained = DiagnosticOrigins::new();
                 let mut next = 0;
                 for (index, item) in raw_items.iter().enumerate() {
@@ -520,6 +540,7 @@ impl LiveThread {
                 }
                 DiagnosticOriginSource::Copied(retained)
             }
+            Some(origins) => origins,
         };
         // Keep canonical submission, observation and metadata acknowledgement in one
         // per-thread critical section, shared with explicit updates and barriers.

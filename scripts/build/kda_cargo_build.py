@@ -30,6 +30,7 @@ from scripts.build.cargo_resources import (
     _publication_error,
     run_build,
 )
+from scripts.build.rust_tool_env import local_rust_env
 from scripts.common.atomic_json import write_json_atomic
 
 KD4_ROOT = Path(__file__).resolve().parents[2]
@@ -179,6 +180,8 @@ def main(argv=None):
         write_json_atomic(args.timing_json, record, exclusive=True)
     try:
         env = os.environ.copy()
+        env.update(local_rust_env(env, repo_root=checkout))
+        env["RUSTUP_AUTO_INSTALL"] = "0"
         env["KDA_BUILD_SELECTED_PROFILE"] = _selected_profile(command[index + 1:])
         run_options = dict(cwd=cwd, env=env, resource_record=record["resources"],
                            cold=True, direct_cargo=True, stderr=sys.stderr)

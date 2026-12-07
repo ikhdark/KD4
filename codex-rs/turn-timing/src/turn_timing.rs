@@ -757,102 +757,10 @@ impl TurnTimingSnapshot {
             .iter()
             .filter(|request| prior_requests.is_none_or(|prior|
                 !prior.contains(&Arc::as_ptr(&request.0))))
-            .map(|request| {
-                let request_token_categories =
-                    request.request_token_categories.as_ref().map(|categories| {
-                        let mut categories = categories.clone();
-                        let diagnostic_usage = request
-                            .diagnostics_owner_attempt_id
-                            .as_ref()
-                            .and_then(|id| request.token_usage_by_attempt.get(id).map(|usage| &usage.receipt))
-                            .or_else(|| {
-                                (request.token_usage_by_attempt.is_empty()
-                                    && request.physical_attempt_ids.len() <= 1)
-                                    .then_some(request.token_usage.as_ref())
-                                    .flatten()
-                            });
-                        if let Some(usage) = diagnostic_usage
-                            && usage.coverage.as_ref().is_some_and(|coverage| {
-                                !coverage.saturated && coverage.input_tokens == coverage.receipts
-                            })
-                        {
-                            categories.provider_input_tokens = Some(usage.input_tokens);
-                            categories.provider_reconciliation_residual = Some(signed_difference(
-                                usage.input_tokens,
-                                categories.logical_total,
-                            ));
-                        }
-                        categories
-                    });
-                TurnTimingModelRequest {
-                    cache_comparison_key: profile.measurements.performance.cache_comparison_key.clone(),
-                    logical_context_sha256: request.logical_context_sha256.clone(),
-                    stream_delivery_by_attempt: request.stream_delivery_by_attempt.clone(),
-                    response_queue_timing_by_attempt: request
-                        .response_queue_timing_by_attempt
-                        .clone(),
-                    setup_phase_ns: request
-                        .setup_phases
-                        .as_ref()
-                        .map_or_else(BTreeMap::new, |phases| {
-                            phases.protocol_phases(&mut saturation_count)
-                        }),
-                    request_sha256_by_attempt: request.request_sha256_by_attempt.clone(),
-                    request_section_sha256_by_attempt: request
-                        .request_section_sha256_by_attempt
-                        .clone(),
-                    response_id_by_attempt: request.response_id_by_attempt.clone(),
-                    generation_index: request.generation_index,
-                    generation_reason: request.generation_reason,
-                    generation_purpose: request.generation_purpose,
-                    disposition: request.disposition,
-                    relevant_state_fingerprint: request.relevant_state_fingerprint.clone(),
-                    sampling_request_id: request.sampling_request_id.clone(),
-                    physical_attempt_ids: request.physical_attempt_ids.clone(),
-                    progress_kinds: request.progress_kinds.clone(),
-                    next_structured_action_changed: Some(request.next_structured_action_changed),
-                    unchanged_relevant_state: request.unchanged_relevant_state,
-                    attempt_kind: request.attempt_kind,
-                    is_continuation: request.is_continuation,
-                    model_stream_wait_ns: public_ns(
-                        request.model_stream_wait_ns,
-                        &mut saturation_count,
-                    ),
-                    decision_latency_ns: request
-                        .decision_latency_ns()
-                        .map(|value| public_ns(value, &mut saturation_count)),
-                    tool_call_count: request.tool_call_count,
-                    model_emitted_tool_call_count: request.model_emitted_tool_call_count,
-                    executor_admitted_tool_call_count: request.executor_admitted_tool_call_count,
-                    executor_max_concurrent_tool_calls: request.executor_max_concurrent_tool_calls,
-                    tool_active_union_ns: public_ns(
-                        request.tool_active_union_ns,
-                        &mut saturation_count,
-                    ),
-                    output_tokens: request.output_tokens,
-                    reasoning_output_tokens: request.reasoning_output_tokens,
-                    token_usage_by_attempt: request.token_usage_by_attempt.iter()
-                        .map(|(id, usage)| (id.clone(), usage.receipt.clone())).collect(),
-                    token_usage_physical_attempt_id: request.token_usage_physical_attempt_id.clone(),
-                    token_usage: request.token_usage.clone(),
-                    request_token_categories,
-                    request_diagnostics_status: request.request_diagnostics_status,
-                    fixed_prefix_reuse_eligible: request.fixed_prefix_reuse_eligible,
-                    prompt_cache_key_fingerprint: request.prompt_cache_key_fingerprint.clone(),
-                    dispatch_ms: request
-                        .dispatch_ns
-                        .map(|value| public_ms(value, &mut saturation_count)),
-                    first_model_output_ms: request
-                        .first_model_output_ns
-                        .map(|value| public_ms(value, &mut saturation_count)),
-                    first_actionable_output_ms: request
-                        .first_actionable_output_ns
-                        .map(|value| public_ms(value, &mut saturation_count)),
-                    completed_ms: request
-                        .completed_ns
-                        .map(|value| public_ms(value, &mut saturation_count)),
-                }
-            })
+            .map(|request| request.protocol_model_request(
+                profile.measurements.performance.cache_comparison_key.as_deref(),
+                &mut saturation_count,
+            ))
             .collect();
         // A different next command is not itself external or causal progress.
         // Keep action-change telemetry, but do not let it hide unchanged state.
@@ -1112,29 +1020,34 @@ pub async fn retain_turn_timing_details(
     // Retain creation ownership if storage outlives terminal delivery. In
     // particular, do not cancel between creating a file and retention cleanup.
     let artifact = tokio::spawn(async move {
-        codex_tool_artifacts::create_raw_output_artifact(
-            &codex_home,
-            &thread_id,
-            &bytes,
-        )
-        .await
+        let codex_tool_artifacts::RawOutputArtifact::Stored {
+            id,
+            bytes: stored_bytes,
+            finalized: true,
+            truncated: false,
+            ..
+        } = codex_tool_artifacts::create_raw_output_artifact(&codex_home, &thread_id, &bytes).await
+        else {
+            return None;
+        };
+        if u64::try_from(bytes.len()).ok() != Some(stored_bytes) {
+            return None;
+        }
+        let sha256 = tokio::task::spawn_blocking(move || hex::encode(Sha256::digest(&bytes)))
+            .await.ok()?;
+        Some(serde_json::json!({
+            "schema_version": 1,
+            "artifact_id": id.to_string(),
+            "owner_thread_id": thread_id,
+            "bytes": stored_bytes,
+            "sha256": sha256,
+        }))
     });
-    retain_turn_timing_artifact(timing, artifact).await
-}
-
-const TURN_TIMING_STORAGE_TIMEOUT: Duration = Duration::from_millis(100);
-
-async fn retain_turn_timing_artifact(
-    mut timing: TurnTiming,
-    artifact: tokio::task::JoinHandle<codex_tool_artifacts::RawOutputArtifact>,
-) -> TurnTiming {
-    if let Ok(Ok(codex_tool_artifacts::RawOutputArtifact::Stored {
-        id,
-        truncated: false,
-        ..
-    })) = tokio::time::timeout(TURN_TIMING_STORAGE_TIMEOUT, artifact).await
-    {
-        timing.tool_call_details_artifact_id = Some(id.to_string());
+    let mut timing = timing;
+    if let Ok(Ok(Some(receipt))) = tokio::time::timeout(TURN_TIMING_STORAGE_TIMEOUT, artifact).await {
+        timing.tool_call_details_artifact_id = receipt["artifact_id"].as_str().map(str::to_owned);
+        timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}))
+            ["toolCallDetails"] = receipt;
         for call in &mut timing.tool_calls {
             call.lifecycle_events.clear();
             call.timer_waits.clear();
@@ -1142,6 +1055,8 @@ async fn retain_turn_timing_artifact(
     }
     timing
 }
+
+const TURN_TIMING_STORAGE_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnTimingProfile {
@@ -1205,6 +1120,7 @@ pub struct ModelRequestTimingFields {
     relevant_state_fingerprint: Option<String>,
     failure_fingerprint: Option<String>,
     sampling_request_id: Option<String>,
+    logical_request_sequence: u64,
     estimator_model: Option<String>,
     /// Registered once; lower HTTP retries share this logical measurement.
     diagnostics_owner_attempt_id: Option<String>,
@@ -1251,6 +1167,108 @@ struct ModelAttemptUsage {
 }
 
 impl ModelRequestTiming {
+    fn protocol_model_request(
+        &self,
+        cache_comparison_key: Option<&str>,
+        saturation_count: &mut u32,
+    ) -> TurnTimingModelRequest {
+        let request = self;
+        let request_token_categories =
+            request.request_token_categories.as_ref().map(|categories| {
+                let mut categories = categories.clone();
+                let diagnostic_usage = request
+                    .diagnostics_owner_attempt_id
+                    .as_ref()
+                    .and_then(|id| request.token_usage_by_attempt.get(id).map(|usage| &usage.receipt))
+                    .or_else(|| {
+                        (request.token_usage_by_attempt.is_empty()
+                            && request.physical_attempt_ids.len() <= 1)
+                            .then_some(request.token_usage.as_ref())
+                            .flatten()
+                    });
+                if let Some(usage) = diagnostic_usage
+                    && usage.coverage.as_ref().is_some_and(|coverage| {
+                        !coverage.saturated && coverage.input_tokens == coverage.receipts
+                    })
+                {
+                    categories.provider_input_tokens = Some(usage.input_tokens);
+                    categories.provider_reconciliation_residual = Some(signed_difference(
+                        usage.input_tokens,
+                        categories.logical_total,
+                    ));
+                }
+                categories
+            });
+        TurnTimingModelRequest {
+            cache_comparison_key: cache_comparison_key.map(str::to_owned),
+            logical_context_sha256: request.logical_context_sha256.clone(),
+            stream_delivery_by_attempt: request.stream_delivery_by_attempt.clone(),
+            response_queue_timing_by_attempt: request
+                .response_queue_timing_by_attempt
+                .clone(),
+            setup_phase_ns: request
+                .setup_phases
+                .as_ref()
+                .map_or_else(BTreeMap::new, |phases| {
+                    phases.protocol_phases(saturation_count)
+                }),
+            request_sha256_by_attempt: request.request_sha256_by_attempt.clone(),
+            request_section_sha256_by_attempt: request
+                .request_section_sha256_by_attempt
+                .clone(),
+            response_id_by_attempt: request.response_id_by_attempt.clone(),
+            generation_index: request.generation_index,
+            generation_reason: request.generation_reason,
+            generation_purpose: request.generation_purpose,
+            disposition: request.disposition,
+            relevant_state_fingerprint: request.relevant_state_fingerprint.clone(),
+            sampling_request_id: request.sampling_request_id.clone(),
+            physical_attempt_ids: request.physical_attempt_ids.clone(),
+            progress_kinds: request.progress_kinds.clone(),
+            next_structured_action_changed: Some(request.next_structured_action_changed),
+            unchanged_relevant_state: request.unchanged_relevant_state,
+            attempt_kind: request.attempt_kind,
+            is_continuation: request.is_continuation,
+            model_stream_wait_ns: public_ns(
+                request.model_stream_wait_ns,
+                saturation_count,
+            ),
+            decision_latency_ns: request
+                .decision_latency_ns()
+                .map(|value| public_ns(value, saturation_count)),
+            tool_call_count: request.tool_call_count,
+            model_emitted_tool_call_count: request.model_emitted_tool_call_count,
+            executor_admitted_tool_call_count: request.executor_admitted_tool_call_count,
+            executor_max_concurrent_tool_calls: request.executor_max_concurrent_tool_calls,
+            tool_active_union_ns: public_ns(
+                request.tool_active_union_ns,
+                saturation_count,
+            ),
+            output_tokens: request.output_tokens,
+            reasoning_output_tokens: request.reasoning_output_tokens,
+            token_usage_by_attempt: request.token_usage_by_attempt.iter()
+                .map(|(id, usage)| (id.clone(), usage.receipt.clone())).collect(),
+            token_usage_physical_attempt_id: request.token_usage_physical_attempt_id.clone(),
+            token_usage: request.token_usage.clone(),
+            request_token_categories,
+            request_diagnostics_status: request.request_diagnostics_status,
+            fixed_prefix_reuse_eligible: request.fixed_prefix_reuse_eligible,
+            prompt_cache_key_fingerprint: request.prompt_cache_key_fingerprint.clone(),
+            dispatch_ms: request
+                .dispatch_ns
+                .map(|value| public_ms(value, saturation_count)),
+            first_model_output_ms: request
+                .first_model_output_ns
+                .map(|value| public_ms(value, saturation_count)),
+            first_actionable_output_ms: request
+                .first_actionable_output_ns
+                .map(|value| public_ms(value, saturation_count)),
+            completed_ms: request
+                .completed_ns
+                .map(|value| public_ms(value, saturation_count)),
+        }
+    }
+
     fn aggregate_usage(&self) -> impl Iterator<Item = (&TurnTimingProviderTokenUsage, u64)> {
         let legacy = self.token_usage.as_ref().filter(|_| self.token_usage_by_attempt.is_empty())
             .map(|usage| (usage, self.output_tokens));
@@ -1538,6 +1556,8 @@ struct TurnTimingStateInner {
     tool_call_timing_overflow: u32,
     detail_archive: Option<Arc<detail_archive::Archive>>,
     archive_sequence: u64,
+    model_detail_archive: Option<Arc<detail_archive::Archive>>,
+    model_archive_sequence: u64,
     /// Model-visible direct results without a (capped) detail row. The next
     /// dispatched request counts their consumes_tool_result edges as dropped.
     unrecorded_tool_result_consumptions: u64,
@@ -1742,6 +1762,8 @@ impl TurnTimingStateInner {
             tool_call_timing_overflow: self.tool_call_timing_overflow,
             detail_archive: None,
             archive_sequence: 0,
+            model_detail_archive: None,
+            model_archive_sequence: 0,
             unrecorded_tool_result_consumptions: self.unrecorded_tool_result_consumptions,
             tool_closure: ToolClosureLedger::default(),
             queued_durable_tool_result_execution_ids: BTreeSet::new(),
@@ -2689,6 +2711,7 @@ impl TurnTimingState {
             request
                 .request_sha256_by_attempt
                 .insert(physical_attempt_id.to_owned(), hash);
+            state.refresh_completed_request_diagnostics(sampling_request_id);
         }
     }
 
@@ -2777,15 +2800,14 @@ impl TurnTimingState {
 
     pub fn record_model_response_id(&self, attempt_id: &str, response_id: &str) {
         let mut state = self.state();
-        if let Some(request) = state.model_requests.iter_mut().rev().find(|request| {
-            request
-                .physical_attempt_ids
-                .iter()
-                .any(|id| id == attempt_id)
-        }) {
-            request
-                .response_id_by_attempt
-                .insert(attempt_id.to_owned(), response_id.to_owned());
+        let request_id = state.model_requests.iter_mut().rev().find(|request| {
+            request.physical_attempt_ids.iter().any(|id| id == attempt_id)
+        }).and_then(|request| {
+            request.response_id_by_attempt.insert(attempt_id.to_owned(), response_id.to_owned());
+            request.sampling_request_id.clone()
+        });
+        if let Some(request_id) = request_id {
+            state.refresh_completed_request_diagnostics(&request_id);
         }
     }
 
@@ -3082,6 +3104,7 @@ impl TurnTimingState {
         sampling_request_id: &str,
         physical_attempt_id: &str,
     ) {
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let Some(request) = state.model_requests.last_mut() else {
             state.invalid_transition();
@@ -3099,7 +3122,7 @@ impl TurnTimingState {
             return;
         }
         request.diagnostics_owner_attempt_id.get_or_insert_with(|| physical_attempt_id.to_string());
-        let mut detail_evicted = false;
+        let mut detail_evicted = None;
         if !request
             .physical_attempt_ids
             .iter()
@@ -3107,14 +3130,19 @@ impl TurnTimingState {
         {
             if request.physical_attempt_ids.len() >= MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS {
                 let evicted = request.physical_attempt_ids.remove(0);
-                request.dispatched_attempt_ids.remove(&evicted);
-                request.retry_source_response_created_ids.remove(&evicted);
-                request.request_sha256_by_attempt.remove(&evicted);
-                request.request_section_sha256_by_attempt.remove(&evicted);
-                request.response_id_by_attempt.remove(&evicted);
-                request.response_queue_timing_by_attempt.remove(&evicted);
-                request.stream_delivery_by_attempt.remove(&evicted);
-                request.token_usage_by_attempt.remove(&evicted);
+                detail_evicted = Some(detail_archive::ArchivedPhysicalAttempt {
+                    sampling_request_id: sampling_request_id.to_owned(),
+                    was_dispatched: request.dispatched_attempt_ids.remove(&evicted),
+                    response_created: request.retry_source_response_created_ids.remove(&evicted),
+                    request_sha256: request.request_sha256_by_attempt.remove(&evicted),
+                    section_sha256: request.request_section_sha256_by_attempt.remove(&evicted),
+                    response_id: request.response_id_by_attempt.remove(&evicted),
+                    response_queue_timing: request.response_queue_timing_by_attempt.remove(&evicted),
+                    stream_delivery: request.stream_delivery_by_attempt.remove(&evicted),
+                    provider_token_usage: request.token_usage_by_attempt.remove(&evicted)
+                        .map(|usage| usage.receipt),
+                    physical_attempt_id: evicted.clone(),
+                });
                 if request.token_usage_physical_attempt_id.as_deref() == Some(evicted.as_str()) {
                     // This was the newest retained receipt, so no other
                     // retained attempt had usage to promote.
@@ -3123,13 +3151,13 @@ impl TurnTimingState {
                     request.output_tokens = 0;
                     request.reasoning_output_tokens = 0;
                 }
-                detail_evicted = true;
             }
             request
                 .physical_attempt_ids
                 .push(physical_attempt_id.to_string());
         }
-        if detail_evicted {
+        if let Some(attempt) = detail_evicted {
+            state.archive_model_record(&mut archive, || ArchiveEvent::ModelPhysicalAttempt { attempt });
             state.model_request_history_truncated = true;
             state.counters.physical_attempt_detail_eviction_count = state
                 .counters
@@ -3607,6 +3635,7 @@ impl TurnTimingState {
             state.tool_call_timing_overflow = state.tool_call_timing_overflow.saturating_add(1);
             state.archive_record(&mut archive, true, || ArchiveEvent::ToolCall {
                 call: tool_call,
+                relay_delivered_at_ns: timing.relay_delivered_at_ns,
                 handler_lifecycle_events_omitted_count: timing.handler_lifecycle_events_omitted_count,
             });
         } else {
@@ -3650,6 +3679,7 @@ impl TurnTimingState {
                 first_poll_to_output_collected_ms: timing.first_poll_to_output_collected_ms,
                 first_poll_to_output_collected_ns: timing.duration_ns.first_poll_to_output_collected,
                 process_alive_at_delivery: timing.exec_process_alive_at_delivery,
+                relay_delivered_at_ns: timing.relay_delivered_at_ns,
                 spawn_to_exit_ns: timing.duration_ns.exec_spawn_to_exit,
                 exit_to_delivery_ns: timing.duration_ns.exec_exit_to_delivery,
                 spawn_to_delivery_ns: timing.duration_ns.exec_spawn_to_delivery,
@@ -3996,7 +4026,25 @@ impl TurnTimingState {
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
         if state.completed_snapshot.is_some() {
-            state.invalid_transition();
+            let already_recorded = state.tool_calls.iter().any(|tool_call| {
+                tool_call.call_id == call_id
+                    && tool_call.execution_id == timing.execution_id
+                    && (tool_call.process_exited_at_ms.is_some()
+                        || tool_call.duration_ns.exec_spawn_to_exit.is_some())
+            });
+            drop(state);
+            if !already_recorded && self.runtime_async_observations_enabled() {
+                let boundary = timing.lifecycle_events.iter().find(|event| {
+                    event.boundary == ToolLifecycleBoundary::ProcessExit
+                });
+                self.observe_runtime_queued("late_tool_process_exit", call_id, serde_json::json!({
+                    "call_id": call_id,
+                    "execution_id": timing.execution_id,
+                    "boundary": boundary,
+                    "spawn_to_exit_ms": timing.exec_spawn_to_exit_ms,
+                    "spawn_to_exit_ns": timing.duration_ns.exec_spawn_to_exit,
+                }));
+            }
             return;
         }
         if let Some(tool_call) = state.tool_calls.iter_mut().find(|tool_call| {
@@ -4237,6 +4285,7 @@ impl TurnTimingState {
         physical_attempt_id: &str,
         usage: &TokenUsage,
     ) {
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let identity = (sampling_request_id.to_owned(), physical_attempt_id.to_owned());
         let novel = self.model_usage_receipts
@@ -4273,6 +4322,13 @@ impl TurnTimingState {
             update(request);
         }
         state.measurements.record_attempt_usage(sampling_request_id, physical_attempt_id, provider_usage);
+        if novel && state.measurements.attempt_may_have_spilled(physical_attempt_id) {
+            state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptUsage {
+                sampling_request_id: sampling_request_id.to_owned(),
+                physical_attempt_id: physical_attempt_id.to_owned(),
+                usage: provider_usage.clone(),
+            });
+        }
         let late = if let Some(snapshot) = state.completed_snapshot.as_mut() {
             let updated = snapshot.profile.model_requests.iter_mut().find(|request| matches(request))
                 .is_some_and(update);
@@ -4411,32 +4467,47 @@ impl TurnTimingState {
         summary: &str,
         first_token_process_us: Option<u64>,
     ) {
-        // One constant-size summary per retained attempt. No new retention
-        // lifecycle, IO under the state lock, or model/transport work is added.
-        if summary.len() > Self::MAX_MODEL_STREAM_DELIVERY_BYTES {
-            return;
-        }
+        // Diagnostics can arrive after the canonical request/attempt tail
+        // evicted their row. Keep that observation in the model journal; it
+        // must not bind to the current generation or update an unrelated row.
+        let summary = (summary.len() <= Self::MAX_MODEL_STREAM_DELIVERY_BYTES).then_some(summary);
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
-        if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request.physical_attempt_ids.iter().any(|id| id == physical_attempt_id)
-        }) {
-            request
-                .stream_delivery_by_attempt
-                .insert(physical_attempt_id.to_string(), summary.to_string());
-            if self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id())
-                && let Some(process_us) = first_token_process_us
-                && let Some(start) = state.started_sample
-                && let Some(elapsed_ns) =
-                    (u128::from(process_us) * 1_000).checked_sub(start.time.monotonic_ns)
-            {
-                state.measurements.first_token(physical_attempt_id, elapsed_ns);
-                if let Some(snapshot) = state.completed_snapshot.as_mut() {
-                    snapshot.profile.measurements.first_token(physical_attempt_id, elapsed_ns);
-                }
+        let mut retained = false;
+        if let Some(summary) = summary
+            && let Some(request) = state.model_requests.iter_mut().find(|request| {
+                request.sampling_request_id.as_deref() == Some(sampling_request_id)
+                    && request.physical_attempt_ids.iter().any(|id| id == physical_attempt_id)
+            })
+        {
+            request.stream_delivery_by_attempt.insert(physical_attempt_id.to_owned(), summary.to_owned());
+            retained = true;
+            state.refresh_completed_request_diagnostics(sampling_request_id);
+        }
+        // Bound first token against its own physical measurement row, not the
+        // independently retained canonical request tail.
+        let first_token_elapsed_ns = if self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id()) {
+            first_token_process_us.and_then(|us| state.event_offset_ns(u128::from(us) * 1_000))
+        } else {
+            None
+        };
+        if let Some(elapsed_ns) = first_token_elapsed_ns {
+            state.measurements.first_token(sampling_request_id, physical_attempt_id, elapsed_ns);
+            if let Some(snapshot) = state.completed_snapshot.as_mut() {
+                snapshot.profile.measurements.first_token(sampling_request_id, physical_attempt_id, elapsed_ns);
             }
         }
-        state.refresh_completed_request_diagnostics(sampling_request_id);
+        let spill_first_token = first_token_elapsed_ns.is_some()
+            && state.measurements.attempt_may_have_spilled(physical_attempt_id);
+        let spill_summary = !retained && summary.is_some() && state.model_request_history_truncated;
+        if spill_summary || spill_first_token {
+            state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptStream {
+                sampling_request_id: sampling_request_id.to_owned(),
+                physical_attempt_id: physical_attempt_id.to_owned(),
+                first_token_ms: first_token_elapsed_ns.map(u128_to_u64_ms),
+                stream_delivery: summary.filter(|_| spill_summary).map(str::to_owned),
+            });
+        }
     }
 
     pub fn record_response_queue_timing(
@@ -4783,6 +4854,7 @@ impl TurnTimingState {
     }
 
     pub fn begin_model_request_wait(self: &Arc<Self>) -> TurnTimingGuard {
+        let mut archive = ArchiveProducer::default();
         {
             let mut state = self.state();
             let now_ns = self.clock.sample().time.monotonic_ns;
@@ -4811,10 +4883,13 @@ impl TurnTimingState {
             let generation_owner = state.model_requests.last()
                 .is_none_or(|request| request.generation_index != generation_index);
             let attempt_kind = std::mem::take(&mut state.next_attempt_kind);
-            state.measurements.logical_request();
+            let logical_request_sequence = state.measurements.logical_request();
             state.current_request_dispatched_ids.clear();
             if state.model_requests.len() >= MAX_MODEL_REQUEST_TIMINGS {
-                state.model_requests.remove(0);
+                let request = state.model_requests.remove(0);
+                let cache_comparison_key = state.measurements.performance.cache_comparison_key.as_deref();
+                let archived = detail_archive::ArchivedRequest::new(request, cache_comparison_key);
+                state.archive_model_record(&mut archive, || ArchiveEvent::ModelRequest { request: archived });
                 state.model_request_history_truncated = true;
                 state.counters.model_request_detail_eviction_count = state
                     .counters
@@ -4830,6 +4905,7 @@ impl TurnTimingState {
                 failure_fingerprint,
                 attempt_kind,
                 generation_owner,
+                logical_request_sequence,
                 is_continuation,
                 next_structured_action_changed: true,
                 ..Default::default()
@@ -5268,8 +5344,7 @@ impl TurnTimingState {
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
-        let elapsed_ns = content_at.and_then(|at| state.elapsed_since_start(at))
-            .or_else(|| state.elapsed_since_start(sample.time.monotonic_ns))?;
+        let elapsed_ns = state.event_offset_ns(content_at.unwrap_or(sample.time.monotonic_ns))?;
         let compaction = state.current_generation_purpose
             == Some(TurnTimingGenerationPurpose::CompactionRecovery);
         if !compaction {
@@ -5554,8 +5629,15 @@ impl TurnTimingState {
         state.activity.provider_terminal_observed = false;
         let elapsed_ns = state.elapsed_since_start(sample.time.monotonic_ns);
         if let Some(elapsed_ns) = elapsed_ns {
-            state.measurements.dispatch(sampling_request_id, physical_attempt_id,
-                u128_to_u64_ms(elapsed_ns), attempt_kind != TurnTimingAttemptKind::Primary);
+            let at_ms = u128_to_u64_ms(elapsed_ns);
+            let recovery_induced = attempt_kind != TurnTimingAttemptKind::Primary;
+            if !state.measurements.dispatch(sampling_request_id, physical_attempt_id, at_ms, recovery_induced) {
+                state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptDispatch {
+                    sampling_request_id: sampling_request_id.to_owned(),
+                    physical_attempt_id: physical_attempt_id.to_owned(),
+                    at_ms, recovery_induced,
+                });
+            }
         }
         let lifecycle_context = self.lifecycle_context();
         let ready = state.ready_to_sample_ns.take().zip(elapsed_ns);
@@ -5940,6 +6022,8 @@ impl TurnTimingStateInner {
         *self = Self {
             detail_archive: self.detail_archive.take(),
             archive_sequence: self.archive_sequence,
+            model_detail_archive: self.model_detail_archive.take(),
+            model_archive_sequence: self.model_archive_sequence,
             activity_timeline: codex_protocol::timing::TurnTimingTimeline {
                 version: 1,
                 blocking: Some(codex_protocol::timing::TurnTimingBlockingEvidence {
@@ -6451,7 +6535,10 @@ impl TurnTimingStateInner {
             request.sampling_request_id == current.sampling_request_id
                 && request.physical_attempt_ids == current.physical_attempt_ids
         }) {
+            request.logical_context_sha256 = current.logical_context_sha256.clone();
+            request.request_sha256_by_attempt = current.request_sha256_by_attempt.clone();
             request.request_section_sha256_by_attempt = current.request_section_sha256_by_attempt.clone();
+            request.response_id_by_attempt = current.response_id_by_attempt.clone();
             request.request_token_categories = current.request_token_categories.clone();
             request.request_diagnostics_status = current.request_diagnostics_status;
             request.response_queue_timing_by_attempt = current.response_queue_timing_by_attempt.clone();
@@ -6459,6 +6546,12 @@ impl TurnTimingStateInner {
             request.fixed_prefix_reuse_eligible = current.fixed_prefix_reuse_eligible;
             request.prompt_cache_key_fingerprint = current.prompt_cache_key_fingerprint.clone();
         }
+    }
+
+    /// Event sites may be sampled before acquiring state. Do not move their
+    /// boundary to a later observation that acquired the state lock first.
+    fn event_offset_ns(&self, observed_now_ns: u128) -> Option<u128> {
+        observed_now_ns.checked_sub(self.started_sample?.time.monotonic_ns)
     }
 
     fn elapsed_since_start(&self, observed_now_ns: u128) -> Option<u128> {

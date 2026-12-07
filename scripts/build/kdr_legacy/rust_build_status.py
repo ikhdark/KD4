@@ -7,9 +7,15 @@ if __package__ in (None, ""):
     from pathlib import Path as _Path
 
     owner = _Path(__file__).resolve()
-    source_root = (owner.parents[4] / "KDR" / "backend"
-                   if owner.parent.name == "kdr_legacy" else owner.parents[2])
-    _sys.path.insert(0, str(source_root))
+    if owner.parent.name == "kdr_legacy":
+        checkout = owner.parents[4] / "KDR"
+        launcher = checkout / "scripts" / "backend"
+        if (launcher / "kdr" / "__init__.py").is_file():
+            _sys.path[:0] = [str(checkout), str(launcher)]
+        else:
+            _sys.path.insert(0, str(checkout / "backend"))
+    else:
+        _sys.path.insert(0, str(owner.parents[2]))
 
 
 import argparse

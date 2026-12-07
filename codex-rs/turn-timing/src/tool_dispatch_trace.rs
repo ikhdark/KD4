@@ -41,6 +41,8 @@ pub fn push_bounded_timer_wait(
         if let Some(last) = waits.last_mut()
             && last.wait_kind == wait.wait_kind
             && last.wake_reason == wait.wake_reason
+            && last.requested_timeout_ms == wait.requested_timeout_ms
+            && last.effective_timeout_ms == wait.effective_timeout_ms
             && last.deadline_at_ms == wait.deadline_at_ms
         {
             last.sequence = sequence;

@@ -145,6 +145,7 @@ pub(super) fn run_sampling_request<'a>(
         )
         .await?;
         let prepared_input = prepare_input.await?;
+        let mut prepared_history = prepared_input.history_extent();
         let scaffold_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::RequestTransformation);
@@ -263,6 +264,7 @@ pub(super) fn run_sampling_request<'a>(
                 Arc::clone(&turn_diff_tracker),
                 &prompt,
                 &generation_id,
+                prepared_history,
                 preparation_timing_guard,
                 Arc::clone(&pending_tool_manifest),
                 step_context.user_intent_epoch,
@@ -445,6 +447,7 @@ pub(super) fn run_sampling_request<'a>(
                     )
                 };
                 accepted_attempt_input = retry_input.shared_items();
+                prepared_history = retry_input.history_extent();
                 let soft_limit_waiver = prompt.soft_limit_waiver;
                 prompt = build_projected_prompt_from_scaffold(
                     &retry_input,

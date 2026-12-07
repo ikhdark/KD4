@@ -1627,7 +1627,7 @@ impl HeadSummaryProjection {
                 }
             }
             RolloutItem::ToolManifest(_) => {}
-            RolloutItem::SamplingBoundary(_) | RolloutItem::ContextReplay { .. } => {}
+            RolloutItem::SamplingBoundary(_) | RolloutItem::ReasoningGeneration(_) | RolloutItem::ContextReplay { .. } | RolloutItem::SessionDiagnostics(_) => {}
             RolloutItem::ResponseItem(_) | RolloutItem::InterAgentCommunication(_) => {
                 // A listing requires SessionMeta, which supplies the canonical created_at.
             }
@@ -1856,6 +1856,8 @@ pub async fn read_head_for_summary(path: &Path) -> io::Result<Vec<serde_json::Va
                 | RolloutItem::ToolManifest(_)
                 | RolloutItem::ContextReplay { .. }
                 | RolloutItem::SamplingBoundary(_)
+                | RolloutItem::ReasoningGeneration(_)
+                | RolloutItem::SessionDiagnostics(_)
                 | RolloutItem::Compacted(_)
                 | RolloutItem::TurnContext(_)
                 | RolloutItem::WorldState(_)

@@ -29,7 +29,6 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const ANSWER_GRACE: Duration = Duration::from_secs(5);
 /// Longer than scheduling jitter.
 const CLIENT_STALL: Duration = Duration::from_secs(1);
-const MAX_FRAME_TYPE_BYTES: usize = 64;
 
 /// What one period without a WebSocket data frame showed. Content-free and constant-size.
 #[derive(Debug, Clone, Serialize)]
@@ -360,16 +359,12 @@ impl SilenceMonitor {
         evidence
     }
 
-    /// Keep only the protocol event name, and only when it looks like one.
+    /// Keep a fixed protocol event label, never an arbitrary provider string.
     pub(super) fn retain_frame_type(&mut self, kind: Option<&str>) {
         self.last_frame_type.clear();
-        if let Some(name) = kind.filter(|name| {
-            name.len() <= MAX_FRAME_TYPE_BYTES
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        }) {
-            self.last_frame_type.push_str(name);
+        if let Some(name) = kind {
+            self.last_frame_type
+                .push_str(crate::responses_stream::diagnostic_event_kind(name));
         }
     }
 

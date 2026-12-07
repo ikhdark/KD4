@@ -24,7 +24,12 @@ pub struct ModelLimits {
 /// <https://platform.openai.com/docs/models> for the current model documentation.
 pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
     let (context_window, max_input_tokens, max_output_tokens) = match base_model_name(model) {
-        "gpt-4-turbo" | "gpt-4-turbo-2024-04-09" => (128_000, None, 4_096),
+        // Historical preview aliases and output caps: OpenAI Cookbook's archived model docs.
+        "gpt-4-turbo"
+        | "gpt-4-turbo-2024-04-09"
+        | "gpt-4-turbo-preview"
+        | "gpt-4-0125-preview"
+        | "gpt-4-1106-preview" => (128_000, None, 4_096),
         "gpt-3.5-turbo-instruct" => (4_096, None, 4_096),
         "babbage-002" | "davinci-002" => (16_384, None, 16_384),
         "gpt-5-chat-latest"
@@ -66,11 +71,12 @@ pub fn get_model_limits(model: &str) -> Option<ModelLimits> {
         | "gpt-4.1-nano-2025-04-14" => (1_047_576, None, 32_768),
         "gpt-4o"
         | "gpt-4o-2024-08-06"
+        | "gpt-4o-2024-11-20"
         | "gpt-4o-mini"
         | "gpt-4o-mini-2024-07-18"
         | "gpt-4.5-preview"
         | "gpt-4.5-preview-2025-02-27" => (128_000, None, 16_384),
-        "gpt-3.5-turbo" | "gpt-3.5-turbo-0125" => (16_385, None, 4_096),
+        "gpt-3.5-turbo" | "gpt-3.5-turbo-0125" | "gpt-3.5-turbo-1106" => (16_385, None, 4_096),
         "gpt-4" | "gpt-4-0613" => (8_192, None, 8_192),
         "o1-mini" | "o1-mini-2024-09-12" => (128_000, None, 65_536),
         "o1-preview" | "o1-preview-2024-09-12" => (128_000, None, 32_768),
@@ -96,8 +102,9 @@ fn is_family(model: &str, prefix: &str) -> bool {
 /// Return a published context window, or a compatibility estimate for select model families.
 ///
 /// Context metadata covers only a subset of tokenizer names and does not imply a tokenizer or an
-/// endpoint is available. In particular, the GPT-6 family default is context-only. Use
-/// [`get_model_limits`] to tell published per-model limits apart from compatibility estimates.
+/// endpoint is available. Some entries have context metadata only, including the GPT-6 family
+/// default and historical 4K GPT-3.5 Turbo snapshots. Use [`get_model_limits`] when you also
+/// need a published output cap.
 ///
 /// ```
 /// use tiktoken_rs::model::get_context_size;
@@ -108,6 +115,11 @@ pub fn get_context_size(model: &str) -> Option<usize> {
         return Some(limits.context_window);
     }
     let model = base_model_name(model);
+    // These pre-16K snapshots have historical context metadata, but no
+    // separately established output cap for the exact model-limit table.
+    if matches!(model, "gpt-3.5-turbo-0301" | "gpt-3.5-turbo-0613") {
+        return Some(4_096);
+    }
     let families: &[(&[&str], usize)] = &[
         (&["gpt-5.4-mini", "gpt-5.4-nano"], 400_000),
         (&["gpt-5.3-codex-spark"], 128_000),

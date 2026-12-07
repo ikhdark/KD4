@@ -8,6 +8,7 @@ use crate::requests::Compression;
 use crate::requests::headers::build_session_headers;
 use crate::requests::headers::insert_header;
 use crate::requests::headers::subagent_header;
+use crate::responses_stream::ScopedTokenReceiptLimit;
 use crate::sse::spawn_response_stream_with_dialect;
 use crate::telemetry::SseTelemetry;
 use bytes::Bytes;
@@ -127,8 +128,14 @@ impl<T: HttpTransport> ResponsesClient<T> {
             insert_header(&mut headers, "x-openai-subagent", &subagent);
         }
 
+        let published_model = self
+            .session
+            .provider()
+            .uses_published_openai_output_limits()
+            .then_some(request.model.as_str());
+        let scoped_receipt_limit = ScopedTokenReceiptLimit::for_request(published_model, None);
         dispatch_ready(encoded_request, digest);
-        self.stream_encoded(body, headers, compression, turn_state)
+        self.stream_encoded(body, headers, compression, turn_state, scoped_receipt_limit)
             .await
     }
 
@@ -154,10 +161,24 @@ impl<T: HttpTransport> ResponsesClient<T> {
         compression: Compression,
         turn_state: Option<Arc<OnceLock<String>>>,
     ) -> Result<ResponseStream, ApiError> {
+        let published_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|_| self.session.provider().uses_published_openai_output_limits());
+        let scoped_receipt_limit = ScopedTokenReceiptLimit::for_request(
+            published_model,
+            body.get("max_output_tokens").and_then(Value::as_u64),
+        );
         let body = EncodedJsonBody::encode(&body)
             .map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
-        self.stream_encoded(body, extra_headers, compression, turn_state)
-            .await
+        self.stream_encoded(
+            body,
+            extra_headers,
+            compression,
+            turn_state,
+            scoped_receipt_limit,
+        )
+        .await
     }
 
     /// Enable only for the registered Ollama provider's single-summary dialect.
@@ -172,6 +193,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
         extra_headers: HeaderMap,
         compression: Compression,
         turn_state: Option<Arc<OnceLock<String>>>,
+        scoped_receipt_limit: ScopedTokenReceiptLimit,
     ) -> Result<ResponseStream, ApiError> {
         let request_compression = match compression {
             Compression::None => RequestCompression::None,
@@ -202,6 +224,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
             self.sse_telemetry.clone(),
             turn_state,
             self.ollama_single_summary,
+            scoped_receipt_limit,
         ))
     }
 }

@@ -5,8 +5,9 @@ use super::diagnostic_remote_control_url;
 use super::enroll::MissingRemoteAppServer;
 use super::enroll::RemoteControlEnrollment;
 use super::enroll::RemoteControlServerTokenRefreshRequirement;
-use super::enroll::format_headers;
 use super::enroll::describe_remote_control_error_body;
+use super::enroll::format_headers;
+use super::enroll::read_remote_control_enrollment_response_body;
 use super::enroll::response_reports_missing_remote_app_server;
 use super::protocol::EnrollRemoteServerRequest;
 use super::protocol::EnrollRemoteServerResponse;
@@ -26,24 +27,90 @@ use std::io::ErrorKind;
 use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::time::Instant;
 use tracing::warn;
 
 const REMOTE_CONTROL_ENROLL_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_CONTROL_SERVER_TOKEN_REFRESH_BACKOFF_MIN_SECS: u64 = 24;
 const REMOTE_CONTROL_SERVER_TOKEN_REFRESH_BACKOFF_MAX_SECS: u64 = 36;
 
+/// Relative advice uses elapsed time; an HTTP-date remains a wall deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RemoteControlDeadline {
+    reported_at: OffsetDateTime,
+    elapsed_deadline: Option<Instant>,
+}
+
+impl RemoteControlDeadline {
+    /// RFC3339 wall-clock projection for callers, not an elapsed-time gate.
+    pub(super) fn reported_at(self) -> OffsetDateTime {
+        self.reported_at
+    }
+
+    pub(super) fn remaining(self) -> Duration {
+        self.remaining_at(OffsetDateTime::now_utc(), Instant::now())
+    }
+
+    pub(super) fn remaining_at(self, wall_now: OffsetDateTime, elapsed_now: Instant) -> Duration {
+        match self.elapsed_deadline {
+            Some(deadline) => deadline.saturating_duration_since(elapsed_now),
+            None => Duration::try_from(self.reported_at - wall_now).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RemoteControlCooldown {
+    relative: Option<RemoteControlDeadline>,
+    absolute: Option<RemoteControlDeadline>,
+}
+
+impl RemoteControlCooldown {
+    pub(super) fn extend(&mut self, deadline: RemoteControlDeadline) {
+        // Preserve both clock domains: a wall-clock correction can reverse
+        // which of the two deadlines imposes the longer remaining cooldown.
+        let (slot, extends) = if let Some(instant) = deadline.elapsed_deadline {
+            let extends = self
+                .relative
+                .and_then(|previous| previous.elapsed_deadline)
+                .is_none_or(|previous| instant > previous);
+            (&mut self.relative, extends)
+        } else {
+            let extends = self
+                .absolute
+                .is_none_or(|previous| deadline.reported_at > previous.reported_at);
+            (&mut self.absolute, extends)
+        };
+        if extends {
+            *slot = Some(deadline);
+        }
+    }
+
+    pub(super) fn active_deadline(&self) -> Option<RemoteControlDeadline> {
+        let wall_now = OffsetDateTime::now_utc();
+        let elapsed_now = Instant::now();
+        [self.relative, self.absolute]
+            .into_iter()
+            .flatten()
+            .map(|deadline| (deadline.remaining_at(wall_now, elapsed_now), deadline))
+            .filter(|(remaining, _)| !remaining.is_zero())
+            .max_by_key(|(remaining, _)| *remaining)
+            .map(|(_, deadline)| deadline)
+    }
+}
+
 #[derive(Debug)]
 struct RemoteControlServerRequestError {
     message: String,
     status: Option<StatusCode>,
-    retry_at: Option<OffsetDateTime>,
+    retry_at: Option<RemoteControlDeadline>,
 }
 
 impl RemoteControlServerRequestError {
     fn io_error(
         message: String,
         status: Option<StatusCode>,
-        retry_at: Option<OffsetDateTime>,
+        retry_at: Option<RemoteControlDeadline>,
         timed_out: bool,
     ) -> io::Error {
         let kind = match status {
@@ -140,11 +207,11 @@ pub(super) async fn refresh_remote_control_server_with_client(
     }
     if refresh_requirement == RemoteControlServerTokenRefreshRequirement::Required
         && let Some(next_refresh_at) = enrollment.next_refresh_at
-        && next_refresh_at > now
+        && !next_refresh_at.remaining_at(now, Instant::now()).is_zero()
     {
         return Err(io::Error::new(
             ErrorKind::WouldBlock,
-            RemoteControlServiceDeferred::new(Some(next_refresh_at)),
+            RemoteControlServiceDeferred::new(Some(next_refresh_at.reported_at())),
         ));
     }
     let refresh_url = enrollment.remote_control_target.refresh_url.clone();
@@ -176,8 +243,10 @@ pub(super) async fn refresh_remote_control_server_with_client(
             let now = OffsetDateTime::now_utc();
             let refresh_is_required = enrollment.server_token_refresh_requirement_at(now)
                 == RemoteControlServerTokenRefreshRequirement::Required;
-            let (refresh_delay, next_refresh_at) = refresh_deferral(refresh_error.retry_at, now);
+            let next_refresh_at = refresh_deferral(refresh_error.retry_at, now);
+            let refresh_delay = next_refresh_at.remaining();
             enrollment.next_refresh_at = Some(next_refresh_at);
+            let next_refresh_at = next_refresh_at.reported_at();
             if refresh_is_required {
                 warn!(
                     refresh_url = %diagnostic_remote_control_url(&refresh_url),
@@ -266,8 +335,8 @@ where
         })?;
     let headers = response.headers().clone();
     let status = response.status();
-    let retry_at = request_state.record_retry_after(status, &headers);
-    let body = super::enroll::read_remote_control_response_body_for_status(response)
+    let retry_at = request_state.record_retry_after_deadline(status, &headers);
+    let body = read_remote_control_enrollment_response_body(response)
         .await
         .map_err(|err| {
             let timed_out = err.kind() == ErrorKind::TimedOut;
@@ -337,7 +406,7 @@ pub(super) fn retryable_service_deadline(error: &io::Error) -> Option<Option<Off
     error
         .status
         .is_some_and(is_retryable_service_status)
-        .then_some(error.retry_at)
+        .then_some(error.retry_at.map(RemoteControlDeadline::reported_at))
 }
 
 pub(super) fn is_retryable_service_status(status: StatusCode) -> bool {
@@ -350,36 +419,43 @@ fn remote_control_server_request_error(
     err.get_ref()?.downcast_ref()
 }
 
-pub(super) fn parse_retry_after(
-    headers: &HeaderMap,
-    received_at: OffsetDateTime,
-) -> Option<OffsetDateTime> {
+pub(super) fn parse_retry_after(headers: &HeaderMap) -> Option<RemoteControlDeadline> {
     let retry_after = headers
         .get(axum::http::header::RETRY_AFTER)?
         .to_str()
         .ok()?;
-    let retry_at = if let Ok(seconds) = retry_after.parse::<u64>() {
-        let seconds = i64::try_from(seconds).ok()?;
-        received_at.checked_add(time::Duration::seconds(seconds))?
+    if let Ok(seconds) = retry_after.parse::<u64>() {
+        let delay = Duration::from_secs(seconds);
+        let elapsed_deadline = Instant::now().checked_add(delay)?;
+        let reported_at =
+            OffsetDateTime::now_utc().checked_add(time::Duration::try_from(delay).ok()?)?;
+        Some(RemoteControlDeadline {
+            reported_at,
+            elapsed_deadline: Some(elapsed_deadline),
+        })
     } else {
-        OffsetDateTime::from(httpdate::parse_http_date(retry_after).ok()?)
-    };
-    Some(retry_at)
+        Some(RemoteControlDeadline {
+            reported_at: OffsetDateTime::from(httpdate::parse_http_date(retry_after).ok()?),
+            elapsed_deadline: None,
+        })
+    }
 }
 
 fn refresh_deferral(
-    retry_at: Option<OffsetDateTime>,
-    now: OffsetDateTime,
-) -> (Duration, OffsetDateTime) {
-    if let Some(retry_at) = retry_at {
-        // A deadline accepted at headers stays accepted even if diagnostics
-        // consumed its remaining delay. Only an absent/invalid header uses jitter.
-        let delay = Duration::try_from(retry_at - now).unwrap_or(Duration::ZERO);
-        return (delay, retry_at);
-    }
-    let delay = remote_control_server_token_refresh_backoff();
-    let next_refresh_at = now + time::Duration::seconds(delay.as_secs() as i64);
-    (delay, next_refresh_at)
+    retry_at: Option<RemoteControlDeadline>,
+    wall_now: OffsetDateTime,
+) -> RemoteControlDeadline {
+    // Use accepted advice even if the body read consumed the entire delay.
+    // Only an absent/invalid header uses jitter.
+    retry_at.unwrap_or_else(|| {
+        let delay = remote_control_server_token_refresh_backoff();
+        let elapsed_deadline = Instant::now() + delay;
+        let reported_at = wall_now + time::Duration::seconds(delay.as_secs() as i64);
+        RemoteControlDeadline {
+            reported_at,
+            elapsed_deadline: Some(elapsed_deadline),
+        }
+    })
 }
 
 fn remote_control_server_token_refresh_backoff() -> Duration {

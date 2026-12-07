@@ -232,6 +232,23 @@ impl ResponseLifecycle {
         })
     }
 
+    /// Timing is diagnostic-only. Do not attach a late report to the next
+    /// response on a reused socket, or let it fail that response's lifecycle.
+    pub(super) fn owns_server_timing_observation(&self, event: &ResponsesStreamEvent<'_>) -> bool {
+        let nested_id = event.response.as_ref().and_then(|response| response.id.as_ref());
+        let supplied_id = nested_id.and_then(Value::as_str).or(event.response_id.as_deref());
+        if nested_id.is_some_and(|id| !id.is_null() && !id.is_string())
+            || self.validate_ownership(event, None).is_err()
+        {
+            return false;
+        }
+        match supplied_id {
+            Some(id) => self.response_id.as_deref() == Some(id),
+            // An unscoped report can only be attributed on a fresh connection.
+            None => self.connection.responses.is_empty() && !self.connection.ambiguous,
+        }
+    }
+
     pub(super) fn with_connection_history(connection: ConnectionResponseHistory) -> Self {
         Self {
             connection,

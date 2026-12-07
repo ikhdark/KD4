@@ -756,6 +756,7 @@ pub(crate) fn strip_image_details(items: &mut [ResponseItem]) {
 pub struct ResponseStream {
     pub rx_event: ResponseEventReceiver<codex_protocol::error::CodexErr>,
     pub attempt_identity: Option<ResponseAttemptIdentity>,
+    pub(crate) prepared_attempt_identity: Option<ResponseAttemptIdentity>,
     /// Signals the mapper task that the consumer stopped polling before the
     /// provider stream reached its own terminal event.
     pub consumer_dropped: CancellationToken,
@@ -764,8 +765,7 @@ pub struct ResponseStream {
     /// A retained request capture that overlapped dispatch. It is joined before
     /// the first event is delivered; a capture failure is delivered as that
     /// capture's own non-retryable error instead of any provider event.
-    pub(crate) pending_capture:
-        Option<tokio_util::task::AbortOnDropHandle<codex_protocol::error::Result<()>>>,
+    pub(crate) pending_capture: Option<crate::client::PendingRequestCapture>,
     pub(crate) capture_failed: bool,
 }
 
@@ -774,6 +774,12 @@ pub use codex_api::ResponseAttemptIdentity;
 impl ResponseStream {
     pub fn attempt_identity(&self) -> Option<&ResponseAttemptIdentity> {
         self.attempt_identity.as_ref()
+    }
+
+    /// The pre-send context/replay identity. Safe HTTP redispatch can use a
+    /// different physical ID without rebuilding the admitted request.
+    pub fn prepared_attempt_identity(&self) -> Option<&ResponseAttemptIdentity> {
+        self.prepared_attempt_identity.as_ref()
     }
 }
 
@@ -785,19 +791,12 @@ impl Stream for ResponseStream {
             return Poll::Ready(None);
         }
         if let Some(capture) = self.pending_capture.as_mut() {
-            let joined = match std::future::Future::poll(Pin::new(capture), cx) {
+            let joined = match std::future::Future::poll(capture.as_mut(), cx) {
                 Poll::Ready(joined) => joined,
                 Poll::Pending => return Poll::Pending,
             };
             self.pending_capture = None;
-            let failure = match joined {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(error) => Some(codex_protocol::error::CodexErr::Fatal(format!(
-                    "context replay capture task failed: {error}"
-                ))),
-            };
-            if let Some(error) = failure {
+            if let Err(error) = joined {
                 self.capture_failed = true;
                 self.consumer_dropped.cancel();
                 // Drop queued provider events and wake a mapper blocked on a send.

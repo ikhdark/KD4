@@ -19,6 +19,8 @@ pub fn is_persisted_rollout_item(item: &RolloutItem, history_mode: ThreadHistory
         | RolloutItem::ToolManifest(_)
         | RolloutItem::ContextReplay { .. }
         | RolloutItem::SamplingBoundary(_)
+        | RolloutItem::ReasoningGeneration(_)
+        | RolloutItem::SessionDiagnostics(_)
         | RolloutItem::SessionMeta(_) => true,
     }
 }
@@ -31,21 +33,16 @@ pub fn persisted_rollout_items(
     persisted_rollout_items_with_activity(items, history_mode, false)
 }
 
-/// Opt-in diagnostic events. These carry observations, not completed history items or
-/// executable approval requests. Keeping them must not duplicate canonical completions.
+/// Optional live-view mirrors. Required diagnostics use normal persistence.
 pub fn is_rollout_activity_event(event: &EventMsg) -> bool {
     matches!(
         event,
-        EventMsg::TurnPhaseChanged(_)
-            | EventMsg::SafetyBuffering(_)
-            | EventMsg::AgentReasoningSectionBreak(_)
-            | EventMsg::ReasoningContentDelta(_)
+        EventMsg::ReasoningContentDelta(_)
             | EventMsg::ReasoningRawContentDelta(_)
             | EventMsg::PlanDelta(_)
             | EventMsg::AgentMessageContentDelta(_)
             | EventMsg::PatchApplyUpdated(_)
             | EventMsg::TurnDiff(_)
-            | EventMsg::McpToolCallProgress(_)
             | EventMsg::ExecCommandOutputDelta(_)
             | EventMsg::TerminalInteraction(_)
     )
@@ -137,7 +134,14 @@ pub fn should_persist_event_msg(ev: &EventMsg, history_mode: ThreadHistoryMode) 
         | EventMsg::ModelVerification(_)
         | EventMsg::HookStarted(_)
         | EventMsg::HookCompleted(_)
-        | EventMsg::ThreadSettingsApplied(_) => true,
+        | EventMsg::ThreadSettingsApplied(_)
+        | EventMsg::TurnPhaseChanged(_)
+        | EventMsg::SafetyBuffering(_)
+        | EventMsg::AgentReasoningSectionBreak(_)
+        | EventMsg::McpToolCallProgress(_)
+        | EventMsg::McpStartupUpdate(_)
+        | EventMsg::McpStartupComplete(_)
+        | EventMsg::DeprecationNotice(_) => true,
 
         // Only persist these legacy events when the thread's history mode is Legacy.
         // New, paginated rollouts persist ItemCompleted events with TurnItems.
@@ -155,8 +159,7 @@ pub fn should_persist_event_msg(ev: &EventMsg, history_mode: ThreadHistoryMode) 
         | EventMsg::SubAgentActivity(_) => matches!(history_mode, ThreadHistoryMode::Legacy),
 
         // Transient, non-durable events.
-        EventMsg::TurnPhaseChanged(_)
-        | EventMsg::ExecCommandEnd(_)
+        EventMsg::ExecCommandEnd(_)
         | EventMsg::ViewImageToolCall(_)
         | EventMsg::CollabAgentSpawnEnd(_)
         | EventMsg::CollabAgentInteractionEnd(_)
@@ -165,13 +168,10 @@ pub fn should_persist_event_msg(ev: &EventMsg, history_mode: ThreadHistoryMode) 
         | EventMsg::CollabResumeEnd(_)
         | EventMsg::DynamicToolCallRequest(_)
         | EventMsg::DynamicToolCallResponse(_)
-        | EventMsg::SafetyBuffering(_)
         | EventMsg::TurnModerationMetadata(_)
-        | EventMsg::AgentReasoningSectionBreak(_)
         | EventMsg::RawResponseItem(_)
         | EventMsg::SessionConfigured(_)
         | EventMsg::McpToolCallBegin(_)
-        | EventMsg::McpToolCallProgress(_)
         | EventMsg::ExecCommandBegin(_)
         | EventMsg::TerminalInteraction(_)
         | EventMsg::ExecCommandOutputDelta(_)
@@ -183,11 +183,8 @@ pub fn should_persist_event_msg(ev: &EventMsg, history_mode: ThreadHistoryMode) 
         | EventMsg::PatchApplyBegin(_)
         | EventMsg::PatchApplyUpdated(_)
         | EventMsg::TurnDiff(_)
-        | EventMsg::McpStartupUpdate(_)
-        | EventMsg::McpStartupComplete(_)
         | EventMsg::WebSearchBegin(_)
         | EventMsg::ShutdownComplete
-        | EventMsg::DeprecationNotice(_)
         | EventMsg::AgentMessageContentDelta(_)
         | EventMsg::PlanDelta(_)
         | EventMsg::ReasoningContentDelta(_)

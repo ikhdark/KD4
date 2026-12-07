@@ -973,6 +973,8 @@ pub(crate) struct Session {
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
     /// Correlated pre-turn startup phases, frozen at the first model send.
     pub(crate) startup_timing: Arc<StartupTimingState>,
+    pub(super) startup_diagnostics_id: uuid::Uuid,
+    pub(super) persisted_startup_diagnostics: Mutex<(usize, bool)>,
     pub(crate) startup_cancellation: CancellationToken,
     /// One-shot startup-prepared router handoff to the first pending-turn plan.
     pub(crate) startup_prepared_router: crate::session_startup_prewarm::StartupPreparedRouterCache,
@@ -992,6 +994,7 @@ pub(crate) struct Session {
     pub(crate) terminal_tasks: tokio_util::task::TaskTracker,
     /// Writer retirement can outlive the loop's bounded shutdown observation.
     pub(crate) persistence_tasks: tokio_util::task::TaskTracker,
+    pub(crate) request_capture_tasks: tokio_util::task::TaskTracker,
     pub(crate) materialize_rollout_on_shutdown: std::sync::atomic::AtomicBool,
     pub(crate) persistence_retirement_result: std::sync::Mutex<Option<Result<(), String>>>,
     /// The submission loop exits after its bounded observation, without
@@ -2238,6 +2241,8 @@ impl Session {
                 volatile_input_receipts: Default::default(),
                 active_turn: Mutex::new(None),
                 startup_timing: Arc::clone(&startup_timing),
+                startup_diagnostics_id: uuid::Uuid::new_v4(),
+                persisted_startup_diagnostics: Mutex::new((0, false)),
                 startup_cancellation: CancellationToken::new(),
                 startup_prepared_router: Default::default(),
                 prepared_tool_router: Default::default(),
@@ -2247,6 +2252,7 @@ impl Session {
                 persisted_freshness_notice_digests: Default::default(),
                 terminal_tasks: tokio_util::task::TaskTracker::new(),
                 persistence_tasks: tokio_util::task::TaskTracker::new(),
+                request_capture_tasks: tokio_util::task::TaskTracker::new(),
                 materialize_rollout_on_shutdown: Default::default(),
                 persistence_retirement_result: Default::default(),
                 submission_loop_termination: Default::default(),
@@ -2268,9 +2274,28 @@ impl Session {
             phases.mark("hooks_services");
             let capture_session = Arc::downgrade(&sess);
             sess.services.model_client.set_retained_request_capture(Arc::new(move |capture| {
-                let session = capture_session.clone();
+                use codex_model_client::client::RetainedRequestEvidence;
+
+                let session = capture_session.upgrade();
+                if matches!(&capture, RetainedRequestEvidence::Full(capture) if capture.dispatch_overlapped)
+                    && let Some(session) = session.as_ref()
+                    && session.live_thread().is_some()
+                {
+                    // Register synchronously before the model client can dispatch or drop
+                    // its receipt. Only the publication gate authorizes the prepared
+                    // body; shutdown waits for these owners before retiring the writer.
+                    let owner = Arc::clone(session);
+                    let task = session.request_capture_tasks.spawn(async move {
+                        owner.retain_context_replay_capture(capture).await
+                    });
+                    return Box::pin(async move {
+                        task.await.map_err(|error| {
+                            CodexErr::Fatal(format!("context replay capture task failed: {error}"))
+                        })?
+                    });
+                }
                 Box::pin(async move {
-                    let session = session.upgrade().ok_or(CodexErr::TurnAborted)?;
+                    let session = session.ok_or(CodexErr::TurnAborted)?;
                     session.retain_context_replay_capture(capture).await
                 })
             }));
@@ -2333,12 +2358,10 @@ impl Session {
             for event in thread_state_warning_events {
                 sess.send_event_raw_without_materializing_rollout(event).await;
             }
-            // Startup, unknown-feature, unstable-feature, plugin and hook warnings describe this
-            // process's configuration, not the thread. Deliver them live only: persisting them
-            // into a resumed rollout rewrote idle completed threads (new last event and mtime)
-            // on every reload, while new threads never persisted them.
+            // Keep the process configuration observations without forcing a
+            // new rollout to materialize before its normal persistence boundary.
             for event in post_session_configured_events {
-                sess.deliver_event_raw(event).await;
+                sess.send_event_raw(event).await;
             }
 
             let mcp_startup_cancellation_token = {
@@ -2357,7 +2380,8 @@ impl Session {
                 config.auth_keyring_backend_kind(),
                 auth_statuses,
                 &session_configuration.approval_policy,
-                INITIAL_SUBMIT_ID.to_owned(),
+                codex_mcp::McpStartupOrigin::from(INITIAL_SUBMIT_ID.to_owned())
+                    .with_diagnostics(sess.mcp_diagnostics()),
                 tx_event.clone(),
                 mcp_startup_cancellation_token,
                 session_configuration.permission_profile(),

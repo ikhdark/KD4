@@ -65,8 +65,8 @@ def _auto_lane_base(command: Sequence[str]) -> str:
         )
     elif command:
         program = Path(command[0]).stem
-        # Normalize only Cargo's own display options, never arguments passed
-        # through to tests/programs or embedded plugin commands.
+        # Job limits and runtime arguments do not select compiled artifacts.
+        # Keep compiler/plugin arguments in the affinity signature.
         subcommand = _cargo_subcommand_index(command)
         if (
             program == "cargo"
@@ -93,8 +93,14 @@ def _auto_lane_base(command: Sequence[str]) -> str:
             tokens = iter(command)
             for token in tokens:
                 if token == "--":
-                    normalized.extend([token, *tokens])
+                    if command[subcommand] not in {"test", "t", "bench", "run", "r"}:
+                        normalized.extend([token, *tokens])
                     break
+                if token in {"--jobs", "-j"}:
+                    next(tokens, None)
+                    continue
+                if token.startswith("--jobs=") or re.fullmatch(r"-j=?(?:[+-]?\d+|default)", token):
+                    continue
                 if token in {"--quiet", "-q", "--verbose", "-v", "-vv"}:
                     continue
                 if token == "--color":
@@ -117,8 +123,6 @@ def _auto_lane_base(command: Sequence[str]) -> str:
                     "--example",
                     "--test",
                     "--bench",
-                    "--jobs",
-                    "-j",
                     "--message-format",
                     "--exclude",
                     "--package",
@@ -153,17 +157,22 @@ def _cargo_working_directory(command: Sequence[str], cwd: Path | None = None) ->
         return working_dir.resolve()
     cargo = command[start:]
     end = _cargo_subcommand_index(cargo)
-    tokens = iter(cargo[1:end])
-    for token in tokens:
-        if token == "--":
-            break
-        if token == "-C":
-            working_dir /= next(tokens, "")
-        elif token.startswith("-C"):
-            working_dir /= token[2:].removeprefix("=")
-        elif token in ("--color", "--config", "-Z"):
-            next(tokens, None)
+    for option, value in _cargo_global_values(cargo, end):
+        if option == "-C":
+            working_dir /= value
     return working_dir.resolve()
+
+
+def _cargo_global_values(command: Sequence[str], end: int | None):
+    index = 2 if len(command) > 1 and command[1].startswith("+") else 1
+    while index < (len(command) if end is None else end) and command[index] != "--":
+        option = _cargo_global_option(command, index, _CARGO_GLOBAL_OPTIONS_WITH_VALUES)
+        if option is None:
+            index += 1
+            continue
+        flag, value, width = option
+        yield flag, value
+        index += width
 
 
 def _normalized_target_dir(path: str | Path, *, cwd: Path | None = None) -> str:
@@ -320,6 +329,33 @@ NEXTEST_GLOBAL_OPTIONS_WITH_VALUES = {
 }
 
 
+_CARGO_GLOBAL_OPTIONS_WITH_VALUES = {"--color", "--config", "-C", "-Z"}
+
+
+def _cargo_global_option(command, index, global_options_with_values, *, short_flags="qvhV"):
+    """Return (option, value, width) for a recognized value-taking option."""
+    token = command[index]
+
+    def separated(option):
+        if index + 1 >= len(command) or command[index + 1] == "--":
+            raise ValueError(f"Cargo option {option} requires a value")
+        return option, command[index + 1], 2
+
+    if token.startswith("--"):
+        option, equals, value = token.partition("=")
+        if option in global_options_with_values:
+            return (option, value, 1) if equals else separated(option)
+    elif token.startswith("-"):
+        for offset, short in enumerate(token[1:], start=1):
+            option = f"-{short}"
+            if option in global_options_with_values:
+                attached = token[offset + 1:]
+                return (option, attached.removeprefix("="), 1) if attached else separated(option)
+            if short not in short_flags:
+                break
+    return None
+
+
 def _cargo_subcommand_index(
     command: Sequence[str],
     *,
@@ -330,28 +366,15 @@ def _cargo_subcommand_index(
     if index == 1 and index < len(command) and command[index].startswith("+"):
         index += 1
     if global_options_with_values is None:
-        global_options_with_values = {"--color", "--config", "-C", "-Z"}
+        global_options_with_values = _CARGO_GLOBAL_OPTIONS_WITH_VALUES
     while index < len(command):
         argument = command[index]
         if argument == "--":
             return None
         if not argument.startswith("-"):
             return index
-        if argument in global_options_with_values:
-            if index + 1 >= len(command):
-                raise ValueError(f"Cargo global option {argument} requires a value")
-            index += 2
-            continue
-        if any(
-            argument.startswith(f"{option}=") for option in global_options_with_values
-        ) or any(
-            argument.startswith(option) and argument != option
-            for option in global_options_with_values
-            if len(option) == 2
-        ):
-            index += 1
-            continue
-        index += 1
+        option = _cargo_global_option(command, index, global_options_with_values)
+        index += option[2] if option is not None else 1
     return None
 
 

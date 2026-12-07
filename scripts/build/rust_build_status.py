@@ -11,6 +11,7 @@ if __package__ in (None, ""):
 
 
 import argparse
+import codecs
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextlib import ExitStack
@@ -33,11 +34,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
-from typing import Callable
 from typing import BinaryIO
+from typing import Callable
 from typing import Iterator
 from typing import Mapping
 from typing import Sequence
@@ -47,9 +49,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.common.process_owner import run_owned, CleanupFailed  # noqa: E402
+from scripts.common.process_owner import run_owned, CleanupFailed, check_operation  # noqa: E402
 from scripts.build.cargo_resources import (  # noqa: E402
     BuildLease,
+    _cargo_global_option,
+    _direct_cargo_subcommand_index as _cargo_subcommand_index,
     _inherited_lease,
     host_logical_processor_count,
     run_build,
@@ -1092,7 +1096,12 @@ def _cargo_native_layouts(
         selected = profiles[-1]
         profile = {"dev": "debug", "test": "debug", "bench": "release"}.get(selected, selected)
     targets, overrides = [], []
-    args = iter(command[cargo_offset + 1:index if subcommand == "watch" else len(command)])
+    for option, value in _cargo_global_values(command, cargo_offset + 1, index):
+        if option == "-C":
+            cwd /= value
+        elif option == "--config":
+            overrides.append(value)
+    args = iter(command[index + 1:] if subcommand != "watch" else ())
     for token in args:
         if token == "--":
             break
@@ -1147,13 +1156,30 @@ def cargo_lane_native_output_path(
     return max((prefix / suffix for prefix in prefixes), key=lambda path: len(str(path).encode("utf-16-le")))
 
 
+def cargo_needs_native_output_preflight(command: Sequence[str]) -> bool:
+    """Skip assembler budgeting only when Cargo is known not to compile."""
+    index = _cargo_launch_subcommand(command)
+    if index is None:
+        # Opaque wrappers can invoke Cargo and use the reserved target. Keep
+        # their existing conservative check.
+        return True
+    # These are built-in Cargo commands, not user-configurable aliases or
+    # plugins. Keep budgeting for unknown or delegated subcommands.
+    return command[index] not in {
+        "add", "clean", "fetch", "generate-lockfile", "help", "info", "init",
+        "locate-project", "login", "logout", "metadata", "new", "owner",
+        "read-manifest", "remove", "report", "search", "tree", "uninstall",
+        "update", "vendor", "verify-project", "version", "yank",
+    }
+
+
 def cargo_lane_root_for_build(
     repo_root: Path, lane_root: Path | None, base_lane: str, command: Sequence[str],
     build_context: Mapping[str, object] | None = None,
 ) -> Path:
     """Select a private short default, or reject an explicit overlong root before Cargo."""
     root = _checked_cargo_lanes_path(lane_root or cargo_lanes_root(repo_root))
-    if os.name != "nt":
+    if os.name != "nt" or not cargo_needs_native_output_preflight(command):
         return root
     settings = (build_context or {}).get("environment", {})
     env = {**os.environ, **settings} if isinstance(settings, dict) else os.environ
@@ -1224,8 +1250,8 @@ def _auto_lane_base(command: Sequence[str]) -> str:
         )
     elif command:
         program = Path(command[0]).stem
-        # Normalize only Cargo's own display options, never arguments passed
-        # through to tests/programs or embedded plugin commands.
+        # Job count and run/test/bench arguments do not select compiled
+        # artifacts. Keep compiler/plugin arguments in the affinity signature.
         subcommand = _cargo_subcommand_index(command)
         if (
             program == "cargo"
@@ -1252,8 +1278,14 @@ def _auto_lane_base(command: Sequence[str]) -> str:
             tokens = iter(command)
             for token in tokens:
                 if token == "--":
-                    normalized.extend([token, *tokens])
+                    if command[subcommand] not in {"test", "t", "bench", "run", "r"}:
+                        normalized.extend([token, *tokens])
                     break
+                if token in {"--jobs", "-j"}:
+                    next(tokens, None)
+                    continue
+                if token.startswith("--jobs=") or re.fullmatch(r"-j=?(?:[+-]?\d+|default)", token):
+                    continue
                 if token in {"--quiet", "-q", "--verbose", "-v", "-vv"}:
                     continue
                 if token == "--color":
@@ -1276,8 +1308,6 @@ def _auto_lane_base(command: Sequence[str]) -> str:
                     "--example",
                     "--test",
                     "--bench",
-                    "--jobs",
-                    "-j",
                     "--message-format",
                     "--exclude",
                     "--package",
@@ -1756,6 +1786,16 @@ def reserve_cargo_lane(
                 max_active_lanes is not None
                 and _lanes_in_use(existing) >= max_active_lanes
             )
+            quarantined = {candidate.path for candidate in existing
+                           if (candidate.path / ".lane-cleanup-unconfirmed").exists()}
+            if quarantined and (
+                (max_active_lanes is not None and len(quarantined) >= max_active_lanes)
+                or all(candidate.path in quarantined for candidate in candidates)
+            ):
+                raise RuntimeError(
+                    "Cargo lane admission blocked by unconfirmed cleanup; inspect descendants before "
+                    "clearing quarantine: " + ", ".join(map(str, sorted(quarantined)))
+                )
             for candidate in () if at_capacity else candidates:
                 candidate_name = _safe_lane_name(candidate.name)
                 candidate_dir = candidate.path
@@ -2053,39 +2093,16 @@ NEXTEST_GLOBAL_OPTIONS_WITH_VALUES = {
 }
 
 
-def _cargo_subcommand_index(
-    command: Sequence[str],
-    *,
-    start_index: int = 1,
-    global_options_with_values: set[str] | None = None,
-) -> int | None:
-    index = start_index
-    if index == 1 and index < len(command) and command[index].startswith("+"):
-        index += 1
-    if global_options_with_values is None:
-        global_options_with_values = {"--color", "--config", "-C", "-Z"}
-    while index < len(command):
-        argument = command[index]
-        if argument == "--":
-            return None
-        if not argument.startswith("-"):
-            return index
-        if argument in global_options_with_values:
-            if index + 1 >= len(command):
-                raise ValueError(f"Cargo global option {argument} requires a value")
-            index += 2
-            continue
-        if any(
-            argument.startswith(f"{option}=") for option in global_options_with_values
-        ) or any(
-            argument.startswith(option) and argument != option
-            for option in global_options_with_values
-            if len(option) == 2
-        ):
+def _cargo_global_values(command: Sequence[str], start: int, end: int) -> Iterator[tuple[str, str]]:
+    index = start
+    while index < end:
+        parsed = _cargo_global_option(command, index, {"--color", "--config", "-C", "-Z"})
+        if parsed is None:
             index += 1
-            continue
-        index += 1
-    return None
+        else:
+            option, value, consumed = parsed
+            yield option, value
+            index += consumed
 
 
 def _cargo_target_dir_is_present(
@@ -2286,19 +2303,9 @@ def _cargo_command_with_target_dir(
         return result
     subcommand = result[subcommand_index]
     working_dir = working_dir or Path.cwd()
-    i = 1
-    while i < subcommand_index:
-        arg = result[i]
-        if arg == "-C":
-            working_dir /= result[i + 1]
-            i += 2
-            continue
-        if arg.startswith("-C"):
-            working_dir /= arg[2:].removeprefix("=")
-        elif arg in {"--color", "--config", "-Z"}:
-            i += 2
-            continue
-        i += 1
+    for option, value in _cargo_global_values(result, 1, subcommand_index):
+        if option == "-C":
+            working_dir /= value
     if subcommand == "nextest":
         index = _cargo_subcommand_index(
             result, start_index=subcommand_index + 1,
@@ -2600,8 +2607,13 @@ def _lane_cache_affinity(previous: object, requested: Mapping[str, object]) -> i
     if (not isinstance(previous, dict) or not requested.get("selectedManifest")
             or requested.get("reuseGaps") or previous.get("reuseGaps")):
         return 2
-    return 1 if ({k: v for k, v in previous.items() if k != "packages"}
-                 == {k: v for k, v in requested.items() if k != "packages"}) else 2
+    ignored = {"packages"}
+    # At a mirror lane the actual cwd is private to the lane. Keep the
+    # original root in provenance, but do not treat it as a compiler path.
+    if requested.get("mirrorIdentity") and requested["mirrorIdentity"] == previous.get("mirrorIdentity"):
+        ignored.add("sourceRoot")
+    return 1 if ({k: v for k, v in previous.items() if k not in ignored}
+                 == {k: v for k, v in requested.items() if k not in ignored}) else 2
 
 
 def _read_lane_build_context(target_dir: Path) -> object:
@@ -2662,7 +2674,17 @@ def cargo_build_context(
     )
     nextest = cargo_index is not None and command[cargo_index] == "nextest"
     options.extend(_cargo_profile_options(command))
-    tokens = iter(command)
+    start = 0
+    if cargo_index is not None:
+        start = cargo_index + 1
+        for option, value in _cargo_global_values(command, 1, cargo_index):
+            if option == "-C":
+                working_dir /= value
+            elif option == "--config":
+                config_overrides.append(value)
+        if len(command) > 1 and command[1].startswith("+"):
+            options.append(command[1])
+    tokens = iter(command[start:])
     for token in tokens:
         if token == "--":
             break
@@ -2935,12 +2957,8 @@ def _cargo_source_layout(
 def source_tree_files(
     root: Path, *, materialize_internal_file_links: bool = False,
     _layout: tuple[dict[Path, dict], Path | None, list[str]] | None = None,
-    _stats: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, Path]:
-    """Inventory source files and the selected Cargo manifest/dependency trees.
-
-    `_stats` receives each directly stored file's (size, mtime_ns) from the walk.
-    """
+    """Inventory source files and the selected Cargo manifest/dependency trees."""
     root = Path(os.path.abspath(root))
     files: dict[str, Path] = {}
     pending: list[Path] = []
@@ -2959,8 +2977,6 @@ def source_tree_files(
                 add_file(path, _internal_source_link(root, path))
             elif stat.S_ISREG(observation.st_mode):
                 add_file(path, path)
-                if _stats is not None:
-                    _stats[path.relative_to(root).as_posix()] = (observation.st_size, observation.st_mtime_ns)
 
     for name in (*SOURCE_TREE_FILES, *SOURCE_WORKSPACE_FILES):
         add_root_file(root / name)
@@ -3029,8 +3045,6 @@ def source_tree_files(
                         stack.append((Path(entry.path), relative))
                 elif stat.S_ISREG(observation.st_mode):
                     files[relative] = Path(entry.path)
-                    if _stats is not None:
-                        _stats[relative] = (observation.st_size, observation.st_mtime_ns)
     return files
 
 
@@ -3103,87 +3117,14 @@ def _source_file_mode(path: Path) -> int:
         return 0
 
 
-SOURCE_DIGESTS_VERSION = 1
-# Hashing a small tree costs less than loading and saving its digest record.
-SOURCE_DIGESTS_MIN_FILES = 2000
-
-
-class _SourceDigests:
-    """One root's file digests, each valid while the file keeps its size and mtime.
-
-    A build reads and hashes only the files that changed since the last capture
-    of the same root by any session. The record is advisory: a missing, stale,
-    or unreadable row only means that file is read again.
-    """
-
-    def __init__(self, root: Path) -> None:
-        key = hashlib.sha256(source_root_identity(Path(os.path.abspath(root))).encode("utf-8")).hexdigest()[:16]
-        self.path = source_mirrors_root() / "digests" / f"{key}.json"
-        self.rows: dict[str, list] = {}
-        self.dirty = False
-        try:
-            document = json.loads(self.path.read_bytes())
-            rows = document.get("files") if document.get("version") == SOURCE_DIGESTS_VERSION else None
-            if isinstance(rows, dict):
-                self.rows = rows
-        except (OSError, ValueError, AttributeError):
-            pass
-
-    @classmethod
-    def open(cls, root: Path, files: int) -> "_SourceDigests | None":
-        return cls(root) if os.name == "nt" and files >= SOURCE_DIGESTS_MIN_FILES else None
-
-    def get(self, relative: str, stamp: tuple[int, int] | None) -> str | None:
-        row = self.rows.get(relative)
-        if stamp is None or not isinstance(row, list) or len(row) != 3 or row[0] != stamp[0] or row[1] != stamp[1]:
-            return None
-        return row[2] if isinstance(row[2], str) else None
-
-    def put(self, relative: str, path: Path, size: int, digest: str, stamp: tuple[int, int] | None = None) -> None:
-        """Record bytes just read, unless the file moved while it was read."""
-        try:
-            now = os.stat(path)
-        except OSError:
-            return
-        if now.st_size != size or (stamp is not None and stamp != (now.st_size, now.st_mtime_ns)):
-            return
-        self.rows[relative] = [now.st_size, now.st_mtime_ns, digest]
-        self.dirty = True
-
-    def save(self, present: Mapping[str, object]) -> None:
-        stale = self.rows.keys() - present.keys()
-        if not stale and not self.dirty:
-            return
-        for relative in stale:
-            del self.rows[relative]
-        try:
-            write_bytes_atomic(self.path, json.dumps(
-                {"version": SOURCE_DIGESTS_VERSION, "files": self.rows}, separators=(",", ":"),
-            ).encode("utf-8"))
-        except OSError:
-            pass  # Another session holds the record; its rows serve as well.
-        self.dirty = False
-
-
-def _hashed_source_files(
-    files: Mapping[str, Path], stats: Mapping[str, tuple[int, int]] | None = None,
-    digests: _SourceDigests | None = None,
-) -> Iterator[tuple[str, str, int, int]]:
+def _hashed_source_files(files: Mapping[str, Path]) -> Iterator[tuple[str, str, int, int]]:
     """(relative, SHA-256, size, mode) of every file still present, in inventory order."""
     def observe(batch: Sequence[tuple[str, Path]]) -> list[tuple[str, str, int, int]]:
         rows = []
         for relative, path in batch:
-            stamp = stats.get(relative) if stats is not None else None
-            known = digests.get(relative, stamp) if digests is not None else None
-            if known is not None:
-                rows.append((relative, known, stamp[0], 0))
-                continue
             data = _read_source_bytes(path)
             if data is not None:
-                digest = hashlib.sha256(data).hexdigest()
-                if digests is not None:
-                    digests.put(relative, path, len(data), digest, stamp)
-                rows.append((relative, digest, len(data), _source_file_mode(path)))
+                rows.append((relative, hashlib.sha256(data).hexdigest(), len(data), _source_file_mode(path)))
         return rows
 
     yield from _map_source_batches(observe, list(files.items()))
@@ -3197,9 +3138,54 @@ def _map_source_batches(work: Callable[[Sequence], list], items: Sequence) -> It
             yield from rows
 
 
+def _root_package_relocation_gap(root: Path, document: dict, files: Mapping[str, Path]) -> str | None:
+    """Refuse root package inputs outside the intentionally narrow inventory."""
+    package = document.get("package")
+    if not isinstance(package, dict):
+        return None
+    declarations = [document.get("lib", {})]
+    for kind in ("bin", "test", "example", "bench"):
+        targets = document.get(kind, [])
+        if not isinstance(targets, list):
+            return f"root Cargo package has invalid {kind} target declarations"
+        declarations.extend(targets)
+    paths = [target["path"] for target in declarations
+             if isinstance(target, dict) and isinstance(target.get("path"), str)]
+    if isinstance(package.get("build"), str):
+        paths.append(package["build"])
+    for spelling in paths:
+        path = Path(os.path.abspath(root / spelling))
+        if Path(spelling).anchor or not path.is_relative_to(root) or path.relative_to(root).as_posix() not in files:
+            return f"root Cargo package has an uncaptured custom target: {spelling}"
+    # Nonliteral includes cannot be checked here. Also refuse escaped literals
+    # instead of parsing Rust strings with different escaping rules.
+    macro = re.compile(rb'\binclude(?:_str|_bytes)?\s*!\s*[({\[]\s*')
+    literal = re.compile(rb'"([^"\\\r\n]+)"\s*,?\s*[)}\]]')
+    root_sources = {"src", "tests", "examples", "benches"}
+    for name, path in files.items():
+        if not name.endswith(".rs") or (name not in paths and name != "build.rs" and name.split("/", 1)[0] not in root_sources):
+            continue
+        data = _read_source_bytes(path)
+        if data is None:
+            return f"root Cargo package source disappeared during capture: {name}"
+        for match in macro.finditer(data):
+            arg = literal.match(data, match.end())
+            if arg is not None:
+                try:
+                    spelling = arg[1].decode("utf-8")
+                    target = Path(os.path.abspath(root / Path(name).parent / spelling))
+                    if (not Path(spelling).anchor and target.is_relative_to(root)
+                            and target.relative_to(root).as_posix() in files):
+                        continue
+                except (UnicodeError, ValueError, OSError):
+                    pass
+            return f"root Cargo package has an unauthenticated include: {name}"
+    return None
+
+
 def _source_manifest(
     root: Path, *, materialize_internal_file_links: bool = False, selected_manifest: object = None,
-    qualify: bool = False,
+    qualify: bool = False, for_relocation: bool = False,
     _layout: tuple[dict[Path, dict], Path | None, list[str]] | None = None,
 ) -> _SourceManifest:
     root = Path(os.path.abspath(root))
@@ -3211,18 +3197,16 @@ def _source_manifest(
     selected_rust_roots = {
         path.parent / name for path in documents for name in ("src", "examples", "tests", "benches")
     } if qualify and not manifest.gaps else set()
-    stats: dict[str, tuple[int, int]] = {}
     files = source_tree_files(
-        root, materialize_internal_file_links=materialize_internal_file_links, _layout=layout, _stats=stats,
+        root, materialize_internal_file_links=materialize_internal_file_links, _layout=layout,
     )
+    if for_relocation:
+        blocker = _root_package_relocation_gap(root, documents.get(root / "Cargo.toml", {}), files)
+        if blocker is not None:
+            manifest.gaps.append(blocker)
     if not selected_rust_roots:
-        # Nothing below inspects file contents, so only the digests are needed,
-        # and an unchanged file's recorded digest stands without reading it.
-        digests = _SourceDigests.open(root, len(files))
-        for row in _hashed_source_files(files, stats, digests):
+        for row in _hashed_source_files(files):
             manifest.add_digest(*row)
-        if digests is not None:
-            digests.save(files)
         return manifest
     for relative, path in files.items():
         data = path.read_bytes()
@@ -3311,16 +3295,10 @@ def sync_source_mirror(
     started = time.perf_counter()
     source_root = Path(os.path.abspath(source_root))
     mirror_root = Path(os.path.abspath(mirror_root))
-    source_stats: dict[str, tuple[int, int]] = {}
-    mirror_stats: dict[str, tuple[int, int]] = {}
     source = source_tree_files(source_root, materialize_internal_file_links=materialize_internal_file_links,
-                               _layout=_cargo_source_layout(source_root, selected_manifest), _stats=source_stats)
+                               _layout=_cargo_source_layout(source_root, selected_manifest))
     mirror_root.mkdir(parents=True, exist_ok=True)
-    existing = source_tree_files(mirror_root, _layout=_cargo_source_layout(mirror_root, selected_manifest),
-                                 _stats=mirror_stats)
-    # A file with the same recorded digest on both sides is neither read nor written.
-    source_digests = _SourceDigests.open(source_root, len(source))
-    mirror_digests = _SourceDigests.open(mirror_root, len(source))
+    existing = source_tree_files(mirror_root, _layout=_cargo_source_layout(mirror_root, selected_manifest))
     removed = 0
     for relative in sorted(existing.keys() - source.keys()):
         existing[relative].unlink()
@@ -3338,30 +3316,19 @@ def sync_source_mirror(
     def place(batch: Sequence[str]) -> list[tuple[str, str | None, int, int, bool]]:
         rows = []
         for relative in batch:
-            stamp = source_stats.get(relative)
-            digest = source_digests.get(relative, stamp) if source_digests is not None else None
             target = mirror_root / relative
-            if (digest is not None and mirror_digests is not None
-                    and mirror_digests.get(relative, mirror_stats.get(relative)) == digest):
-                rows.append((relative, digest, stamp[0], 0, False))
-                continue
-            # Each file is read once: the mirror receives exactly the bytes the
-            # manifest records, however the source moves meanwhile.
+            # A content change can preserve both size and last-write time.
+            # Compare the actual bytes before keeping the old mirror mtime.
             data = _read_source_bytes(source[relative])
             if data is None:
                 rows.append((relative, None, 0, 0, False))
                 continue
             mode = stat.S_IMODE(_source_file_mode(source[relative])) & 0o777
             digest = hashlib.sha256(data).hexdigest()
-            if source_digests is not None:
-                source_digests.put(relative, source[relative], len(data), digest, stamp)
             try:
                 current = target.stat()
                 if (current.st_size == len(data) and target.read_bytes() == data
                         and (os.name == "nt" or stat.S_IMODE(current.st_mode) == mode)):
-                    if mirror_digests is not None:
-                        mirror_digests.put(relative, target, len(data), digest,
-                                           (current.st_size, current.st_mtime_ns))
                     rows.append((relative, digest, len(data), mode, False))
                     continue
             except FileNotFoundError:
@@ -3379,8 +3346,6 @@ def sync_source_mirror(
                 temporary.unlink(missing_ok=True)
             if time.time_ns() < floor_ns:
                 os.utime(target, ns=(floor_ns, floor_ns))
-            if mirror_digests is not None:
-                mirror_digests.put(relative, target, len(data), digest)
             rows.append((relative, digest, len(data), mode, True))
         return rows
 
@@ -3394,9 +3359,6 @@ def sync_source_mirror(
             continue
         manifest.add_digest(relative, digest, size, mode)
         written += wrote
-    for digests in (source_digests, mirror_digests):
-        if digests is not None:
-            digests.save(source)
     return {
         "root": str(mirror_root),
         **manifest.summary(),
@@ -3428,6 +3390,11 @@ def _source_mirror_ineligibility(command: Sequence[str], repo_root: Path) -> str
     index = _cargo_subcommand_index(command)
     if index is None or command[index] not in SOURCE_MIRROR_SUBCOMMANDS:
         return "not a Cargo build/check command"
+    for option, value in _cargo_global_values(command, 1, index):
+        if option in {"-C", "-Z"}:
+            return f"explicit Cargo path option {option}"
+        if option == "--config" and "=" not in value:
+            return "Cargo --config file"
     root = source_root_identity(repo_root.resolve())
     tokens = iter(command[1:])
     for token in tokens:
@@ -3565,15 +3532,76 @@ def _cargo_command_with_message_format(
     return [*result[: index + 1], message_format, *result[index + 1 :]]
 
 
-def _forward_cargo_run_stdout(stream: BinaryIO) -> None:
-    """Preserve application bytes after Cargo's build event stream ends."""
-    output = getattr(sys.stdout, "buffer", None)
-    if output is not None:
-        shutil.copyfileobj(stream, output)
-        output.flush()
-    else:
-        sys.stdout.write(stream.read().decode("utf-8", errors="replace"))
-        sys.stdout.flush()
+@contextmanager
+def _follow_cargo_messages(path: Path, *, diagnostics: bool, runtime_stdout: bool) -> Iterator[None]:
+    """Observe the owned child spool while preserving it for receipt parsing."""
+    done = threading.Event()
+    errors: list[Exception] = []
+
+    def follow() -> None:
+        frame = bytearray()
+        terminal = False
+        output = getattr(sys.stdout, "buffer", None)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+        def forward(data: bytes, *, final: bool = False) -> None:
+            if output is not None:
+                output.write(data)
+                output.flush()
+            else:
+                sys.stdout.write(decoder.decode(data, final=final))
+                sys.stdout.flush()
+
+        try:
+            with path.open("rb") as stream:
+                while True:
+                    # Read after observing settlement so we drain any bytes
+                    # written between the previous EOF and the exit event.
+                    settled = done.is_set()
+                    if terminal:
+                        if not runtime_stdout:
+                            return
+                        data = stream.read(64 * 1024)
+                        if data:
+                            forward(data)
+                            continue
+                    else:
+                        data = stream.readline(64 * 1024)
+                        if data:
+                            frame.extend(data)
+                            if data.endswith(b"\n"):
+                                try:
+                                    message = json.loads(frame) if frame.startswith(b"{") else None
+                                except (ValueError, UnicodeError):
+                                    message = None
+                                frame.clear()
+                                if isinstance(message, dict):
+                                    terminal = message.get("reason") == "build-finished"
+                                    if diagnostics and message.get("reason") == "compiler-message":
+                                        rendered = (message.get("message") or {}).get("rendered")
+                                        if rendered:
+                                            sys.stderr.write(rendered)
+                                            sys.stderr.flush()
+                            continue
+                    if settled:
+                        if terminal and runtime_stdout:
+                            forward(b"", final=True)
+                        return
+                    done.wait(0.025)
+        except Exception as error:
+            errors.append(error)
+
+    reader = threading.Thread(target=follow, name="cargo-message-follower", daemon=True)
+    reader.start()
+    try:
+        yield
+    finally:
+        done.set()
+        reader.join()
+        if errors:
+            if sys.exception() is None:
+                raise RuntimeError(f"could not relay Cargo output: {errors[0]}") from errors[0]
+            print(f"warning: could not relay Cargo output: {errors[0]}", file=sys.stderr)
 
 
 def _build_unit_dir(path: Path, crate: str) -> Path | None:
@@ -3593,9 +3621,9 @@ def _cargo_executables(
     messages: Path, freshness: dict[str, object] | None = None,
     *, link_crates: Sequence[str] = (), link_artifacts: list[dict[str, object]] | None = None,
     observe_units: bool = False,
-    failure: dict[str, object] | None = None, render_diagnostics: bool = False,
+    failure: dict[str, object] | None = None,
     check_inputs: CheckInputTracker | None = None,
-    input_evidence: dict[str, object] | None = None, forward_stdout: bool = False,
+    input_evidence: dict[str, object] | None = None,
     retain_artifacts: bool = True,
 ) -> list[Path]:
     executables: dict[str, Path] = {}
@@ -3616,13 +3644,9 @@ def _cargo_executables(
             if message.get("reason") == "build-finished":
                 if input_evidence is not None:
                     input_evidence["finished"] = message.get("success") is True
-                if forward_stdout:
-                    _forward_cargo_run_stdout(stream)
                 break
             if message.get("reason") == "compiler-message":
                 diagnostic = message.get("message") or {}
-                if render_diagnostics and diagnostic.get("rendered"):
-                    sys.stderr.write(diagnostic["rendered"])
                 if failure is not None and diagnostic.get("level") == "error" and "firstDiagnostic" not in failure:
                     target = message.get("target") or {}
                     failure.update(kind="compiler_diagnostic", firstDiagnostic={
@@ -3737,24 +3761,29 @@ def bundle_store_root(env: Mapping[str, str] = os.environ) -> Path:
 
 
 @contextmanager
-def _bundle_store_lease(root: Path) -> Iterator[bool]:
-    """Serialize age refresh and deletion; an unavailable store is best effort."""
-    try:
-        if is_indirect_directory(root) or not root.is_dir():
-            yield False
-            return
-        lock = root / ".bundle-retention.lock"
-        observation = _lane_path_observation(lock)
-        if observation is not None and (
-            _observation_is_indirect(observation) or not stat.S_ISREG(observation.st_mode)
-            or observation.st_nlink != 1
-        ):
-            yield False
-            return
-        handle = _try_acquire_binary_file_lock(lock)
-    except OSError:
-        yield False
-        return
+def _bundle_store_lease(root: Path, *, wait_seconds: float = 0) -> Iterator[bool]:
+    """Serialize age refresh and deletion; never follow a redirected owner."""
+    deadline = time.monotonic() + wait_seconds
+    handle = None
+    while True:
+        try:
+            if is_indirect_directory(root) or not root.is_dir():
+                break
+            lock = root / ".bundle-retention.lock"
+            observation = _lane_path_observation(lock)
+            if observation is not None and (
+                _observation_is_indirect(observation) or not stat.S_ISREG(observation.st_mode)
+                or observation.st_nlink != 1
+            ):
+                break
+            handle = _try_acquire_binary_file_lock(lock)
+        except OSError:
+            break
+        remaining = deadline - time.monotonic()
+        if handle is not None or remaining <= 0:
+            break
+        check_operation()
+        time.sleep(min(0.025, remaining))
     if handle is None:
         yield False
         return
@@ -4212,7 +4241,7 @@ def _newest_indexed_bundle(
     if not candidates:
         return None
     store = bundle_store_root()
-    with _bundle_store_lease(store) as locked:
+    with _bundle_store_lease(store, wait_seconds=0.5) as locked:
         matches = []
         for bundle in candidates.values():
             try:
@@ -4220,7 +4249,7 @@ def _newest_indexed_bundle(
             except (OSError, RuntimeError):
                 continue
             if in_store and not locked:
-                _reuse_decision(decisions, "bundle_retention_lease", "missing_evidence", candidate=bundle)
+                _reuse_decision(decisions, "bundle_retention_lease", "unavailable", candidate=bundle)
                 continue
             if is_indirect_directory(bundle):
                 _reuse_decision(decisions, "receipt_read", "invalid_evidence", candidate=bundle,
@@ -4397,7 +4426,10 @@ def _frozen_source_gaps(
     cwd: Path, env: Mapping[str, str], command: Sequence[str],
 ) -> list[str]:
     gaps: list[str] = []
-    if any(arg == "--config" or arg.startswith(("--config=", "-Z", "-C")) for arg in command):
+    cargo_index = _cargo_launch_subcommand(command)
+    global_values = _cargo_global_values(command, 1, cargo_index) if cargo_index is not None else ()
+    if (any(option in {"--config", "-Z", "-C"} for option, _ in global_values)
+            or any(arg == "--config" or arg.startswith(("--config=", "-Z", "-C")) for arg in command)):
         gaps.append("Cargo configuration or working-directory overrides are not authenticated")
     if any(env.get(key) for key in (
         "RUSTC", "CARGO_BUILD_RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
@@ -4482,6 +4514,7 @@ RELOCATION_GAP_MARKERS = (
     "cannot read Cargo manifest",
     "no selected Cargo manifest",
     "PATH has an entry relative to the current directory",
+    "root Cargo package ",
 )
 # Cargo and rustup read these wherever they sit; a change can alter resolution
 # or the toolchain without appearing in any unit's dep-info.
@@ -4591,7 +4624,11 @@ def _snapshot_escapes(
     for executable in executables:
         prerequisites = (None if executable.parent.name == "deps"
                          else _dep_info_prerequisites(executable.with_suffix(".d"), executable))
-        escaped.update(path for path in prerequisites or ()
+        if not prerequisites:
+            raise RuntimeError(
+                f"cannot authenticate snapshot prerequisites for {executable}; no bundle was frozen"
+            )
+        escaped.update(path for path in prerequisites
                        if path.startswith(live) and not path.startswith(owned))
     return sorted(escaped)
 
@@ -4862,7 +4899,7 @@ def run_in_cargo_lane(
             if freeze or not gaps or snapshot_unqualified:
                 source = _source_manifest(
                     repo_root, materialize_internal_file_links=materialize_internal_file_links,
-                    selected_manifest=selected_manifest, qualify=not gaps, _layout=layout,
+                    selected_manifest=selected_manifest, qualify=not gaps, for_relocation=skipped is None, _layout=layout,
                 )
                 _require_captured_manifest(repo_root, build_context, source)
                 gaps.extend(gap for gap in source.gaps if gap not in gaps)
@@ -4881,6 +4918,7 @@ def run_in_cargo_lane(
                     build_context = cargo_build_context(repo_root, command, child_env)
                     if materialize_internal_file_links:
                         build_context["sourceMaterialization"] = "verified_relative_internal_file_links"
+                    build_context["mirrorIdentity"] = source_root_identity(mirrors_root)
             if skipped is not None:
                 if source_mirror == "always":
                     raise ValueError(f"--source-mirror always: {skipped}; use --source-mirror never to build in place")
@@ -4936,34 +4974,40 @@ def run_in_cargo_lane(
                                 candidate=repo_root, observed=gaps)
             elif rustc is None:
                 cache_reuse["frozenBinary"].update(status="disabled", gate="compiler_identity_unavailable")
+        queued_reuse_key = None
+
+        def handoff_reused_bundle(reuse):
+            if _source_manifest(
+                repo_root, selected_manifest=build_context.get("selectedManifest")
+            ).summary() != source.summary():
+                _reuse_decision(reuse_decisions, "source_generation", "mismatch", candidate=repo_root)
+                raise RuntimeError("source changed while verifying the frozen bundle; no bundle was handed off")
+            bundle_dir, binaries = _reuse_bundle(reuse[0], reuse[1], freeze_bundle_dir)
+            cache_reuse["frozenBinary"]["status"] = "hit"
+            record.update(
+                exitCode=0, status="complete", reusedFrom=str(reuse[0]),
+                bundle={"dir": str(bundle_dir), "binaries": binaries},
+            )
+            print(
+                f"Reused frozen bundle {bundle_dir}: exact source/settings match, "
+                "no build (--rebuild builds anyway)",
+                file=sys.stderr,
+            )
+            _report_bundle_receipt(bundle_dir)
+
         if freeze and source is not None and not rebuild and may_skip_execution and source_qualified and rustc is not None:
             cache_reuse["frozenBinary"]["status"] = "miss"
-            reuse = _newest_indexed_bundle(_reuse_key({
+            queued_reuse_key = _reuse_key({
                 "command": list(command),
                 "sourceManifest": source.summary(),
                 "buildContext": build_context,
                 "rustc": rustc,
                 "buildEnvironmentSha256": environment_digest,
                 "sourceClosureVersion": SOURCE_CLOSURE_VERSION,
-            }), reuse_decisions)
-            if reuse is not None and _source_manifest(
-                repo_root, selected_manifest=build_context.get("selectedManifest")
-            ).summary() != source.summary():
-                _reuse_decision(reuse_decisions, "source_generation", "mismatch", candidate=repo_root)
-                raise RuntimeError("source changed while verifying the frozen bundle; no bundle was handed off")
+            })
+            reuse = _newest_indexed_bundle(queued_reuse_key, reuse_decisions)
             if reuse is not None:
-                cache_reuse["frozenBinary"]["status"] = "hit"
-                bundle_dir, binaries = _reuse_bundle(reuse[0], reuse[1], freeze_bundle_dir)
-                record.update(
-                    exitCode=0, status="complete", reusedFrom=str(reuse[0]),
-                    bundle={"dir": str(bundle_dir), "binaries": binaries},
-                )
-                print(
-                    f"Reused frozen bundle {bundle_dir}: exact source/settings match, "
-                    "no build (--rebuild builds anyway)",
-                    file=sys.stderr,
-                )
-                _report_bundle_receipt(bundle_dir)
+                handoff_reused_bundle(reuse)
                 return 0
         source_identity = source_root_identity(repo_root)
         rank = None
@@ -5012,11 +5056,33 @@ def run_in_cargo_lane(
             record["laneWaitMs"] = max(0, record["laneAdmissionMs"] - record.get("resources", {}).get("resourceWaitMs", 0))
             cold_build = not _is_warm_lane_dir(target_dir) or _lane_cache_affinity(_read_lane_build_context(target_dir), build_context) == 2
             record.update(resolvedLane=resolved_lane, targetDir=str(target_dir))
+            reservation = record["laneReservation"]
+            if queued_reuse_key is not None and (
+                reservation["passes"] or reservation["coordinationGraceExpiries"]
+            ):
+                reuse = _newest_indexed_bundle(queued_reuse_key, reuse_decisions)
+                if reuse is not None:
+                    current_context = cargo_build_context(repo_root, command, child_env)
+                    if materialize_internal_file_links:
+                        current_context["sourceMaterialization"] = "verified_relative_internal_file_links"
+                    if (current_context == build_context
+                            and _rustc_identity(child_env, working_dir, command) == rustc):
+                        if resource_lease is not None:
+                            resource_lease.finish()
+                            record["resources"].update(status="complete", outcome="reused_without_launch")
+                        handoff_reused_bundle(reuse)
+                        cache_reuse["frozenBinary"]["hitAfterLaneAdmission"] = True
+                        return 0
+                    _reuse_decision(reuse_decisions, "build_context", "mismatch", candidate=repo_root,
+                                    observed="Cargo configuration or compiler changed during admission")
             if os.name == "nt":
-                record["nativeOutputPathPreflight"] = {
-                    "representativeOutput": str(cargo_lane_native_output_path(target_dir, command, build_context)),
-                    "maxUtf16Units": 259,
-                }
+                if cargo_needs_native_output_preflight(command):
+                    record["nativeOutputPathPreflight"] = {
+                        "representativeOutput": str(cargo_lane_native_output_path(target_dir, command, build_context)),
+                        "maxUtf16Units": 259,
+                    }
+                else:
+                    record["nativeOutputPathPreflight"] = {"status": "not_applicable"}
             record["sourceRoot"] = source_root_identity(repo_root)
             print(f"Cargo lane {resolved_lane}: {target_dir}", file=sys.stderr)
             build_root, child_cwd, state_path = repo_root, None, None
@@ -5029,26 +5095,40 @@ def run_in_cargo_lane(
                 except (OSError, ValueError):
                     state = {}
                 not_before_ns = state.get("lastBuildEndedNs", 0) if isinstance(state, dict) else 0
-                mirror = sync_source_mirror(
-                    repo_root, build_root,
-                    not_before_ns=not_before_ns if isinstance(not_before_ns, int) else 0,
-                    materialize_internal_file_links=materialize_internal_file_links,
-                    selected_manifest=build_context.get("selectedManifest"),
-                )
-                # Only a completed synchronization may be recorded as this slot's state.
+                selected_manifest = build_context.get("selectedManifest")
+                initial_capture = source
+                assert initial_capture is not None
+                for _ in range(3):
+                    mirror = sync_source_mirror(
+                        repo_root, build_root,
+                        not_before_ns=not_before_ns if isinstance(not_before_ns, int) else 0,
+                        materialize_internal_file_links=materialize_internal_file_links,
+                        selected_manifest=selected_manifest,
+                    )
+                    mirror_entries = mirror.pop("entries")
+                    snapshot = mirror.pop("manifest")
+                    if sealed and snapshot.summary() != initial_capture.summary():
+                        raise RuntimeError("sealed source changed during mirror synchronization; Cargo was not started")
+                    observed = _source_manifest(
+                        repo_root, materialize_internal_file_links=materialize_internal_file_links,
+                        selected_manifest=selected_manifest, for_relocation=True,
+                    )
+                    if snapshot.summary() == observed.summary():
+                        break
+                else:
+                    raise RuntimeError("source changed during mirror synchronization; Cargo was not started")
+                # A waiting live checkout may advance, but don't compile a
+                # capture that disagrees with its independent readback.
+                _require_captured_manifest(repo_root, build_context, observed)
+                blocker = next((gap for gap in observed.gaps
+                                if any(marker in gap for marker in RELOCATION_GAP_MARKERS)), None)
+                if blocker is not None:
+                    raise RuntimeError(f"source is no longer eligible for relocation: {blocker}; Cargo was not started")
                 state_path = mirror_state
-                mirror_entries = mirror.pop("entries")
-                snapshot = mirror.pop("manifest")
-                assert source is not None
-                if snapshot.summary() != source.summary():
-                    if sealed:
-                        raise RuntimeError("source changed during mirror synchronization; Cargo was not started")
-                    # A shared checkout moves while a request waits for its lane.
-                    # The build and its receipt are bound to what the mirror holds.
-                    record["sourceSnapshot"] = {"supersededCapture": source.summary()}
-                    snapshot.workspace, snapshot.gaps = source.workspace, source.gaps
-                    source = snapshot
-                    _require_captured_manifest(repo_root, build_context, source)
+                if observed.summary() != initial_capture.summary():
+                    source_qualified = False
+                    record["sourceSnapshot"] = {"supersededCapture": initial_capture.summary()}
+                    source = observed
                     if timing_evidence is not None:
                         timing_evidence["sourceManifest"] = source.summary()
                 record["sourceMirror"] = mirror
@@ -5114,7 +5194,12 @@ def run_in_cargo_lane(
                     messages_path.open("x", encoding="utf-8")
                     if messages_path is not None
                     else open(os.devnull, "w", encoding="utf-8")
-                ) as messages:
+                ) as messages, ExitStack() as output_stack:
+                    if messages_path is not None:
+                        output_stack.enter_context(_follow_cargo_messages(
+                            messages_path, diagnostics=timing_path is not None,
+                            runtime_stdout=subcommand in {"run", "r", "test", "t", "bench"},
+                        ))
                     cache_reuse["cargoFreshness"].update(
                         status="not_observed", cause="Cargo freshness reasons were not captured",
                     )
@@ -5138,10 +5223,10 @@ def run_in_cargo_lane(
                             stderr=sys.stderr,
                             **resource_options,
                         ).returncode
+                        record["cargoExitCode"] = code
+                        record["exitCode"] = code
                     finally:
                         record["cargoMs"] = (time.perf_counter() - cargo_started) * 1000
-                record["cargoExitCode"] = code
-                record["exitCode"] = code
                 link_artifacts: list[dict[str, object]] = []
                 artifact_evidence = {} if freeze or observe_units else None
                 failure = None
@@ -5156,9 +5241,8 @@ def run_in_cargo_lane(
                     _cargo_executables(messages_path, cache_reuse["cargoFreshness"],
                         link_crates=record_link_crates if code == 0 else (),
                         link_artifacts=link_artifacts, observe_units=timing_path is not None,
-                        failure=failure, render_diagnostics=timing_path is not None,
-                        check_inputs=check_inputs, input_evidence=artifact_evidence,
-                        forward_stdout=subcommand in {"run", "r"}, retain_artifacts=timing_path is not None)
+                        failure=failure, check_inputs=check_inputs, input_evidence=artifact_evidence,
+                        retain_artifacts=timing_path is not None)
                     if messages_path is not None else []
                 )
                 if (code == 0 and (freeze_bundle_dir is not None or observe_units or (freeze and executables))
@@ -5293,19 +5377,17 @@ def run_in_cargo_lane(
                 if check_inputs is not None:
                     check_inputs.close()
                 if messages_path is not None:
-                    with _retain_cleanup_failure(sys.exception(), "Cargo message log"):
-                        original_error = sys.exception()
+                    if sys.exception() is not None:
+                        # Cancellation or an evidence error may interrupt
+                        # rendering; retain the producer's raw diagnostic log.
+                        record["retainedCargoMessages"] = str(messages_path)
+                        print(f"Cargo message log retained: {messages_path}", file=sys.stderr)
+                    else:
                         try:
                             messages_path.unlink(missing_ok=True)
-                        except OSError as cleanup_error:
-                            if original_error is None or isinstance(original_error, CleanupFailed):
-                                raise
-                            # Retain the cause when an ordinary build error is
-                            # followed by a Windows sharing violation.
-                            raise RuntimeError(
-                                f"{type(original_error).__name__}: {original_error}; "
-                                f"Cargo message log retained after cleanup failed: {cleanup_error}"
-                            ) from original_error
+                        except OSError as error:
+                            record["retainedCargoMessages"] = str(messages_path)
+                            print(f"warning: Cargo message log retained: {messages_path}: {error}", file=sys.stderr)
                 if state_path is not None:
                     # Later rewrites must postdate this build's compilations.
                     # Entries let the next snapshot pick its nearest slot.

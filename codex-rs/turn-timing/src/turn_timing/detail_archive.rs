@@ -1,6 +1,7 @@
 //! Bounded ingress for the native overflow journal. Sequence slots are
 //! reserved under turn state, then filled after its guard drops. The writer
 //! encodes and persists those slots in order on bounded blocking workers.
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,9 +10,9 @@ use std::time::Duration;
 
 use codex_protocol::protocol::{
     NextSampleBlockReason, ToolExecutionId, ToolLifecycleContext, ToolLifecycleTimerWait,
-    TurnTimingToolCall, TurnTimingToolLifecycleEvent,
+    TokenUsage, TurnTimingProviderTokenUsage, TurnTimingToolCall, TurnTimingToolLifecycleEvent,
 };
-use codex_protocol::timing::{TurnTimingBlockingInterval, TurnTimingDependencyEdge};
+use codex_protocol::timing::{ResponseQueueTiming, TurnTimingBlockingInterval, TurnTimingDependencyEdge};
 use codex_tool_artifacts::capture::RawOutputArtifactTask;
 use codex_tool_artifacts::{RawOutputArtifact, ToolOutputArtifactId};
 use serde::Serialize;
@@ -20,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-use super::{PROCESS_WAIT_ATTRIBUTION_SEALED, TurnTimingState, TurnTimingStateInner};
+use super::{ModelRequestTiming, PROCESS_WAIT_ATTRIBUTION_SEALED, TurnTimingState, TurnTimingStateInner};
 
 const MAX_PENDING_RECORDS: usize = 1024;
 const MAX_PENDING_RAW_BYTES: usize = 8 * 1024 * 1024;
@@ -31,8 +32,24 @@ const TERMINAL_OBSERVATION: Duration = Duration::from_millis(100);
 // Limit concurrent encoding and disk work, not the number of live or idle archives.
 static WRITER_SLOTS: Semaphore = Semaphore::const_new(16);
 
+#[derive(Clone, Copy, Debug)]
+enum ArchiveFamily {
+    Tool,
+    Model,
+}
+
+impl ArchiveFamily {
+    fn format(self) -> &'static str {
+        match self {
+            Self::Tool => "turn-timing-overflow-jsonl-v1",
+            Self::Model => "turn-timing-model-overflow-jsonl-v1",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Archive {
+    family: ArchiveFamily,
     home: PathBuf,
     thread_id: String,
     turn_id: String,
@@ -118,6 +135,8 @@ pub(super) enum ArchiveEvent {
     Dependency { edge: TurnTimingDependencyEdge },
     ToolCall {
         call: TurnTimingToolCall,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        relay_delivered_at_ns: Option<u64>,
         #[serde(skip_serializing_if = "is_zero")]
         handler_lifecycle_events_omitted_count: u32,
     },
@@ -135,6 +154,8 @@ pub(super) enum ArchiveEvent {
         first_poll_to_output_collected_ms: Option<u64>,
         first_poll_to_output_collected_ns: Option<u64>,
         process_alive_at_delivery: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        relay_delivered_at_ns: Option<u64>,
         spawn_to_exit_ns: Option<u64>,
         exit_to_delivery_ns: Option<u64>,
         spawn_to_delivery_ns: Option<u64>,
@@ -151,6 +172,174 @@ pub(super) enum ArchiveEvent {
     ModelResumed { at_ms: u64, context: ToolLifecycleContext, generation_id: String, dispatch_scoped: bool },
     ReadyToDispatch { duration_ns: u64 },
     BlockingInterval { interval: TurnTimingBlockingInterval },
+    ModelRequest { request: ArchivedRequest },
+    ModelPhysicalAttempt { attempt: ArchivedPhysicalAttempt },
+    ModelTransportObservation { observation_kind: &'static str, observation: Value },
+    ModelAttemptDispatch {
+        sampling_request_id: String,
+        physical_attempt_id: String,
+        at_ms: u64,
+        recovery_induced: bool,
+    },
+    ModelAttemptOutcome {
+        physical_attempt_id: String,
+        at_ms: u64,
+        outcome: &'static str,
+        native_actionable_output_observed: bool,
+        usage: Option<TokenUsage>,
+    },
+    ModelAttemptUsage {
+        sampling_request_id: String,
+        physical_attempt_id: String,
+        usage: TokenUsage,
+    },
+    ModelAttemptStream {
+        sampling_request_id: String,
+        physical_attempt_id: String,
+        first_token_ms: Option<u64>,
+        stream_delivery: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ArchivedPhysicalAttempt {
+    pub sampling_request_id: String,
+    pub physical_attempt_id: String,
+    pub was_dispatched: bool,
+    pub response_created: bool,
+    pub request_sha256: Option<String>,
+    pub section_sha256: Option<BTreeMap<String, String>>,
+    pub response_id: Option<String>,
+    pub response_queue_timing: Option<BTreeMap<String, ResponseQueueTiming>>,
+    pub stream_delivery: Option<String>,
+    pub provider_token_usage: Option<TurnTimingProviderTokenUsage>,
+}
+
+#[derive(Debug)]
+pub(super) struct ArchivedRequest {
+    request: ModelRequestTiming,
+    cache_comparison_key: Option<String>,
+}
+
+impl ArchivedRequest {
+    pub(super) fn new(request: ModelRequestTiming, cache_comparison_key: Option<&str>) -> Self {
+        Self { request, cache_comparison_key: cache_comparison_key.map(str::to_owned) }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let request = &self.request;
+        let categories_bytes = request.request_token_categories.as_ref().map_or(0, |categories| {
+            string_map_bytes(&categories.prompt_section_sha256).saturating_add(
+                vector_with_heap_bytes(&categories.fixed_prefix_changed_categories, String::capacity),
+            )
+        });
+        [
+            size_of::<super::ModelRequestTimingFields>(),
+            string_bytes(&self.cache_comparison_key),
+            string_bytes(&request.logical_context_sha256),
+            string_bytes(&request.relevant_state_fingerprint),
+            string_bytes(&request.failure_fingerprint),
+            string_bytes(&request.sampling_request_id),
+            string_bytes(&request.estimator_model),
+            string_bytes(&request.diagnostics_owner_attempt_id),
+            string_bytes(&request.structured_action_fingerprint),
+            string_bytes(&request.token_usage_physical_attempt_id),
+            string_bytes(&request.prompt_cache_key_fingerprint),
+            request.ready_to_dispatch_span_ns.as_ref().map_or(0, |(name, _, _)| name.capacity()),
+            vector_with_heap_bytes(&request.physical_attempt_ids, String::capacity),
+            vector_bytes(&request.progress_kinds),
+            set_string_bytes(&request.dispatched_attempt_ids),
+            set_string_bytes(&request.retry_source_response_created_ids),
+            string_map_bytes(&request.stream_delivery_by_attempt),
+            string_map_bytes(&request.request_sha256_by_attempt),
+            string_map_bytes(&request.response_id_by_attempt),
+            map_bytes(&request.request_section_sha256_by_attempt, string_map_bytes),
+            map_bytes(&request.response_queue_timing_by_attempt, |stages| map_bytes(stages, |_| 0)),
+            map_bytes(&request.token_usage_by_attempt, |_| 0),
+            categories_bytes,
+        ].into_iter().fold(0, usize::saturating_add)
+    }
+}
+
+impl Serialize for ArchivedRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Use the canonical request projection on the blocking writer. Do not
+        // clone/encode nested maps on the live path that evicts the row.
+        let mut saturated_fields = 0;
+        let row = self.request.protocol_model_request(self.cache_comparison_key.as_deref(), &mut saturated_fields);
+        #[derive(Serialize)]
+        struct Record<'a> {
+            timing: codex_protocol::protocol::TurnTimingModelRequest,
+            saturated_fields: u32,
+            logical_request_sequence: u64,
+            generation_owner: bool,
+            final_answer_emitted: bool,
+            failure_fingerprint: Option<&'a str>,
+            structured_action_fingerprint: Option<&'a str>,
+            dispatched_attempt_ids: &'a BTreeSet<String>,
+        }
+        Record {
+            timing: row,
+            saturated_fields,
+            logical_request_sequence: self.request.logical_request_sequence,
+            generation_owner: self.request.generation_owner,
+            final_answer_emitted: self.request.final_answer_emitted,
+            failure_fingerprint: self.request.failure_fingerprint.as_deref(),
+            structured_action_fingerprint: self.request.structured_action_fingerprint.as_deref(),
+            dispatched_attempt_ids: &self.request.dispatched_attempt_ids,
+        }.serialize(serializer)
+    }
+}
+
+fn map_bytes<V>(map: &BTreeMap<String, V>, heap: impl Fn(&V) -> usize) -> usize {
+    // Charge tree node overhead conservatively as well as owned string buffers.
+    let row = size_of::<(String, V)>().saturating_mul(4);
+    let mut size = row.saturating_mul(map.len());
+    for (key, value) in map {
+        if size > MAX_PENDING_RAW_BYTES { break; }
+        size = size.saturating_add(key.capacity()).saturating_add(heap(value));
+    }
+    size
+}
+
+fn string_map_bytes(map: &BTreeMap<String, String>) -> usize {
+    map_bytes(map, String::capacity)
+}
+
+fn set_string_bytes(set: &BTreeSet<String>) -> usize {
+    let mut size = size_of::<String>().saturating_mul(4).saturating_mul(set.len());
+    for value in set {
+        if size > MAX_PENDING_RAW_BYTES { break; }
+        size = size.saturating_add(value.capacity());
+    }
+    size
+}
+
+fn value_heap_bytes(value: &Value, depth: u8) -> usize {
+    if depth == 32 {
+        return MAX_PENDING_RAW_BYTES.saturating_add(1);
+    }
+    match value {
+        Value::String(value) => value.capacity(),
+        Value::Array(values) => {
+            let mut bytes = vector_bytes(values);
+            for value in values {
+                if bytes > MAX_PENDING_RAW_BYTES { break; }
+                bytes = bytes.saturating_add(value_heap_bytes(value, depth + 1));
+            }
+            bytes
+        }
+        Value::Object(values) => {
+            let mut bytes = size_of::<(String, Value)>().saturating_mul(4).saturating_mul(values.len());
+            for (name, value) in values {
+                if bytes > MAX_PENDING_RAW_BYTES { break; }
+                bytes = bytes.saturating_add(name.capacity())
+                    .saturating_add(value_heap_bytes(value, depth + 1));
+            }
+            bytes
+        }
+        _ => 0,
+    }
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -231,6 +420,24 @@ impl ArchiveEvent {
                 .capacity()
                 .saturating_add(interval.prerequisite.capacity()),
             Self::SampleBlockReason { .. } | Self::ReadyToDispatch { .. } => 0,
+            Self::ModelRequest { request } => request.heap_bytes(),
+            Self::ModelTransportObservation { observation, .. } => value_heap_bytes(observation, 0),
+            Self::ModelPhysicalAttempt { attempt } => [
+                attempt.sampling_request_id.capacity(),
+                attempt.physical_attempt_id.capacity(),
+                string_bytes(&attempt.request_sha256),
+                string_bytes(&attempt.response_id),
+                string_bytes(&attempt.stream_delivery),
+                attempt.section_sha256.as_ref().map_or(0, string_map_bytes),
+                attempt.response_queue_timing.as_ref().map_or(0, |stages| map_bytes(stages, |_| 0)),
+            ].into_iter().fold(0, usize::saturating_add),
+            Self::ModelAttemptDispatch { sampling_request_id, physical_attempt_id, .. }
+            | Self::ModelAttemptUsage { sampling_request_id, physical_attempt_id, .. } =>
+                sampling_request_id.capacity().saturating_add(physical_attempt_id.capacity()),
+            Self::ModelAttemptOutcome { physical_attempt_id, .. } => physical_attempt_id.capacity(),
+            Self::ModelAttemptStream { sampling_request_id, physical_attempt_id, stream_delivery, .. } =>
+                sampling_request_id.capacity().saturating_add(physical_attempt_id.capacity())
+                    .saturating_add(string_bytes(stream_delivery)),
         }
     }
 }
@@ -294,9 +501,10 @@ impl Archive {
         let home = self.home.clone();
         let thread_id = self.thread_id.clone();
         let turn_id = self.turn_id.clone();
+        let family = self.family;
         runtime.spawn(async move {
             let _abort_ingress = abort_ingress;
-            let writer = Writer::new(&home, thread_id, turn_id, writer_shared, progress_tx, id);
+            let writer = Writer::new(&home, thread_id, turn_id, family, writer_shared, progress_tx, id);
             if let Err(error) = run_writer(writer, receiver).await {
                 tracing::warn!(%error, "overflow journal writer failed");
             }
@@ -392,6 +600,7 @@ impl Drop for Reservation {
 }
 
 struct Writer {
+    family: ArchiveFamily,
     artifact: Arc<tokio::sync::Mutex<RawOutputArtifact>>,
     task: Option<RawOutputArtifactTask>,
     thread_id: String,
@@ -409,6 +618,7 @@ impl Writer {
         home: &Path,
         thread_id: String,
         turn_id: String,
+        family: ArchiveFamily,
         shared: Arc<ArchiveShared>,
         progress: watch::Sender<WriterProgress>,
         id: ToolOutputArtifactId,
@@ -416,7 +626,7 @@ impl Writer {
         let artifact = Arc::new(tokio::sync::Mutex::new(RawOutputArtifact::pending(home, &thread_id)));
         let task = RawOutputArtifactTask::spawn_pending_with_id(Arc::clone(&artifact), Default::default(), id);
         Self {
-            artifact, task, thread_id, turn_id, shared, progress,
+            family, artifact, task, thread_id, turn_id, shared, progress,
             received: 0, retained: 0, bytes: 0, digest: Sha256::new(),
         }
     }
@@ -476,7 +686,7 @@ impl Writer {
         }
         let reference = RawOutputArtifact::output_reference(Some(&*self.artifact.blocking_lock()));
         let mut receipt = json!({
-            "schema_version": 1, "format": "turn-timing-overflow-jsonl-v1",
+            "schema_version": 1, "format": self.family.format(),
             "artifact_id": reference.get("artifact_id"),
             "owner_thread_id": self.thread_id, "turn_id": self.turn_id,
             "bytes": reference.get("retained_bytes"),
@@ -583,10 +793,42 @@ impl TurnTimingStateInner {
         let Some(archive) = self.detail_archive.as_ref() else { return; };
         self.archive_sequence = self.archive_sequence.saturating_add(1);
         // Refused records never rewind the terminal expectation.
-        if let Some(reservation) = archive.reserve(self.archive_sequence)
+        producer.record(archive, self.archive_sequence, event);
+    }
+
+    pub(super) fn archive_model_record(
+        &mut self,
+        producer: &mut ArchiveProducer,
+        event: impl FnOnce() -> ArchiveEvent,
+    ) {
+        if self.completed_snapshot.is_some() {
+            return;
+        }
+        self.model_archive_sequence = self.model_archive_sequence.saturating_add(1);
+        if self.model_detail_archive.is_none()
+            && let Some(tool_archive) = self.detail_archive.as_ref()
+        {
+            self.model_detail_archive = Some(Arc::new(Archive {
+                family: ArchiveFamily::Model,
+                home: tool_archive.home.clone(),
+                thread_id: tool_archive.thread_id.clone(),
+                turn_id: tool_archive.turn_id.clone(),
+                runtime: tool_archive.runtime.clone(),
+                ingress: Mutex::default(),
+            }));
+        }
+        if let Some(archive) = self.model_detail_archive.as_ref() {
+            producer.record(archive, self.model_archive_sequence, event);
+        }
+    }
+}
+
+impl ArchiveProducer {
+    fn record(&mut self, archive: &Archive, sequence: u64, event: impl FnOnce() -> ArchiveEvent) {
+        if let Some(reservation) = archive.reserve(sequence)
             && let Some(record) = reservation.charge(event())
         {
-            producer.pending.push((reservation, record));
+            self.pending.push((reservation, record));
         }
     }
 }
@@ -598,6 +840,7 @@ impl TurnTimingState {
             return;
         }
         state.detail_archive = Some(Arc::new(Archive {
+            family: ArchiveFamily::Tool,
             home: home.into(),
             thread_id: thread_id.into(),
             turn_id: turn_id.into(),
@@ -619,32 +862,65 @@ impl TurnTimingState {
                 .get_or_insert_with(|| json!({"schemaVersion":1}));
             evidence["processWaitAttribution"] = json!({"complete": false, "collectorContention": skipped});
         }
-        let (observation, expected, owner_thread_id) = {
+        // Seal both inventories under the turn lock. Independent writer
+        // completions share the same wait window; neither can delay the other.
+        let (tools, model) = {
             let state = self.state();
-            if state.archive_sequence == 0 {
-                if timing.tool_call_timing_overflow > 0 {
-                    let evidence = timing
-                        .measurement_evidence
-                        .get_or_insert_with(|| json!({"schemaVersion":1}));
-                    evidence["toolTimingOverflow"] = json!({
-                        "schema_version": 1, "format": "turn-timing-overflow-jsonl-v1",
-                        "complete": false, "capture_bound": state.detail_archive.is_some(),
-                        "ephemeral": ephemeral,
-                        "reason": "overflow calls have no recorded journal events",
-                        "unrecorded_calls": timing.tool_call_timing_overflow,
-                    });
-                }
-                return;
-            }
-            let Some(archive) = state.detail_archive.as_ref() else { return; };
             (
-                archive.seal(state.archive_sequence),
-                state.archive_sequence,
-                archive.thread_id.clone(),
+                SealedArchive::new(
+                    state.detail_archive.as_deref(), state.archive_sequence,
+                    ArchiveFamily::Tool, timing.tool_call_timing_overflow,
+                ),
+                SealedArchive::new(
+                    state.model_detail_archive.as_deref(), state.model_archive_sequence,
+                    ArchiveFamily::Model, 0,
+                ),
             )
         };
+        let (tools, model) = tokio::join!(tools.receipt(ephemeral), model.receipt(ephemeral));
+        for (key, receipt) in [("toolTimingOverflow", tools), ("modelTimingOverflow", model)] {
+            if let Some(receipt) = receipt {
+                timing.measurement_evidence.get_or_insert_with(|| json!({"schemaVersion":1}))[key] =
+                    receipt;
+            }
+        }
+    }
+}
+
+type SealResult = Result<(watch::Receiver<WriterProgress>, Arc<ArchiveShared>), &'static str>;
+
+struct SealedArchive {
+    observation: Option<SealResult>,
+    expected: u64,
+    owner_thread_id: Option<String>,
+    family: ArchiveFamily,
+    unrecorded_calls: u32,
+}
+
+impl SealedArchive {
+    fn new(archive: Option<&Archive>, expected: u64, family: ArchiveFamily, unrecorded_calls: u32) -> Self {
+        Self {
+            observation: archive.filter(|_| expected != 0).map(|archive| archive.seal(expected)),
+            expected,
+            owner_thread_id: archive.map(|archive| archive.thread_id.clone()),
+            family,
+            unrecorded_calls,
+        }
+    }
+
+    async fn receipt(self, ephemeral: bool) -> Option<Value> {
+        let Self { observation, expected, owner_thread_id, family, unrecorded_calls } = self;
+        if expected == 0 {
+            return (unrecorded_calls > 0).then(|| json!({
+                "schema_version": 1, "format": family.format(),
+                "complete": false, "capture_bound": owner_thread_id.is_some(),
+                "ephemeral": ephemeral,
+                "reason": "overflow calls have no recorded journal events",
+                "unrecorded_calls": unrecorded_calls,
+            }));
+        }
         let (reason, shared, pending) = match observation {
-            Ok((mut progress, shared)) => {
+            Some(Ok((mut progress, shared))) => {
                 let reason = match tokio::time::timeout(
                     TERMINAL_OBSERVATION,
                     progress.wait_for(|status| matches!(status, WriterProgress::Finished(_))),
@@ -655,27 +931,23 @@ impl TurnTimingState {
                     Ok(Err(_)) => Some("archive finalization worker failed"),
                     Err(_) => Some("archive observation timed out"),
                 };
-                // Read the current projection again even at the timeout boundary:
-                // finished state takes precedence over a pending lookup key.
+                // Finished takes precedence over a pending lookup key even at
+                // the timeout boundary.
                 let progress = progress.borrow();
                 match &*progress {
-                    WriterProgress::Finished(receipt) => {
-                        let evidence = timing.measurement_evidence
-                            .get_or_insert_with(|| json!({"schemaVersion":1}));
-                        evidence["toolTimingOverflow"] = receipt.clone();
-                        return;
-                    }
+                    WriterProgress::Finished(receipt) => return Some(receipt.clone()),
                     WriterProgress::Pending(id) if reason == Some("archive observation timed out") => {
                         (reason, Some(shared), Some(*id))
                     }
                     _ => (reason, Some(shared), None),
                 }
             }
-            Err(reason) => (Some(reason), None, None),
+            Some(Err(reason)) => (Some(reason), None, None),
+            None => (Some("overflow capture was not bound"), None, None),
         };
         let mut receipt = json!({
-            "schema_version": 1, "format": "turn-timing-overflow-jsonl-v1",
-            "complete": false, "capture_bound": true, "ephemeral": ephemeral,
+            "schema_version": 1, "format": family.format(),
+            "complete": false, "capture_bound": owner_thread_id.is_some(), "ephemeral": ephemeral,
             "expected_records": expected,
             "reason": reason.unwrap_or("archive finalization worker failed"),
         });
@@ -696,9 +968,6 @@ impl TurnTimingState {
                 "availability": "pending",
             });
         }
-        let evidence = timing
-            .measurement_evidence
-            .get_or_insert_with(|| json!({"schemaVersion":1}));
-        evidence["toolTimingOverflow"] = receipt;
+        Some(receipt)
     }
 }

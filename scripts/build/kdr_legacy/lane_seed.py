@@ -31,10 +31,11 @@ import struct
 import time
 import uuid
 from collections.abc import Collection, Iterator, Mapping
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from scripts.common.process_owner import check_operation
+from scripts.common.process_owner import check_operation, OperationDeadlineExceeded
 
 # V2 templates can contain artifacts reused after unsafe generated-output relocation.
 SEED_FORMAT = 3
@@ -43,6 +44,9 @@ _FAMILY_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _CONTEXT_NAME = re.compile(r"[0-9a-f]{16}")
 _GENERATION_NAME = re.compile(r"([1-9][0-9]{0,19})-([1-9][0-9]*)(?:-([0-9a-f]{32}))?")
 _CONTEXT_LOCK_NAME = ".seed-context.lock"
+_REFRESH_LOCK_NAME = ".seed-refresh.lock"
+_RETIRE_LOCK_NAME = ".seed-retire.lock"
+_RETIRED_PREFIX = ".seed-retired-"
 _STAGING_NAME = re.compile(r"\.seed-stage-[0-9a-f]{32}\.tmp")
 _STAGING_OWNER_NAME = ".seed-stage-owner"
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
@@ -133,9 +137,12 @@ def _skip_tree(relative: str) -> bool:
 
 
 def _walk(root: Path) -> Iterator[tuple[str, Path, os.stat_result]]:
+    check_operation()
     for directory, dirs, files in os.walk(root, onerror=_raise_walk_error):
+        check_operation()
         children = Path(directory)
         for name in dirs[:]:
+            check_operation()
             path = children / name
             relative = os.path.relpath(path, root)
             if _skip_tree(relative):
@@ -146,20 +153,25 @@ def _walk(root: Path) -> Iterator[tuple[str, Path, os.stat_result]]:
                 dirs.remove(name)
             yield relative, path, info
         for name in files:
+            check_operation()
             path = children / name
             yield os.path.relpath(path, root), path, path.lstat()
 
 
-def _copy_link(path: Path, target: Path, locations: tuple[tuple[Path, Path], ...]) -> None:
-    # Relocate a link's name, not its contents. Do not capture dependencies on
-    # links escaping the lane/mirror or silently turn a link into a foreign copy.
+def _lexical_link_target(path: Path) -> Path:
     link = os.readlink(path)
     # Windows can return a reparse substitution spelling for absolute links.
     if link.startswith("\\\\?\\UNC\\"):
         link = "\\\\" + link[8:]
     elif link.startswith("\\\\?\\") and Path(link[4:]).is_absolute():
         link = link[4:]
-    lexical = Path(os.path.abspath(path.parent / link))
+    return Path(os.path.abspath(path.parent / link))
+
+
+def _copy_link(path: Path, target: Path, locations: tuple[tuple[Path, Path], ...]) -> None:
+    # Relocate a link's name, not its contents. Do not capture dependencies on
+    # links escaping the lane/mirror or silently turn a link into a foreign copy.
+    lexical = _lexical_link_target(path)
     try:
         resolved = path.resolve(strict=True)
     except RuntimeError as error:
@@ -284,14 +296,39 @@ def rewrite_dep_info(data: bytes, rewrites: Mapping[str, str]) -> bytes | None:
 
 
 def _copy_preserving(source: Path, destination: Path, data: bytes | None = None) -> None:
+    check_operation()
     destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as output:
+        if data is None:
+            with source.open("rb") as stream:
+                while True:
+                    check_operation()
+                    chunk = stream.read(1 << 20)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+        else:
+            view = memoryview(data)
+            for start in range(0, len(data), 1 << 20):
+                check_operation()
+                output.write(view[start:start + (1 << 20)])
     if data is None:
-        shutil.copy2(source, destination)
+        shutil.copystat(source, destination)
     else:
-        destination.write_bytes(data)
         info = source.stat()
         os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
         shutil.copymode(source, destination)
+
+
+def _copy_mirror(source: Path, destination: Path) -> None:
+    def check_directory(_path, _names):
+        check_operation()
+        return ()
+
+    def copy_file(source_path, destination_path):
+        _copy_preserving(Path(source_path), Path(destination_path))
+
+    shutil.copytree(source, destination, copy_function=copy_file, ignore=check_directory)
 
 
 def _metadata_kind(inner: tuple[str, ...]) -> str | None:
@@ -477,6 +514,7 @@ def _materialize(
 def _invalidate(destination_root: Path, units: set[str]) -> list[str]:
     removed = []
     for unit in sorted(units):
+        check_operation()
         fingerprint = destination_root / unit
         if fingerprint.exists() or fingerprint.is_symlink():
             _direct_directory(fingerprint.parent)
@@ -568,12 +606,16 @@ def _lock_context_fd(fd: int, *, exclusive: bool) -> bool:
 
 
 @contextmanager
-def _context_lock(context: Path, *, exclusive: bool, wait: bool, create: bool) -> Iterator[bool]:
+def _context_lock(
+    context: Path, *, exclusive: bool, wait: bool, create: bool, check_cancelled: bool = True,
+    name: str = _CONTEXT_LOCK_NAME,
+) -> Iterator[bool]:
     _direct_chain(context)
-    fd = _open_seed_lock(context / _CONTEXT_LOCK_NAME, create=create)
+    fd = _open_seed_lock(context / name, create=create)
     try:
         while True:
-            check_operation()
+            if check_cancelled:
+                check_operation()
             acquired = _lock_context_fd(fd, exclusive=exclusive)
             if acquired or not wait:
                 yield acquired
@@ -586,7 +628,8 @@ def _context_lock(context: Path, *, exclusive: bool, wait: bool, create: bool) -
 def _managed_record(
     generation: Path, lane_root: Path, *, for_pruning: bool = False,
 ) -> dict[str, object] | None:
-    identity = _GENERATION_NAME.fullmatch(generation.name)
+    generation_name = generation.name.removeprefix(_RETIRED_PREFIX) if for_pruning else generation.name
+    identity = _GENERATION_NAME.fullmatch(generation_name)
     if identity is None:
         return None
     try:
@@ -636,7 +679,7 @@ def _managed_record(
         return None
     if format_version == SEED_FORMAT or (for_pruning and format_version in _PRUNABLE_SEED_FORMATS):
         if (identity[3] is None or created != int(identity[1])
-                or record.get("generation") != generation.name
+                or record.get("generation") != generation_name
                 or record.get("baseLane") != generation.parent.parent.name):
             return None
     elif not (for_pruning and record.get("format") == 1 and identity[3] is None):
@@ -769,9 +812,27 @@ def _pin_delete_parent(path: Path) -> Iterator[None]:
         yield None
 
 
+def _detach_generation(path: Path, lane_root: Path) -> Path | None:
+    """Move an owned generation out of the reader namespace under its context lease."""
+    if not _GENERATION_NAME.fullmatch(path.name):
+        return None
+    with _pin_delete_parent(path.parent):
+        try:
+            identified = _direct_directory(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if _managed_record(path, lane_root, for_pruning=True) is None:
+            return None
+        if not os.path.samestat(identified, _direct_directory(path)):
+            raise OSError(f"seed generation changed before retirement: {path}")
+        return path.rename(path.with_name(_RETIRED_PREFIX + path.name))
+
+
 def _remove_generation(path: Path, lane_root: Path, *, stage_cutoff_ns: int | None = None) -> bool:
-    """Recheck direct ownership under the context lock before removing seed data."""
+    """Recheck ownership under the retirement lease (context lease for abandoned stages)."""
     staging = _STAGING_NAME.fullmatch(path.name) is not None
+    if not staging and not path.name.startswith(_RETIRED_PREFIX):
+        return False  # Never recursively delete a path readers can acquire.
     with _pin_delete_parent(path.parent):
         try:
             identified = _direct_directory(path)
@@ -806,12 +867,44 @@ def _remove_generation(path: Path, lane_root: Path, *, stage_cutoff_ns: int | No
         raise OSError(f"seed generation remains after deletion: {path}")
 
 
+def _external_v8_seed_link(lane: Path, mirror: Path) -> Path | None:
+    """Find a recognized, nonrelocatable Cargo profile link without following it."""
+    from scripts.build.managed_cargo.locking import _is_v8_gn_source_link
+
+    _direct_directory(lane)
+    roots = (lane.resolve(strict=True), mirror.resolve(strict=True))
+
+    def direct_children(parent: Path) -> Iterator[Path]:
+        for child in parent.iterdir():
+            check_operation()
+            info = child.lstat()
+            if stat.S_ISDIR(info.st_mode) and not _is_reparse(info):
+                yield child
+
+    def external_link(profile: Path) -> Path | None:
+        link = profile / "gn_root"
+        if _is_v8_gn_source_link(link) and not any(
+            _lexical_link_target(link).is_relative_to(root) for root in roots
+        ):
+            return link
+        return None
+
+    for directory in direct_children(lane):
+        # A profile may be directly under the target or under a target triple.
+        if (link := external_link(directory)) is not None:
+            return link
+        for profile in direct_children(directory):
+            if (link := external_link(profile)) is not None:
+                return link
+    return None
+
+
 def snapshot_template(
     *, lane: Path, mirror: Path, mirror_state: Mapping[str, object], build_context: Mapping[str, object],
-    lane_root: Path, base_lane: str,
-) -> dict[str, object]:
-    """Publish an immutable template of `lane` (caller holds its reservation)."""
-    started = time.perf_counter()
+    lane_root: Path, base_lane: str, refresh_after_seconds: float | None,
+) -> dict[str, object] | None:
+    """Publish only when still needed, without blocking seed consumers during staging."""
+    check_operation()
     if (
         lane.parent != lane_root.absolute()
         or not re.fullmatch(rf"{re.escape(base_lane)}(?:-[0-9]+)?", lane.name)
@@ -820,8 +913,35 @@ def snapshot_template(
     ):
         raise ValueError("seed snapshot source does not match its owning lane")
     context = _context_dir(lane_root, base_lane, context_key(build_context), create=True)
-    # Staging owners run concurrently; the context lock still serializes
-    # publication and pruning. The lease starts before either payload copy.
+    fd = _open_seed_lock(context / _REFRESH_LOCK_NAME, create=True)
+    try:
+        if not _lock_context_fd(fd, exclusive=True):
+            return None  # Another independent lane owns this optional refresh.
+        with _context_lock(context, exclusive=False, wait=True, create=True):
+            template = _find_template(context, lane_root, build_context)
+            if template is not None and (
+                refresh_after_seconds is None or template_age_seconds(template) < refresh_after_seconds
+            ):
+                return None
+        if (v8_link := _external_v8_seed_link(lane, mirror)) is not None:
+            # Never follow the external dependency or seed artifacts that may
+            # retain build-script metadata for that nonrelocatable link.
+            raise ValueError(f"external V8 gn_root link cannot be seeded: {v8_link}")
+        return _snapshot_template(
+            lane=lane, mirror=mirror, mirror_state=mirror_state, build_context=build_context,
+            lane_root=lane_root, base_lane=base_lane, context=context,
+        )
+    finally:
+        os.close(fd)
+
+
+def _snapshot_template(
+    *, lane: Path, mirror: Path, mirror_state: Mapping[str, object], build_context: Mapping[str, object],
+    lane_root: Path, base_lane: str, context: Path,
+) -> dict[str, object]:
+    started = time.perf_counter()
+    # Consumers hold the context lock only while reading; publish and prune
+    # serialize there and the staging owner protects this private payload.
     staging = context / f".seed-stage-{uuid.uuid4().hex}.tmp"
     staging.mkdir(mode=0o700)
     stage_fd = None
@@ -837,45 +957,70 @@ def snapshot_template(
             os.fsync(stage_fd)
         target_stats = _materialize(lane, staging / "target", None,
                                     source_mirror=mirror, destination_mirror=staging / "mirror")
-        shutil.copytree(mirror, staging / "mirror", copy_function=shutil.copy2)
-        with _context_lock(context, exclusive=True, wait=True, create=True):
-            existing = list(_generations(context))
-            created = time.time_ns()
-            generation = f"{created}-{os.getpid()}-{uuid.uuid4().hex}"
-            final = context / generation
-            record = {
-                "format": SEED_FORMAT, "complete": True, "createdNs": created,
-                "generation": generation, "baseLane": base_lane,
-                "sourceTarget": str(lane), "sourceMirror": str(mirror), "buildContext": build_context,
-                "mirrorState": dict(mirror_state), "target": target_stats,
-            }
-            (staging / "seed.json").write_text(json.dumps(record), encoding="utf-8")
-            # Windows cannot rename a tree containing the open lease file.
-            # Under the context lock, closing is safe even if publication fails.
-            os.close(stage_fd)
-            stage_fd = None
-            staging.rename(final)  # the atomic publication point
+        _copy_mirror(mirror, staging / "mirror")
+        with _context_lock(context, exclusive=True, wait=True, create=True, name=_RETIRE_LOCK_NAME):
+            detached = []
             errors = []
-            for older in existing:
+            with _context_lock(context, exclusive=True, wait=True, create=True):
+                existing = list(_generations(context))
+                created = time.time_ns()
+                generation = f"{created}-{os.getpid()}-{uuid.uuid4().hex}"
+                final = context / generation
+                record = {
+                    "format": SEED_FORMAT, "complete": True, "createdNs": created,
+                    "generation": generation, "baseLane": base_lane,
+                    "sourceTarget": str(lane), "sourceMirror": str(mirror), "buildContext": build_context,
+                    "mirrorState": dict(mirror_state), "target": target_stats,
+                }
+                (staging / "seed.json").write_text(json.dumps(record), encoding="utf-8")
+                check_operation()
+                # Windows cannot rename a tree containing the open lease file.
+                # Under the context lock, closing is safe even if publication fails.
+                os.close(stage_fd)
+                stage_fd = None
+                staging.rename(final)  # the atomic publication point
+                for older in existing:
+                    check_operation()
+                    try:
+                        retired = _detach_generation(older, lane_root)
+                        if retired is not None:
+                            detached.append(retired)
+                    except OSError as error:
+                        errors.append(f"{older}: {error}")
+            # Readers can acquire the new generation now. A stopped or failed
+            # cleanup leaves an owned, non-consumable generation for pruning.
+            for retired in detached:
+                check_operation()
                 try:
-                    _remove_generation(older, lane_root)
+                    _remove_generation(retired, lane_root)
                 except OSError as error:
-                    errors.append(f"{older}: {error}")
+                    errors.append(f"{retired}: {error}")
             if errors:
                 record["retirementErrors"] = errors
-    finally:
+    except BaseException as error:
         try:
             if os.path.lexists(staging):
-                with _context_lock(context, exclusive=True, wait=True, create=True):
-                    if stage_fd is not None:
-                        os.close(stage_fd)
-                        stage_fd = None
-                    if os.path.lexists(staging):
-                        _direct_chain(staging)
-                        shutil.rmtree(staging)
-        finally:
-            if stage_fd is not None:
-                os.close(stage_fd)
+                # Keep normal failure cleanup. If already stopping, do not
+                # queue behind a consumer: abandoned-stage pruning can use
+                # the stage record after this owner closes the lease.
+                stopping = isinstance(error, (CancelledError, KeyboardInterrupt, OperationDeadlineExceeded))
+                with _context_lock(context, exclusive=True, wait=not stopping, create=True,
+                                   check_cancelled=not stopping) as acquired:
+                    if acquired:
+                        if stage_fd is not None:
+                            os.close(stage_fd)
+                            stage_fd = None
+                        if os.path.lexists(staging):
+                            _direct_chain(staging)
+                            shutil.rmtree(staging)
+                    else:
+                        error.add_note(f"Seed staging remains owned for pruning: {staging}")
+        except (OSError, CancelledError) as cleanup_error:
+            error.add_note(f"Could not remove partial seed staging {staging}: {cleanup_error}")
+        raise
+    finally:
+        if stage_fd is not None:
+            os.close(stage_fd)
     record["path"] = str(final)
     record["snapshotMs"] = round((time.perf_counter() - started) * 1000, 1)
     return record
@@ -909,14 +1054,14 @@ def _expired_generations(context: Path, lane_root: Path, cutoff_ns: int) -> Iter
         if _STAGING_NAME.fullmatch(path.name):
             if _abandoned_stage(path, cutoff_ns):
                 yield path
-        elif _GENERATION_NAME.fullmatch(path.name):
+        elif _GENERATION_NAME.fullmatch(path.name.removeprefix(_RETIRED_PREFIX)):
             record = _managed_record(path, lane_root, for_pruning=True)
-            if record is not None and record["createdNs"] < cutoff_ns:
+            if record is not None and (path.name.startswith(_RETIRED_PREFIX) or record["createdNs"] < cutoff_ns):
                 yield path
 
 
 def prune_template_plan(lane_root: Path, max_age_days: float) -> list[str]:
-    """Return old generations and expired abandoned staging, without writes."""
+    """Return expired generations/staging and unfinished retirements, without writes."""
     cutoff_ns = time.time_ns() - int(max_age_days * 86400 * 1e9)
     return sorted(str(path) for context in _seed_contexts(lane_root)
                   for path in _expired_generations(context, lane_root, cutoff_ns))
@@ -942,29 +1087,49 @@ def prune_templates(
         context = path.parent
         if (context.parent.parent == root and _FAMILY_NAME.fullmatch(context.parent.name)
                 and _CONTEXT_NAME.fullmatch(context.name)
-                and (_GENERATION_NAME.fullmatch(path.name) or _STAGING_NAME.fullmatch(path.name))):
+                 and (_GENERATION_NAME.fullmatch(path.name.removeprefix(_RETIRED_PREFIX))
+                      or _STAGING_NAME.fullmatch(path.name))):
             by_context.setdefault(context, set()).add(path)
     for context, planned in by_context.items():
         try:
             owned_context = _context_dir(lane_root, context.parent.name, context.name)
-            with _context_lock(owned_context, exclusive=True, wait=False, create=True) as acquired:
-                if not acquired:
-                    errors.append(f"{context}: seed generation is in use")
+            with _context_lock(owned_context, exclusive=True, wait=False, create=True,
+                               name=_RETIRE_LOCK_NAME) as retiring:
+                if not retiring:
+                    errors.append(f"{context}: seed retirement is in use")
                     continue
-                for path in sorted(planned):
+                detached = []
+                with _context_lock(owned_context, exclusive=True, wait=False, create=True) as acquired:
+                    if not acquired:
+                        errors.append(f"{context}: seed generation is in use")
+                        continue
+                    for path in sorted(planned):
+                        check_operation()
+                        try:
+                            if _STAGING_NAME.fullmatch(path.name):
+                                if _remove_generation(path, lane_root, stage_cutoff_ns=cutoff_ns):
+                                    removed.append(str(path))
+                            elif path.name.startswith(_RETIRED_PREFIX):
+                                detached.append((path, path))
+                            else:
+                                record = _managed_record(path, lane_root, for_pruning=True)
+                                if record is not None and record["createdNs"] < cutoff_ns:
+                                    retired = _detach_generation(path, lane_root)
+                                    if retired is not None:
+                                        detached.append((path, retired))
+                        except OSError as error:
+                            errors.append(f"{path}: {error}")
+                for path, retired in detached:
+                    check_operation()
                     try:
-                        if _STAGING_NAME.fullmatch(path.name):
-                            did_remove = _remove_generation(path, lane_root, stage_cutoff_ns=cutoff_ns)
-                        else:
-                            record = _managed_record(path, lane_root, for_pruning=True)
-                            did_remove = (record is not None and record["createdNs"] < cutoff_ns
-                                          and _remove_generation(path, lane_root))
-                        if did_remove:
+                        if _remove_generation(retired, lane_root):
                             removed.append(str(path))
                     except OSError as error:
-                        errors.append(f"{path}: {error}")
+                        errors.append(f"{retired}: {error}")
         except (FileNotFoundError, NotADirectoryError):
             continue
+        except OperationDeadlineExceeded:
+            raise
         except OSError as error:
             errors.append(f"{context}: {error}")
     if failures is None and errors:
@@ -997,6 +1162,7 @@ def clear_partial_seed(lane: Path, mirror: Path, mirror_state_path: Path) -> Non
 
 def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Path) -> dict[str, object]:
     """Populate a cold lane; the caller holds the lane reservation and template lease."""
+    check_operation()
     started = time.perf_counter()
     root = template.parents[2]
     record = _managed_record(template, root.with_name(root.name.removesuffix("-seeds")))
@@ -1007,13 +1173,16 @@ def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Pa
         if os.path.normcase(old) != os.path.normcase(new)
     }
     for child in list(lane.iterdir()) if lane.exists() else []:
+        check_operation()
         if child.name in SKIP_NAMES:
             continue
         _remove_seed_entry(child)
     stats = _materialize(template / "target", lane, rewrites,
                          source_mirror=template / "mirror", destination_mirror=mirror)
+    check_operation()
     _remove_seed_entry(mirror)
-    shutil.copytree(template / "mirror", mirror, copy_function=shutil.copy2)
+    _copy_mirror(template / "mirror", mirror)
+    check_operation()
     state = dict(record["mirrorState"])
     state["targetDir"] = str(lane)
     mirror_state_path.write_text(json.dumps(state), encoding="utf-8")

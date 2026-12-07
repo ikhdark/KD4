@@ -239,6 +239,8 @@ fn rollout_item_type(item: &RolloutItem) -> Cow<'static, str> {
         RolloutItem::SessionMeta(_) => Cow::Borrowed("session_meta"),
         RolloutItem::ToolManifest(_) => Cow::Borrowed("tool_manifest"),
         RolloutItem::SamplingBoundary(_) => Cow::Borrowed("sampling_boundary"),
+        RolloutItem::ReasoningGeneration(_) => Cow::Borrowed("reasoning_generation"),
+        RolloutItem::SessionDiagnostics(_) => Cow::Borrowed("session_diagnostics"),
         RolloutItem::ContextReplay { .. } => Cow::Borrowed("context_replay"),
         RolloutItem::ResponseItem(item) => Cow::Borrowed(response_item_type(item)),
         RolloutItem::InterAgentCommunication(_) => Cow::Borrowed("inter_agent_communication"),

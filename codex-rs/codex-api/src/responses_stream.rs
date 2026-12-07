@@ -8,6 +8,7 @@ use crate::rate_limits::rate_limit_snapshot_from_event;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER;
 use crate::safety_buffering::treatment_from_headers;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ModelVerification;
 use codex_protocol::protocol::RateLimitSnapshot;
@@ -36,10 +37,38 @@ const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 mod response_lifecycle;
 pub(crate) use response_lifecycle::ConnectionResponseHistory;
 
+/// Absolute protective ceiling for cumulative scoped receipt counts per response.
+pub const MAX_SCOPED_RECEIPT_OUTPUT_TOKENS: u64 = 524_288;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScopedTokenReceiptLimit(u64);
+
+impl Default for ScopedTokenReceiptLimit {
+    fn default() -> Self {
+        // Preserve the admission bound for requests with no known capability.
+        Self(262_144)
+    }
+}
+
+impl ScopedTokenReceiptLimit {
+    pub(crate) fn for_request(model: Option<&str>, requested_max: Option<u64>) -> Self {
+        let model_max = model
+            .and_then(tiktoken_rs::model::get_model_limits)
+            .map(|limits| limits.max_output_tokens as u64);
+        let effective_max = model_max
+            .into_iter()
+            .chain(requested_max)
+            .min()
+            .unwrap_or_else(|| Self::default().0);
+        Self(effective_max.min(MAX_SCOPED_RECEIPT_OUTPUT_TOKENS))
+    }
+}
+
 /// Transport-independent metadata returned when a Responses stream is established.
 #[derive(Debug, Clone)]
 pub(crate) struct ResponsesStreamMetadata {
     pub(crate) ollama_single_summary: bool,
+    pub(crate) scoped_receipt_limit: ScopedTokenReceiptLimit,
     rate_limit_snapshots: Vec<RateLimitSnapshot>,
     models_etag: Option<String>,
     server_model: Option<String>,
@@ -59,6 +88,7 @@ impl ResponsesStreamMetadata {
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         Self {
             ollama_single_summary: false,
+            scoped_receipt_limit: ScopedTokenReceiptLimit::default(),
             rate_limit_snapshots: parse_all_rate_limits(headers),
             models_etag: header_string(headers, X_MODELS_ETAG_HEADER),
             server_model: header_string(headers, OPENAI_MODEL_HEADER),
@@ -147,6 +177,7 @@ pub(crate) struct ResponsesEventInterpreter {
     lifecycle: response_lifecycle::ResponseLifecycle,
     model_progress: bool,
     scoped_progress: ScopedTokenProgress,
+    scoped_receipt_limit: ScopedTokenReceiptLimit,
     token_observation: TokenObservation,
 }
 
@@ -193,9 +224,13 @@ struct ScopedTokenProgress {
 }
 
 impl ScopedTokenProgress {
-    fn accepts(&self, packet: &ScopedTokenReceipt, owner: &str, completed: bool) -> bool {
-        const MAX_OUTPUT_TOKENS: u64 = 262_144;
-
+    fn accepts(
+        &self,
+        packet: &ScopedTokenReceipt,
+        owner: &str,
+        completed: bool,
+        limit: ScopedTokenReceiptLimit,
+    ) -> bool {
         packet.response_id == owner
             && valid_receipt_identity(&packet.response_id)
             && valid_receipt_identity(&packet.evidence_ref)
@@ -205,7 +240,7 @@ impl ScopedTokenProgress {
             && match packet.scope.index() {
                 Some(_) => !completed
                     && packet.scope_counts.is_none()
-                    && (1..=MAX_OUTPUT_TOKENS - self.total).contains(&packet.token_count),
+                    && (1..=limit.0.saturating_sub(self.total)).contains(&packet.token_count),
                 None => completed && packet.token_count == 0
                     && packet.scope_counts == Some(self.counts),
             }
@@ -246,19 +281,7 @@ impl TokenObservation {
             self.text_complete &= receipts.is_some();
             self.text_delta_bytes = self.text_delta_bytes.saturating_add(delta.len() as u64);
         }
-        if event.kind == "response.output_item.done"
-            && let Some(item) = event.item.as_ref().filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
-            && let Some(content) = item.get("content").and_then(Value::as_array)
-        {
-            for part in content {
-                if part.get("type").and_then(Value::as_str) == Some("output_text")
-                    && let Some(text) = part.get("text").and_then(Value::as_str)
-                {
-                    self.text_final_bytes = self.text_final_bytes.saturating_add(text.len() as u64);
-                }
-            }
-        }
-        self.text_complete &= self.text_delta_bytes != u64::MAX && self.text_final_bytes != u64::MAX;
+        self.text_complete &= self.text_delta_bytes != u64::MAX;
         if event.kind.ends_with(".delta") && event.delta.as_ref().is_some_and(|s| !s.is_empty()) {
             self.complete &= receipts.is_some();
         }
@@ -267,6 +290,26 @@ impl TokenObservation {
                 .and_then(Value::as_str) == Some("message");
         }
         receipts
+    }
+
+    fn record_final_text(&mut self, item: &ResponseItem) {
+        if let ResponseItem::Message { content, .. } = item {
+            for part in content {
+                if let ContentItem::OutputText { text } = part {
+                    self.text_final_bytes = self.text_final_bytes.saturating_add(text.len() as u64);
+                }
+            }
+            self.text_complete &= self.text_final_bytes != u64::MAX;
+        }
+    }
+
+    fn populate_counts(self, observation: &mut crate::telemetry::ProviderObservation) {
+        observation.text_token_receipts_complete =
+            self.text_complete && self.text_delta_bytes == self.text_final_bytes;
+        observation.token_receipts_complete =
+            self.complete && observation.text_token_receipts_complete;
+        observation.text_delta_bytes = self.text_delta_bytes;
+        observation.text_final_bytes = self.text_final_bytes;
     }
 }
 
@@ -293,6 +336,7 @@ impl ResponsesEventInterpreter {
             lifecycle: response_lifecycle::ResponseLifecycle::default(),
             model_progress: false,
             scoped_progress: ScopedTokenProgress::default(),
+            scoped_receipt_limit: metadata.scoped_receipt_limit,
             token_observation: TokenObservation {
                 complete: true,
                 text_complete: true,
@@ -379,6 +423,11 @@ impl ResponsesEventInterpreter {
         }
 
         let mut event = event?;
+        if event.kind.as_ref() == "responsesapi.websocket_timing"
+            && !self.lifecycle.owns_server_timing_observation(&event)
+        {
+            return Ok(self.events.drain(..));
+        }
         // Ollama's admitted single-summary dialect omits this index. Keep this
         // opt-in below trusted provider selection; generic Responses stays strict.
         if self.ollama_single_summary
@@ -462,7 +511,14 @@ impl ResponsesEventInterpreter {
             .filter(|(raw, _)| raw.get().len() <= 4096)
             .and_then(|(raw, owner)| {
                 let packet = serde_json::from_str::<ScopedTokenReceipt>(raw.get()).ok()?;
-                self.scoped_progress.accepts(&packet, owner, terminal_completion).then_some(packet)
+                self.scoped_progress
+                    .accepts(
+                        &packet,
+                        owner,
+                        terminal_completion,
+                        self.scoped_receipt_limit,
+                    )
+                    .then_some(packet)
             });
         let scoped_token_receipt_invalid =
             raw_scoped_receipt.is_some() && scoped_token_receipt.is_none();
@@ -485,12 +541,6 @@ impl ResponsesEventInterpreter {
                 (coverage.reasoning_output_tokens == 1 && coverage.invalid_receipts == 0
                     && !coverage.saturated).then(|| u64::try_from(usage.reasoning_output_tokens).ok()).flatten()
             });
-            observation.text_token_receipts_complete =
-                tokens.text_complete && tokens.text_delta_bytes == tokens.text_final_bytes;
-            observation.token_receipts_complete =
-                tokens.complete && observation.text_token_receipts_complete;
-            observation.text_delta_bytes = tokens.text_delta_bytes;
-            observation.text_final_bytes = tokens.text_final_bytes;
             Some(observation)
         });
         // Only the nested ID can establish request ownership. A top-level ID
@@ -524,14 +574,25 @@ impl ResponsesEventInterpreter {
             && scoped_token_receipt.as_ref()
                 .is_some_and(|packet| self.scoped_progress.record_progress(packet));
         let admitted = interpreted.is_ok() || (terminal_failure && ownership_admitted);
-        let item_done_admitted =
-            matches!(interpreted.as_ref(), Ok(Some(ResponseEvent::OutputItemDone(_))));
+        let final_item = match &interpreted {
+            Ok(Some(ResponseEvent::OutputItemDone(item))) => Some(item),
+            _ => None,
+        };
+        if admitted && let Some(mut tokens) = token_observation {
+            // Lifecycle returns no item for a legal replay. Only new final text
+            // contributes, and callbacks read the same counters we retain.
+            if let Some(item) = final_item {
+                tokens.record_final_text(item);
+            }
+            self.token_observation = tokens;
+        }
         if let (Some(observe), Some(mut observation)) = (observe, provider_observation) {
+            self.token_observation.populate_counts(&mut observation);
             if admitted {
                 observation.scoped_token_receipt =
                     scoped_token_receipt.and_then(|packet| serde_json::to_value(packet).ok());
                 observation.scoped_token_receipt_invalid = scoped_token_receipt_invalid;
-                if observation.phase != "reasoning_finished" || item_done_admitted {
+                if observation.phase != "reasoning_finished" || final_item.is_some() {
                     observe(observation, created_with_response_id);
                 } else if observation.safety_buffering {
                     // Keep orthogonal metadata without reporting the replayed item again.
@@ -544,13 +605,6 @@ impl ResponsesEventInterpreter {
             }
         }
         if admitted {
-            if let Some(mut tokens) = token_observation {
-                // A legal replayed item/done returns None; never count its bytes twice.
-                if !item_done_admitted {
-                    tokens.text_final_bytes = self.token_observation.text_final_bytes;
-                }
-                self.token_observation = tokens;
-            }
             if let Some(response_turn_state) = response_turn_state
                 && let Some(turn_state) = self.turn_state.as_deref()
             {
@@ -677,6 +731,18 @@ fn reasoning_input_observation(response: &ResponseEnvelope) -> Value {
         Some(_) => serde_json::json!({"status":"malformed"}),
     };
     serde_json::json!({"effective_context":context,"transformations":transformations})
+}
+
+/// Project provider event names into a fixed diagnostic vocabulary. Unknown
+/// extension types can contain arbitrary content; never retain them verbatim.
+pub(crate) fn diagnostic_event_kind(kind: &str) -> &str {
+    if is_known_event(kind)
+        || matches!(kind, "message" | "response.queued" | "responsesapi.websocket_timing")
+    {
+        kind
+    } else {
+        "unknown"
+    }
 }
 
 fn is_known_event(kind: &str) -> bool {
@@ -1000,21 +1066,58 @@ impl ResponsesStreamEvent<'_> {
             token: Cow<'a, str>,
             logprob: f64,
         }
-        let raw = self.logprobs?;
-        // Metadata is optional: malformed/unsupported receipts never reject text.
-        // The carrier already bounds frame bytes; nothing is persisted per token.
-        let tokens: Vec<Token<'_>> = serde_json::from_str(raw.get()).ok()?;
-        if tokens.is_empty() || tokens.len() > 262_144 {
-            return None;
-        }
-        let mut remaining = self.delta.as_deref()?;
-        for token in &tokens {
-            if token.token.is_empty() || !token.logprob.is_finite() {
-                return None;
+        struct ReceiptVisitor<'a>(&'a str);
+
+        impl<'de> serde::de::Visitor<'de> for ReceiptVisitor<'_> {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded sequence of tokens that matches the text delta")
             }
-            remaining = remaining.strip_prefix(token.token.as_ref())?;
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error as _;
+
+                const MAX_LOGPROB_RECEIPTS: u64 = 262_144;
+                let mut remaining = self.0;
+                let mut count = 0;
+                while count < MAX_LOGPROB_RECEIPTS {
+                    let Some(token) = entries.next_element::<Token<'de>>()? else {
+                        break;
+                    };
+                    if token.token.is_empty() || !token.logprob.is_finite() {
+                        return Err(A::Error::custom("invalid token receipt"));
+                    }
+                    remaining = remaining
+                        .strip_prefix(token.token.as_ref())
+                        .ok_or_else(|| A::Error::custom("token receipt does not match text delta"))?;
+                    count += 1;
+                }
+                if count == MAX_LOGPROB_RECEIPTS
+                    && entries.next_element::<serde::de::IgnoredAny>()?.is_some()
+                {
+                    return Err(A::Error::custom("too many token receipts"));
+                }
+                if count == 0 || !remaining.is_empty() {
+                    return Err(A::Error::custom("token receipts do not cover text delta"));
+                }
+                Ok(count)
+            }
         }
-        remaining.is_empty().then_some(tokens.len() as u64)
+
+        // Malformed optional metadata never rejects text. Check each entry without retaining
+        // a vector; the carrier separately bounds bytes (including any single escaped token).
+        let mut deserializer = serde_json::Deserializer::from_str(self.logprobs?.get());
+        let count = serde::Deserializer::deserialize_seq(
+            &mut deserializer,
+            ReceiptVisitor(self.delta.as_deref()?),
+        )
+        .ok()?;
+        deserializer.end().ok()?;
+        Some(count)
     }
 
     fn provider_observation(&self, safety_buffering: bool, token_receipts: Option<u64>) -> Option<crate::telemetry::ProviderObservation> {

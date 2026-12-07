@@ -2,6 +2,91 @@
 
 use serde_json::Value as JsonValue;
 
+/// A bounded command-log page can describe exact debt without completing
+/// the selection. An omitted window contributes no delivered bytes.
+pub(crate) fn recoverable_command_log_byte_omissions(value: &JsonValue) -> Option<Vec<(u64, u64)>> {
+    let bytes = value["canonical_bytes"].as_u64()?;
+    let hash = value["canonical_sha256"].as_str()?;
+    if value["historical_authenticity"] != "unverified"
+        || value["retained_artifact_complete"] != true
+        || value["complete"] != false
+        || value["delivered_selection_complete"] != false
+        || value.get("unavailable_ranges").is_some()
+        || value.get("continuation_stop").is_some()
+        || !value["artifact_id"].as_str().is_some_and(|id| !id.is_empty())
+        || hash.len() != 64
+        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+
+    let mut omitted = Vec::new();
+    let mut previous_end = None;
+    let mut delivered_bytes = false;
+    for row in value["results"].as_array()? {
+        let selector = &row["selector"];
+        let start = selector["start"].as_u64()?;
+        let end = selector["end"].as_u64()?;
+        // The owner normalizes byte windows and orders disjoint results.
+        if selector["kind"] != "bytes"
+            || start > end
+            || end > bytes
+            || previous_end.is_some_and(|previous| start <= previous)
+        {
+            return None;
+        }
+        previous_end = Some(end);
+
+        let next = row.get("continuation");
+        if row["status"] == "aggregate_omitted" {
+            if row["complete"] != false
+                || start == end
+                || next != Some(selector)
+                || ["canonical_range", "exact_bytes", "text", "data_base64", "value"]
+                    .into_iter()
+                    .any(|key| row.get(key).is_some())
+            {
+                return None;
+            }
+            omitted.push((start, end));
+            continue;
+        }
+
+        let range = &row["canonical_range"];
+        let observed_end = range["end"].as_u64()?;
+        let count = observed_end.checked_sub(start)?;
+        let has_exact_representation = match (row["text"].as_str(), row["data_base64"].as_str()) {
+            (Some(text), None) => text.len() as u64 == count,
+            (None, Some(encoded)) => encoded.len() as u64 == count.div_ceil(3).checked_mul(4)?,
+            _ => false,
+        };
+        if row["status"] != "ok"
+            || range["start"].as_u64() != Some(start)
+            || observed_end > end
+            || !has_exact_representation
+            || row["exact_bytes"].as_u64() != Some(count)
+        {
+            return None;
+        }
+        if observed_end == end {
+            if row["complete"] != true || next.is_some() {
+                return None;
+            }
+        } else if row["complete"] != false
+            || count == 0
+            || !next.is_some_and(|cursor| {
+                cursor["kind"] == "bytes"
+                    && cursor["start"].as_u64() == Some(observed_end)
+                    && cursor["end"].as_u64() == Some(end)
+            })
+        {
+            return None;
+        }
+        delivered_bytes |= count != 0;
+    }
+    (delivered_bytes && !omitted.is_empty()).then_some(omitted)
+}
+
 #[derive(Default)]
 pub(super) struct DeliveryArtifactCoverage {
     pub(super) sha256: String,

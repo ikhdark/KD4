@@ -71,8 +71,17 @@ pub fn num_tokens_from_messages(
     model: &str,
     messages: &[ChatCompletionRequestMessage],
 ) -> Result<usize> {
-    let mut counter = ChatCounter::new(model)?;
+    count_chat_messages(ChatCounter::new(model)?, messages)
+}
+
+fn count_chat_messages(
+    mut counter: ChatCounter,
+    messages: &[ChatCompletionRequestMessage],
+) -> Result<usize> {
     for message in messages {
+        if counter.budget_exhausted() {
+            break;
+        }
         counter.message(&message.role, message.name.as_deref())?;
         counter.optional_field(message.content.as_deref())?;
         for call in message.function_call.iter().chain(&message.tool_calls) {
@@ -87,6 +96,7 @@ struct ChatCounter {
     bpe: &'static CoreBPE,
     total: usize,
     legacy_framing: bool,
+    input_limit: Option<usize>,
 }
 
 impl ChatCounter {
@@ -105,10 +115,30 @@ impl ChatCounter {
             bpe: bpe_singleton(tokenizer),
             total: 3, // Reply priming, counted once even for an empty message list.
             legacy_framing: base_model_name(model) == "gpt-3.5-turbo-0301",
+            input_limit: None,
         })
     }
 
+    fn cap_for_output_budget(&mut self, model: &str, context_size: usize) {
+        if self.bpe.ordinary_encoding_is_total() {
+            // At the context window the headroom is already zero, but the
+            // separate input cap is inclusive. Keep the count exact below both.
+            let context_limit = context_size.saturating_sub(1);
+            self.input_limit = Some(get_model_limits(model)
+                .and_then(|limits| limits.max_input_tokens)
+                .map_or(context_limit, |limit| limit.min(context_limit)));
+        }
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.input_limit.is_some_and(|limit| self.total > limit)
+    }
+
     fn add(&mut self, tokens: usize) -> Result<()> {
+        if let Some(limit) = self.input_limit {
+            self.total += tokens.min(limit.saturating_add(1).saturating_sub(self.total));
+            return Ok(());
+        }
         self.total = self
             .total
             .checked_add(tokens)
@@ -117,7 +147,15 @@ impl ChatCounter {
     }
 
     fn field(&mut self, text: &str) -> Result<()> {
-        self.add(self.bpe.try_count_ordinary(text)?)
+        let count = if let Some(limit) = self.input_limit {
+            if self.total > limit {
+                return Ok(());
+            }
+            self.bpe.try_ordinary_token_count_capped(text, limit - self.total)?
+        } else {
+            self.bpe.try_count_ordinary(text)?
+        };
+        self.add(count)
     }
 
     fn optional_field(&mut self, text: Option<&str>) -> Result<()> {
@@ -182,7 +220,8 @@ fn estimate_output_budget(model: &str, context_size: usize, prompt_tokens: usize
 ///
 /// Returns estimated context headroom capped by the published maximum output, when known, and
 /// zero if the estimate exceeds a known separate input cap. Models without published limits in
-/// [`get_model_limits`] fall back to estimated context headroom alone.
+/// [`get_model_limits`] fall back to estimated context headroom alone. If a published cap is
+/// required, check [`get_model_limits`] for the exact model before relying on this estimate.
 ///
 /// Inherits the limitations of [`num_tokens_from_messages`]. It cannot determine the actual
 /// maximum output accepted for a full request or establish the model's endpoint capabilities.
@@ -191,7 +230,9 @@ pub fn get_chat_completion_max_tokens(
     messages: &[ChatCompletionRequestMessage],
 ) -> Result<usize> {
     let context_size = context_size_for_budget(model)?;
-    let prompt_tokens = num_tokens_from_messages(model, messages)?;
+    let mut counter = ChatCounter::new(model)?;
+    counter.cap_for_output_budget(model, context_size);
+    let prompt_tokens = count_chat_messages(counter, messages)?;
     Ok(estimate_output_budget(model, context_size, prompt_tokens))
 }
 
@@ -807,14 +848,38 @@ pub mod async_openai {
     }
 
     #[allow(deprecated)]
+    fn preflight_text_only(messages: &[ChatCompletionRequestMessage]) -> Result<()> {
+        for message in messages {
+            let has_non_text = match message {
+                ChatCompletionRequestMessage::User(msg) => match &msg.content {
+                    ChatCompletionRequestUserMessageContent::Text(_) => false,
+                    ChatCompletionRequestUserMessageContent::Array(parts) => parts.iter().any(
+                        |part| !matches!(part, ChatCompletionRequestUserMessageContentPart::Text(_)),
+                    ),
+                },
+                ChatCompletionRequestMessage::Assistant(msg) => msg.audio.is_some(),
+                ChatCompletionRequestMessage::System(_)
+                | ChatCompletionRequestMessage::Developer(_)
+                | ChatCompletionRequestMessage::Tool(_)
+                | ChatCompletionRequestMessage::Function(_) => false,
+            };
+            if has_non_text {
+                return NonTextPolicy::RejectForBudget.non_text_part();
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(deprecated)]
     fn count_messages(
-        model: &str,
+        mut counter: super::ChatCounter,
         messages: &[ChatCompletionRequestMessage],
         non_text: NonTextPolicy,
     ) -> Result<usize> {
-        // Validate the model before traversing any message fields.
-        let mut counter = super::ChatCounter::new(model)?;
         for message in messages {
+            if counter.budget_exhausted() {
+                break;
+            }
             match message {
                 ChatCompletionRequestMessage::System(msg) => {
                     counter.message("system", msg.name.as_deref())?;
@@ -944,7 +1009,8 @@ pub mod async_openai {
         model: &str,
         messages: &[ChatCompletionRequestMessage],
     ) -> Result<usize> {
-        count_messages(model, messages, NonTextPolicy::IgnoreForTextEstimate)
+        let counter = super::ChatCounter::new(model)?;
+        count_messages(counter, messages, NonTextPolicy::IgnoreForTextEstimate)
     }
 
     /// Estimate an output budget for text-only messages, capped by published limits when known.
@@ -958,7 +1024,15 @@ pub mod async_openai {
         messages: &[ChatCompletionRequestMessage],
     ) -> Result<usize> {
         let context_size = super::context_size_for_budget(model)?;
-        let prompt_tokens = count_messages(model, messages, NonTextPolicy::RejectForBudget)?;
+        // Validate the model before traversing any message fields. Only when
+        // tokenization cannot fail may preflight replace inline validation:
+        // otherwise an earlier encoding error must still win over modality.
+        let mut counter = super::ChatCounter::new(model)?;
+        if counter.bpe.ordinary_encoding_is_total() {
+            preflight_text_only(messages)?;
+            counter.cap_for_output_budget(model, context_size);
+        }
+        let prompt_tokens = count_messages(counter, messages, NonTextPolicy::RejectForBudget)?;
         Ok(super::estimate_output_budget(
             model,
             context_size,

@@ -70,12 +70,35 @@ def cargo_lane_native_output_path(
     return max((prefix / suffix for prefix in prefixes), key=lambda path: len(str(path).encode("utf-16-le")))
 
 
+def cargo_needs_native_output_preflight(command: Sequence[str]) -> bool:
+    """Skip assembler budgeting only when Cargo is known not to compile."""
+    cargo = _cargo_invocation_index(command)
+    if cargo is None:
+        return True
+    relative = _cargo_subcommand_index(command[cargo:])
+    index = None if relative is None else cargo + relative
+    if index is None:
+        # Opaque wrappers can invoke Cargo and use the reserved target. Keep
+        # their existing conservative check.
+        return True
+    # These are built-in Cargo commands, not user-configurable aliases or
+    # plugins. Keep budgeting for unknown or delegated subcommands.
+    return command[index] not in {
+        "add", "clean", "fetch", "generate-lockfile", "help", "info", "init",
+        "locate-project", "login", "logout", "metadata", "new", "owner",
+        "read-manifest", "remove", "report", "search", "tree", "uninstall",
+        "update", "vendor", "verify-project", "version", "yank",
+    }
+
+
 def cargo_lane_root_for_build(
     repo_root: Path, lane_root: Path | None, base_lane: str, command: Sequence[str],
     build_context: Mapping[str, object] | None = None,
 ) -> Path:
     """Select a private short default, or reject an explicit overlong root before Cargo."""
     root = _checked_cargo_lanes_path(lane_root or cargo_lanes_root(repo_root))
+    if not cargo_needs_native_output_preflight(command):
+        return root
     output = cargo_lane_native_output_path(root / (base_lane + "-65"), command, build_context)
     if len(str(output).encode("utf-16-le")) // 2 >= 260:
         raise CargoLanesRootValidationError(
@@ -504,6 +527,14 @@ def cargo_build_context(
     }
 
 
+class CargoConfigurationChanged(RuntimeError):
+    """Effective Cargo configuration no longer matches the admitted read."""
+
+    def __init__(self, paths: Sequence[str], phase: str):
+        self.paths = tuple(paths)
+        super().__init__(f"Cargo configuration changed {phase}: {', '.join(paths)}")
+
+
 def _require_same_cargo_configuration(
     repo_root: Path, command: Sequence[str], env: Mapping[str, str],
     snapshot: Mapping[Path, tuple[str, tuple[int, ...]]], *,
@@ -514,7 +545,7 @@ def _require_same_cargo_configuration(
     changed = sorted(str(path) for path in snapshot.keys() | current.keys()
                      if snapshot.get(path) != current.get(path))
     if changed:
-        raise RuntimeError(f"Cargo configuration changed {phase}: {', '.join(changed)}")
+        raise CargoConfigurationChanged(changed, phase)
 
 
 def _rustup_active_toolchain(env: Mapping[str, str], cwd: Path, command: Sequence[str]) -> str | None:
