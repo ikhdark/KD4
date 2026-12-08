@@ -43,6 +43,32 @@ function Get-CodexRustProcessEnvironmentSnapshot {
     return $snapshot
 }
 
+function Set-CodexRustEmptyProcessEnvironmentVariable {
+    param([string]$Name)
+
+    # PowerShell/.NET before 7.5 removes a variable that is assigned an empty
+    # value. Cargo needs a real empty value, so use the Win32 API there.
+    if ($PSVersionTable.PSVersion -ge [version]"7.5") {
+        Set-Item -Path "Env:$Name" -Value ""
+        return
+    }
+    if (-not ("CodexRust.NativeEnvironment" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace CodexRust {
+    public static class NativeEnvironment {
+        [DllImport("kernel32.dll", EntryPoint = "SetEnvironmentVariableW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool Set(string name, string value);
+    }
+}
+'@
+    }
+    if (-not [CodexRust.NativeEnvironment]::Set($Name, "")) {
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+}
+
 function Restore-CodexRustProcessEnvironment {
     param([hashtable]$Snapshot)
 
@@ -55,23 +81,7 @@ function Restore-CodexRustProcessEnvironment {
                 [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
             }
             elseif ($value -ceq "" -and $PSVersionTable.PSVersion -lt [version]"7.5") {
-                # PowerShell/.NET before 7.5 removes empty values on assignment.
-                # Restore existing empty entries via the same Win32 API as KDR.
-                if (-not ("CodexRust.NativeEnvironment" -as [type])) {
-                    Add-Type -TypeDefinition @'
-using System.Runtime.InteropServices;
-namespace CodexRust {
-    public static class NativeEnvironment {
-        [DllImport("kernel32.dll", EntryPoint = "SetEnvironmentVariableW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool Set(string name, string value);
-    }
-}
-'@
-                }
-                if (-not [CodexRust.NativeEnvironment]::Set($name, "")) {
-                    throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
-                }
+                Set-CodexRustEmptyProcessEnvironmentVariable -Name $name
             }
             else {
                 [Environment]::SetEnvironmentVariable($name, $value, "Process")
@@ -91,7 +101,7 @@ function Set-CodexRustDirectCompilerEnvironment {
         }
         if ($null -eq $value -or [IO.Path]::GetFileNameWithoutExtension($value) -ieq "sccache") {
             # An empty override also disables Cargo's configured wrapper.
-            Set-Item -Path "Env:$name" -Value ""
+            Set-CodexRustEmptyProcessEnvironmentVariable -Name $name
         }
     }
 }

@@ -719,14 +719,6 @@ def _cargo_lock_file_is_busy(lock_path: Path) -> bool:
             handle.close()
 
 
-def locked_lane_names(lane_dirs: Sequence[Path]) -> set[str]:
-    return {
-        path.name
-        for path in lane_dirs
-        if cargo_lock_is_busy(path) or lane_active_lock_is_held(path)
-    }
-
-
 def lane_active_lock_is_held(lane_dir: Path, *, distinguish_denial: bool = False) -> bool:
     try:
         if (lane_dir / ".lane-cleanup-unconfirmed").exists():
@@ -5707,10 +5699,6 @@ def warm_lane_base(name: str) -> str:
     return name
 
 
-def warm_lane_base_map(names: set[str]) -> dict[str, str]:
-    return {name: warm_lane_base(name) for name in names}
-
-
 def warm_lane_rank(name: str) -> int:
     if match := LANE_SUFFIX_RE.match(name):
         try:
@@ -5758,19 +5746,6 @@ def protected_warm_lanes(
         )
         protected.update(str(path) for path in ranked[:keep_warm_per_base])
     return protected
-
-
-def protected_warm_lane_names(
-    lane_dirs: Sequence[Path],
-    *,
-    keep_warm_per_base: int,
-    lane_mtime: Callable[[Path], float] | None = None,
-) -> set[str]:
-    return {
-        Path(path).name for path in protected_warm_lanes(
-            lane_dirs, keep_warm_per_base=keep_warm_per_base, lane_mtime=lane_mtime,
-        )
-    }
 
 
 def prunable_lane_dirs(

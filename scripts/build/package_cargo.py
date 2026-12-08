@@ -33,10 +33,6 @@ from scripts.codex_package.targets import TargetSpec
 
 CODEX_RS_ROOT = REPO_ROOT / "codex-rs"
 DEFAULT_RUST_MIN_STACK = "8388608"
-# One shared local default with scripts/build/just-shell.py and common-rust-env.ps1;
-# override everywhere with CODEX_SCCACHE_CACHE_SIZE.
-SCCACHE_CACHE_SIZE_ENV_VAR = shared_rust_tool_env.SCCACHE_CACHE_SIZE_ENV_VAR
-DEFAULT_SCCACHE_CACHE_SIZE = shared_rust_tool_env.DEFAULT_SCCACHE_CACHE_SIZE
 PACKAGE_TARGET_DIR_ENV = "CODEX_PACKAGE_TARGET_DIR"
 RIPGREP_PROFILE = "release-lto"
 SOURCE_BUILD_STAMP = "codex-package-source-builds.json"
@@ -893,15 +889,6 @@ def reject_rustflags_overrides(env: dict[str, str]) -> None:
                 "add flags with CARGO_TARGET_<TRIPLE>_RUSTFLAGS, which Cargo joins "
                 "with them."
             )
-
-
-def set_sccache_env(env: dict[str, str]) -> None:
-    env["SCCACHE_BASEDIRS"] = str(REPO_ROOT.resolve())
-    env["SCCACHE_CACHE_SIZE"] = shared_rust_tool_env.sccache_cache_size(env)
-
-
-def is_sccache_wrapper(value: str) -> bool:
-    return shared_rust_tool_env.is_sccache_wrapper(value)
 
 
 def cargo_target_linker_env_name(target: str) -> str:

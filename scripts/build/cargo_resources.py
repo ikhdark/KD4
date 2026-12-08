@@ -1118,6 +1118,11 @@ class BuildLease:
         self.waiter_job_limit = None
         self.retry_blockers = ()
         self.cpu_reading = None
+        # The first admission pass measures host CPU use over a short interval.
+        # Start it here, before the caller takes any lane lock.
+        self.cpu_read_at = time.perf_counter()
+        with contextlib.suppress(OSError):
+            self._idle_processors(self.api.snapshot())
 
     def _idle_processors(self, memory):
         """Idle logical processors since this lease's previous memory snapshot."""
@@ -1132,10 +1137,8 @@ class BuildLease:
     def acquire(self, *, wait=True, direct_request=None):
         if self.wait_started is None:
             self.wait_started = time.perf_counter()
-            # One short interval gives the first pass a host CPU reading.
-            with contextlib.suppress(OSError):
-                self._idle_processors(self.api.snapshot())
-            time.sleep(0.1)
+            # Wait only for what is left of the interval started in __init__.
+            time.sleep(max(0.0, 0.1 - (self.wait_started - self.cpu_read_at)))
         started = self.wait_started
         reasons = self.wait_reasons
         # KDA's existing explicit opt-out only applies to its direct adapter;

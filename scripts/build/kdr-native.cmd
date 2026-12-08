@@ -67,7 +67,7 @@ if exist "%KDR_LINK_DIAGNOSTICS_SOURCE%" set "KDR_LINK_DIAGNOSTICS_CFG=--cfg kdr
 set "KDR_PROMPT_SOURCE=%KDR_ROOT%\scripts\runtime\prompt_source.rs"
 set "KDR_PROMPT_SOURCE_CFG="
 if exist "%KDR_PROMPT_SOURCE%" set "KDR_PROMPT_SOURCE_CFG=--cfg kdr_prompt_source"
-"%KDR_RUSTC%" %KDR_PROMPT_SOURCE_CFG% %KDR_LINK_DIAGNOSTICS_CFG% %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
+"%KDR_RUSTC%" %KDR_PROMPT_SOURCE_CFG% %KDR_LINK_DIAGNOSTICS_CFG% %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 -C link-arg=/DEBUG:NONE --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
 if errorlevel 1 goto compile_failed
 move /y "%KDR_PENDING%" "%KDR_BOOT%" >nul 2>&1
 if not exist "%KDR_PENDING%" goto published_success
@@ -76,16 +76,16 @@ rem successor without touching the running image or running the build twice.
 "%KDR_PENDING%" "%KDR_ROOT%" %*
 set "KDR_RESULT=%ERRORLEVEL%"
 del "%KDR_PENDING%"
-rmdir "%KDR_PENDING_DIR%" 2>nul
+rmdir /s /q "%KDR_PENDING_DIR%" 2>nul
 goto dispatch_done
 
 :published_success
-rmdir "%KDR_PENDING_DIR%" 2>nul
+rmdir /s /q "%KDR_PENDING_DIR%" 2>nul
 goto run_published
 
 :compile_failed
 if exist "%KDR_PENDING%" del "%KDR_PENDING%"
-rmdir "%KDR_PENDING_DIR%" 2>nul
+rmdir /s /q "%KDR_PENDING_DIR%" 2>nul
 exit /b 1
 
 :run_published

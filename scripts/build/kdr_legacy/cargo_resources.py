@@ -907,7 +907,10 @@ class BuildLease:
         self.waiter_path = None  # Named at the first coordinated pass; a pruned ticket keeps its place.
         self.waiter_cold = None  # The registered ticket's cold value; None while no ticket exists.
         self.waiter_cleanup_at = float("-inf")
-        self.cpu_reading = None
+        # The first admission pass measures host CPU use over a short interval.
+        # Start it here, before the caller's other preparation.
+        self.cpu_read_at = time.perf_counter()
+        self.cpu_reading = self._system_times()
 
     def _system_times(self):
         with contextlib.suppress(OSError):
@@ -925,9 +928,8 @@ class BuildLease:
     def acquire(self, *, wait=True):
         if self.wait_started is None:
             self.wait_started = time.perf_counter()
-            # One short interval gives the first pass a host CPU reading.
-            self.cpu_reading = self._system_times()
-            time.sleep(0.1)
+            # Wait only for what is left of the interval started in __init__.
+            time.sleep(max(0.0, 0.1 - (self.wait_started - self.cpu_read_at)))
         started = self.wait_started
         reasons = self.wait_reasons
         while True:
