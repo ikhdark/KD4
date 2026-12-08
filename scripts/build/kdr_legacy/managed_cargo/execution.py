@@ -88,6 +88,7 @@ from .paths import (
     cargo_lanes_root,
     CargoLanesRootValidationError,
     default_cargo_lanes_root,
+    lane_seed_pending,
     REPO_ROOT,
     STORAGE_CHECKOUT,
     source_lane_name,
@@ -509,6 +510,10 @@ def run_in_cargo_lane(
                 "sourceUnchanged": None,
                 "captureMs": (time.perf_counter() - capture_started) * 1000,
             }
+            if lane_seed.NATIVE_RECOVERY_SOURCE.is_file():
+                timing_evidence["runnerSources"]["scripts/build/lane_seed_recovery.rs"] = _file_sha256(
+                    lane_seed.NATIVE_RECOVERY_SOURCE,
+                )
             record["timingEvidence"] = timing_evidence
         needs_fresh_receipt = rebuild or observe_units or capture_source_files or record_link_crates
         if source is not None and needs_fresh_receipt:
@@ -707,18 +712,30 @@ def run_in_cargo_lane(
         seed_enabled = skipped is None and not source.seed_gaps and lane_seeding_enabled()
         if skipped is None and source.seed_gaps:
             record["laneSeedingSkipped"] = list(dict.fromkeys(source.seed_gaps))
-        admission = None
         if inherited_lease is None:
             record["resources"] = {"schemaVersion": 1, "command": list(command), "status": "pending"}
             resource_lease = BuildLease(child_env, True, record["resources"])
-            def admission(path):
-                cold = not _is_warm_lane_dir(path) or _lane_cache_affinity(_read_lane_build_context(path), build_context) == 2
-                # An empty lane that will be seeded from a same-context template
-                # compiles like a warm one; reserve accordingly.
-                if cold and seed_enabled and not _is_warm_lane_dir(path):
-                    cold = lane_seed.latest_template(path.parent, seed_base, build_context) is None
-                resource_lease.cold = cold
-                return resource_lease.acquire(wait=False)
+
+        def admission(path):
+            # The reservation holds the lane's active lock but has not yet
+            # admitted resources. Recover even when new seeding is disabled
+            # or the invoking process already owns a resource grant.
+            if lane_seed_pending(path):
+                if skipped is not None:
+                    raise OSError(f"cannot recover a mirrored Cargo seed without its mirror: {path}")
+                state = _mirror_state_path(mirrors_root, path)
+                with lane_seed.seed_recovery(child_env, repo_root, path) as gate:
+                    gate("recover", path, state)
+                record["laneSeedRecovery"] = {"status": "cleared", "targetDir": str(path)}
+            if resource_lease is None:
+                return True
+            cold = not _is_warm_lane_dir(path) or _lane_cache_affinity(_read_lane_build_context(path), build_context) == 2
+            # An empty lane that will be seeded from a same-context template
+            # compiles like a warm one; reserve accordingly.
+            if cold and seed_enabled and not _is_warm_lane_dir(path):
+                cold = lane_seed.latest_template(path.parent, seed_base, build_context) is None
+            resource_lease.cold = cold
+            return resource_lease.acquire(wait=False)
         lane_wait_started = time.perf_counter()
         # Kept in the receipt even when the wait ends without a lane.
         record["laneReservation"] = {}
@@ -817,15 +834,23 @@ def run_in_cargo_lane(
                 state_path = _mirror_state_path(mirrors_root, target_dir)
                 build_root = state_path.with_suffix("")
                 if seed_enabled and not _is_warm_lane_dir(target_dir):
-                    seed_started = False
                     try:
                         with lane_seed.template_lease(target_dir.parent, seed_base, build_context) as template:
                             if template is not None:
-                                seed_started = True
-                                record["laneSeed"] = lane_seed.seed_lane(
-                                    template=template, lane=target_dir, mirror=build_root,
-                                    mirror_state_path=state_path,
-                                )
+                                with lane_seed.seed_recovery(child_env, repo_root, target_dir) as gate:
+                                    try:
+                                        record["laneSeed"] = lane_seed.seed_lane(
+                                            template=template, lane=target_dir, mirror=build_root,
+                                            mirror_state_path=state_path, gate=gate,
+                                        )
+                                    except BaseException as seed_error:
+                                        if lane_seed_pending(target_dir):
+                                            try:
+                                                gate("recover", target_dir, state_path)
+                                            except OSError as cleanup_error:
+                                                seed_error.add_note(f"Could not clear partial lane seed: {cleanup_error}")
+                                                raise seed_error from cleanup_error
+                                        raise
                                 print(
                                     f"Seeded lane {resolved_lane} from {template}: linked "
                                     f"{record['laneSeed']['linked']} / copied {record['laneSeed']['copied']} files, "
@@ -835,15 +860,8 @@ def run_in_cargo_lane(
                                 )
                     except BaseException as seed_error:
                         record["laneSeed"] = {"error": repr(seed_error)}
-                        if seed_started:
-                            try:
-                                # No Cargo process owns this partial seed;
-                                # settle it before releasing the lane.
-                                lane_seed.clear_partial_seed(target_dir, build_root, state_path)
-                            except OSError as cleanup_error:
-                                seed_error.add_note(f"Could not clear partial lane seed: {cleanup_error}")
-                                raise seed_error from cleanup_error
-                        if (isinstance(seed_error, OperationDeadlineExceeded)
+                        if (lane_seed_pending(target_dir)
+                                or isinstance(seed_error, OperationDeadlineExceeded)
                                 or not isinstance(seed_error, (OSError, ValueError))):
                             raise
                     cold_build = not _is_warm_lane_dir(target_dir) or _lane_cache_affinity(

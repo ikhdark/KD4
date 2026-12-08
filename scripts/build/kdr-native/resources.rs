@@ -1901,7 +1901,7 @@ struct Child {
 
 enum Launch {
     Cargo,
-    #[cfg(kdr_runtime_verification)]
+    #[cfg(any(kdr_runtime_verification, kdr_link_diagnostics))]
     KdrVerification,
     #[cfg(test)]
     Fixture { hidden_console: bool },
@@ -1965,7 +1965,7 @@ impl Child {
     ) -> io::Result<Self> {
         let (priority_class, hidden_test_console) = match launch {
             Launch::Cargo => (BELOW_NORMAL_PRIORITY_CLASS, false),
-            #[cfg(kdr_runtime_verification)]
+            #[cfg(any(kdr_runtime_verification, kdr_link_diagnostics))]
             Launch::KdrVerification => (0, false),
             #[cfg(test)]
             Launch::Fixture { hidden_console } => (0, hidden_console),

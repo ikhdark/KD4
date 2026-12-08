@@ -2,6 +2,7 @@ pub mod auth;
 pub mod auth_env_telemetry;
 pub mod token_data;
 
+mod auth_body;
 mod callback_params;
 mod device_code_auth;
 mod outbound_proxy;

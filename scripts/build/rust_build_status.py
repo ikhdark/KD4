@@ -1418,30 +1418,132 @@ def _lane_prune_generation(path: Path) -> tuple[int, ...] | None:
     )
 
 
-def _detach_expendable_lane_cache(path: Path, trash: Path) -> bool:
-    """Keep legacy published evidence paths continuously reachable.
+_CARGO_PROFILE_CACHE_DIRS = frozenset({".fingerprint", "build", "deps", "examples", "incremental"})
 
-    Called under lane coordination after the final activity/generation checks.
-    Only immediate children move here; recursive deletion stays outside the lock.
-    Stable lock inodes remain at the original lane path for future waiters.
-    """
-    if not (path / "test-runner-logs").exists():
-        path.replace(trash)
-        return True
-    keep = {
-        "test-runner-logs",
-        ".lane-active.lock",
-        ".rust-test-runner.lock",
-        ".lane-cleanup-unconfirmed",
-        LANE_LAST_USED_STAMP,
-    }
-    children = [child for child in path.iterdir() if child.name not in keep]
-    if not children:
+
+def _has_cargo_layout_lock(path: Path) -> bool:
+    return any(_lane_path_observation(path / name) is not None for name in CARGO_LOCK_NAMES)
+
+
+def _prunable_cargo_profiles(
+    path: Path, *, include_unlocked_artifacts: bool = False,
+) -> Iterator[Path]:
+    def is_profile(directory: Path) -> bool:
+        return _has_cargo_layout_lock(directory) or (
+            include_unlocked_artifacts and is_cargo_artifact_dir(directory)
+        )
+
+    for child in path.iterdir():
+        if (child.name.casefold() == "test-runner-logs" or is_indirect_directory(child)
+                or not child.is_dir()):
+            continue
+        if is_profile(child):
+            yield child
+            continue
+        for profile in child.iterdir():
+            if not is_indirect_directory(profile) and profile.is_dir() and is_profile(profile):
+                yield profile
+
+
+@contextmanager
+def _hold_cargo_layout_locks(path: Path) -> Iterator[bool]:
+    """Claim Cargo's existing or absent lock slots without replacing them."""
+    import msvcrt
+
+    with ExitStack() as stack:
+        slots = []
+        try:
+            for name in CARGO_LOCK_NAMES:
+                slot = path / name
+                before = _lane_path_observation(slot)
+                if before is not None and (
+                    _observation_is_indirect(before) or not stat.S_ISREG(before.st_mode)
+                ):
+                    raise OSError(f"indirect or non-file Cargo lock: {slot}")
+                handle = stack.enter_context(slot.open("a+b"))
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                slots.append((slot, handle))
+            for slot, handle in slots:
+                after = slot.lstat()
+                if (_observation_is_indirect(after) or not stat.S_ISREG(after.st_mode)
+                        or not os.path.samestat(after, os.fstat(handle.fileno()))):
+                    raise OSError(f"Cargo lock slot changed: {slot}")
+        except OSError:
+            yield False
+        else:
+            yield True
+
+
+def _profile_cache_entries(profile: Path) -> Iterator[Path]:
+    for entry in profile.iterdir():
+        info = entry.lstat()
+        if _observation_is_indirect(info):
+            continue
+        if (stat.S_ISDIR(info.st_mode) and entry.name in _CARGO_PROFILE_CACHE_DIRS
+                and not _has_cargo_layout_lock(entry)) or (
+            stat.S_ISREG(info.st_mode) and not entry.name.startswith(".")
+        ):
+            yield entry
+
+
+def _has_prunable_cargo_cache(path: Path) -> bool:
+    try:
+        return any(
+            next(_profile_cache_entries(profile), None) is not None
+            for profile in _prunable_cargo_profiles(path, include_unlocked_artifacts=True)
+        )
+    except OSError:
         return False
-    trash.mkdir()
-    for child in children:
-        child.replace(trash / child.name)
-    return True
+
+
+def _reclaimable_cargo_cache_size(path: Path) -> tuple[int, int]:
+    # A retained lane/profile skeleton and unrelated evidence are not savings.
+    size, errors = 0, 0
+    try:
+        pending = [
+            entry for profile in _prunable_cargo_profiles(path, include_unlocked_artifacts=True)
+            for entry in _profile_cache_entries(profile)
+        ]
+    except OSError:
+        return 0, 1
+    while pending:
+        entry = pending.pop()
+        try:
+            info = entry.lstat()
+            if _observation_is_indirect(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(entry.iterdir())
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                size += info.st_size
+        except OSError:
+            errors += 1
+    return size, errors
+
+
+def _detach_expendable_lane_cache(path: Path, trash: Path) -> bool:
+    """Detach Cargo-owned cache entries while keeping every lock slot stable."""
+    detached = False
+    # The managed lane coordinator does not serialize raw Cargo. Hold its
+    # actual profile and root locks (including absent slots) across each move.
+    with _hold_cargo_layout_locks(path) as root_held:
+        if not root_held:
+            return False
+        for profile in _prunable_cargo_profiles(path, include_unlocked_artifacts=True):
+            if next(_profile_cache_entries(profile), None) is None:
+                continue
+            with _hold_cargo_layout_locks(profile) as held:
+                if not held:
+                    continue
+                for entry in _profile_cache_entries(profile):
+                    if not detached:
+                        trash.mkdir(exist_ok=False)
+                    destination = trash / entry.relative_to(path)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    entry.replace(destination)
+                    detached = True
+    return detached
 
 
 def _lane_reservation_candidates(
@@ -5712,6 +5814,7 @@ def prunable_lane_dirs(
             keep_warm_per_base=keep_warm_per_base,
             lane_mtime=snapshot.lane_mtime,
         )
+    lane_dirs = [path for path in lane_dirs if _has_prunable_cargo_cache(path)]
     now = time.time() if now_timestamp is None else now_timestamp
     prunable: set[Path] = set()
     size_candidates: list[Path] = []
@@ -5769,9 +5872,10 @@ def prunable_lane_dirs(
         projected_total_bytes = sum(
             size_bytes for size_bytes, _errors in lane_sizes.values()
         )
-        projected_total_bytes -= sum(
-            lane_sizes[path][0] for path in prunable if path in lane_sizes
+        reclaimable = directory_sizes_bytes(
+            lane_dirs, size_workers=size_workers, size_func=_reclaimable_cargo_cache_size,
         )
+        projected_total_bytes -= sum(reclaimable[path][0] for path in prunable)
         if projected_total_bytes > effective_max_total_lane_bytes:
             lru_candidates = sorted(
                 (path for path in lane_dirs if path not in prunable),
@@ -5783,7 +5887,7 @@ def prunable_lane_dirs(
             )
             for path in lru_candidates:
                 prunable.add(path)
-                projected_total_bytes -= lane_sizes[path][0]
+                projected_total_bytes -= reclaimable[path][0]
                 if projected_total_bytes <= effective_max_total_lane_bytes:
                     break
 
@@ -5801,6 +5905,8 @@ def _inspect_deferred_trash(path: Path) -> tuple[tuple[int, int] | None, str | N
             return None, "active-or-uninspectable-lock"
         if _lane_path_observation(path / "test-runner-logs") is not None:
             return None, "retained-validation-evidence"
+        if _has_cargo_layout_lock(path) or next(_prunable_cargo_profiles(path), None) is not None:
+            return None, "retained-cargo-lock-inode"
         return (info.st_dev, info.st_ino), None
     except OSError:
         return None, "uninspectable"
@@ -5905,8 +6011,8 @@ def prune_stale_lanes(
                         raise FileExistsError(trash_path)
                     if not _detach_expendable_lane_cache(path, trash_path):
                         continue
-                # A new reservation may now recreate `path`; delete only the
-                # uniquely renamed tree after releasing the coordination lock.
+                # The live lane and its lock slots remain usable. Delete only
+                # detached caches after releasing the coordination lock.
                 remove_tree_allow_readonly(trash_path)
             except OSError as exc:
                 if (
@@ -5937,6 +6043,8 @@ def prune_stale_lanes(
             print(f"warning: retained validation evidence in {entry['path']}", file=sys.stderr)
             if not dry_run:
                 failures.append(Path(entry["path"]))
+        elif entry["reason"] == "retained-cargo-lock-inode":
+            print(f"warning: retained prior Cargo lock path in {entry['path']}", file=sys.stderr)
     for trash_path, identity in deferred.items():
         if not dry_run:
             try:

@@ -148,7 +148,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("criterion_id".into(), JsonSchema::string(None)),
     ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_id".into()]), Some(false.into()));
     let inventory = JsonSchema {
-        description: Some("Register exact required IDs from an established inventory or record evidence-backed dispositions for individual IDs. Blocks and unverified dispositions remain unresolved; checklist edits and resolve cannot close inventory IDs.".into()),
+        description: Some("Register exact required IDs from an established inventory or record evidence-backed dispositions for individual IDs. Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. A no_defect result requires actual completed examination of that in-scope item.".into()),
         any_of: Some(vec![
             required_value("required", nonempty_array()),
             required_value("dispositions", nonempty_array()),
@@ -209,7 +209,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 "Evidence-backed annotations for at most 128 retained graph nodes. These explicit assessments are not inferred savings or authority to complete work; they do not supply missing causal edges, clocks or descendant coverage.".into()), 128)),
         ]), None, Some(false.into()))),
         ("plan".into(), JsonSchema::array(item,
-            Some("Replace the checklist. Use distinct step text and mark at most one row in_progress. Rows may be renamed or removed, but unfinished requirements must be retained via continues or retired with accepted user authorization.".into())).allow_null()),
+            Some("Replace the checklist. Use distinct step text and mark at most one row in_progress. Rows may be renamed or removed, but unfinished original obligations must be retained via continues or retired only by a structured, target-bound request_user_input choice. A narrower implementation or verification subset is not a smaller authorized scope.".into())).allow_null()),
         ("set".into(), updates.allow_null()),
         ("pin".into(), pins),
         ("inventory".into(), inventory.allow_null()),
@@ -228,17 +228,17 @@ pub fn create_update_plan_tool() -> ToolSpec {
             ("step_id".into(), JsonSchema::string(None)),
             ("reason".into(), JsonSchema::string(None)),
         ]), Some(vec!["step_id".into(), "reason".into()]), Some(false.into())),
-            Some("User-authorized retirement of unfinished removed step/orphan IDs; requires plan (not pin/set) and an authentic input citation.".into()))),
+            Some("Retire unfinished removed step IDs or exact unresolved orphan/inventory obligation IDs. Requires the exact current expected_revision, a plan replacement without resolve, and the latest structured approval for exactly these IDs from request_user_input scope_reduction. Model prose and old receipts cannot authorize retirement.".into()))),
         ("scope_change_instructions".into(), JsonSchema {
-            description: Some("With plan, map superseded IDs to exact accepted user text authorizing the scope change; explanation alone is not authorization.".into()),
+            description: Some("Historical compatibility field. Do not supply: free-form text, even authentic user-message text, cannot authorize retirement. Use request_user_input scope_reduction instead.".into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(JsonSchema::string(None).into()))
         }),
         ("scope_change_refs".into(), JsonSchema {
-            description: Some("With plan, map superseded IDs to authentic input_id/sha256 references returned on reconciliation, instead of exact text.".into()),
+            description: Some("Map every exact superseded ID to the same scope_reduction_approval input_id/sha256 returned by request_user_input. It applies only to the displayed revision and complete target set. A generic input-provenance reference is not approval.".into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(reference.clone().into()))
         }),
         ("scope_change_reviewed_revision".into(), JsonSchema::string(Some(
-            "When citing earlier input, reconcile all later user instructions and supply the input revision returned on reconciliation.".into())).allow_null()),
+            "For a pin citing earlier accepted input, reconcile later user instructions and supply the input revision returned on reconciliation. This cannot refresh stale scope-reduction approval.".into())).allow_null()),
         ("resolve".into(), JsonSchema::array(JsonSchema::string(None), Some(
             "Explicitly complete original or pinned requirement IDs; every mapped descendant must be completed. Resolve against stored rows without retransmitting them by supplying a nonempty resolve array and the exact current expected_revision. Not validation receipts; summary/checklist rewrites alone never complete pins.".into()))),
     ]);
@@ -251,7 +251,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 ("obligation_ids".into(), JsonSchema {
                     min_items: Some(1),
                     ..JsonSchema::array(JsonSchema::string(None), Some(
-                        "Exact still-unresolved requirement IDs. Complete independently ready work first; the report never resolves these IDs.".into()))
+                        "Exact still-unresolved requirement IDs. Complete independently ready work first. An admitted report asks the user for the missing prerequisite on an interactive turn; it never resolves these IDs.".into()))
                 }),
                 ("receipt_call_id".into(), JsonSchema::string(Some(
                     "The receipt_call_id from a current native read_file NotFound in the primary environment.".into()))),
@@ -324,7 +324,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 "no_progress":{"type":"boolean"},
                 "completion_authority":{"const":"checklist_only"},
                 "lineage_complete":{"const":false,"description":"Display results omit durable requirement lineage and are not complete replay snapshots."},
-                "remaining_requirements":{"type":"object","description":"Unfinished requirement text not already carried by display rows or pinned_requirements, keyed by requirement ID; continues/superseded require returned step_ids or unresolved orphan IDs, not mapped requirement IDs.","additionalProperties":{"type":"string"}},
+                "remaining_requirements":{"type":"object","description":"Unfinished requirement text not already carried by display rows or pinned_requirements, keyed by requirement ID; continues/superseded require returned step_ids or unresolved orphan IDs, not mapped requirement IDs. For inventory scope reduction, use the exact inventory:-qualified obligation ID from the obligation summary.","additionalProperties":{"type":"string"}},
                 "pinned_requirements":{"type":"object","additionalProperties":{
                     "type":"object","properties":{
                         "text":{"type":"string"},

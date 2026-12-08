@@ -1574,10 +1574,11 @@ impl ResponseItem {
     }
 }
 
-pub const BASE_INSTRUCTIONS_DEFAULT: &str = include_str!("prompts/base_instructions/default.md");
+pub const BASE_INSTRUCTIONS_DEFAULT: &str = crate::compiled_base_policy!();
 pub use crate::default_instructions::default_base_instructions;
 pub use crate::default_instructions::default_base_instructions_shared;
 pub use crate::default_instructions::default_base_policy_shared;
+pub use crate::default_instructions::embedded_base_policy_if_not_overridden;
 
 /// Base instructions for the model in a thread. Corresponds to the `instructions` field in the ResponsesAPI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]

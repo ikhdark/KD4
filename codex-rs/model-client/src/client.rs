@@ -6268,30 +6268,31 @@ impl ModelClientSession {
                         }
                     }) as codex_http_client::TransportIntervalObserver
                 });
-            let connection_future = self
-                .websocket_connection(WebsocketConnectParams {
-                    session_telemetry,
-                    routing_hint: build_routing_hint_header(
-                        client_setup
-                            .auth
-                            .as_ref()
-                            .filter(|_| self.client.state.provider.info().is_openai()),
-                        &client_setup.api_provider,
-                        &request.model,
-                        request.service_tier.as_deref(),
-                    ),
-                    transport_session_id: client_setup
-                        .transport_session_id(&request.model, responses_metadata),
-                    api_provider: client_setup.api_provider.clone(),
-                    api_auth: Arc::clone(&client_setup.api_auth),
-                    include_attestation: client_setup.include_attestation,
-                    responses_metadata,
-                    auth_context: request_auth_context.clone(),
-                    request_route_telemetry: RequestRouteTelemetry::for_endpoint(
-                        RESPONSES_ENDPOINT,
-                    ),
-                    preconnect: false,
-                });
+            // The connector's future is large in Windows debug builds. Keep
+            // it off the stack before the timing scopes wrap it by value.
+            let connection_future = Box::pin(self.websocket_connection(WebsocketConnectParams {
+                session_telemetry,
+                routing_hint: build_routing_hint_header(
+                    client_setup
+                        .auth
+                        .as_ref()
+                        .filter(|_| self.client.state.provider.info().is_openai()),
+                    &client_setup.api_provider,
+                    &request.model,
+                    request.service_tier.as_deref(),
+                ),
+                transport_session_id: client_setup
+                    .transport_session_id(&request.model, responses_metadata),
+                api_provider: client_setup.api_provider.clone(),
+                api_auth: Arc::clone(&client_setup.api_auth),
+                include_attestation: client_setup.include_attestation,
+                responses_metadata,
+                auth_context: request_auth_context.clone(),
+                request_route_telemetry: RequestRouteTelemetry::for_endpoint(
+                    RESPONSES_ENDPOINT,
+                ),
+                preconnect: false,
+            }));
             let connection_result = if let Some(observer) = dial_observer {
                 codex_http_client::capture_transport_timing_observed(
                     connection_future,
@@ -8035,19 +8036,7 @@ fn is_recoverable_authentication_failure(transport: &TransportError) -> bool {
     else {
         return false;
     };
-    if *status == StatusCode::UNAUTHORIZED {
-        return true;
-    }
-    if *status != StatusCode::BAD_REQUEST {
-        return false;
-    }
-    let has_auth_error_header = headers
-        .as_ref()
-        .is_some_and(|headers| headers.contains_key("x-openai-authorization-error"));
-    has_auth_error_header
-        || body
-            .as_deref()
-            .is_some_and(|body| body.contains("Missing bearer or basic authentication in header"))
+    codex_api::is_http_authentication_failure(*status, headers.as_ref(), body.as_deref())
 }
 
 async fn handle_unauthorized(

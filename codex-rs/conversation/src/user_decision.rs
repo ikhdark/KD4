@@ -24,6 +24,9 @@ pub struct AcceptedUserDecision {
     pub call_id: String,
     pub questions: Vec<RequestUserInputQuestion>,
     pub answers: BTreeMap<String, Vec<String>>,
+    /// Older accepted snapshots contain text only, never native selection proof.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selected_option_indexes: BTreeMap<String, u32>,
 }
 
 impl AcceptedUserDecision {
@@ -56,6 +59,9 @@ impl AcceptedUserDecision {
             questions: args.questions.clone(),
             answers: response.answers.iter()
                 .map(|(id, answer)| (id.clone(), answer.answers.clone())).collect(),
+            selected_option_indexes: response.answers.iter()
+                .filter_map(|(id, answer)| answer.selected_option_index.map(|index| (id.clone(), index)))
+                .collect(),
         };
         let body = serde_json::to_string(&decision).map_err(|error| error.to_string())?;
         let mut item = ResponseItem::Message {
@@ -89,7 +95,8 @@ impl AcceptedUserDecision {
             && decision.questions.len() <= 3
             && decision.questions.iter().all(|question| !question.is_secret)
             && decision.answers.keys().all(|id|
-                decision.questions.iter().any(|question| &question.id == id)))
+                decision.questions.iter().any(|question| &question.id == id))
+            && decision.selected_option_indexes.keys().all(|id| decision.answers.contains_key(id)))
             .then_some(decision)
     }
 

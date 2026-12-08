@@ -866,6 +866,7 @@ impl McpConnectionManager {
             diagnostics,
         } = startup_origin.into();
         let startup_attempt_id = new_mcp_startup_attempt_id();
+        let explicit_refresh = refresh_id.is_some();
         let mut terminal_observations = Vec::new();
         let static_chatgpt_auth_provider = auth
             .filter(|auth| auth.uses_codex_backend())
@@ -956,10 +957,11 @@ impl McpConnectionManager {
                     invalidation: AtomicU64::new(0),
                 })
             });
-            let _ = emit_update(
+            emit_update(
                 startup_submit_id.as_str(),
                 &tx_event,
                 diagnostics.as_ref(),
+                explicit_refresh,
                 McpStartupUpdateEvent {
                     server: server_name.clone(),
                     startup_attempt_id: Some(startup_attempt_id.clone()),
@@ -1135,7 +1137,8 @@ impl McpConnectionManager {
                 // update still waits for the initial terminal update to be offered.
                 tokio::join!(
                     async {
-                        let _ = crate::event_queue::send_event(&tx_event, event).await;
+                        crate::event_queue::send_startup_event(&tx_event, event, explicit_refresh)
+                            .await;
                         drop(initial_live_update);
                     },
                     async {
@@ -1187,7 +1190,7 @@ impl McpConnectionManager {
             drop(startup_diagnostics_complete);
             // Preserve update-before-summary order on the live event stream.
             let _ = join_set.join_all().await;
-            let _ = crate::event_queue::send_event(&tx_event, event).await;
+            crate::event_queue::send_startup_event(&tx_event, event, explicit_refresh).await;
         });
         manager
     }
@@ -2755,14 +2758,15 @@ async fn emit_update(
     submit_id: &str,
     tx_event: &Sender<Event>,
     diagnostics: Option<&McpDiagnostics>,
+    explicit_refresh: bool,
     update: McpStartupUpdateEvent,
-) -> Result<(), crate::event_queue::SendEventError> {
+) {
     let event = Event {
         id: submit_id.to_owned(),
         msg: EventMsg::McpStartupUpdate(update),
     };
     record_mcp_diagnostic(diagnostics, &event, None, SystemTime::now()).await;
-    crate::event_queue::send_event(tx_event, event).await
+    crate::event_queue::send_startup_event(tx_event, event, explicit_refresh).await;
 }
 
 pub(crate) async fn record_mcp_diagnostic(

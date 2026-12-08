@@ -123,11 +123,17 @@ impl LocalAgentTaskStore {
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
                AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
                AND a.state = ?
+               AND NOT EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
+                               AND newer.ordinal > a.ordinal)
+               AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
+                               AND g.status NOT IN (?, ?))
              ORDER BY f.message_id LIMIT 64",
         )
         .bind(root_session_id)
         .bind(sender_thread_id)
         .bind(encode(&AttemptState::Completed)?)
+        .bind(encode(&GateStatus::Passed)?)
+        .bind(encode(&GateStatus::Waived)?)
         .fetch_all(&mut *tx)
         .await?;
         let mut results = Vec::with_capacity(rows.len());
@@ -146,23 +152,23 @@ impl LocalAgentTaskStore {
                         ));
                     }
                     let receipt = load_receipt_tx(&mut tx, &attempt).await?;
-                    let required = assignment.effective_criteria(attempt.amendment.as_ref());
-                    let seal = receipt
-                        .filter(|(receipt, _)| {
-                            assignment.admission_origin == AssignmentAdmissionOrigin::Typed
-                                && attempt.state == AttemptState::Completed
-                                && receipt.status == AgentStatusClaim::Completed
-                                && receipt.blockers.is_empty()
-                                && !required.is_empty()
-                                && receipt.criterion_results.len() == required.len()
-                                && required.iter().all(|criterion| {
-                                    receipt.criterion_results.iter().any(|result| {
-                                        result.criterion_id == criterion.id
-                                            && result.status == CriterionStatus::Passed
-                                    })
-                                })
-                        })
-                        .map(|(receipt, _)| (assignment.role, receipt.criterion_results.len()));
+                    let mut seal = None;
+                    if let Some((receipt, _)) = receipt
+                        && assignment.admission_origin == AssignmentAdmissionOrigin::Typed
+                        && receipt.completes_current_contract(&assignment, &attempt)
+                    {
+                        let assessed = source_inspection::assess_tx(
+                            &mut tx, &assignment, &attempt, &receipt.criterion_results,
+                            &receipt.validation_call_ids, false,
+                        ).await?;
+                        let admitted = load_dependency_admissions_tx(&mut tx, assignment_id).await?;
+                        if assessed.iter().all(|criterion| criterion.satisfied)
+                            && dependency_authority_blockers_tx(&mut tx, &assignment, &admitted)
+                                .await?.is_empty()
+                        {
+                            seal = Some((assignment.role, receipt.criterion_results.len()));
+                        }
+                    }
                     *entry.insert(seal)
                 }
             };

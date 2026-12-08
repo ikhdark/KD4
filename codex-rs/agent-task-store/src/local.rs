@@ -163,7 +163,6 @@ fn record_coordination_timing(
     }
 }
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 
 
@@ -411,7 +410,7 @@ impl LocalAgentTaskStore {
         tokio::fs::create_dir_all(&coordination_root).await?;
         let database_path = coordination_root.join(DATABASE_FILENAME);
         let options = SqliteConnectOptions::new()
-            .filename(database_path)
+            .filename(&database_path)
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -427,18 +426,10 @@ impl LocalAgentTaskStore {
             Ok(error) => StoreError::Sql(error),
             Err(error) => StoreError::CorruptData(format!("connect task database: {error:#}")),
         })?;
-        let pool_ref = &pool;
-        if let Err(error) =
-            codex_state::migrate_tolerating_concurrent_initializers(pool_ref, || async move {
-                MIGRATOR.run(pool_ref).await.map_err(Into::into)
-            })
-            .await
+        if let Err(error) = crate::migrations::run(&pool, &database_path, DATABASE_BUSY_TIMEOUT).await
         {
             pool.close().await;
-            return Err(match error.downcast::<sqlx::migrate::MigrateError>() {
-                Ok(error) => StoreError::Migration(error),
-                Err(error) => StoreError::CorruptData(format!("task migration: {error:#}")),
-            });
+            return Err(error);
         }
         upgrade_legacy_repository_bindings(&pool).await?;
         let wake_revision = Arc::new(watch::channel(0).0);
@@ -1081,16 +1072,21 @@ impl LocalAgentTaskStore {
         let dependency_blockers = dependency_authority_blockers_tx(
             &mut transaction, &assignment, &dependency_admissions,
         ).await?;
+        let applicable_receipt = receipt.as_ref().filter(|receipt| {
+            receipt.supports_current_contract(&assignment, &current_attempt)
+        });
         let (criterion_assessments, _) = source_inspection::assess_with_calls_tx(
             &mut transaction, &assignment, &current_attempt,
-            receipt.as_ref().map_or(&[], |receipt| receipt.criterion_results.as_slice()),
-            receipt.as_ref().map_or(&[], |receipt| receipt.validation_call_ids.as_slice()), false,
+            applicable_receipt.map_or(&[], |receipt| receipt.criterion_results.as_slice()),
+            applicable_receipt.map_or(&[], |receipt| receipt.validation_call_ids.as_slice()), false,
             &validation_calls,
         ).await?;
-        if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success())
-            && criterion_assessments.iter().any(|assessment| !assessment.satisfied)
-        {
-            next_required_action = Some("source-inspection evidence is no longer applicable; recover the criterion assessment before consuming this result".into());
+        if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success()) {
+            if applicable_receipt.is_none() {
+                next_required_action = Some("historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence".into());
+            } else if criterion_assessments.iter().any(|assessment| !assessment.satisfied) {
+                next_required_action = Some("source-inspection evidence is no longer applicable; recover the criterion assessment before consuming this result".into());
+            }
         }
         if !dependency_blockers.is_empty() {
             let dependency_action = "prerequisite authority is unavailable or changed; recover dependency_blockers before consuming this result or create a replacement assignment against current prerequisites";
@@ -1835,6 +1831,13 @@ LIMIT 1
             return Err(StoreError::InvalidTaskCapsule("capsule authority changed before completion".into()));
         }
         if draft.status == AgentStatusClaim::Completed {
+            if assignment.admission_origin == crate::AssignmentAdmissionOrigin::Typed
+                && !draft.blockers.is_empty()
+            {
+                return Err(StoreError::CriterionResultsInvalid(
+                    "completed typed receipts cannot carry unresolved blockers".into(),
+                ));
+            }
             let admissions = load_dependency_admissions_tx(&mut transaction, assignment.assignment_id).await?;
             let blockers = dependency_authority_blockers_tx(&mut transaction, &assignment, &admissions).await?;
             if !blockers.is_empty() {
@@ -1915,6 +1918,9 @@ LIMIT 1
             assignment_id: attempt.assignment_id,
             attempt_id,
             status: draft.status,
+            preserved_amendment_contract: (!host_legacy_outcome
+                && assignment.admission_origin == crate::AssignmentAdmissionOrigin::Typed
+                && attempt.amendment.is_some()).then_some(true),
             summary: draft.summary,
             criterion_results: draft.criterion_results,
             declared_changes: draft.declared_changes,
@@ -2023,7 +2029,7 @@ LIMIT 1
         }
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
-        amendment.validate_for_assignment(&assignment)?;
+        amendment.preserve_assignment_contract(&assignment)?;
         if host_legacy_followup
             && !matches!(
                 assignment.admission_origin,
@@ -2236,6 +2242,7 @@ LIMIT 1
             assignment_id,
             attempt_id: attempt.attempt_id,
             status: AgentStatusClaim::Abandoned,
+            preserved_amendment_contract: None,
             summary: reason,
             criterion_results,
             declared_changes: Vec::new(),
@@ -2936,6 +2943,7 @@ LIMIT 1
             assignment_id,
             attempt_id: attempt.attempt_id,
             status: AgentStatusClaim::Abandoned,
+            preserved_amendment_contract: None,
             summary: format!(
                 "assignment abandoned after {recovery_threshold_seconds} seconds without meaningful progress (recovery policy v{})",
                 crate::NONPRODUCTIVE_RECOVERY_POLICY_VERSION
@@ -5640,6 +5648,16 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
+        if dependency_assignment.admission_origin == crate::AssignmentAdmissionOrigin::Typed
+            && !receipt.completes_current_contract(&dependency_assignment, &dependency_attempt)
+        {
+            blockers.push(DependencyBlocker {
+                assignment_id: *dependency,
+                state: DependencyState::Blocked,
+                detail: "dependency receipt does not complete the preserved current contract".into(),
+            });
+            continue;
+        }
         let (assessments, observed) = source_inspection::assess_tx_with_freshness(
             transaction, &dependency_assignment, &dependency_attempt,
             &receipt.criterion_results, &receipt.validation_call_ids, false,
@@ -6963,6 +6981,16 @@ fn validate_criterion_results(
             "every criterion must appear exactly once".to_string(),
         ));
     }
+    if receipt.status == AgentStatusClaim::Abandoned
+        && receipt.criterion_results.iter().any(|result| {
+            result.status != CriterionStatus::NotRun || result.evidence_ref.is_some()
+                || result.evidence.is_some()
+        })
+    {
+        return Err(StoreError::CriterionResultsInvalid(
+            "abandoned receipts cannot claim criterion results or evidence".into(),
+        ));
+    }
     if receipt.status == AgentStatusClaim::Completed
         && receipt
             .criterion_results
@@ -6979,7 +7007,7 @@ fn validate_criterion_results(
 fn effective_criteria<'a>(
     assignment: &'a Assignment,
     amendment: Option<&'a AttemptAmendment>,
-) -> &'a [crate::AcceptanceCriterion] {
+) -> std::borrow::Cow<'a, [crate::AcceptanceCriterion]> {
     assignment.effective_criteria(amendment)
 }
 

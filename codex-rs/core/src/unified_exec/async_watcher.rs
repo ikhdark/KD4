@@ -572,6 +572,9 @@ pub(super) fn spawn_exit_watcher(
                     process.retain_native_validation_proof(proof);
                 }
             }
+            if terminal_result.is_ok() && tracked {
+                process.settle_cargo_reconciliation(&turn_ref, tty).await;
+            }
             let previous_completion = terminal_completion.send_replace(Some(terminal_result));
             debug_assert!(
                 previous_completion.is_none(),

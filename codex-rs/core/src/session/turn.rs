@@ -4,6 +4,7 @@ mod context_maintenance;
 mod generation_budget;
 mod ordered_tool_delivery;
 mod pending_plan;
+mod plan_blocker;
 mod prepared_prompt;
 mod request_scaffold;
 mod sampling_retry;
@@ -936,14 +937,9 @@ pub(crate) fn run_turn<'a>(
                     && finalized_mutation_revision.is_none()
                     && !authored_receipt_sealed()
             };
-            // A forced terminal generation still cannot publish a success
-            // candidate while ordinary gated work has unresolved owner debt.
-            // Sealed workers and an active completion hook retain authority.
-            let gate_budget_final = kd4_runtime
-                && budget_forced_terminal == Some(ForcedTerminalReason::GenerationBudget)
-                && !stop_hook_active
-                && finalized_mutation_revision.is_none()
-                && !authored_receipt_sealed();
+            // Answer repair, forced synthesis and completion hooks may
+            // format a result, but cannot settle open requirements.
+            let gate_plan_final = kd4_runtime && !authored_receipt_sealed();
             let ordinary_root = !matches!(&turn_context.session_source, SessionSource::SubAgent(_));
             let benchmark_kdr_work =
                 crate::tools::handlers::source_path_repair::benchmark_session_results().is_some();
@@ -970,8 +966,7 @@ pub(crate) fn run_turn<'a>(
             if declaration_required
                 || has_validation_receipts
                 || crate::tools::handlers::source_path_repair::completion::is_pending(&turn_context)
-                || ((allows_ordinary_final_reconciliation() || gate_budget_final)
-                    && turn_execution.unresolved_plan().is_some())
+                || (gate_plan_final && turn_execution.unresolved_plan().is_some())
                 || hold_pending_validation_answer
                 || hold_kdr_diagnostic_answer
             {
@@ -1010,7 +1005,18 @@ pub(crate) fn run_turn<'a>(
                     None => &base_instructions.text,
                 };
                 if generation_id.ordinal == 0 {
-                    super::workflow_checkpoint::audit_effective_policy_preflight(checkpoint_policy);
+                    if let Some(policy) = embedded_policy_source {
+                        // The compiled reference table is immutable across all
+                        // turns. Authored overrides may change between turns.
+                        static EMBEDDED_POLICY_AUDIT: std::sync::Once = std::sync::Once::new();
+                        EMBEDDED_POLICY_AUDIT.call_once(|| {
+                            super::workflow_checkpoint::audit_effective_policy_preflight(policy);
+                        });
+                    } else {
+                        super::workflow_checkpoint::audit_effective_policy_preflight(
+                            checkpoint_policy,
+                        );
+                    }
                 }
                 // The partial/unavailable turn-diff warning tells the model not to claim
                 // unchanged files; deliver it once, at this request boundary, not only to the UI.
@@ -1185,17 +1191,7 @@ pub(crate) fn run_turn<'a>(
                         // A worker's completed receipt closes its coverage row
                         // here, before this boundary reads the plan debt.
                         sess.settle_completed_delegations().await;
-                        // The model has answered, now or in a withheld answer this
-                        // request only did plan bookkeeping for. Pins the host
-                        // opened on a plan the model added nothing to close with
-                        // that answer.
-                        let answered = !model_needs_follow_up
-                            || (prior_held_final.is_some() && request_signals.only_plan_bookkeeping());
-                        if answered
-                            && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
-                        {
-                            sess.settle_answered_host_pins(step_context.user_intent_epoch).await;
-                        }
+                        // An authored answer does not settle host-anchored input.
                         sess.services.plan_store.execution_snapshot().await
                     };
                     if kd4_runtime && !authored_receipt_sealed()
@@ -1225,9 +1221,38 @@ pub(crate) fn run_turn<'a>(
                     // All owner outcomes have drained. Settle them even when a
                     // required sibling stops this generation; Drop can retain
                     // only settled failures and live validation questions.
-                    if let Some(required_tool_terminal) = required_tool_terminal {
+                    if let Some(mut required_tool_terminal) = required_tool_terminal {
                         let blocked = required_tool_terminal.cause == RequiredToolTerminalCause::Blocked;
-                        let obligation_assessment = (kd4_runtime && blocked
+                        if blocked
+                            && allows_ordinary_final_reconciliation()
+                            && turn_context.post_tool_stop_reason.get().is_none()
+                            && turn_execution.unresolved_plan().is_some()
+                            && logical_generation_budget.has_regular_generation_capacity()
+                        {
+                            match plan_blocker::handoff(
+                                &sess, &turn_context, step_context.user_intent_epoch,
+                                None, &cancellation_token,
+                            ).await? {
+                                plan_blocker::Handoff::Resume => {
+                                    held_final = None;
+                                    output_state.invalidate_for_repair();
+                                    turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                                    last_agent_message = None;
+                                    pending_generation_request = None;
+                                    pending_continuation_cause = Some(ContinuationCause::PendingInput);
+                                    can_drain_pending_input = true;
+                                    continue 'sampling_loop;
+                                }
+                                plan_blocker::Handoff::Stop(detail) => {
+                                    required_tool_terminal.message.push_str("\n");
+                                    required_tool_terminal.message.push_str(&detail);
+                                    sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+                                        message: required_tool_terminal.message.clone(),
+                                    })).await;
+                                }
+                            }
+                        }
+                        let obligation_assessment = (gate_plan_final
                             && turn_execution.unresolved_plan().is_some())
                             .then(|| turn_execution.obligation_stop_assessment(
                                 settled_state.mutation_revision, Some(&required_tool_terminal),
@@ -1244,7 +1269,7 @@ pub(crate) fn run_turn<'a>(
                             stop_cause: None,
                             last_agent_message: if obligation_assessment.is_some() { None } else { last_agent_message },
                             accepted_final_message: None,
-                            surfaced_result,
+                            surfaced_result: if obligation_assessment.is_some() { None } else { surfaced_result },
                             reconciled_final_epoch: None,
                             completion_assessment: obligation_assessment,
                             required_tool_terminal: Some(required_tool_terminal),
@@ -1326,7 +1351,25 @@ pub(crate) fn run_turn<'a>(
                         if cancellation_token.is_cancelled() {
                             return Err(CodexErr::TurnAborted);
                         }
-                        let terminal = blocked.terminal();
+                        let mut terminal = blocked.terminal();
+                        if logical_generation_budget.has_regular_generation_capacity() {
+                            match plan_blocker::handoff(
+                                &sess, &turn_context, step_context.user_intent_epoch,
+                                Some((blocked.plan_call_id(), blocked.question())), &cancellation_token,
+                            ).await? {
+                                plan_blocker::Handoff::Resume => {
+                                    held_final = None;
+                                    output_state.invalidate_for_repair();
+                                    turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                                    last_agent_message = None;
+                                    pending_generation_request = None;
+                                    pending_continuation_cause = Some(ContinuationCause::PendingInput);
+                                    can_drain_pending_input = true;
+                                    continue 'sampling_loop;
+                                }
+                                plan_blocker::Handoff::Stop(detail) => terminal.message = detail,
+                            }
+                        }
                         sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
                             message: terminal.message.clone(),
                         })).await;
@@ -1372,13 +1415,6 @@ pub(crate) fn run_turn<'a>(
                                 &mut generation_budget_error_reported,
                             )
                             .await;
-                            if gate_budget_final && turn_execution.unresolved_plan().is_some() {
-                                completion_assessment = Some(turn_execution.obligation_stop_assessment(
-                                    settled_state.mutation_revision, None,
-                                ));
-                                last_agent_message = None;
-                                break 'sampling_loop;
-                            }
                         }
                     }
                     let draft_reconciliation_eligible = ordinary_root
@@ -1761,21 +1797,24 @@ pub(crate) fn run_turn<'a>(
                         // Gate ordinary completion before answer-only repair or effectful hooks.
                         // Terminal budgets, user Stop, and sealed receipts keep their authority.
                         let ordinary_final_reconciliation = allows_ordinary_final_reconciliation();
-                        if !ordinary_final_reconciliation
-                            && turn_execution.plan_snapshot().is_some_and(|plan| {
-                                !plan.stale_validation_ids.is_empty()
-                            })
+                        if gate_plan_final && !ordinary_final_reconciliation
+                            && turn_execution.unresolved_plan().is_some()
                         {
-                            // A tool-free finalizer or schema repair may synthesize a
-                            // final, but cannot renew an invalidated native receipt.
-                            completion_assessment = Some(turn_execution.obligation_stop_assessment(
+                            // A forced/tool-free response is not a successful
+                            // handoff while the owner still records debt.
+                            output_state.invalidate_for_repair();
+                            turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                            let assessment = turn_execution.obligation_stop_assessment(
                                 settled_state.mutation_revision, None,
-                            ));
+                            );
+                            let message = plan_blocker::stop_message(
+                                "Completion was withheld at a terminal runtime boundary; the original requirements are still open.",
+                                &assessment,
+                            );
+                            completion_assessment = Some(assessment);
                             last_agent_message = None;
                             emit_status_affecting_turn_error(
-                                sess.as_ref(),
-                                turn_context.as_ref(),
-                                "Work stopped incomplete: retained native validation no longer matches the current inputs.",
+                                sess.as_ref(), turn_context.as_ref(), message,
                             ).await;
                             break 'sampling_loop;
                         }
@@ -1883,16 +1922,19 @@ pub(crate) fn run_turn<'a>(
                         if ordinary_final_reconciliation {
                             let user_intent_epoch = sess.input_queue.incorporated_user_intent_epoch();
                             let retry = match turn_execution.decide_obligation_stop(
+                                sess.as_ref(),
                                 turn_context.as_ref(),
                                 settled_state.mutation_revision,
                                 user_intent_epoch,
-                            ) {
+                            ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?? {
                                 ObligationStoppingDecision::Allow => None,
                                 ObligationStoppingDecision::Continue(mut text) => {
-                                    if ordinary_root
-                                        && tool_surface::request_user_input_eligible(turn_context.as_ref())
-                                    {
-                                        text.push_str(" This deferred answer has not been published. If a specific decision or action only the user can provide would advance authorized work, use request_user_input when available.");
+                                    if !turn_context.session_source.is_non_root_agent() {
+                                        text.push_str(" This deferred answer has not been published. Finish independent work first. If only the user can unblock the remaining work, state the obstacle, what you tried, what remains, and the exact decision or action needed. Declare the decision in declare_turn_scope. Do not ask for routine decisions or stop at an incomplete status report when a user decision would let work continue.");
+                                        if tool_surface::request_user_input_eligible(turn_context.as_ref()) {
+                                            text.push_str(" Call request_user_input next when the decision fits that tool. The blocker question waits for an answer; there is no automatic default.");
+                                        }
+                                        text.push_str(" Use handoff=message and ask directly when a native question is unavailable or explicit consent must be requested in chat.");
                                     }
                                     if let Some(plan) = turn_execution.unresolved_plan() {
                                         super::turn_execution::hold_exact_read_for_obligation(
@@ -1905,11 +1947,38 @@ pub(crate) fn run_turn<'a>(
                                     Some(text)
                                 }
                                 ObligationStoppingDecision::Suspend => {
-                                    completion_assessment = Some(turn_execution.obligation_stop_assessment(
+                                    // Exhausting the draft-reconciliation strategy does not
+                                    // invalidate a live, explicitly declared user decision.
+                                    let detail = if logical_generation_budget.has_regular_generation_capacity() {
+                                        match plan_blocker::handoff(
+                                            &sess, &turn_context, step_context.user_intent_epoch,
+                                            None, &cancellation_token,
+                                        ).await? {
+                                            plan_blocker::Handoff::Resume => {
+                                                held_final = None;
+                                                output_state.invalidate_for_repair();
+                                                turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                                                last_agent_message = None;
+                                                pending_generation_request = None;
+                                                pending_continuation_cause = Some(ContinuationCause::PendingInput);
+                                                can_drain_pending_input = true;
+                                                continue 'sampling_loop;
+                                            }
+                                            plan_blocker::Handoff::Stop(detail) => detail,
+                                        }
+                                    } else {
+                                        "The turn has no remaining generation capacity.".into()
+                                    };
+                                    let mut assessment = turn_execution.obligation_stop_assessment(
                                         settled_state.mutation_revision, None,
-                                    ));
+                                    );
+                                    let message = plan_blocker::stop_message(
+                                        &format!("The current recovery strategy stalled. {detail}"),
+                                        &assessment,
+                                    );
+                                    assessment.verification_gaps.push(detail);
+                                    completion_assessment = Some(assessment);
                                     defer_pending_input |= has_pending_input;
-                                    let message = "Work stopped incomplete: the plan still contains unresolved obligations after the bounded continuation opportunities.";
                                     last_agent_message = None;
                                     emit_status_affecting_turn_error(
                                         sess.as_ref(),
@@ -1967,7 +2036,7 @@ pub(crate) fn run_turn<'a>(
                                     None
                                 };
                                 if held_final.is_some() {
-                                    text.push_str("\nThe withheld answer is retained. If it is still exact, make only the plan update (no prose and no other tool call) and the runtime publishes it unchanged. If any part of it must change, continue normally.");
+                                    text.push_str("\nThe withheld answer is retained only to avoid redrafting an already verified result. Do not close a requirement to release it. Continue through the owning tools unless current evidence already proves every remaining obligation.");
                                 }
                                 sess.record_conversation_items(&turn_context, &[ResponseItem::Message {
                                     id: None,
@@ -1994,9 +2063,9 @@ pub(crate) fn run_turn<'a>(
                         }
                         // One bounded opportunity to collect an already launched validation
                         // through its owner. Capture loss and terminal failures do not earn a
-                        // new check, and the hook has not run yet. Only a still-unpublished
-                        // (deferred) answer is held; without generation capacity the authored
-                        // answer publishes as before and the assessment keeps the pending check.
+                        // new check, and the hook has not run yet. A pending check
+                        // tracked by this completion owner does not become optional at
+                        // the generation limit.
                         if ordinary_root
                             && allows_ordinary_final_reconciliation()
                             && !validation_stop_recovery_attempted
@@ -2033,6 +2102,19 @@ pub(crate) fn run_turn<'a>(
                             });
                             pending_continuation_cause = Some(ContinuationCause::StopHook);
                             continue 'sampling_loop;
+                        }
+                        if gate_plan_final && turn_execution.has_pending_validation_for_stop() {
+                            output_state.invalidate_for_repair();
+                            turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                            last_agent_message = None;
+                            completion_assessment = Some(turn_execution.obligation_stop_assessment(
+                                settled_state.mutation_revision, None,
+                            ));
+                            emit_status_affecting_turn_error(
+                                sess.as_ref(), turn_context.as_ref(),
+                                "Work remains incomplete: the existing validation launch has not delivered a terminal result. Resume it through its owner; do not relaunch it.",
+                            ).await;
+                            break 'sampling_loop;
                         }
                         // A delivery candidate has no publication authority until this
                         // completion attempt survives hooks and pending-input admission.
@@ -2595,7 +2677,8 @@ pub(crate) fn run_turn<'a>(
                         // A native picker dismissal has the same publish-time
                         // steering race as a carried delivery. The original input
                         // still owns its eligibility through the history append.
-                        if declaration_required || reused_final || released_held_final || has_validation_receipts
+                        if (gate_plan_final && turn_execution.plan_snapshot().is_some())
+                            || declaration_required || reused_final || released_held_final || has_validation_receipts
                             || turn_execution.plan_snapshot().is_some_and(|plan| {
                                 kd4_runtime && !authored_receipt_sealed()
                                     && !plan.validation_receipts.is_empty()
@@ -2852,7 +2935,13 @@ pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc
 }
 
 async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'static str>) {
-    let (source, embedded_policy_source) = if turn.model_info.uses_default_base_instructions {
+    let (source, embedded_policy_source) = if !turn.model_info.uses_default_base_instructions {
+        (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
+    } else if let Some((text, policy)) =
+        codex_protocol::models::embedded_base_policy_if_not_overridden()
+    {
+        (RequestPolicySource::Live(text), policy)
+    } else {
         match tokio::task::spawn_blocking(codex_protocol::models::default_base_policy_shared).await {
             Ok((text, policy)) => (RequestPolicySource::Live(text), policy),
             Err(error) => {
@@ -2860,8 +2949,6 @@ async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'
                 (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
             }
         }
-    } else {
-        (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
     };
     let allow_no_prose = no_prose_authorized(turn);
     let cache = turn.extension_data.get_or_init(RequestPolicyCache::default);

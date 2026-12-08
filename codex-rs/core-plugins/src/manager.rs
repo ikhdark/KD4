@@ -2752,6 +2752,7 @@ impl PluginsManager {
             // its owned transaction. Release source leases before config locking.
             drop(snapshot);
             drop(marketplace_snapshot);
+            pending_install.prepare_config_enable()?;
             let enabled_restore = set_user_plugin_enabled_blocking_with_restore(
                 codex_home.as_path(),
                 pending_install.result().plugin_id.as_key(),
@@ -2845,15 +2846,23 @@ impl PluginsManager {
         let uninstall_id = plugin_id.clone();
         // Keep rollback ownership with the config write even if the request ends.
         let retired = tokio::task::spawn_blocking(move || -> Result<_, PluginUninstallError> {
-            let pending_uninstall = store.begin_uninstall(&uninstall_id)?;
-            apply_user_plugin_config_edits_blocking(
+            let mut pending_uninstall = store.begin_uninstall(&uninstall_id)?;
+            pending_uninstall.prepare_config_clear(&uninstall_id)?;
+            let clear_result = apply_user_plugin_config_edits_blocking(
                 codex_home.as_path(),
                 vec![PluginConfigEdit::Clear {
                     plugin_key: uninstall_id.as_key(),
                 }],
-            )
-            .map_err(anyhow::Error::from)?;
-            let retired = pending_uninstall.commit_with_retired_root();
+            );
+            if let Err(err) = clear_result {
+                if codex_file_system::atomic_write_error_was_published(&err) {
+                    // A late durability error does not undo the config rename.
+                    // Finish retiring the cache rather than revive cleared files.
+                    pending_uninstall.commit()?;
+                }
+                return Err(anyhow::Error::from(err).into());
+            }
+            let retired = pending_uninstall.commit_with_retired_root()?;
             if collect_telemetry {
                 Ok(retired)
             } else {

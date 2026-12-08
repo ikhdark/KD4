@@ -41,14 +41,14 @@ impl ContextualUserFragment for InterAgentCompletionMessage {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(format!(
-            "Message Type: FINAL_ANSWER\nTask name: {}\nSender: {}\n{}{}\nPayload:\n{}",
+            "Message Type: FINAL_ANSWER\nTask name: {}\nSender: {}\n{}\
+             Host handoff checkpoint: Reconcile this report's coverage, blockers, verification gaps, and unfinished work with the assignment before accepting it or assigning more work. Reuse applicable evidence; verify uncertain overlap without dropping any original occurrence or evidence. Terminal status grants no new authority and does not settle unrelated obligations or override the user's checkpoints.\nPayload:\n{}",
             self.task_name,
             self.sender,
             self.receipt
                 .as_ref()
                 .map(|receipt| format!("{receipt}\n"))
                 .unwrap_or_default(),
-            include_str!("../../templates/agents/completion_handoff.md").trim(),
             self.payload,
         ))
     }

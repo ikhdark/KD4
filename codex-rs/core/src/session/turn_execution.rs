@@ -1,5 +1,6 @@
 mod convergence;
 pub(crate) mod declarations;
+mod obligation_recovery_store;
 mod obligations;
 
 pub(crate) use convergence::ConvergenceGuardKind;
@@ -2625,14 +2626,26 @@ fn authoritative_wait_observation(
         "surfaceable_message": surfaceable_message,
     }))
     .ok()?;
-    let assignment_ids = result
-        .get("typed_deltas")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|delta| delta.get("assignment_id").and_then(Value::as_str))
-        .map(ToOwned::to_owned)
-        .collect();
+    let assignment_ids = if expected_adapter == "multi_agent_v2" {
+        // Delivery deltas are cursor-relative, not the authoritative owner set.
+        // A settled-owner observation may have no public deltas at all.
+        let ids = proof.get("assignment_ids")?.as_array()?;
+        if ids.is_empty() {
+            return None;
+        }
+        ids.iter()
+            .map(|id| id.as_str().map(ToOwned::to_owned))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        result
+            .get("typed_deltas")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|delta| delta.get("assignment_id").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect()
+    };
     Some(AuthoritativeWaitObservation {
         disposition,
         identity: hex::encode(Sha256::digest(identity)),
@@ -2876,8 +2889,7 @@ pub(crate) struct TurnExecutionControl {
     plan: Option<crate::plan_store::PlanExecutionSnapshot>,
     /// An inherited completed checklist is not a final-answer hint for new input.
     plan_updated_since_input: bool,
-    obligation_final_deferrals: u8,
-    obligation_recovery_checkpoint: Option<BTreeSet<String>>,
+    obligation_stopping: Option<obligations::ObligationStoppingState>,
     plan_revision: u64,
     input_revision: u64,
     /// Passive cycle identity excludes reports, unlike completion/dispatch authority.
@@ -2932,8 +2944,7 @@ impl TurnExecutionControl {
             delivered_agent_events: BTreeSet::new(),
             plan: None,
             plan_updated_since_input: false,
-            obligation_final_deferrals: 0,
-            obligation_recovery_checkpoint: None,
+            obligation_stopping: Default::default(),
             plan_revision: 0,
             input_revision: 0,
             instruction_revision: 0,
@@ -3081,10 +3092,8 @@ impl TurnExecutionControl {
             self.wait_advice_issued = false;
         }
         // A report from a child or peer is new information, not a new instruction.
-        // Only new instructions reset the allowance or passive cycle identity.
+        // New instructions reset passive cycle identity, not durable recovery debt.
         if instructions_changed {
-            self.obligation_final_deferrals = 0;
-            self.obligation_recovery_checkpoint = None;
             self.instruction_revision = self.instruction_revision.saturating_add(1);
 
             self.reset_convergence();

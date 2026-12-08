@@ -25,7 +25,7 @@ use super::Replacement;
 const ENTRY_LIMIT: usize = 24_000;
 const DEPTH_LIMIT: usize = 48;
 const INVENTORY_LIMIT: usize = 8_192;
-const PER_FILE_LIMIT: usize = 2 * 1024 * 1024;
+pub(super) const PER_FILE_LIMIT: usize = 2 * 1024 * 1024;
 const BYTE_LIMIT: usize = 128 * 1024 * 1024;
 const TRANSITION_LIMIT: usize = 64;
 const TOKEN_LIMIT: usize = 1_024;
@@ -189,6 +189,79 @@ fn key(path: &str) -> String {
     path.to_lowercase()
 }
 
+/// Case folding is allowed only in an ordinary directory whose child-name
+/// policy is known to be case-insensitive. Unknown policy never merges proof.
+pub(super) struct CaseKeys<'a> {
+    root: &'a Path,
+    cache: std::cell::RefCell<BTreeMap<String, bool>>,
+}
+
+impl<'a> CaseKeys<'a> {
+    pub(super) fn new(root: &'a Path) -> Self {
+        Self { root, cache: std::cell::RefCell::new(BTreeMap::new()) }
+    }
+
+    fn insensitive(&self, parent: &str) -> bool {
+        if let Some(cached) = self.cache.borrow().get(parent).copied() {
+            return cached;
+        }
+        #[cfg(windows)]
+        let insensitive = guarded_metadata(self.root, parent).is_ok_and(|meta| {
+            meta.is_dir() && !reparse(&meta)
+                && codex_file_system::directory_case_sensitive(&self.root.join(parent))
+                    .ok().flatten() == Some(false)
+        });
+        #[cfg(not(windows))]
+        let insensitive = false;
+        self.cache.borrow_mut().insert(parent.to_owned(), insensitive);
+        insensitive
+    }
+
+    pub(super) fn path(&self, path: &str) -> String {
+        let mut offset: usize = 0;
+        let mut key = String::with_capacity(path.len());
+        for part in path.split('/') {
+            if offset > 0 {
+                key.push('/');
+            }
+            // Do not guess Unicode expansions in a filesystem key.
+            if self.insensitive(&path[..offset.saturating_sub(1)]) {
+                key.push_str(&part.to_ascii_lowercase());
+            } else {
+                key.push_str(part);
+            }
+            offset += part.len() + 1;
+        }
+        key
+    }
+
+    pub(super) fn strip_prefix(&self, path: &str, prefix: &str) -> Option<usize> {
+        let mut offset: usize = 0;
+        let mut parts = path.split('/');
+        for expected in prefix.split('/') {
+            let found = parts.next()?;
+            if found != expected && !(found.eq_ignore_ascii_case(expected)
+                && self.insensitive(&path[..offset.saturating_sub(1)]))
+            {
+                return None;
+            }
+            offset += found.len() + 1;
+        }
+        Some(offset.min(path.len()))
+    }
+
+    fn matches_literal(&self, literal: &str, path: &str) -> bool {
+        let literal = literal.replace('\\', "/");
+        if literal.contains('/') {
+            self.strip_prefix(&literal, path) == Some(literal.len())
+                && literal.split('/').count() == path.split('/').count()
+        } else {
+            let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+            literal == leaf || (literal.eq_ignore_ascii_case(leaf) && self.insensitive(parent))
+        }
+    }
+}
+
 fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', ':', '\0', '\n', '\r', '*', '?', '"', '<', '>', '|'])
@@ -213,53 +286,31 @@ fn historical(name: &str) -> bool {
 }
 
 fn historical_dir(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    historical(name)
-        && path != "codex-rs/rollout"
-        && (!path.split('/').any(|part| matches!(part, "src" | "lib"))
-            || name.split(['-', '_', '.']).any(|part| {
-                matches!(
-                    part,
-                    "archive" | "archives" | "evidence" | "changelog" | "changelogs"
-                )
-            }))
+    matches!(path,
+        ".scratch" | ".codex/sessions" | ".codex/archived_sessions"
+            | "docs/archive" | "docs/archives" | "docs/changelogs" | "docs/evidence"
+    )
 }
 
 pub(super) fn is_historical(path: &str) -> bool {
     let path = key(path);
     for (end, _) in path.match_indices('/') {
-        if historical_dir(&path[..end]) {
+        let dir = &path[..end];
+        if historical_dir(dir)
+            || dir.rsplit('/').next().is_some_and(|part| matches!(
+                part, ".local" | "benchmark-results" | "archived_sessions"
+            ))
+        {
             return true;
         }
     }
     let name = path.rsplit('/').next().unwrap_or(&path);
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    matches!(name, "benchmark-results")
-        || (historical(name)
-            && (matches!(
-                ext,
-                "" | "md"
-                    | "mdx"
-                    | "markdown"
-                    | "rst"
-                    | "adoc"
-                    | "txt"
-                    | "log"
-                    | "json"
-                    | "jsonl"
-                    | "yaml"
-                    | "yml"
-                    | "csv"
-                    | "tsv"
-                    | "toml"
-                    | "html"
-                    | "htm"
-            ) || name.split(['-', '_', '.']).any(|part| {
-                matches!(
-                    part,
-                    "archive" | "archives" | "evidence" | "changelog" | "changelogs"
-                )
-            }) || path.starts_with("docs/")))
+    // Naming conventions apply to prose and record formats, not executable
+    // or configuration sources. A live module may implement archive handling.
+    matches!(ext, "" | "md" | "mdx" | "markdown" | "rst" | "adoc" | "txt"
+        | "log" | "jsonl" | "csv" | "tsv")
+        && historical(name)
 }
 
 fn pruned(path: &str) -> bool {
@@ -281,6 +332,7 @@ fn pruned(path: &str) -> bool {
             | ".ruff_cache"
             | ".pytest_cache"
             | "benchmark-results"
+            | "archived_sessions"
     ) || historical_dir(path)
 }
 
@@ -423,6 +475,7 @@ struct Inventory {
 }
 
 fn inventory(root: &Path, notes: &mut Notes) -> Inventory {
+    let case = CaseKeys::new(root);
     let mut census = Inventory::default();
     let mut dirs = vec![String::new()];
     let mut entries = 0;
@@ -477,9 +530,9 @@ fn inventory(root: &Path, notes: &mut Notes) -> Inventory {
             } else {
                 format!("{dir}/{name}")
             };
-            let normalized = key(&path);
+            let normalized = case.path(&path);
             census.all_entries.insert(normalized.clone());
-            if pruned(&normalized) {
+            if pruned(&key(&path)) {
                 census.ignored.insert(normalized);
                 continue;
             }
@@ -497,7 +550,7 @@ fn inventory(root: &Path, notes: &mut Notes) -> Inventory {
                     "reparse point not followed; reference coverage unknown",
                 );
             } else if metadata.is_dir() {
-                census.directories.insert(normalized);
+                census.directories.insert(normalized.clone());
                 if path.bytes().filter(|byte| *byte == b'/').count() >= DEPTH_LIMIT {
                     notes.gap(
                         &path,
@@ -512,7 +565,7 @@ fn inventory(root: &Path, notes: &mut Notes) -> Inventory {
                 } else if census.files.len() == INVENTORY_LIMIT {
                     notes.gap(&path, &format!("eligible-file limit {INVENTORY_LIMIT} reached; remaining inventory not enumerated"));
                     return census;
-                } else if !keys.insert(key(&path)) {
+                } else if !keys.insert(normalized) {
                     notes.gap(&path, "ambiguous case-equivalent inventory name");
                 } else {
                     census.files.insert(path);
@@ -612,11 +665,37 @@ pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {
         .then(|| digest.finalize().into())
 }
 
+fn ordinary_target(root: &Path, path: &str) -> bool {
+    valid_path(path) && guarded_metadata(root, path)
+        .is_ok_and(|meta| (meta.is_dir() || meta.is_file()) && !reparse(&meta))
+}
+
 pub(super) fn path_transition_current(root: &Path, transition: &Transition) -> bool {
-    transition.new.as_deref().is_some_and(|new| {
-        valid_path(new) && guarded_metadata(root, new)
-            .is_ok_and(|meta| (meta.is_dir() || meta.is_file()) && !reparse(&meta))
-    })
+    transition.new.as_deref().is_some_and(|new| ordinary_target(root, new))
+}
+
+struct RelativeTargets<'a> {
+    root: &'a Path,
+    case: &'a CaseKeys<'a>,
+    projection: BTreeMap<String, &'a Option<String>>,
+    checked: BTreeMap<String, bool>,
+}
+
+impl RelativeTargets<'_> {
+    fn exists(&mut self, target: &str) -> Option<bool> {
+        if let Some(&exists) = self.checked.get(target) {
+            return Some(exists);
+        }
+        if self.checked.len() == MATCH_LIMIT {
+            return None;
+        }
+        let exists = self.projection.get(&self.case.path(target)).map_or_else(
+            || ordinary_target(self.root, target),
+            |value| value.is_some(),
+        );
+        self.checked.insert(target.to_owned(), exists);
+        Some(exists)
+    }
 }
 
 pub(super) fn scan(
@@ -630,12 +709,17 @@ pub(super) fn scan(
     let mut original = BTreeMap::new();
     let mut deleted = BTreeSet::new();
     let mut edits = Vec::new();
+    let case = CaseKeys::new(root);
     if transitions.is_empty() {
-        return projected_only(projected);
+        return projected_only(projected, &case);
     }
     let mut unrelated = Unrelated::new(root);
+    let mut relative_targets = RelativeTargets {
+        root, case: &case, projection: projected.iter().map(|(path, text)| (case.path(path), text)).collect(),
+        checked: BTreeMap::new(),
+    };
     let census = inventory(root, &mut notes);
-    let paths = directory_transitions(&census, transitions, projected, !notes.incomplete);
+    let paths = directory_transitions(&census, transitions, projected, !notes.incomplete, &case);
     let declared_count = transitions.len();
     let transitions: Vec<_> = transitions
         .iter()
@@ -648,18 +732,18 @@ pub(super) fn scan(
         .chain(paths.proven.iter().chain(proven_directories).cloned())
         .collect();
     let mut files = census.files;
-    let names: BTreeMap<_, _> = files.iter().map(|path| (key(path), path.clone())).collect();
+    let names: BTreeMap<_, _> = files.iter().map(|path| (case.path(path), path.clone())).collect();
     let mut overlay = BTreeMap::new();
     let mut projected_names = BTreeSet::new();
     for (path, text) in projected {
         if !valid_path(path) {
             notes.gap(path, "projected endpoint is not portable");
         } else if eligible(path) {
-            if let Some(previous) = names.get(&key(path)) {
+            if let Some(previous) = names.get(&case.path(path)) {
                 files.remove(previous);
             }
             if text.is_some() {
-                if !projected_names.insert(key(path)) {
+                if !projected_names.insert(case.path(path)) {
                     notes.gap(path, "case-equivalent projected postimages are ambiguous");
                 }
                 files.insert(path.clone());
@@ -670,7 +754,7 @@ pub(super) fn scan(
         }
     }
     // A case-only move leaves one actual endpoint, not two distinct names.
-    deleted.retain(|path| !projected_names.contains(&key(path)));
+    deleted.retain(|path| !projected_names.contains(&case.path(path)));
     if files.len() > INVENTORY_LIMIT {
         notes.gap(
             ".",
@@ -767,6 +851,7 @@ pub(super) fn scan(
             &paths.uncertain,
             patterns,
             overlay_text.is_some(),
+            &mut relative_targets,
             &mut notes,
             &mut unrelated,
         );
@@ -1001,19 +1086,6 @@ fn normalized(base: &str, path: &str) -> Option<String> {
     valid_path(&joined).then_some(joined)
 }
 
-pub(super) fn strip_prefix(path: &str, prefix: &str) -> Option<usize> {
-    // Compare by component to retain byte indices even for Unicode casing.
-    let mut offset = 0;
-    let mut parts = path.split('/');
-    for part in prefix.split('/') {
-        let found = parts.next()?;
-        if !found.eq_ignore_ascii_case(part) && key(found) != key(part) {
-            return None;
-        }
-        offset += found.len() + 1;
-    }
-    Some(offset.min(path.len()))
-}
 
 fn replace_prefix(path: &str, offset: usize, new: &str) -> String {
     if offset == path.len() {
@@ -1023,13 +1095,14 @@ fn replace_prefix(path: &str, offset: usize, new: &str) -> String {
     }
 }
 
-fn relative(base: &str, path: &str) -> String {
+fn relative(base: &str, path: &str, case: &CaseKeys<'_>) -> String {
+    let base_key = case.path(base);
+    let path_key = case.path(path);
     let base: Vec<_> = base.split('/').filter(|part| !part.is_empty()).collect();
     let path: Vec<_> = path.split('/').collect();
-    let common = base
-        .iter()
-        .zip(&path)
-        .take_while(|(a, b)| key(a) == key(b))
+    let common = base_key.split('/').filter(|part| !part.is_empty())
+        .zip(path_key.split('/'))
+        .take_while(|(a, b)| a == b)
         .count();
     let parts: Vec<_> = std::iter::repeat_n("..", base.len() - common)
         .chain(path[common..].iter().copied())
@@ -1044,11 +1117,12 @@ fn relative(base: &str, path: &str) -> String {
 fn best_path<'a>(
     path: &str,
     transitions: &'a [Transition],
+    case: &CaseKeys<'_>,
 ) -> Result<Option<(&'a Transition, usize)>, ()> {
     let mut best: Option<(&Transition, usize)> = None;
     let mut ambiguous = false;
     for item in transitions.iter().filter(|item| item.kind == Kind::Path) {
-        let Some(offset) = strip_prefix(path, &item.old) else {
+        let Some(offset) = case.strip_prefix(path, &item.old) else {
             continue;
         };
         if let Some((_, prior)) = best {
@@ -1066,12 +1140,12 @@ fn best_path<'a>(
     if ambiguous { Err(()) } else { Ok(best) }
 }
 
-fn former_consumer(path: &str, transitions: &[Transition]) -> Result<Option<String>, ()> {
+fn former_consumer(path: &str, transitions: &[Transition], case: &CaseKeys<'_>) -> Result<Option<String>, ()> {
     let mut best: Option<(usize, String)> = None;
     let mut ambiguous = false;
     for item in transitions.iter().filter(|item| item.kind == Kind::Path) {
         let Some(new) = &item.new else { continue };
-        let Some(offset) = strip_prefix(path, new) else {
+        let Some(offset) = case.strip_prefix(path, new) else {
             continue;
         };
         if let Some((prior, _)) = &best {
@@ -1091,7 +1165,7 @@ fn former_consumer(path: &str, transitions: &[Transition]) -> Result<Option<Stri
     } else {
         Ok(best
             .map(|(_, previous)| previous)
-            .filter(|previous| dirname(previous) != dirname(path)))
+            .filter(|previous| case.path(dirname(previous)) != case.path(dirname(path))))
     }
 }
 
@@ -1196,7 +1270,7 @@ impl<'a> Unrelated<'a> {
     fn check(&mut self, path: &str, source: &str, offset: usize, target: &str) {
         // Check only a definitively disjoint structured locator with an old
         // spelling inside it. Ignore arbitrary links and inconclusive errors.
-        let lookup = key(target);
+        let lookup = target.to_owned();
         let missing = if let Some(missing) = self.missing.get(&lookup) {
             *missing
         } else if self.missing.len() == UNRELATED_PROBE_LIMIT {
@@ -1407,10 +1481,12 @@ fn analyze(
     uncertain_dirs: &BTreeSet<String>,
     patterns: &Patterns,
     projected: bool,
+    relative_targets: &mut RelativeTargets<'_>,
     notes: &mut Notes,
     unrelated: &mut Unrelated<'_>,
 ) -> Vec<(Range<usize>, Replacement)> {
-    let former = match former_consumer(path, transitions) {
+    let case = relative_targets.case;
+    let former = match former_consumer(path, transitions, case) {
         Ok(former) => former,
         Err(()) => {
             notes.at(
@@ -1420,14 +1496,6 @@ fn analyze(
             return Vec::new();
         }
     };
-    if former.is_some() {
-        // Relative semantics outside the recognized reference forms cannot be
-        // established by examining the destination bytes alone.
-        notes.at(
-            path,
-            "moved consumer changed directories; verify relative references from its new location",
-        );
-    }
     let mut refs = Vec::new();
     if !references(path, source, &mut refs) {
         notes.gap(path, "structured reference count exceeds analysis budget");
@@ -1509,8 +1577,8 @@ fn analyze(
                 continue;
             }
             let Some(candidate) = candidate else { continue };
-            partial |= uncertain_dirs.contains(&key(candidate));
-            match best_path(candidate, transitions) {
+            partial |= uncertain_dirs.contains(&case.path(candidate));
+            match best_path(candidate, transitions, case) {
                 Ok(Some((item, offset))) => candidates.push((is_relative, candidate, item, offset)),
                 Ok(None) => {}
                 Err(()) => {
@@ -1539,6 +1607,16 @@ fn analyze(
                     "directory reference may be affected by a partial or unproven move",
                     notes,
                 );
+            } else if former.is_some() && matches!(reference.base, Base::Relative) {
+                // Unlike a spelling advisory, a checked relative locator has
+                // a concrete obligation at the consumer's new location.
+                seen_paths.push(range.clone());
+                match normalized(dirname(path), raw).map(|target| relative_targets.exists(&target)) {
+                    Some(Some(true)) => {}
+                    Some(None) => notes.gap(path, "moved-consumer relative-target read budget exceeded"),
+                    _ => detail(path, source, range.start,
+                        "relative reference does not resolve from the moved consumer's new location", notes),
+                }
             } else if former.is_none() {
                 // Only recognized, single-base locators can override textual
                 // fallback. In particular a shell invocation's cwd is unknown.
@@ -1600,7 +1678,7 @@ fn analyze(
         };
         let target = replace_prefix(candidate, offset, new);
         let replacement = if is_relative {
-            relative(dirname(path), &target)
+            relative(dirname(path), &target, case)
         } else {
             target
         };
@@ -1655,6 +1733,11 @@ fn analyze(
             }
             let range = matched.range();
             if kind != Kind::Default && !token_boundary(source, &range, kind == Kind::Path) {
+                continue;
+            }
+            if kind == Kind::Path && !transitions.iter().any(|item| {
+                item.kind == Kind::Path && case.matches_literal(matched.as_str(), &item.old)
+            }) {
                 continue;
             }
             let index = coalesced.partition_point(|seen| seen.end <= range.start);
@@ -1743,7 +1826,7 @@ fn guarded_replacements(
     plan
 }
 
-fn projected_only(projected: &BTreeMap<String, Option<String>>) -> Scan {
+fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<'_>) -> Scan {
     let mut notes = Notes::default();
     let mut expected = BTreeMap::new();
     let mut deleted = BTreeSet::new();
@@ -1758,7 +1841,7 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>) -> Scan {
                     path,
                     "projected postimage exceeds per-file or remaining byte budget",
                 );
-            } else if !present.insert(key(path)) {
+            } else if !present.insert(case.path(path)) {
                 notes.gap(path, "case-equivalent projected endpoints are ambiguous");
             } else {
                 remaining -= text.len();
@@ -1768,7 +1851,7 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>) -> Scan {
             deleted.insert(path.clone());
         }
     }
-    deleted.retain(|path| !present.contains(&key(path)));
+    deleted.retain(|path| !present.contains(&case.path(path)));
     Scan {
         edits: Vec::new(),
         complete: !notes.incomplete,
@@ -1793,6 +1876,7 @@ fn directory_transitions(
     transitions: &[Transition],
     projected: &BTreeMap<String, Option<String>>,
     complete: bool,
+    case: &CaseKeys<'_>,
 ) -> DirectoryTransitions {
     let mut result = DirectoryTransitions::default();
     let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1809,15 +1893,15 @@ fn directory_transitions(
         }
         let mut a = item.old.as_str();
         let mut b = new.as_str();
-        let from = key(a);
-        if endpoints.insert(from.clone(), key(b)).is_some() {
+        let from = case.path(a);
+        if endpoints.insert(from.clone(), b.to_owned()).is_some() {
             endpoints.insert(from, String::new()); // Duplicate source evidence is ambiguous.
         }
         while let (Some((ad, leaf)), Some((bd, other))) = (a.rsplit_once('/'), b.rsplit_once('/')) {
-            if key(ad) == key(bd) {
+            if case.path(ad) == case.path(bd) {
                 break;
             }
-            result.uncertain.insert(key(ad));
+            result.uncertain.insert(case.path(ad));
             if leaf != other {
                 break;
             }
@@ -1836,11 +1920,11 @@ fn directory_transitions(
             continue;
         }
         let destination = destinations.into_iter().next().expect("one destination");
-        let old = key(&origin);
-        let new = key(&destination);
+        let old = case.path(&origin);
+        let new = case.path(&destination);
         if !census.directories.contains(&old)
             || census.all_entries.contains(&new)
-            || strip_prefix(&new, &old).is_some()
+            || new.starts_with(&format!("{old}/"))
         {
             continue;
         }
@@ -1863,13 +1947,17 @@ fn directory_transitions(
                         .is_some_and(|path| path.starts_with(&child));
                 }
                 has_file = true;
-                endpoints.get(entry) == Some(&format!("{new}/{}", &entry[prefix.len()..]))
+                endpoints.get(entry).is_some_and(|target| {
+                    let Some(offset) = case.strip_prefix(target, &destination) else { return false; };
+                    offset != target.len()
+                        && case.path(&replace_prefix(target, offset, &origin)) == *entry
+                })
             });
         if all_moving && has_file {
             result.uncertain.remove(&old);
             if !transitions
                 .iter()
-                .any(|item| item.kind == Kind::Path && key(&item.old) == old)
+                .any(|item| item.kind == Kind::Path && case.path(&item.old) == old)
             {
                 result.proven.push(Transition {
                     old: origin,

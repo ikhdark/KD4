@@ -64,7 +64,10 @@ if exist "%KDR_REQUEST_CENSUS_SOURCE%" set "KDR_REQUEST_CENSUS_CFG=--cfg kdr_req
 set "KDR_LINK_DIAGNOSTICS_SOURCE=%KDR_ROOT%\scripts\build\link_diagnostics.rs"
 set "KDR_LINK_DIAGNOSTICS_CFG="
 if exist "%KDR_LINK_DIAGNOSTICS_SOURCE%" set "KDR_LINK_DIAGNOSTICS_CFG=--cfg kdr_link_diagnostics"
-"%KDR_RUSTC%" %KDR_LINK_DIAGNOSTICS_CFG% %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
+set "KDR_PROMPT_SOURCE=%KDR_ROOT%\scripts\runtime\prompt_source.rs"
+set "KDR_PROMPT_SOURCE_CFG="
+if exist "%KDR_PROMPT_SOURCE%" set "KDR_PROMPT_SOURCE_CFG=--cfg kdr_prompt_source"
+"%KDR_RUSTC%" %KDR_PROMPT_SOURCE_CFG% %KDR_LINK_DIAGNOSTICS_CFG% %KDR_REQUEST_CENSUS_CFG% %KDR_POLICY_CFG% %KDR_VERIFICATION_CFG% %KDR_FRONTEND_IPC_CFG% --edition=2024 -C debuginfo=0 --crate-name kdr_bootstrap "%~dp0kdr-native\bootstrap.rs" -o "%KDR_PENDING%"
 if errorlevel 1 goto compile_failed
 move /y "%KDR_PENDING%" "%KDR_BOOT%" >nul 2>&1
 if not exist "%KDR_PENDING%" goto published_success

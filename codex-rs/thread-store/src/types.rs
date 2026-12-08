@@ -250,7 +250,9 @@ pub struct ListThreadsParams {
 pub struct SearchThreadsParams {
     /// Maximum number of threads to return.
     pub page_size: usize,
-    /// Opaque cursor returned by a previous search call.
+    /// Omit to start from the current collection. To continue, pass the
+    /// previous page's opaque `next_cursor` with the same search term, source
+    /// and archive filters, sort key, and direction. Page size may change.
     pub cursor: Option<String>,
     /// Sort order requested by the caller.
     pub sort_key: ThreadSortKey,
@@ -293,8 +295,13 @@ pub struct StoredThreadSearchResult {
 pub struct ThreadSearchPage {
     /// Search results returned for this page.
     pub items: Vec<StoredThreadSearchResult>,
-    /// Opaque cursor to continue searching.
+    /// Opaque continuation; `None` means exhausted. A short or empty page
+    /// alone does not establish exhaustion.
     pub next_cursor: Option<String>,
+    /// The retained window ended before the collection did. Layered request
+    /// filters must return the continuation rather than scanning past it.
+    #[serde(skip)]
+    pub stop_refill_at_window_boundary: bool,
 }
 
 /// Requested amount of item detail for stored turns.

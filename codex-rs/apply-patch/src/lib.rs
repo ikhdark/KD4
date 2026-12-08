@@ -813,7 +813,13 @@ async fn apply_hunks_with_verified_action(
             let mut rollback_errors =
                 rollback_committed_changes(&mut delta, &mut retained_deletions, fs, sandbox, recovery_path).await;
             delta.manifest.finish_rollback();
-            rollback_errors.extend(created_parents.rollback().await);
+            let parent_rollback_errors = created_parents.rollback().await;
+            if !parent_rollback_errors.is_empty() {
+                // Not all effects are file endpoints: failed removal can
+                // leave a directory even when the file delta is empty.
+                delta.exact = false;
+            }
+            rollback_errors.extend(parent_rollback_errors);
             let error = if rollback_errors.is_empty() {
                 error
             } else {

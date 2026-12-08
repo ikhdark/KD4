@@ -636,14 +636,13 @@ fn inspect_cached_bundle(
     candidate: &BundleCandidate,
     registration: &RemoteInstalledPluginBundleSyncGuard,
 ) -> CacheInspection {
-    let _entry_lock =
-        crate::store::try_lock_plugin_cache_entry(store.plugin_base_root(&candidate.local_id).as_path())
-            .ok()?;
+    let lease = store.read_plugin(&candidate.local_id).ok()?;
     if !registration.is_current() {
         return Some(Ok(()));
     }
     if !candidate.release_version().is_some_and(|expected| {
-        store.active_plugin_version(&candidate.local_id).as_deref() == Some(expected)
+        lease.root.as_ref().and_then(|root| root.as_path().file_name())
+            .and_then(std::ffi::OsStr::to_str) == Some(expected)
     }) {
         return None;
     }
@@ -1124,6 +1123,14 @@ fn retire_stale_remote_plugin_caches(
                 Ok(None) => continue,
                 Err(_) => return Ok(()),
             };
+            crate::store::recover_plugin_cache_entry(codex_home, &cache_path).map_err(|err| {
+                format!("failed to recover stale plugin cache entry {}: {err}", cache_path.display())
+            })?;
+            if !cache_path.try_exists().map_err(|err| {
+                format!("failed to inspect recovered plugin cache entry {}: {err}", cache_path.display())
+            })? {
+                continue;
+            }
             fs::rename(&cache_path, retired.path().join("stale-plugin-root")).map_err(|err| {
                 format!(
                     "failed to retire stale remote plugin cache entry {}: {err}",

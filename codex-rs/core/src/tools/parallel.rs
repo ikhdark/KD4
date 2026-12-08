@@ -1966,11 +1966,9 @@ impl ToolCallRuntime {
                     return Ok(ToolCallCompletion {
                         failure_detail: None,
                         pending_continuation_ack: None,
-                        required_terminal: Some(RequiredToolTerminal {
-                            call_id: call.call_id.clone(),
-                            cause: RequiredToolTerminalCause::Blocked,
-                            message: format!("required tool `{}` remained blocked", call.tool_name),
-                        }),
+                        // The owner revision proves this retry is redundant;
+                        // it cannot terminate the caller or its other work.
+                        required_terminal: None,
                         response,
                     });
                 }

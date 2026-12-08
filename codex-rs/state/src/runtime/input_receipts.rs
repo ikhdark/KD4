@@ -31,11 +31,11 @@ impl StateRuntime {
         if let Some(pool) = pool.as_ref() {
             return Ok(pool.clone());
         }
-        // The shared metadata pool deliberately uses NORMAL. Admissions
-        // must survive a crash before model/tool work, so keep FULL on a
-        // separately owned, single-connection pool for this same database.
+        // Admissions must survive a crash before model/tool work. EXTRA is
+        // FULL in WAL and also syncs the directory in rollback-journal DELETE
+        // mode. Use it only on the dedicated writer for this same database.
         let options = self.pool.connect_options().as_ref().clone()
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Full);
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Extra);
         let connected = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
             .connect_with(options).await?;
         *pool = Some(connected.clone());

@@ -25,6 +25,9 @@ use std::time::Duration;
 use crate::auth::AuthDotJson;
 use crate::auth::AuthKeyringBackendKind;
 use crate::auth::PreparedAuthCommit;
+use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
+use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
+use crate::auth_body::bounded_auth_response;
 use crate::callback_params::LoginCallbackResult;
 use crate::callback_params::login_callback_result_from_state;
 use crate::default_client::create_raw_auth_client_pool;
@@ -1008,14 +1011,13 @@ async fn exchange_code_for_tokens_unbounded(
 
     let status = resp.status();
     if !status.is_success() {
-        const ERROR_BODY_LIMIT: usize = 8 * 1024;
         let mut body = Vec::new();
         let mut truncated = false;
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
             let err = redact_sensitive_error_url(err);
             io::Error::other(format!("token endpoint returned status {status}: {err}"))
         })? {
-            let remaining = ERROR_BODY_LIMIT - body.len();
+            let remaining = OAUTH_ERROR_BODY_LIMIT - body.len();
             body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
             if chunk.len() > remaining {
                 truncated = true;
@@ -1038,6 +1040,9 @@ async fn exchange_code_for_tokens_unbounded(
         )));
     }
 
+    let resp = bounded_auth_response(resp, "OAuth token exchange", OAUTH_TOKEN_BODY_LIMIT)
+        .await
+        .map_err(io::Error::other)?;
     let tokens: TokenResponse = resp.json().await.map_err(io::Error::other)?;
     crate::token_data::validate_chatgpt_tokens(&tokens.access_token, Some(&tokens.refresh_token))?;
     info!(%status, "oauth token exchange succeeded");

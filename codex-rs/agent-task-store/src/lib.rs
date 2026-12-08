@@ -2,8 +2,8 @@
 //!
 //! The store owns a private SQLite database and task capsules below the
 //! configured Codex home. [`codex_state::StateRuntime`] supplies that home;
-//! `codex-state` also owns the shared SQLite connection and concurrent-migration
-//! recovery helpers, while remaining independent of coordination types.
+//! `codex-state` also owns shared SQLite connection setup, while remaining
+//! independent of coordination types and task-store migrations.
 //!
 //! KD4 builds this crate only on Windows, where it uses native path identity
 //! and confined file handles for scope and write authorization.
@@ -14,6 +14,7 @@ compile_error!("codex-agent-task-store is supported only on Windows");
 mod error;
 mod id;
 mod local;
+mod migrations;
 mod model;
 mod scope;
 mod shared;

@@ -2710,7 +2710,7 @@ impl ThreadRequestProcessor {
 
             remaining = requested_page_size.saturating_sub(search_results.len());
             next_cursor = page.next_cursor;
-            if remaining == 0 {
+            if remaining == 0 || page.stop_refill_at_window_boundary {
                 break;
             }
 

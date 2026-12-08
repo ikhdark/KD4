@@ -18,6 +18,10 @@ mod link_diagnostics {
     include!(env!("KDR_LINK_DIAGNOSTICS_SOURCE"));
 }
 mod private_home;
+#[cfg(kdr_prompt_source)]
+mod prompt_source {
+    include!(env!("KDR_PROMPT_SOURCE"));
+}
 mod resources;
 #[cfg(kdr_request_census)]
 mod request_census {
@@ -1006,6 +1010,14 @@ fn link_diagnostics_is_current(root: &Path) -> bool {
     return source.try_exists().is_ok_and(|exists| !exists);
 }
 
+fn prompt_source_is_current(root: &Path) -> bool {
+    let source = root.join("scripts/runtime/prompt_source.rs");
+    #[cfg(kdr_prompt_source)]
+    return fs::read(source).is_ok_and(|actual| actual == include_bytes!(env!("KDR_PROMPT_SOURCE")));
+    #[cfg(not(kdr_prompt_source))]
+    return source.try_exists().is_ok_and(|exists| !exists);
+}
+
 fn bootstrap_is_current(root: &Path) -> bool {
     let files: &[(&str, &[u8])] = &[
         (
@@ -1032,7 +1044,9 @@ fn bootstrap_is_current(root: &Path) -> bool {
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(root) = args.first()
-        && !bootstrap_is_current(Path::new(root))
+        && (!bootstrap_is_current(Path::new(root))
+            || (args.get(1).is_some_and(|arg| arg == "--prompt-source")
+                && !prompt_source_is_current(Path::new(root))))
     {
         // Application results below are restricted to u8. This launcher-only
         // signal means no command began and can be retried without replaying it.
@@ -1041,6 +1055,11 @@ fn main() -> ExitCode {
     let result = (|| -> io::Result<i32> {
         match &args[..] {
             [_, check] if check == "--bootstrap-current" => Ok(0),
+            #[cfg(kdr_prompt_source)]
+            [_, option, mode] if option == "--prompt-source" => {
+                prompt_source::command(mode)?;
+                Ok(0)
+            }
             #[cfg(kdr_request_census)]
             [_, option] if option == "--request-census" => {
                 request_census::command()?;

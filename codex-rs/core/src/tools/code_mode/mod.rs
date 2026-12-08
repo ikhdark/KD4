@@ -1560,10 +1560,20 @@ async fn call_nested_tool(
         };
         return Err(FunctionCallError::structured(failure));
     }
-    // This value is consumed by JavaScript, not rendered directly to the model.
-    // Preserve the owning tool's structured contract so a cell can inspect
-    // process completion, recover omitted output, and use patch change metadata
-    // without returning to the model for another decision.
+    // Promise fulfillment means the result was delivered, not that the tool
+    // succeeded. For failures deliberately returned as data, expose the
+    // owner's verdict to JS (including run_graph) without changing the
+    // canonical payload, its retention, or the model projection.
+    let mut script_result = script_result;
+    if !failure_is_error
+        && matches!(
+            outcome_context.outcome,
+            ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut
+        )
+        && let Some(fields) = script_result.as_object_mut()
+    {
+        fields.insert("success".into(), JsonValue::Bool(false));
+    }
     Ok(script_result)
 }
 

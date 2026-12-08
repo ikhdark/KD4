@@ -16,6 +16,9 @@ use super::manager::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
 use super::manager::oauth_client_id;
 use super::storage::AuthDotJson;
 use super::util::try_parse_error_message;
+use crate::auth_body::BoundedAuthBodyError;
+use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
+use crate::auth_body::bounded_auth_response;
 use crate::default_client::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
@@ -134,7 +137,12 @@ async fn revoke_oauth_token(
     }
 
     let body = deadline
-        .run(response.text())
+        .run(async {
+            let response =
+                bounded_auth_response(response, "OAuth revoke error", OAUTH_ERROR_BODY_LIMIT)
+                    .await?;
+            response.text().await.map_err(BoundedAuthBodyError::from)
+        })
         .await
         .ok()
         .and_then(Result::ok)

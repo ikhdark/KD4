@@ -5,8 +5,16 @@
 //! model-facing note, or incomplete delta is not reconciliation proof. A
 //! settled proof covers only recorded endpoint bytes and the operation-local
 //! static scope recognized by the inventory, never external/dynamic consumers.
+//! A missing required preparation blocks publication. Once a mutation is
+//! receipted in native custody, readback can be retried against that same
+//! receipt; matching bytes alone cannot prove an unreceipted mutation.
+//! Interrupted or uncertain mutations retain their obligations. Final
+//! reconciliation follows authenticated endpoint chains over successive moves
+//! or removals, and checks supported relative locators of moved consumers from
+//! their new directory. Current readback, plus any applicable runtime proof,
+//! is required before completion can publish the candidate response.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,10 +31,17 @@ use uuid::Uuid;
 use super::inventory;
 use super::inventory::Kind;
 use super::inventory::Transition;
+use super::rust_cargo_proof;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
 
+#[path = "recovery.rs"]
+mod recovery;
+
+/// Checkout-root diagnostic contract supplied by the consuming project before
+/// the layout operation. It declares observations, not an opt-in, command
+/// authorization, or permission to migrate data. See `Manifest` for the shape.
 pub(super) const MANIFEST: &str = ".codex/path-layout-diagnostics.json";
 const RECORD_KEY: &str = "managed_patch_reconciliation_v1";
 const MAX_CHANGES: usize = 32;
@@ -49,6 +64,35 @@ struct Contract {
     preserve: Vec<String>,
 }
 
+impl Contract {
+    fn branches(&self) -> [(&[String], &str); 2] {
+        [(&self.default, &self.to), (&self.explicit, &self.override_path)]
+    }
+}
+
+/// Register a version-1 operation with exact checkout-relative transition
+/// endpoints. Use the actual executable reaching the project's resolver,
+/// not a command that echoes expected output. For example:
+///
+/// ```json
+/// {
+///   "version": 1,
+///   "operations": [{
+///     "from": "state/legacy",
+///     "to": "state/current",
+///     "default": ["C:/example/tool.exe", "resolve-state"],
+///     "explicit": ["C:/example/tool.exe", "resolve-state", "--location", "private-state"],
+///     "override_path": "private-state",
+///     "preserve": ["state/legacy/records.json", "private-state/records.json"]
+///   }]
+/// }
+/// ```
+///
+/// Use a read-only resolver with no mutable external dependencies. The default
+/// argv must not supply the override; the explicit argv must pass it as a
+/// separate argument. The bounded, ordinary checkout-relative `preserve` files
+/// must remain byte-identical. This does not infer computed defaults, prove
+/// unowned changes, or certify data or consumers outside the checkout.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -103,6 +147,22 @@ struct Operation {
     directories: Vec<Reference>,
     contracts: Vec<Contract>,
     preservation: BTreeMap<String, Hash>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rust_consumers: BTreeSet<String>,
+    /// Package ownership is bound before publication. Legacy records used the
+    /// checkout root and keep their original encoding and interpretation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rust_consumer_workspaces: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+impl Operation {
+    fn rust_consumer_groups(&self) -> BTreeMap<PathBuf, BTreeSet<String>> {
+        let mut groups = self.rust_consumer_workspaces.clone();
+        if !self.rust_consumers.is_empty() {
+            groups.entry(self.root.clone()).or_default().extend(self.rust_consumers.iter().cloned());
+        }
+        groups
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,13 +176,18 @@ struct Intent {
     revision: Hash,
     operation: Option<Operation>,
     endpoints: BTreeMap<String, Endpoint>,
+    #[serde(default)]
+    durable_custody: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Proof {
     revision: Hash,
     mutation_revision: Hash,
-    inventory_revision: Hash,
+    // Older records include an at-write readback. A new proof identifies
+    // only the exact native mutation; current readback is required to close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_revision: Option<Hash>,
     // An exact write and a reconciled dependency inventory are separate.
     // Preserve diagnostics at the write without treating them as current.
     // Omit the empty field to preserve existing clean proof identities.
@@ -150,7 +215,7 @@ struct Entry {
 #[derive(Default)]
 struct State {
     loaded: tokio::sync::OnceCell<()>,
-    journal: tokio::sync::Mutex<()>,
+    journal: tokio::sync::Mutex<Vec<QueuedReceipt>>,
     pending: Mutex<Pending>,
 }
 
@@ -160,6 +225,10 @@ struct Pending {
     entries: Vec<Entry>,
     history_error: Option<String>,
     observed: BTreeMap<(Uuid, usize, bool), Hash>,
+    // A completed compile is intentionally ephemeral until native turn
+    // completion commits. After restart, recheck the durable outstanding
+    // patch with a fresh invocation rather than trusting historical output.
+    cargo: BTreeMap<PathBuf, (BTreeSet<String>, Arc<rust_cargo_proof::Snapshot>)>,
 }
 
 impl State {
@@ -169,6 +238,34 @@ impl State {
 }
 
 impl Pending {
+    fn check_probe_compatibility(&self, operation: &Operation) -> io::Result<()> {
+        let mut incoming = BTreeMap::new();
+        for (argv, expected) in operation.contracts.iter().flat_map(Contract::branches) {
+            if let Some(prior) = incoming.insert(argv, expected)
+                && prior != expected
+            {
+                return Err(io::Error::other(format!(
+                    "layout probe {argv:?} expects both {prior:?} and {expected:?}; register distinct argv for the two observations",
+                )));
+            }
+        }
+        if incoming.is_empty() { return Ok(()); }
+        for (argv, prior) in self.entries.iter()
+            .filter_map(|entry| entry.intent.operation.as_ref())
+            .filter(|prior| prior.root == operation.root)
+            .flat_map(|prior| prior.contracts.iter().flat_map(Contract::branches))
+        {
+            if let Some(&expected) = incoming.get(argv)
+                && prior != expected
+            {
+                return Err(io::Error::other(format!(
+                    "layout probe {argv:?} expects {prior:?} for a pending operation but {expected:?} for this operation; complete the earlier operation before submitting this patch, or register a distinct diagnostic argv for the new operation",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, record: Record) {
         match record {
             Record::Begin { id, intent } => {
@@ -205,6 +302,11 @@ impl Pending {
                     })
                 });
                 self.observed.retain(|(id, _, _), _| !proofs.contains_key(id));
+                self.cargo.retain(|root, _| {
+                    self.entries.iter().filter_map(|entry| entry.intent.operation.as_ref())
+                        .any(|op| op.rust_consumer_workspaces.contains_key(root)
+                            || (&op.root == root && !op.rust_consumers.is_empty()))
+                });
             }
         }
         self.version = self.version.saturating_add(1);
@@ -227,47 +329,50 @@ pub(super) const fn managed(_turn: &TurnContext) -> bool {
 /// The live state is shared across turns; durable Begin rows survive process
 /// interruption, and only exact, matching settlement records can retire them.
 pub(crate) async fn restore(session: &Session, turn: &TurnContext) {
-    if !managed(turn) { return; }
+    match restore_result(session, turn).await {
+        Err(error) => tracing::warn!(%error, "could not load managed-patch evidence"),
+        Ok(()) => {}
+    }
+}
+
+async fn restore_result(session: &Session, turn: &TurnContext) -> io::Result<()> {
+    if !managed(turn) { return Ok(()); }
     let state = session.session_extension_data().get_or_init(State::default);
     turn.extension_data.get_or_init(|| TurnLedger(Arc::clone(&state)));
-    state.loaded.get_or_init(|| async {
-        let Some(thread) = session.live_thread() else { return; };
-        // Restore at the candidate-hold boundary, which can precede the
-        // first sampling flush and the creation of a new rollout file.
-        let history = async {
-            thread.persist().await?;
-            thread.load_history(false).await
-        }.await;
-        match history {
-            Ok(history) => {
-                let mut pending = state.pending();
-                for item in history.items {
-                    let RolloutItem::SessionDiagnostics(item) = item else { continue; };
-                    if item.thread_id != session.thread_id { continue; }
-                    for mut observation in item.observations {
-                        let Some(record) = observation.as_object_mut()
-                            .and_then(|object| object.remove(RECORD_KEY))
-                        else { continue; };
-                        match serde_json::from_value(record) {
-                            Ok(record) => pending.apply(record),
-                            Err(_) => pending.history_error = Some(
-                                "a durable managed-patch evidence row could not be decoded".into()
-                            ),
-                        }
-                    }
+    state.loaded.get_or_try_init(|| async {
+        let Some(thread) = session.live_thread() else { return Ok(()); };
+        // A transient persist/load error does not initialize the cell or
+        // publish partial state. Once read, a malformed row remains blocking.
+        let _journal = state.journal.lock().await;
+        thread.persist().await.map_err(io::Error::other)?;
+        let history = thread.load_history(false).await.map_err(io::Error::other)?;
+        let mut pending = state.pending();
+        for item in history.items {
+            let RolloutItem::SessionDiagnostics(item) = item else { continue; };
+            if item.thread_id != session.thread_id { continue; }
+            for mut observation in item.observations {
+                let Some(record) = observation.as_object_mut()
+                    .and_then(|object| object.remove(RECORD_KEY))
+                    else { continue; };
+                match serde_json::from_value(record) {
+                    Ok(record) => pending.apply(record),
+                    Err(_) => pending.history_error = Some(
+                        "a durable managed-patch evidence row could not be decoded".into()
+                    ),
                 }
             }
-            Err(error) => {
-                tracing::warn!(%error, "could not load managed-patch evidence");
-                state.pending().history_error = Some(
-                    "durable managed-patch evidence could not be loaded".into()
-                );
-            }
         }
-    }).await;
+        Ok::<(), io::Error>(())
+    }).await?;
+    let mut journal = state.journal.lock().await;
+    flush_receipts(session, &state, &mut journal).await?;
+    recover_custody(session, turn, &state, &mut journal).await
 }
 
 async fn persist(session: &Session, record: &Record) -> io::Result<()> {
+    if session.live_thread().is_none() {
+        return Err(io::Error::other("managed-patch rollout evidence is no longer available"));
+    }
     let record = serde_json::to_value(record).map_err(io::Error::other)?;
     let mut observation = serde_json::Map::new();
     observation.insert(RECORD_KEY.into(), record);
@@ -287,15 +392,86 @@ async fn persist(session: &Session, record: &Record) -> io::Result<()> {
     )]).await
 }
 
+struct QueuedReceipt {
+    record: Record,
+    custody: Option<recovery::Custody>,
+    custody_synced: bool,
+}
+
+async fn publish_custody(custody: recovery::Custody, record: Record) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || custody.publish(record))
+        .await.map_err(io::Error::other)?
+}
+
+// Caller holds the journal lock. A failed flush may already have been
+// durable; retry only the same receipt, never the native mutation.
+async fn flush_receipts(session: &Session, state: &State, queued: &mut Vec<QueuedReceipt>) -> io::Result<()> {
+    while let Some(receipt) = queued.first_mut() {
+        if !receipt.custody_synced && let Some(custody) = &receipt.custody {
+            publish_custody(custody.clone(), receipt.record.clone()).await?;
+            receipt.custody_synced = true;
+        }
+        persist(session, &receipt.record).await?;
+        let receipt = queued.remove(0);
+        state.pending().apply(receipt.record.clone());
+        if let Some(custody) = receipt.custody {
+            let record = receipt.record;
+            if let Err(error) = tokio::task::spawn_blocking(move || custody.retire(record))
+                .await.map_err(io::Error::other).and_then(|result| result)
+            {
+                tracing::warn!(%error, "could not retire projected managed-patch custody");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn recover_custody(
+    session: &Session, turn: &TurnContext, state: &State, queued: &mut Vec<QueuedReceipt>,
+) -> io::Result<()> {
+    let candidates = {
+        let pending = state.pending();
+        if pending.history_error.is_some() { return Ok(()); }
+        pending.entries.iter().filter(|entry| {
+            entry.intent.durable_custody && entry.proof.is_none() && entry.diagnostics.is_empty()
+        }).map(|entry| recovery::Custody::new(
+            &turn.config.codex_home, session.thread_id.to_string(), entry.id, &entry.intent,
+        ).map(|custody| (entry.id, custody))).collect::<io::Result<Vec<_>>>()?
+    };
+    if candidates.is_empty() { return Ok(()); }
+    let (receipts, recovery_error) = tokio::task::spawn_blocking(move || {
+        let mut receipts = Vec::new();
+        let mut recovery_error = None;
+        for (id, custody) in candidates {
+            match custody.load() {
+                Ok(Some(record)) => receipts.push(QueuedReceipt {
+                    record, custody: Some(custody), custody_synced: true,
+                }),
+                Ok(None) => {},  // A live owner or a crash before receipt publication.
+                Err(cause) => {
+                    recovery_error.get_or_insert_with(|| io::Error::new(cause.kind(), format!("managed patch {id}: {cause}")));
+                }
+            }
+        }
+        (receipts, recovery_error)
+    }).await.map_err(io::Error::other)?;
+    queued.extend(receipts);
+    flush_receipts(session, state, queued).await?;
+    recovery_error.map_or(Ok(()), Err)
+}
+
 pub(super) struct Preparation(Operation);
 
-/// Default changes and matching layout registrations keep their runtime
-/// contract. An unrelated or absent manifest does not require probes for an
-/// ordinary move; an invalid matching declaration is not an opt-out.
+/// A supported default change or proved outer directory relocation requires
+/// a matching contract. The latter may use a proven moved consumer file under
+/// that directory as its operation. A standalone file move without an
+/// applicable contract still gets static reconciliation, not invented probes.
+/// Missing required or invalid matching declarations are not opt-outs.
 pub(super) async fn prepare(
     root: PathBuf,
     transitions: Vec<Transition>,
     directories: Vec<Transition>,
+    rust_consumers: BTreeSet<String>,
 ) -> Result<Preparation, &'static str> {
     bounded(move || {
         let mut contracts = Vec::new();
@@ -308,7 +484,7 @@ pub(super) async fn prepare(
                 None
             } else {
                 Some(read_manifest(&root).ok_or(
-                    "the checkout-local path/layout contract is unreadable or invalid",
+                    "the checkout-local path/layout contract is unreadable or invalid; provide readable version-1 JSON in .codex/path-layout-diagnostics.json",
                 )?)
             };
             for change in relevant {
@@ -320,7 +496,7 @@ pub(super) async fn prepare(
                         })
                     });
                     if matching || change.kind == Kind::Default {
-                        return Err("the applicable checkout-local default/layout probe contract is missing, ambiguous, or invalid");
+                        return Err("the applicable checkout-local default/layout probe contract is missing, ambiguous, or invalid; register exactly one matching from/to operation in .codex/path-layout-diagnostics.json with distinct default and explicit argv for the same executable");
                     }
                     continue;
                 };
@@ -339,29 +515,41 @@ pub(super) async fn prepare(
         // a diagnostic for each outer relocation, even without a default
         // declaration edit. A consumer contract may name a moved file in
         // that directory rather than the directory itself.
+        let case = inventory::CaseKeys::new(&root);
         for directory in &directories {
             let to = directory.new.as_deref().expect("proved directory destination");
             let nested = directories.iter().any(|parent| {
-                parent.old != directory.old && relocation_contains(parent, &directory.old, to)
+                parent.old != directory.old && relocation_contains(parent, &directory.old, to, &case)
             });
             if !nested && !contracts.iter().any(|spec| {
-                relocation_contains(directory, &spec.from, &spec.to)
+                relocation_contains(directory, &spec.from, &spec.to, &case)
             }) {
-                return Err("the proved directory relocation has no applicable checkout-local diagnostic contract");
+                return Err("the proved directory relocation has no applicable checkout-local diagnostic contract; register the outer relocation or a proved consumer move within it in .codex/path-layout-diagnostics.json");
             }
+        }
+        let mut rust_consumer_workspaces = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+        for path in rust_consumers {
+            let workspace = rust_cargo_proof::project_root(&root, &path)
+                .ok_or("the Cargo workspace owning an affected Rust interface changed")?;
+            let endpoint = root.join(path);
+            let path = endpoint.strip_prefix(&workspace)
+                .ok().and_then(|path| path.to_str().map(|path| path.replace('\\', "/")))
+                .ok_or("the Rust consumer input is outside its Cargo workspace")?;
+            rust_consumer_workspaces.entry(workspace).or_default().insert(path);
         }
         Ok(Preparation(Operation {
             root, references: transitions.into_iter().map(Reference::from).collect(),
             directories: directories.into_iter().map(Reference::from).collect(),
-            contracts, preservation,
+            contracts, preservation, rust_consumers: BTreeSet::new(), rust_consumer_workspaces,
         }))
     }).await.ok_or("the checkout-local completion scope could not be prepared")?
 }
 
-pub(in crate::tools::handlers) struct Admission {
+pub(crate) struct Admission {
     id: Uuid,
     intent: Intent,
     state: Arc<State>,
+    custody: recovery::Custody,
 }
 
 fn patch_revision(action: &ApplyPatchAction) -> Hash {
@@ -381,10 +569,12 @@ fn endpoints(
 ) -> Option<BTreeMap<String, Endpoint>> {
     let mut endpoints = BTreeMap::new();
     let mut keys = std::collections::BTreeSet::new();
+    let case = inventory::CaseKeys::new(root);
     let mut insert = |path: &PathUri, before: Option<&str>, after: Option<&str>| {
         let relative = super::relative_path(root, path)?;
         if relative.len() > 2048 || !inventory::diagnostic_path(&relative)
-            || !keys.insert(super::path_key(&relative)) || endpoints.len() == MAX_ENDPOINTS
+            || before.into_iter().chain(after).any(|text| text.len() > inventory::PER_FILE_LIMIT)
+            || !keys.insert(case.path(&relative)) || endpoints.len() == MAX_ENDPOINTS
         {
             return None;
         }
@@ -426,36 +616,54 @@ pub(super) async fn register(
             "managed source publication requires a durable reconciliation journal; this session does not persist rollout evidence",
         ));
     }
-    restore(session, turn).await;
+    restore_result(session, turn).await?;
     let state = turn.extension_data.get::<TurnLedger>()
         .ok_or_else(|| io::Error::other("managed-patch ledger unavailable"))?.0.clone();
-    let (operation, endpoints) = preparation.and_then(|Preparation(operation)| {
-        let endpoints = endpoints(&operation.root, action)?;
-        Some((operation, endpoints))
-    }).map_or((None, BTreeMap::new()), |(op, endpoints)| (Some(op), endpoints));
-    let intent = Intent { revision: patch_revision(action), operation, endpoints };
-    let id = Uuid::new_v4();
+    let Preparation(operation) = preparation.ok_or_else(|| {
+        io::Error::other("required checkout reconciliation could not be prepared")
+    })?;
+    let endpoints = endpoints(&operation.root, action).ok_or_else(|| {
+        io::Error::other("mutation endpoints lack bounded, independent reconciliation fingerprints")
+    })?;
+    let proof_root = operation.root.clone();
+    let preimages = endpoints.clone();
+    if bounded(move || preimages.iter().all(|(path, endpoint)| {
+        verify_endpoint(&proof_root, path, endpoint.before)
+    })).await != Some(true) {
+        return Err(io::Error::other("managed patch preimages or absence cannot be authenticated within the readback bound"));
+    }
+    let mut journal = state.journal.lock().await;
+    flush_receipts(session, &state, &mut journal).await?;
     {
-        let _journal = state.journal.lock().await;
-        {
-            let pending = state.pending();
-            if pending.history_error.is_some() || pending.entries.len() >= MAX_PENDING {
-                return Err(io::Error::other("managed-patch evidence is unavailable or at its bound"));
-            }
+        let pending = state.pending();
+        if pending.history_error.is_some() || pending.entries.len() >= MAX_PENDING {
+            return Err(io::Error::other("managed-patch evidence is unavailable or at its bound"));
         }
+        // A native invocation can credit multiple branches only if every
+        // matching branch expects the same exact stdout line.
+        pending.check_probe_compatibility(&operation)?;
+    }
+    let intent = Intent {
+        revision: patch_revision(action), operation: Some(operation), endpoints, durable_custody: true,
+    };
+    let id = Uuid::new_v4();
+    let custody = recovery::Custody::new(&turn.config.codex_home, session.thread_id.to_string(), id, &intent)?;
+    {
         let record = Record::Begin { id, intent: Box::new(intent.clone()) };
         state.pending().apply(record.clone());
         if let Err(error) = persist(session, &record).await {
             // No mutation has been invoked, including when the write outcome
             // of the Begin row itself was uncertain.
             let no_effect = Record::NoEffect { id, revision: intent.revision };
-            if persist(session, &no_effect).await.is_ok() {
-                state.pending().apply(no_effect);
+            journal.push(QueuedReceipt { record: no_effect, custody: None, custody_synced: true });
+            if let Err(error) = flush_receipts(session, &state, &mut journal).await {
+                tracing::warn!(%error, "could not persist no-effect managed-patch settlement");
             }
             return Err(error);
         }
     }
-    Ok(Some(Admission { id, intent, state }))
+    drop(journal);
+    Ok(Some(Admission { id, intent, state, custody }))
 }
 
 fn identity(value: PatchByteIdentity) -> Option<Option<Hash>> {
@@ -471,9 +679,9 @@ fn identity(value: PatchByteIdentity) -> Option<Option<Hash>> {
 }
 
 impl Admission {
-    pub(in crate::tools::handlers) async fn finish(
-        self, session: &Session, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
-    ) -> io::Result<Vec<String>> {
+    fn terminal_record(
+        &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
+    ) -> io::Result<Record> {
         let revision = self.intent.revision;
         let id = self.id;
         let manifest = delta.manifest();
@@ -501,30 +709,11 @@ impl Admission {
                             })
                 }) && actual == self.intent.endpoints
             });
-            if let Some(operation) = op.filter(|_| exact) {
-                let operation = operation.clone();
-                let endpoints = self.intent.endpoints.clone();
-                let mut reconciliation_at_write = diagnostics.iter().take(16).cloned().collect::<Vec<_>>();
-                match bounded(move || {
-                    let mut endpoint_issues = Vec::new();
-                    verify_endpoints(&operation.root, &endpoints, &mut endpoint_issues);
-                    if !endpoint_issues.is_empty() {
-                        return Err(endpoint_issues);
-                    }
-                    let digest = observe(&operation, false, &mut reconciliation_at_write);
-                    reconciliation_at_write.truncate(24);
-                    Ok((digest, reconciliation_at_write))
-                }).await {
-                    Some(Ok((inventory_revision, reconciliation_at_write))) => Record::Proof { id, proof: Proof {
-                        revision, mutation_revision, inventory_revision, reconciliation_at_write,
-                    }},
-                    observation => Record::Unresolved {
-                        id, revision, mutation_revision,
-                        diagnostics: observation.and_then(Result::err).unwrap_or_else(|| vec![
-                            "exact managed-patch postimages or inventory readback did not finish".into(),
-                        ]),
-                    },
-                }
+            if exact {
+                Record::Proof { id, proof: Proof {
+                    revision, mutation_revision, inventory_revision: None,
+                    reconciliation_at_write: diagnostics.iter().take(16).cloned().collect(),
+                }}
             } else {
                 let mut diagnostics = diagnostics.iter().take(16).cloned().collect::<Vec<_>>();
                 if !exact {
@@ -535,16 +724,62 @@ impl Admission {
                 Record::Unresolved { id, revision, mutation_revision, diagnostics }
             }
         };
-        let extra_diagnostics = match &record {
-            Record::Unresolved { diagnostics, .. } => diagnostics.as_slice(),
-            Record::Proof { proof, .. } => proof.reconciliation_at_write.as_slice(),
-            _ => &[],
+        Ok(record)
+    }
+
+    /// Seal a definitive native result at the producer boundary, before the
+    /// orchestrator publishes tool output or starts any follow-up action. An
+    /// exact no-effect failure can still be retried, so leave that receipt to
+    /// the outer operation after the final attempt has settled.
+    pub(crate) async fn checkpoint_native(
+        &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
+    ) -> io::Result<()> {
+        if !applied && delta.is_empty() && delta.is_exact() {
+            return Ok(());
+        }
+        let record = self.terminal_record(delta, applied, diagnostics)?;
+        publish_custody(self.custody.clone(), record).await
+    }
+
+    pub(in crate::tools::handlers) async fn finish(
+        self, session: &Session, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
+    ) -> io::Result<Vec<String>> {
+        let record = self.terminal_record(delta, applied, diagnostics)?;
+        // Seal the terminal result in native owner custody first, independently
+        // of rollout projection and before any deadline-bounded readback.
+        // A Begin without either exact record remains unknown.
+        let proved = matches!(&record, Record::Proof { .. });
+        let mut additions: Vec<_> = match &record {
+            Record::Unresolved { diagnostics: unresolved, .. } => unresolved.iter()
+                .filter(|note| !diagnostics.contains(note)).cloned().collect(),
+            _ => Vec::new(),
         };
-        let additions = extra_diagnostics.iter()
-            .filter(|note| !diagnostics.contains(note)).cloned().collect();
-        let _journal = self.state.journal.lock().await;
-        persist(session, &record).await?;
-        self.state.pending().apply(record);
+        {
+            // Checkpoint outside the ledger lock: a temporary failure or a
+            // queued receipt for another operation must not strand this result.
+            let synced = publish_custody(self.custody.clone(), record.clone()).await;
+            let mut journal = self.state.journal.lock().await;
+            journal.push(QueuedReceipt {
+                record, custody: Some(self.custody), custody_synced: synced.is_ok(),
+            });
+            synced?;
+            flush_receipts(session, &self.state, &mut journal).await?;
+        }
+        if proved && let Some(operation) = self.intent.operation {
+            let endpoints = self.intent.endpoints;
+            let observation = bounded(move || {
+                let mut issues = Vec::new();
+                verify_endpoints(&operation.root, &endpoints, &mut issues);
+                if issues.is_empty() {
+                    observe(&operation, false, &mut issues);
+                }
+                issues.truncate(24);
+                issues
+            }).await;
+            additions.extend(observation.unwrap_or_else(|| vec![
+                "exact managed-patch postimages or inventory readback did not finish; completion will recheck the native receipt".into(),
+            ]).into_iter().filter(|note| !diagnostics.contains(note)));
+        }
         Ok(additions)
     }
 }
@@ -555,11 +790,11 @@ fn read_manifest(root: &Path) -> Option<Manifest> {
     (manifest.version == 1 && manifest.operations.len() <= MAX_CHANGES).then_some(manifest)
 }
 
-fn relocation_contains(directory: &Transition, from: &str, to: &str) -> bool {
+fn relocation_contains(directory: &Transition, from: &str, to: &str, case: &inventory::CaseKeys<'_>) -> bool {
     let Some(destination) = directory.new.as_deref() else { return false; };
-    let Some(old_suffix) = inventory::strip_prefix(from, &directory.old) else { return false; };
-    let Some(new_suffix) = inventory::strip_prefix(to, destination) else { return false; };
-    super::path_key(&from[old_suffix..]) == super::path_key(&to[new_suffix..])
+    let Some(old_suffix) = case.strip_prefix(from, &directory.old) else { return false; };
+    let Some(new_suffix) = case.strip_prefix(to, destination) else { return false; };
+    from[old_suffix..] == to[new_suffix..]
 }
 
 fn exact_contract<'a>(manifest: &'a Manifest, change: &Transition) -> Option<&'a Contract> {
@@ -605,12 +840,17 @@ async fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> O
 pub(crate) fn is_pending(turn: &TurnContext) -> bool {
     turn.extension_data.get::<TurnLedger>().is_some_and(|state| {
         let pending = state.0.pending();
-        pending.history_error.is_some() || !pending.entries.is_empty()
+        state.0.loaded.get().is_none() || pending.history_error.is_some() || !pending.entries.is_empty()
     })
 }
 
 /// Acquire current source and executable fingerprints, without starting the
 /// registered program or granting its execution any special authority.
+/// A branch must be a synchronous direct native exec (also via Code Mode
+/// `program`/`args`) in the selected checkout root, not a shell wrapper,
+/// build, search, model assertion, or historical command. `Probe::settle` checks
+/// complete exact streams, exit zero, empty stderr, and one stdout line equal
+/// to the resolved path. Both default and explicit evidence must remain current.
 pub(crate) async fn begin_probe(
     turn: &TurnContext,
     cwd: &Path,
@@ -620,31 +860,28 @@ pub(crate) async fn begin_probe(
         return None;
     }
     let state = turn.extension_data.get::<TurnLedger>()?;
-    let (version, matches) = {
+    let (version, matches, entries) = {
         let pending = state.0.pending();
-        let hits = pending.entries.iter().filter_map(|entry| {
+        let hits = pending.entries.iter().enumerate().filter_map(|(index, entry)| {
             entry.proof.as_ref()?;
-            Some((entry.id, entry.intent.operation.as_ref()?))
-        }).flat_map(|(id, op)| {
+            Some((index, entry.id, entry.intent.operation.as_ref()?))
+        }).flat_map(|(index, id, op)| {
             op.contracts.iter().enumerate().filter_map(move |(contract, spec)| {
                 if op.root != cwd {
                     return None;
                 }
-                if command == spec.default.as_slice() {
-                    Some((id, contract, false, op))
-                } else if command == spec.explicit.as_slice() {
-                    Some((id, contract, true, op))
-                } else {
-                    None
-                }
+                spec.branches().into_iter().enumerate()
+                    .find(|(_, (argv, _))| command == *argv)
+                    .map(|(branch, (_, expected))| ((id, contract, branch == 1), expected.to_owned(), index))
             })
         });
-        let matches: Vec<_> = hits.map(|(id, contract, explicit, operation)| {
-            let spec = &operation.contracts[contract];
-            let expected = if explicit { spec.override_path.clone() } else { spec.to.clone() };
-            ((id, contract, explicit), expected, operation.clone())
-        }).collect();
-        (pending.version, matches)
+        let matches: Vec<_> = hits.collect();
+        // Ordinary commands cannot contribute a layout receipt. Avoid copying
+        // all pending intents and endpoints under the ledger lock for them.
+        if matches.is_empty() {
+            return None;
+        }
+        (pending.version, matches, pending.entries.clone())
     };
     let expected = matches.first()?.1.clone();
     // A move and a follow-up default edit may produce separate obligations
@@ -653,7 +890,8 @@ pub(crate) async fn begin_probe(
     if matches.iter().any(|(_, output, _)| output != &expected) {
         return None;
     }
-    let observations = bounded(move || matches.into_iter().filter_map(|(key, _, operation)| {
+    let observations = bounded(move || matches.into_iter().filter_map(|(key, _, index)| {
+        let operation = composed_operation(&entries, index)?;
         let mut issues = Vec::new();
         let revision = observe(&operation, true, &mut issues);
         issues.is_empty().then_some((key, revision))
@@ -688,6 +926,91 @@ impl Probe {
             let mut pending = state.0.pending();
             if pending.version == self.version {
                 pending.observed.extend(self.observations);
+            }
+        }
+    }
+}
+
+/// Bind to the original native launch, before Cargo can consume source inputs.
+pub(crate) async fn begin_cargo_probe(
+    turn: &TurnContext,
+    cwd: &Path,
+    command: &[String],
+    environment: &HashMap<String, String>,
+) -> Option<CargoProbe> {
+    if !can_read(turn) || command.get(1).is_none_or(|part| part != "check") {
+        return None;
+    }
+    let state = turn.extension_data.get::<TurnLedger>()?;
+    let (version, affected) = {
+        let pending = state.0.pending();
+        let affected = pending.entries.iter()
+            .filter(|entry| entry.proof.is_some())
+            .filter_map(|entry| entry.intent.operation.as_ref())
+            .flat_map(|op| op.rust_consumer_groups().remove(cwd).into_iter().flatten())
+            .collect::<BTreeSet<_>>();
+        (pending.version, affected)
+    };
+    if affected.is_empty() {
+        return None;
+    }
+    let root = cwd.to_path_buf();
+    let workspace = root.clone();
+    let command = command.to_vec();
+    let cargo = PathBuf::from(command.first()?);
+    let environment = environment.clone();
+    let (affected, snapshot, source_lease) = bounded(move || {
+        let (snapshot, source_lease) =
+            rust_cargo_proof::capture(&workspace, &command, &environment, &affected)?;
+        Some((affected, snapshot, source_lease))
+    }).await??;
+    Some(CargoProbe { version, root, cargo, affected, snapshot, source_lease })
+}
+
+#[derive(Debug)]
+pub(crate) struct CargoProbe {
+    version: u64,
+    root: PathBuf,
+    cargo: PathBuf,
+    affected: BTreeSet<String>,
+    snapshot: rust_cargo_proof::Snapshot,
+    source_lease: rust_cargo_proof::SourceLease,
+}
+
+impl CargoProbe {
+    pub(crate) async fn settle(
+        self,
+        turn: &TurnContext,
+        launch: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
+        output: Arc<crate::unified_exec::ProcessOutputSnapshot>,
+    ) {
+        let Some(launch) = launch else { return; };
+        if launch.requested_root_starts_observed != 1 || launch.dropped_details != 0
+            || !output.output_closed || !output.streams_are_exact
+        {
+            return;
+        }
+        let Some(image) = launch.roots.iter()
+            .find(|start| start.role == codex_utils_pty::process_observation::ProcessRole::RequestedRoot)
+            .filter(|start| start.os_pid.is_some())
+            .and_then(|start| start.resolved_executable.as_ref())
+        else { return; };
+        let image = PathBuf::from(image);
+        let Self { version, root, cargo, affected, snapshot, source_lease } = self;
+        let snapshot = bounded(move || {
+            let _source_lease = source_lease;
+            let actual = std::fs::canonicalize(image).ok()?;
+            if std::fs::canonicalize(cargo).ok()? != actual
+                || !snapshot.accept(&output.stdout) || !snapshot.is_current()
+            {
+                return None;
+            }
+            Some(Arc::new(snapshot))
+        }).await.flatten();
+        if let (Some(state), Some(snapshot)) = (turn.extension_data.get::<TurnLedger>(), snapshot) {
+            let mut pending = state.0.pending();
+            if pending.version == version {
+                pending.cargo.insert(root, (affected, snapshot));
             }
         }
     }
@@ -789,17 +1112,82 @@ fn verify_endpoints(root: &Path, endpoints: &BTreeMap<String, Endpoint>, issues:
     }
 }
 
+fn endpoint_by_key<'a>(
+    endpoints: &'a BTreeMap<String, Endpoint>, case: &inventory::CaseKeys<'_>, key: &str,
+) -> Option<&'a Endpoint> {
+    let mut matches = endpoints.iter().filter(|(path, _)| case.path(path) == key);
+    let result = matches.next()?.1;
+    matches.next().is_none().then_some(result)
+}
+
+/// Follow only an authenticated successor that consumed this file. Keep
+/// independent layout/probe contracts and the original spelling being checked.
+fn composed_operation(entries: &[Entry], index: usize) -> Option<Operation> {
+    let entry = entries.get(index)?;
+    let mut operation = entry.intent.operation.clone()?;
+    let case = inventory::CaseKeys::new(&operation.root);
+    for change in &mut operation.references {
+        let ReferenceKind::Path = change.kind else { continue; };
+        let Some(initial) = &change.new else { continue; };
+        let Some(mut hash) = endpoint_by_key(&entry.intent.endpoints, &case, &case.path(initial))
+            .and_then(|endpoint| endpoint.after)
+        else { continue; };
+        let mut path = initial.clone();
+        for later in &entries[index + 1..] {
+            let Some(related) = later.intent.operation.as_ref().filter(|op| op.root == operation.root)
+            else { continue; };
+            let key = case.path(&path);
+            let Some(endpoint) = endpoint_by_key(&later.intent.endpoints, &case, &key)
+            else { continue; };
+            if later.proof.is_none() || endpoint.before != Some(hash) {
+                // The final ledger still reports gaps and mismatched preimages.
+                break;
+            }
+            if let Some(after) = endpoint.after {
+                hash = after;
+                continue;
+            }
+            let mut successors = related.references.iter().filter(|next| {
+                matches!(next.kind, ReferenceKind::Path) && case.path(&next.old) == key
+            });
+            let Some(successor) = successors.next().filter(|_| successors.next().is_none())
+            else { break; };
+            let Some(destination) = &successor.new else {
+                change.new = None;
+                break;
+            };
+            let Some(after) = endpoint_by_key(&later.intent.endpoints, &case, &case.path(destination))
+                .and_then(|target| target.after)
+            else { break; };
+            path.clone_from(destination);
+            change.new = Some(path.clone());
+            hash = after;
+        }
+    }
+    operation.references.retain(|change| {
+        !matches!(change.kind, ReferenceKind::Path)
+            || change.new.as_deref() != Some(change.old.as_str())
+    });
+    Some(operation)
+}
+
 fn current(
     entries: Vec<Entry>, observed: BTreeMap<(Uuid, usize, bool), Hash>,
+    cargo: BTreeMap<PathBuf, (BTreeSet<String>, Arc<rust_cargo_proof::Snapshot>)>,
 ) -> Result<(BTreeMap<Uuid, Hash>, Hash), Vec<String>> {
     let mut proofs = BTreeMap::new();
     let mut latest = BTreeMap::new();
     let mut issues = Vec::new();
     let mut digest = Sha256::new();
-    for entry in entries {
-        let (Some(proof), Some(op)) = (&entry.proof, entry.intent.operation) else {
+    let mut case_by_root = BTreeMap::new();
+    let mut cargo_by_root = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let (Some(proof), Some(op)) = (&entry.proof, composed_operation(&entries, index)) else {
             issues.push(format!("managed patch {} has no exact reconciliation proof", entry.id));
-            issues.extend(entry.diagnostics);
+            if entry.intent.durable_custody && entry.diagnostics.is_empty() {
+                issues.push("the original mutation receipt is not available; do not replay the patch".into());
+            }
+            issues.extend(entry.diagnostics.iter().cloned());
             continue;
         };
         let Some(proof_hash) = proof_identity(proof) else {
@@ -808,24 +1196,44 @@ fn current(
         };
         proofs.insert(entry.id, proof_hash);
         digest.update(proof_hash);
+        for (workspace, consumers) in op.rust_consumer_groups() {
+            let current = cargo_by_root.entry(workspace.clone()).or_insert_with(|| {
+                cargo.get(&workspace).filter(|(_, proof)| proof.is_current())
+            });
+            if let Some((affected, receipt)) = current
+                && consumers.is_subset(affected)
+            {
+                digest.update(receipt.fingerprint());
+            } else {
+                issues.push(format!(
+                    "Rust consumers in {workspace:?} are not verified against current inputs; seek native proof of the entire affected Cargo graph (unsupported inputs remain open)",
+                ));
+            }
+        }
         let before = issues.len();
         let revision = observe(&op, true, &mut issues);
         digest.update(revision);
         let reconciled = issues.len() == before;
         for (index, spec) in op.contracts.iter().enumerate() {
-            for (explicit, argv) in [(false, &spec.default), (true, &spec.explicit)] {
+            for (branch, (argv, path)) in spec.branches().into_iter().enumerate() {
+                let explicit = branch == 1;
                 let accepted = observed.get(&(entry.id, index, explicit)).copied();
                 if !reconciled || accepted != Some(revision) {
                     let branch = if explicit { "explicit override" } else { "default" };
-                    issues.push(format!("{branch} diagnostic not verified in {:?}: {argv:?}", op.root));
+                    issues.push(format!(
+                        "{branch} diagnostic not verified in {:?}: {argv:?}; run this argv directly and synchronously from that checkout root; require exit 0, complete streams, empty stderr, and stdout containing only {path:?}",
+                        op.root,
+                    ));
                 }
             }
         }
         // A later verified write can replace an earlier postimage only if
         // its mutation-owner preimage agrees, not merely the path spelling.
-        for (path, endpoint) in entry.intent.endpoints {
-            let key = (op.root.clone(), super::path_key(&path));
-            if let Some((_, prior)) = latest.insert(key, (path.clone(), endpoint.after))
+        let root = &entry.intent.operation.as_ref().expect("composed operation carries root").root;
+        let case = case_by_root.entry(root).or_insert_with(|| inventory::CaseKeys::new(root));
+        for (path, endpoint) in &entry.intent.endpoints {
+            let key = (root, case.path(path));
+            if let Some((_, prior)) = latest.insert(key, (path, endpoint.after))
                 && prior != endpoint.before
             {
                 issues.push(format!("{path:?}: a later patch did not consume the preceding proved postimage"));
@@ -833,7 +1241,7 @@ fn current(
         }
     }
     for ((root, _), (path, expected)) in latest {
-        if !verify_endpoint(&root, &path, expected) {
+        if !verify_endpoint(root, path, expected) {
             issues.push(format!("{path:?}: current bytes or absence do not match the latest proved postimage"));
         }
     }
@@ -858,9 +1266,20 @@ pub(crate) async fn settle_completion(session: &Session, turn: &TurnContext) -> 
 }
 
 async fn check_completion(session: &Session, turn: &TurnContext, close: bool) -> Option<String> {
-    restore(session, turn).await;
+    match restore_result(session, turn).await {
+        Err(error) => {
+            tracing::warn!(%error, "could not load managed-patch evidence");
+            return Some(format!("durable managed-patch evidence could not be recovered: {error}"));
+        }
+        Ok(()) => {}
+    }
     let state = turn.extension_data.get::<TurnLedger>()?;
-    let (version, entries, observed) = {
+    let (version, entries, observed, cargo) = {
+        let mut journal = state.0.journal.lock().await;
+        if let Err(error) = flush_receipts(session, &state.0, &mut journal).await {
+            tracing::warn!(%error, "could not retry managed-patch evidence persistence");
+            return Some("queued managed-patch receipt could not be persisted; retry after storage is available".into());
+        }
         let pending = state.0.pending();
         if let Some(error) = &pending.history_error {
             return Some(error.clone());
@@ -871,9 +1290,9 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
         if !can_read(turn) {
             return Some("the selected policy does not admit current managed-patch reconciliation".into());
         }
-        (pending.version, pending.entries.clone(), pending.observed.clone())
+        (pending.version, pending.entries.clone(), pending.observed.clone(), pending.cargo.clone())
     };
-    let result = bounded(move || current(entries, observed)).await;
+    let result = bounded(move || current(entries, observed, cargo)).await;
     let _journal = state.0.journal.lock().await;
     if state.0.pending().version != version {
         return Some("a managed patch changed during completion verification".into());

@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
+use sqlx::Connection as _;
 use sqlx::Row;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -21,6 +22,8 @@ use uuid::Uuid;
 
 const HISTORY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(50);
 const HISTORY_READ_REPLAY_TIMEOUT: Duration = Duration::from_millis(250);
+const HISTORY_DISCOVERY_MAX_ENTRIES: usize = 256;
+const HISTORY_JOURNAL_PREFIX: &str = ".external-agent-config-import-pending-v1-";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalAgentConfigImportSuccessRecord {
@@ -104,8 +107,7 @@ fn decode_history_record(
 fn pending_history_file_name(import_id: &str) -> Option<String> {
     // New imports use canonical UUIDs. Keep arbitrary history lookup IDs in SQLite only.
     let canonical = Uuid::parse_str(import_id).ok()?.hyphenated().to_string();
-    (canonical == import_id)
-        .then(|| format!(".external-agent-config-import-pending-v1-{canonical}.json"))
+    (canonical == import_id).then(|| format!("{HISTORY_JOURNAL_PREFIX}{canonical}.json"))
 }
 
 
@@ -228,6 +230,18 @@ impl StateRuntime {
         successes: &[ExternalAgentConfigImportSuccessRecord],
         failures: &[ExternalAgentConfigImportFailureRecord],
     ) -> anyhow::Result<()> {
+        self.record_external_agent_config_import_completed_with_status(import_id, successes, failures)
+            .await
+            .map(|_| ())
+    }
+
+    /// True once SQLite history is confirmed; false if the durable journal must be replayed.
+    pub async fn record_external_agent_config_import_completed_with_status(
+        &self,
+        import_id: &str,
+        successes: &[ExternalAgentConfigImportSuccessRecord],
+        failures: &[ExternalAgentConfigImportFailureRecord],
+    ) -> anyhow::Result<bool> {
         let mut requested = ExternalAgentConfigImportHistoryRecord {
             import_id: import_id.to_owned(),
             completed_at_ms: datetime_to_epoch_millis(Utc::now()),
@@ -245,7 +259,7 @@ impl StateRuntime {
         let Some(lock) = history_lock(&self.codex_home, import_id, true).await? else {
             // Noncanonical historical IDs have never had a filesystem fallback.
             let stored = self.write_import_history_to_database(&requested).await?;
-            return ensure_same(&stored, &requested);
+            return ensure_same(&stored, &requested).map(|()| true);
         };
         let pending = match read_history_journal(&self.codex_home, import_id).await? {
             Some(ImportHistoryJournal::Committed { completed_at_ms, outcome_sha256: stored, .. }) => {
@@ -265,7 +279,7 @@ impl StateRuntime {
                     let stored = self.write_import_history_to_database(&record).await?;
                     let committed = ImportHistoryJournal::committed(&stored)?;
                     write_history_journal(&self.codex_home, &committed, &lock).await?;
-                    return ensure_same(&stored, &requested);
+                    return ensure_same(&stored, &requested).map(|()| true);
                 }
                 requested = record;
                 true
@@ -296,11 +310,11 @@ impl StateRuntime {
             Ok(stored) => {
                 let committed = ImportHistoryJournal::committed(&stored)?;
                 write_history_journal(&self.codex_home, &committed, &lock).await?;
-                ensure_same(&stored, &requested)
+                ensure_same(&stored, &requested).map(|()| true)
             }
             Err(error) => {
                 tracing::warn!(%import_id, %error, "import history retained in pending storage");
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -309,9 +323,9 @@ impl StateRuntime {
         &self,
         record: &ExternalAgentConfigImportHistoryRecord,
     ) -> anyhow::Result<ExternalAgentConfigImportHistoryRecord> {
-        // The upsert returns the authoritative record in the same statement.
-        // In particular, a legacy pending file must never replace a DB outcome.
-        let row = sqlx::query(
+        let mut connection = self.acquire_extra_durability_connection().await?;
+        let mut tx = connection.connection.begin().await?;
+        let inserted = sqlx::query(
             r#"
 INSERT INTO external_agent_config_imports (
     import_id,
@@ -319,7 +333,7 @@ INSERT INTO external_agent_config_imports (
     successes,
     failures
 ) VALUES (?, ?, ?, ?)
-ON CONFLICT(import_id) DO UPDATE SET import_id = excluded.import_id
+ON CONFLICT(import_id) DO NOTHING
 RETURNING import_id, completed_at_ms, successes, failures
 "#,
         )
@@ -327,13 +341,118 @@ RETURNING import_id, completed_at_ms, successes, failures
         .bind(record.completed_at_ms)
         .bind(serde_json::to_string(&record.successes)?)
         .bind(serde_json::to_string(&record.failures)?)
-        .fetch_one(self.pool.as_ref())
+        .fetch_optional(&mut *tx)
         .await?;
-        decode_history_record(row)
+        let row = if let Some(row) = inserted {
+            row
+        } else {
+            // A legacy row may have been written under NORMAL. An identical
+            // update may dirty no pages and never sync that WAL. Invert its
+            // timestamp and restore it before commit to force a real write
+            // without changing the authoritative outcome or pagination key.
+            const TOGGLE_TIMESTAMP: &str = "UPDATE external_agent_config_imports
+                SET completed_at_ms = ~completed_at_ms WHERE import_id = ?";
+            sqlx::query(TOGGLE_TIMESTAMP)
+                .bind(&record.import_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE external_agent_config_imports SET completed_at_ms = ~completed_at_ms
+                 WHERE import_id = ? RETURNING import_id, completed_at_ms, successes, failures",
+            )
+            .bind(&record.import_id)
+            .fetch_one(&mut *tx)
+            .await?
+        };
+        let stored = decode_history_record(row)?;
+        // A journal may only be compacted after this durable, awaited commit.
+        tx.commit().await?;
+        connection.restore().await;
+        Ok(stored)
     }
 
-    /// Return recent SQLite import IDs and timestamps without reading the outcome payloads.
-    /// Pending outcomes are available by ID and enter the list once replayed into SQLite.
+    async fn compact_replayed_import_history(
+        &self,
+        stored: &ExternalAgentConfigImportHistoryRecord,
+        lock: &Arc<AtomicWriteLock>,
+    ) -> anyhow::Result<()> {
+        let committed = ImportHistoryJournal::committed(stored)?;
+        if let Err(error) = write_history_journal(&self.codex_home, &committed, lock).await {
+            tracing::debug!(%error, "failed to compact replayed import history");
+        }
+        Ok(())
+    }
+
+    async fn discover_pending_import_history(&self) {
+        let scan = async {
+            let Ok(mut entries) = self.import_history_scan.try_lock() else {
+                return Ok(());
+            };
+            if *self.agent_job_runner_heartbeat_shutdown.borrow() {
+                return Ok(());
+            }
+            if entries.is_none() {
+                *entries = Some(tokio::fs::read_dir(&self.codex_home).await?);
+            }
+            let directory = entries.as_mut().context("missing history scan cursor")?;
+            // Keep only the directory cursor between calls. Even if compact
+            // journals outnumber pending ones, later calls advance the scan.
+            for _ in 0..HISTORY_DISCOVERY_MAX_ENTRIES {
+                let entry = match directory.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => {
+                        *entries = None;
+                        break;
+                    }
+                    Err(error) => {
+                        *entries = None;
+                        return Err(anyhow::Error::from(error));
+                    }
+                };
+                let name = entry.file_name();
+                let Some(import_id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(HISTORY_JOURNAL_PREFIX))
+                    .and_then(|name| name.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if let Err(error) = self.replay_discovered_import_history(import_id).await {
+                    tracing::debug!(%import_id, %error, "failed to replay discovered import history");
+                    if history_write_is_transient(&error) {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Ok(Err(error)) = tokio::time::timeout(HISTORY_READ_REPLAY_TIMEOUT, scan).await {
+            tracing::debug!(%error, "failed to scan for pending import history");
+        }
+    }
+
+    async fn replay_discovered_import_history(&self, import_id: &str) -> anyhow::Result<()> {
+        if !matches!(
+            read_history_journal(&self.codex_home, import_id).await?,
+            Some(ImportHistoryJournal::Pending(_))
+        ) {
+            return Ok(());
+        }
+        let Some(lock) = history_lock(&self.codex_home, import_id, false).await? else {
+            return Ok(());
+        };
+        // A concurrent writer may have settled the outcome after the unlocked read.
+        if let Some(ImportHistoryJournal::Pending(record)) =
+            read_history_journal(&self.codex_home, import_id).await?
+        {
+            let stored = self.write_import_history_to_database(&record).await?;
+            self.compact_replayed_import_history(&stored, &lock).await?;
+        }
+        Ok(())
+    }
+
+    /// Return recent SQLite import IDs and timestamps without reading their database payloads.
+    /// First pages also replay a bounded batch of pending terminal history.
     /// Pass the last row as `before` to continue in newest-first, ID-ascending order.
     pub async fn external_agent_config_import_history_page(
         &self,
@@ -345,6 +464,9 @@ RETURNING import_id, completed_at_ms, successes, failures
             (1..=MAX_PAGE_SIZE).contains(&limit),
             "import history page size must be between 1 and {MAX_PAGE_SIZE}"
         );
+        if before.is_none() {
+            self.discover_pending_import_history().await;
+        }
         let rows: Vec<(i64, String)> = if let Some(before) = before {
             sqlx::query_as(
                 r#"
@@ -399,12 +521,7 @@ LIMIT ?
                             )
                             .await
                             {
-                                let committed = ImportHistoryJournal::committed(&stored)?;
-                                if let Err(error) = write_history_journal(
-                                    &self.codex_home, &committed, &lock,
-                                ).await {
-                                    tracing::debug!(%error, "failed to compact replayed import history");
-                                }
+                                self.compact_replayed_import_history(&stored, &lock).await?;
                                 return Ok(Some(stored));
                             }
                             return Ok(Some(record));
@@ -442,6 +559,7 @@ LIMIT ?
     pub async fn external_agent_config_import_history_records(
         &self,
     ) -> anyhow::Result<Vec<ExternalAgentConfigImportHistoryRecord>> {
+        self.discover_pending_import_history().await;
         let rows = sqlx::query(
             r#"
 SELECT

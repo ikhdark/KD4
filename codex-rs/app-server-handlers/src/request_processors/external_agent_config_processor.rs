@@ -213,10 +213,15 @@ impl ExternalAgentConfigRequestProcessor {
                     source: failure.source.clone(),
                 }).collect::<Vec<_>>();
             match state_db
-                .record_external_agent_config_import_completed(&import_id, &successes, &failures)
+                .record_external_agent_config_import_completed_with_status(
+                    &import_id,
+                    &successes,
+                    &failures,
+                )
                 .await
             {
-                Ok(()) => None,
+                Ok(true) => None,
+                Ok(false) => Some(false),
                 Err(err) => {
                     tracing::warn!(%import_id, error = %err, "failed to record external-agent import completion");
                     Some(false)

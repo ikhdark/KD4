@@ -84,13 +84,13 @@ const THREAD_GIT_COMPATIBILITY_SELECT: &str =
 // Restore the checked-out connection's original mode for normal pool use.
 // If any await is cancelled while dirty, or restoration cannot be proved,
 // dispose of that connection without returning it to another borrower.
-struct ExtraDurabilityConnection {
-    connection: sqlx::pool::PoolConnection<Sqlite>,
+pub(super) struct ExtraDurabilityConnection {
+    pub(super) connection: sqlx::pool::PoolConnection<Sqlite>,
     restore_sql: Option<&'static str>,
 }
 
 impl ExtraDurabilityConnection {
-    async fn restore(mut self) {
+    pub(super) async fn restore(mut self) {
         if let Some(sql) = self.restore_sql {
             match sqlx::query(sql)
                 .persistent(false)
@@ -1470,7 +1470,7 @@ RETURNING sequence
     /// Use this for commits that must survive power loss across a separate
     /// filesystem operation. EXTRA is FULL in WAL and also syncs the directory
     /// in rollback-journal DELETE mode.
-    async fn acquire_extra_durability_connection(
+    pub(super) async fn acquire_extra_durability_connection(
         &self,
     ) -> anyhow::Result<ExtraDurabilityConnection> {
         let mut connection = self.pool.acquire().await?;

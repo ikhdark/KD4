@@ -6,6 +6,8 @@ use std::env;
 use std::fmt;
 use std::time::Duration;
 
+use crate::auth_body::BoundedAuthBodyError;
+use crate::auth_body::bounded_auth_response;
 use crate::default_client::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
@@ -14,6 +16,7 @@ const PROD_AUTHAPI_BASE_URL: &str = "https://auth.openai.com/api/accounts";
 const CODEX_AUTHAPI_BASE_URL_ENV_VAR: &str = "CODEX_AUTHAPI_BASE_URL";
 const WHOAMI_PATH: &str = "/v1/user-auth-credential/whoami";
 const PAT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const PAT_METADATA_BODY_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct PersonalAccessTokenMetadata {
@@ -108,7 +111,18 @@ async fn hydrate_personal_access_token(
     }
 
     let metadata = deadline
-        .run(response.json::<PersonalAccessTokenMetadata>())
+        .run(async {
+            let response = bounded_auth_response(
+                response,
+                "personal access token metadata",
+                PAT_METADATA_BODY_LIMIT,
+            )
+            .await?;
+            response
+                .json::<PersonalAccessTokenMetadata>()
+                .await
+                .map_err(BoundedAuthBodyError::from)
+        })
         .await?
         .map_err(|err| {
             std::io::Error::other(format!(

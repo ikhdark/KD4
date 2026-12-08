@@ -12283,7 +12283,7 @@
         "description": "Full terminal outcomes; replace any advisory progress for this import ID.",
         "properties": {
           "historyPersisted": {
-            "description": "False when durable history recovery could not be confirmed. Omitted otherwise. This does not change the terminal outcomes of the import.",
+            "description": "False when durable SQLite history was not confirmed. The outcome may still be recoverable by ID from a pending journal. Omitted otherwise. This does not change the terminal outcomes of the import.",
             "type": [
               "boolean",
               "null"
@@ -12339,7 +12339,7 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "data": {
-            "description": "Newest timestamps first, then ascending import ID for timestamp ties.",
+            "description": "First pages attempt bounded recovery of pending history. Newest timestamps first, then ascending import ID for timestamp ties.",
             "items": {
               "$ref": "#/definitions/v2/ExternalAgentConfigImportHistorySummary"
             },
@@ -12437,7 +12437,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null if the import has no persisted completion. A pending completion can be read by ID before appearing in history lists."
+            "description": "Null if no persisted completion is available. A pending journal can supply the completion by ID."
           }
         },
         "title": "ExternalAgentConfigImportHistoryReadResponse",

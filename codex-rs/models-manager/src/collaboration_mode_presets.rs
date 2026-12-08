@@ -1,8 +1,6 @@
 use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::config_types::ModeKind;
 
-const COLLABORATION_MODE_DEFAULT: &str = include_str!("../templates/collaboration_mode/default.md");
-
 pub fn builtin_collaboration_mode_presets() -> Vec<CollaborationModeMask> {
     vec![plan_preset(), default_preset()]
 }
@@ -44,6 +42,9 @@ fn default_preset() -> CollaborationModeMask {
 }
 
 fn default_mode_instructions() -> String {
-    COLLABORATION_MODE_DEFAULT.to_string()
+    // The mode update/projection provides precedence; the input handler owns
+    // tool admission. Whether clarification is needed is a user-intent judgment.
+    "# Collaboration Mode: Default\n\nFor a material decision only the user can make, use `request_user_input` if available and its choices fit; otherwise ask one concise question.\n"
+        .to_owned()
 }
 

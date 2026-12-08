@@ -5,6 +5,7 @@ import type { ExternalAgentConfigImportHistorySummary } from "./ExternalAgentCon
 
 export type ExternalAgentConfigImportHistoriesListResponse = {
 /**
+ * First pages attempt bounded recovery of pending history.
  * Newest timestamps first, then ascending import ID for timestamp ties.
  */
 data: Array<ExternalAgentConfigImportHistorySummary>,

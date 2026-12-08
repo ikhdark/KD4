@@ -68,7 +68,7 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
         return Err(invalid("free-text prohibited_changes cannot authorize a writable worker; use typed operation/path prohibitions"));
     }
     let criteria = assignment.effective_criteria(amendment);
-    for criterion in criteria {
+    for criterion in criteria.iter() {
         criterion.validate_evidence_binding(&assignment.required_evidence)?;
     }
     use crate::CriterionEvidenceRequirement as Kind;

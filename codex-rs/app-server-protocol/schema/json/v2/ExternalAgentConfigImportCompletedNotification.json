@@ -121,7 +121,7 @@
   "description": "Full terminal outcomes; replace any advisory progress for this import ID.",
   "properties": {
     "historyPersisted": {
-      "description": "False when durable history recovery could not be confirmed. Omitted otherwise. This does not change the terminal outcomes of the import.",
+      "description": "False when durable SQLite history was not confirmed. The outcome may still be recoverable by ID from a pending journal. Omitted otherwise. This does not change the terminal outcomes of the import.",
       "type": [
         "boolean",
         "null"

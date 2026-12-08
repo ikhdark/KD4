@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::Duration;
+use std::time::Instant;
 
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
@@ -19,15 +21,17 @@ pub(super) struct Impact {
     pub transitions: Vec<Transition>,
     pub projected: BTreeMap<String, Option<String>>,
     pub diagnostics: Vec<String>,
+    pub rust_consumers: BTreeSet<String>,
 }
 
-pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &'static str> {
+pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> Result<Impact, &'static str> {
     if action.changes().len() > super::FILE_LIMIT {
         return Err("submitted endpoint count exceeds the reconciliation budget");
     }
     let args = codex_apply_patch::parse_patch(&action.patch)
         .map_err(|_| "cannot recover the verified operation endpoints")?;
     let mut endpoints = BTreeSet::new();
+    let case = super::inventory::CaseKeys::new(root);
     for hunk in &args.hunks {
         let source = hunk
             .resolve_path(&action.cwd)
@@ -35,7 +39,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &
         let Some(source) = relative_path(root, &source) else {
             return Err("an operation endpoint is outside the selected checkout");
         };
-        if !endpoints.insert(super::path_key(&source)) {
+        if !endpoints.insert(case.path(&source)) {
             return Err("overlapping operation endpoints have no independent projection");
         }
         if let codex_apply_patch::Hunk::UpdateFile {
@@ -49,7 +53,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &
                 .map_err(|_| "invalid move destination")?;
             let dest =
                 relative_path(root, &dest).ok_or("move destination is outside the checkout")?;
-            if !endpoints.insert(super::path_key(&dest)) {
+            if !endpoints.insert(case.path(&dest)) {
                 return Err("overlapping move endpoints have no independent projection");
             }
         }
@@ -58,10 +62,12 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &
         transitions: Vec::new(),
         projected: BTreeMap::new(),
         diagnostics: Vec::new(),
+        rust_consumers: BTreeSet::new(),
     };
     let mut added = BTreeMap::<&str, Vec<String>>::new();
     let mut deleted = BTreeMap::<&str, Vec<String>>::new();
     let mut bytes = 0usize;
+    let declaration_deadline = Instant::now() + Duration::from_millis(500);
     for (source, change) in action.changes() {
         let path = relative_path(root, source).ok_or("cannot resolve operation source")?;
         let (old, new) = match change {
@@ -130,7 +136,13 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &
             && let (Some(old), Some(new)) = (old, new)
             && old != new
         {
-            declaration_changes(&path, old, new, &mut impact);
+            // Only an in-place patch can replace lexical checks with the
+            // bounded Cargo closure. A move/add can alter the unit topology.
+            let cargo_candidate = managed && matches!(change,
+                ApplyPatchFileChange::Update { move_path: None, .. });
+            declaration_changes(
+                root, &path, old, new, declaration_deadline, cargo_candidate, &mut impact,
+            );
         }
     }
     for (content, old) in deleted {
@@ -147,7 +159,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &
             if !super::inventory::is_historical(&path) {
                 if unique.is_none() {
                     // A dangling reference can be proven, but its new destination cannot.
-                    declaration_changes(&path, content, "", &mut impact);
+                    declaration_changes(root, &path, content, "", declaration_deadline, false, &mut impact);
                 }
                 impact.transitions.push(Transition {
                     old: path,
@@ -176,7 +188,47 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &
     Ok(impact)
 }
 
-fn declaration_changes(path: &str, old: &str, new: &str, impact: &mut Impact) {
+fn declaration_changes(
+    root: &Path,
+    path: &str,
+    old: &str,
+    new: &str,
+    declaration_deadline: Instant,
+    managed: bool,
+    impact: &mut Impact,
+) {
+    let mut surviving_names = BTreeSet::new();
+    if Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    {
+        match super::rust_interfaces::changed(old, new, declaration_deadline) {
+            Ok(changes) => {
+                let cargo_owned = managed && !changes.is_empty() && !new.is_empty()
+                    && super::rust_cargo_proof::project_root(root, path).is_some();
+                if cargo_owned {
+                    impact.rust_consumers.insert(path.to_owned());
+                    for change in &changes {
+                        if !change.removed && let Some(name) = &change.name
+                            && !changes.iter().any(|other| other.removed && other.name.as_ref() == Some(name))
+                        {
+                            surviving_names.insert(name.clone());
+                        }
+                    }
+                }
+                for change in changes {
+                    let action = if change.removed { "removed" } else { "changed" };
+                    impact.diagnostics.push(format!(
+                        "{path}: Rust interface {} {action}; affected consumers are not validated",
+                        change.identity,
+                    ));
+                }
+            }
+            Err(reason) => impact.diagnostics.push(format!(
+                "{path}: Rust interface coverage unavailable: {reason}; affected consumers are not validated",
+            )),
+        }
+    }
     // Lexical locators are evidence for a diagnostic, not proof of binding or
     // permission to rename another file's identifiers.
     static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -213,7 +265,7 @@ fn declaration_changes(path: &str, old: &str, new: &str, impact: &mut Impact) {
     let before = declarations(old);
     let after = declarations(new);
     for (key, values) in &before {
-        if after.get(key) != Some(values) {
+        if after.get(key) != Some(values) && !surviving_names.contains(key) {
             impact.transitions.push(Transition {
                 old: key.clone(),
                 new: None,

@@ -1539,12 +1539,7 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             })
         })
         .collect::<Vec<_>>();
-    let criteria = task
-        .current_attempt
-        .amendment
-        .as_ref()
-        .and_then(|amendment| amendment.acceptance_criteria.as_deref())
-        .unwrap_or(&task.assignment.acceptance_criteria);
+    let criteria = task.assignment.effective_criteria(task.current_attempt.amendment.as_ref());
     let unresolved_criteria = criteria
         .iter()
         .filter_map(|criterion| {
@@ -1876,25 +1871,25 @@ fn task_projection_json_pointers(
             format!("/task/gates/{index}"),
         );
     }
-    let (criteria, criteria_pointer) = task
-        .current_attempt
-        .amendment
-        .as_ref()
-        .and_then(|amendment| amendment.acceptance_criteria.as_deref())
-        .map_or(
-            (
-                task.assignment.acceptance_criteria.as_slice(),
-                "/task/assignment/acceptance_criteria",
-            ),
-            |criteria| {
-                (
-                    criteria,
-                    "/task/current_attempt/amendment/acceptance_criteria",
-                )
-            },
-        );
+    let criteria = task.assignment.effective_criteria(task.current_attempt.amendment.as_ref());
+    let correction = task.current_attempt.amendment.as_ref()
+        .and_then(|amendment| amendment.acceptance_criteria.as_deref());
     let mut retained_unresolved_criteria = 0_usize;
-    for (index, criterion) in criteria.iter().enumerate() {
+    for criterion in criteria.iter() {
+        // Effective criteria can include rows from both sources; keep the
+        // pointer on the actual retained row, not on a computed position.
+        let from_correction = correction.and_then(|items| {
+            items.iter().position(|item| item == criterion)
+        });
+        let (criteria_pointer, index) = if let Some(index) = from_correction {
+            ("/task/current_attempt/amendment/acceptance_criteria", index)
+        } else if let Some(index) = task.assignment.acceptance_criteria.iter()
+            .position(|item| item == criterion)
+        {
+            ("/task/assignment/acceptance_criteria", index)
+        } else {
+            continue;
+        };
         let passed = task.criterion_is_satisfied(&criterion.id);
         if !passed {
             let inline_eligible = criterion.id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES;
@@ -2412,7 +2407,7 @@ fn submit_agent_receipt_spec() -> ToolSpec {
             (
                 "criterion_id",
                 JsonSchema::string(Some(
-                    "Acceptance-criterion id from the current assignment or amendment.".to_string(),
+                    "Acceptance-criterion id from the current effective contract, including original criteria and any additions.".to_string(),
                 )),
             ),
             (
@@ -2461,7 +2456,8 @@ fn submit_agent_receipt_spec() -> ToolSpec {
     function_spec(
         SUBMIT_AGENT_RECEIPT_TOOL,
         "Seal the calling typed agent's receipt against its bound assignment and current attempt. \
-         The caller cannot select an assignment or attempt, and a sealed receipt is immutable.",
+         The caller cannot select an assignment or attempt, and a sealed receipt is immutable. \
+         An abandoned receipt can only report not_run criteria; it does not resolve requirements.",
         object_schema(
             [
                 (
@@ -2585,9 +2581,10 @@ fn amend_agent_task_spec() -> ToolSpec {
     function_spec(
         AMEND_AGENT_TASK_TOOL,
         "Create the one allowed correction attempt for a sealed worker assignment \
-         after its review gate requests changes. This updates the durable contract and binding, \
-         but does not notify or start the worker. Use followup_task to request the correction; \
-         the worker must recover its current attempt and effective contract before acting.",
+         after its review gate requests changes. A typed correction adds to the original \
+         contract; it cannot revise an original criterion or its evidence policy. This updates \
+         the durable binding but does not notify or start the worker. Use followup_task to request \
+         the correction; the worker must recover its current attempt and effective contract before acting.",
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),
@@ -2598,7 +2595,7 @@ fn amend_agent_task_spec() -> ToolSpec {
                 (
                     "objective",
                     JsonSchema::string(Some(
-                        "Replacement objective for the correction attempt.".to_string(),
+                        "Additional objective detail; the original objective still applies to a typed correction.".to_string(),
                     )),
                 ),
                 (
@@ -2606,7 +2603,7 @@ fn amend_agent_task_spec() -> ToolSpec {
                     JsonSchema::array(
                         criterion,
                         Some(
-                            "Replacement acceptance criteria for the correction attempt."
+                            "Additional acceptance criteria for a typed correction; original IDs retain their original text and evidence policy."
                                 .to_string(),
                         ),
                     ),
@@ -2614,7 +2611,7 @@ fn amend_agent_task_spec() -> ToolSpec {
                 (
                     "stop_condition",
                     JsonSchema::string(Some(
-                        "Replacement stop condition for the correction attempt.".to_string(),
+                        "Additional stop-condition detail; the original stop condition still applies to a typed correction.".to_string(),
                     )),
                 ),
             ],
@@ -2650,7 +2647,7 @@ fn abandon_agent_task_spec() -> ToolSpec {
         ABANDON_AGENT_TASK_TOOL,
         "Seal the assignment's current active attempt as abandoned and release its \
          task lease. When settling redundant work, supply expected_attempt_id to avoid abandoning a replacement attempt. \
-         The decision that work is redundant belongs to the caller; no evidence is accepted.",
+         This releases occupancy only. No evidence is accepted and no original requirement or delegation coverage is resolved.",
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),

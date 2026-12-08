@@ -450,7 +450,7 @@ class Codex:
         cwd: str | None = None,
         developer_instructions: str | None = None,
         ephemeral: bool | None = None,
-        exclude_turns: bool | None = None,
+        exclude_turns: bool | None = True,
         last_turn_id: str | None = None,
         model: str | None = None,
         model_provider: str | None = None,
@@ -462,7 +462,7 @@ class Codex:
         service_tier: str | None | Unset = UNSET,
         thread_source: ThreadSource | None = None,
     ) -> Thread:
-        """Create a new thread from an existing thread."""
+        """Fork a thread without projecting turns by default. None omits the wire field."""
         approval_policy = _approval_mode_override_settings(approval_mode)
         params = ThreadForkParams(
             thread_id=thread_id,
@@ -770,7 +770,7 @@ class AsyncCodex:
         cwd: str | None = None,
         developer_instructions: str | None = None,
         ephemeral: bool | None = None,
-        exclude_turns: bool | None = None,
+        exclude_turns: bool | None = True,
         last_turn_id: str | None = None,
         model: str | None = None,
         model_provider: str | None = None,
@@ -782,7 +782,7 @@ class AsyncCodex:
         service_tier: str | None | Unset = UNSET,
         thread_source: ThreadSource | None = None,
     ) -> AsyncThread:
-        """Create a new thread from an existing thread."""
+        """Fork a thread without projecting turns by default. None omits the wire field."""
         await self._ensure_initialized()
         approval_policy = _approval_mode_override_settings(approval_mode)
         params = ThreadForkParams(
@@ -836,11 +836,22 @@ class Thread:
         default=None, kw_only=True, repr=False, compare=False
     )
 
-    def fork(self, *, last_turn_id: str | None = None, ephemeral: bool | None = None) -> Thread:
-        """Fork this history for isolated work without changing its instruction scope."""
+    def fork(
+        self,
+        *,
+        last_turn_id: str | None = None,
+        ephemeral: bool | None = None,
+        exclude_turns: bool | None = True,
+    ) -> Thread:
+        """Fork this history for isolated work, omitting turns from the response by default."""
         forked = self._client.thread_fork(
             self.id,
-            ThreadForkParams(thread_id=self.id, last_turn_id=last_turn_id, ephemeral=ephemeral),
+            ThreadForkParams(
+                thread_id=self.id,
+                last_turn_id=last_turn_id,
+                ephemeral=ephemeral,
+                exclude_turns=exclude_turns,
+            ),
         )
         return Thread(self._client, forked.thread.id)
 
@@ -958,11 +969,15 @@ class AsyncThread:
     )
 
     async def fork(
-        self, *, last_turn_id: str | None = None, ephemeral: bool | None = None
+        self,
+        *,
+        last_turn_id: str | None = None,
+        ephemeral: bool | None = None,
+        exclude_turns: bool | None = True,
     ) -> AsyncThread:
-        """Fork this history for isolated work without changing its instruction scope."""
+        """Fork this history for isolated work, omitting turns from the response by default."""
         return await self._codex.thread_fork(
-            self.id, last_turn_id=last_turn_id, ephemeral=ephemeral
+            self.id, last_turn_id=last_turn_id, ephemeral=ephemeral, exclude_turns=exclude_turns
         )
 
     async def run(
@@ -1089,6 +1104,7 @@ class TurnHandle:
     thread_id: str
     id: str
     _closed: bool = field(default=False, init=False, repr=False)
+    _consumer: object = field(default_factory=object, init=False, repr=False, compare=False)
     _epoch: int = field(init=False, repr=False)
     _router: MessageRouter = field(init=False, repr=False)
     _origin: InitVar[_Operation | None] = field(default=None, kw_only=True)
@@ -1118,7 +1134,7 @@ class TurnHandle:
         finally:
             if not self._closed:
                 self._closed = True
-                self._router.unregister_turn(self.id)
+                self._router.unregister_turn(self.id, owner=self._consumer)
 
     abandon = close
 
@@ -1142,30 +1158,37 @@ class TurnHandle:
             return self._client.turn_interrupt(self.thread_id, self.id)
 
     def stream(self, *, cancel_on_close: bool = False) -> Iterator[Notification]:
-        """Yield only notifications routed to this turn handle."""
+        """Yield this turn's notifications to one consumer at a time."""
         self._ensure_current()
-        self._router.register_turn(self.id)
-        completed = False
-        try:
-            while True:
-                event = self._router.next_turn_notification(self.id)
-                completed = (
-                    event.method == "turn/completed"
-                    and isinstance(event.payload, TurnCompletedNotification)
-                    and event.payload.turn.id == self.id
-                )
-                yield event
-                if completed:
-                    break
-        except GeneratorExit:
-            raise
-        except BaseException:
-            # An interrupt failure must not replace the original exception.
-            with suppress(BaseException):
-                self.close(cancel=cancel_on_close and not completed)
-            raise
-        finally:
-            self.close(cancel=cancel_on_close and not completed)
+        with self._router.consume_turn(self.id, owner=self._consumer) as notifications:
+            if self._closed:
+                # Close may have won after the initial check but before registration.
+                self._router.unregister_turn(self.id, owner=self._consumer)
+                self._ensure_current()
+            completion = None
+            try:
+                while True:
+                    event = notifications.get()
+                    if (
+                        event.method == "turn/completed"
+                        and isinstance(event.payload, TurnCompletedNotification)
+                        and event.payload.turn.id == self.id
+                    ):
+                        completion = event
+                        break
+                    yield event
+            except GeneratorExit:
+                raise
+            except BaseException:
+                # An interrupt failure must not replace the original exception.
+                with suppress(BaseException):
+                    self.close(cancel=cancel_on_close and completion is None)
+                raise
+            finally:
+                self.close(cancel=cancel_on_close and completion is None)
+        # Release the route even if the caller stops iterating at completion.
+        if completion is not None:
+            yield completion
 
     def run(self, *, cancel_on_close: bool = True) -> TurnResult:
         """Collect a turn, interrupting on premature exit unless detaching was requested."""
@@ -1189,6 +1212,7 @@ class AsyncTurnHandle:
     thread_id: str
     id: str
     _closed: bool = field(default=False, init=False, repr=False)
+    _consumer: object = field(default_factory=object, init=False, repr=False, compare=False)
     _epoch: int = field(init=False, repr=False)
     _router: MessageRouter = field(init=False, repr=False)
     _origin: InitVar[_Operation | None] = field(default=None, kw_only=True)
@@ -1218,7 +1242,7 @@ class AsyncTurnHandle:
         finally:
             if not self._closed:
                 self._closed = True
-                self._router.unregister_turn(self.id)
+                self._router.unregister_turn(self.id, owner=self._consumer)
 
     abandon = close
 
@@ -1226,7 +1250,7 @@ class AsyncTurnHandle:
         try:
             if not self._closed:
                 self._closed = True
-                self._router.unregister_turn(self.id)
+                self._router.unregister_turn(self.id, owner=self._consumer)
         except Exception:
             pass
 
@@ -1250,32 +1274,39 @@ class AsyncTurnHandle:
         )
 
     async def stream(self, *, cancel_on_close: bool = False) -> AsyncIterator[Notification]:
-        """Yield only notifications routed to this async turn handle."""
+        """Yield this turn's notifications to one consumer at a time."""
         self._ensure_current()
-        self._router.register_turn(self.id)
-        completed = False
-        try:
-            while True:
+        with self._router.consume_turn(self.id, owner=self._consumer) as notifications:
+            if self._closed:
+                # Close may have won after the initial check but before registration.
+                self._router.unregister_turn(self.id, owner=self._consumer)
                 self._ensure_current()
-                event = await self._router.turn_notification_queue(self.id).get_async()
-                self._ensure_current()
-                completed = (
-                    event.method == "turn/completed"
-                    and isinstance(event.payload, TurnCompletedNotification)
-                    and event.payload.turn.id == self.id
-                )
-                yield event
-                if completed:
-                    break
-        except GeneratorExit:
-            raise
-        except BaseException:
-            # An interrupt failure must not replace the original exception.
-            with suppress(BaseException):
-                await self.close(cancel=cancel_on_close and not completed)
-            raise
-        finally:
-            await self.close(cancel=cancel_on_close and not completed)
+            completion = None
+            try:
+                while True:
+                    self._ensure_current()
+                    event = await notifications.get_async()
+                    self._ensure_current()
+                    if (
+                        event.method == "turn/completed"
+                        and isinstance(event.payload, TurnCompletedNotification)
+                        and event.payload.turn.id == self.id
+                    ):
+                        completion = event
+                        break
+                    yield event
+            except GeneratorExit:
+                raise
+            except BaseException:
+                # An interrupt failure must not replace the original exception.
+                with suppress(BaseException):
+                    await self.close(cancel=cancel_on_close and completion is None)
+                raise
+            finally:
+                await self.close(cancel=cancel_on_close and completion is None)
+        # Release the route even if the caller stops iterating at completion.
+        if completion is not None:
+            yield completion
 
     async def run(self, *, cancel_on_close: bool = True) -> TurnResult:
         """Collect a turn, interrupting on premature exit unless detaching was requested."""

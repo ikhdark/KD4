@@ -48,6 +48,7 @@ struct ApplyPatchEscalationApprovalKey(ApplyPatchApprovalKey);
 
 #[derive(Debug)]
 pub struct ApplyPatchRequest {
+    pub(crate) native_checkpoint: Option<crate::tools::handlers::apply_patch_operations::NativeCheckpoint>,
     pub turn_environment: TurnEnvironment,
     pub action: ApplyPatchAction,
     pub file_paths: Vec<PathUri>,
@@ -74,6 +75,7 @@ pub struct ApplyPatchRuntime {
     patch_mismatch: Option<codex_apply_patch::PatchContextMismatch>,
     revision_guard_mismatch: bool,
     failure: Option<codex_protocol::tool_failure::ToolFailure>,
+    reconciliation: Option<(Arc<crate::tools::handlers::source_path_repair::completion::Admission>, Vec<String>)>,
     workspace_operation_permit: Option<Arc<crate::scoped_workspace_gate::WorkspaceLease>>,
     mutation_in_progress: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Typed-attempt endpoints this patch was admitted for; recorded in the
@@ -99,6 +101,18 @@ impl ApplyPatchRuntime {
             workspace_operation_permit: workspace_operation_permit.map(Arc::new),
             ..Self::new()
         }
+    }
+
+    pub(crate) fn set_reconciliation(
+        &mut self,
+        admission: Arc<crate::tools::handlers::source_path_repair::completion::Admission>,
+        diagnostics: &[String],
+    ) {
+        self.reconciliation = Some((admission, diagnostics.to_vec()));
+    }
+
+    pub(crate) fn release_reconciliation(&mut self) {
+        self.reconciliation = None;
     }
 
     pub fn mutation_in_progress(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -504,6 +518,24 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 }
             };
             self.committed_delta.append(delta);
+            if (!failed || !self.committed_delta.is_empty() || !self.committed_delta.is_exact())
+                && let Some(checkpoint) = req.native_checkpoint.as_ref()
+                && let Err(error) = checkpoint.publish(
+                    &format!("{stdout}{stderr}"), !failed, &self.committed_delta,
+                    &req.turn_environment.environment_id, self.failure.clone(),
+                ).await
+            {
+                tracing::warn!(%error, "could not retain declared operation's native settlement");
+            }
+            if let Some((admission, diagnostics)) = self.reconciliation.as_ref()
+                && let Err(error) = admission.checkpoint_native(
+                    &self.committed_delta, !failed, diagnostics,
+                ).await
+            {
+                // Retain the exact result: outer finalization retries custody.
+                // A failure to persist must not turn this into a patch replay.
+                tracing::warn!(%error, "could not checkpoint managed patch at native settlement");
+            }
             let retry_safe = self.committed_delta.is_empty() && self.committed_delta.is_exact();
             // A patch that provably wrote nothing adds nothing to the ledger.
             if let Some((attempt_id, paths)) = self.admitted_writes.take()

@@ -1,7 +1,9 @@
 use crate::manifest::PluginManifest;
 use crate::manifest::load_plugin_manifest;
 use crate::manifest::parse_plugin_manifest;
+use codex_file_system::resolve_symlink_write_paths;
 use codex_file_system::write_bytes_atomically;
+use codex_file_system::write_bytes_atomically_with_file_sync;
 use codex_plugin::PluginId;
 use codex_plugin::find_plugin_manifest_path;
 use codex_plugin::validate_plugin_segment;
@@ -14,6 +16,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
@@ -26,6 +29,9 @@ const REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
 // Transactions stage beside the plugin root so activation stays a same-volume rename. The
 // leading dot keeps them out of the plugin-name namespace, which never admits `.`.
 const INSTALL_TRANSACTION_PREFIX: &str = ".plugin-install-";
+const TRANSACTION_RECORD_PREFIX: &str = ".plugin-transaction-";
+const INSTALL_OWNER_FILE: &str = ".codex-install-owner";
+const MAX_TRANSACTION_RECORD_BYTES: u64 = 4_096;
 const PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-plugin-install.json";
 const MAX_PLUGIN_INSTALL_METADATA_BYTES: usize = 65_536;
 // A local source directory is the package, including dependencies and ordinary
@@ -130,6 +136,7 @@ pub(crate) struct PendingPluginInstall<G = ()> {
     // recursive cleanup, just like the publication guard.
     _entry_lock: fs::File,
     transaction_dir: Option<tempfile::TempDir>,
+    recovery: TransactionRecovery,
 }
 
 impl<G> PendingPluginInstall<G> {
@@ -179,6 +186,13 @@ impl<G> PendingPluginInstall<G> {
         &self.publication_id
     }
 
+    /// Record that the staged payload and its provenance are complete before
+    /// the manager starts persisting user configuration.
+    pub(crate) fn prepare_config_enable(&mut self) -> Result<(), PluginStoreError> {
+        self.recovery.set_phase(TransactionPhase::Enabling(self.result.plugin_id.as_key()))
+            .map_err(|err| PluginStoreError::io("failed to record plugin config enable intent", err))
+    }
+
     /// Commit like [`Self::commit`]. If the commit boundary fails, run
     /// `before_rollback` while publication and entry ownership are still held,
     /// so state written for this install is undone before its files roll back.
@@ -188,7 +202,10 @@ impl<G> PendingPluginInstall<G> {
     ) -> Result<PluginInstallResult, PluginStoreError> {
         // Removing the pending marker is the durable commit boundary. On failure,
         // retain rollback ownership instead of reporting an unreadable install as success.
-        if let Err(err) = fs::remove_file(self.target_root.join(".codex-install-owner")) {
+        if let Err(err) = fs::remove_file(self.target_root.join(INSTALL_OWNER_FILE)) {
+            if let Err(error) = self.recovery.set_phase(TransactionPhase::Installing) {
+                warn!("failed to record plugin install rollback intent: {error}");
+            }
             before_rollback();
             return Err(PluginStoreError::io(
                 "failed to commit plugin publication",
@@ -196,12 +213,13 @@ impl<G> PendingPluginInstall<G> {
             ));
         }
         self.committed = true;
+        self.recovery.release(&mut self.transaction_dir);
         Ok(self.result.clone())
     }
 
     fn rollback(&mut self) -> io::Result<()> {
         if self.published
-            && fs::read_to_string(self.target_root.join(".codex-install-owner"))?
+            && fs::read_to_string(self.target_root.join(INSTALL_OWNER_FILE))?
                 != self.publication_id
         {
             return Err(io::Error::other(
@@ -244,6 +262,8 @@ impl<G> Drop for PendingPluginInstall<G> {
                     |path| path.display().to_string()
                 )
             );
+        } else {
+            self.recovery.release(&mut self.transaction_dir);
         }
     }
 }
@@ -255,19 +275,39 @@ pub(crate) struct PendingPluginUninstall {
     transaction_dir: Option<tempfile::TempDir>,
     committed: bool,
     _entry_lock: fs::File,
+    recovery: Option<TransactionRecovery>,
 }
 
 impl PendingPluginUninstall {
-    pub(crate) fn commit(self) {
-        // The retired tree is cleaned up after the per-entry lock is released.
-        drop(self.commit_with_retired_root());
+    pub(crate) fn prepare_config_clear(&mut self, plugin_id: &PluginId) -> Result<(), PluginStoreError> {
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.set_phase(TransactionPhase::Clearing(plugin_id.as_key()))
+                .map_err(|err| PluginStoreError::io("failed to record plugin config clear intent", err))?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn commit_with_retired_root(mut self) -> Option<RetiredPluginRoot> {
+    pub(crate) fn commit(self) -> Result<(), PluginStoreError> {
+        // The retired tree is cleaned up after the per-entry lock is released.
+        drop(self.commit_with_retired_root()?);
+        Ok(())
+    }
+
+    pub(crate) fn commit_with_retired_root(mut self) -> Result<Option<RetiredPluginRoot>, PluginStoreError> {
+        if let Some(recovery) = self.recovery.as_ref()
+            && let Err(error) = fs::remove_file(&recovery.path)
+        {
+            if matches!(recovery.record.phase, TransactionPhase::Clearing(_)) {
+                // The caller cleared config. Leave recovery ownership intact
+                // rather than resurrect a durably cleared plugin.
+                self.committed = true;
+                let _ = self.transaction_dir.take().map(tempfile::TempDir::keep);
+            }
+            return Err(PluginStoreError::io("failed to commit plugin cache removal", error));
+        }
         self.committed = true;
-        let base = self.backup_root.take()?;
-        let transaction_dir = self.transaction_dir.take()?;
-        Some(RetiredPluginRoot { base, _transaction_dir: transaction_dir })
+        Ok(self.backup_root.take().zip(self.transaction_dir.take())
+            .map(|(base, transaction_dir)| RetiredPluginRoot { base, _transaction_dir: transaction_dir }))
     }
 }
 
@@ -295,9 +335,6 @@ impl Drop for PendingPluginUninstall {
         let Some(backup_root) = self.backup_root.as_ref() else {
             return;
         };
-        if !backup_root.exists() {
-            return;
-        }
         if let Err(err) = fs::rename(backup_root, &self.target_root) {
             let preserved_at = self.transaction_dir.take().map(tempfile::TempDir::keep);
             warn!(
@@ -308,7 +345,254 @@ impl Drop for PendingPluginUninstall {
                     |path| path.display().to_string()
                 )
             );
+        } else if let Some(recovery) = self.recovery.as_ref() {
+            recovery.release(&mut self.transaction_dir);
         }
+    }
+}
+
+// One durable intent per locked cache entry; random sibling directories still
+// own staging and retired bytes. The public owner marker is not a commit receipt.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TransactionPhase {
+    Installing,
+    Enabling(String),
+    Uninstalling,
+    Clearing(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TransactionRecord {
+    phase: TransactionPhase,
+    directory: String,
+    had_previous: bool,
+}
+
+#[derive(Debug)]
+struct TransactionRecovery {
+    path: PathBuf,
+    record: TransactionRecord,
+}
+
+impl TransactionRecovery {
+    fn begin(
+        target: &Path,
+        directory: &Path,
+        phase: TransactionPhase,
+        had_previous: bool,
+    ) -> io::Result<Self> {
+        let directory = directory.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("plugin transaction directory has no valid name"))?;
+        let recovery = Self {
+            path: transaction_record_path(target)?,
+            record: TransactionRecord { phase, directory: directory.to_string(), had_previous },
+        };
+        recovery.persist()?;
+        Ok(recovery)
+    }
+
+    fn set_phase(&mut self, phase: TransactionPhase) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.record.phase, phase);
+        if let Err(error) = self.persist() {
+            self.record.phase = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.record).map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_TRANSACTION_RECORD_BYTES {
+            return Err(io::Error::other("plugin transaction record exceeds its size limit"));
+        }
+        // Sync the record before any destructive rename. This recovery contract
+        // concerns process death, not loss of unsynchronized directory entries.
+        write_bytes_atomically_with_file_sync(&self.path, &bytes)
+    }
+
+    fn release(&self, directory: &mut Option<tempfile::TempDir>) {
+        if let Err(err) = fs::remove_file(&self.path) {
+            // Do not destroy the tree while the recovery record still names it.
+            let _ = directory.take().map(tempfile::TempDir::keep);
+            warn!(path = %self.path.display(), "failed to release plugin transaction record: {err}");
+        }
+    }
+}
+
+fn transaction_record_path(target: &Path) -> io::Result<PathBuf> {
+    let name = target.file_name().ok_or_else(|| io::Error::other("plugin cache entry has no name"))?;
+    let mut prefixed = std::ffi::OsString::from(TRANSACTION_RECORD_PREFIX);
+    prefixed.push(name);
+    Ok(target.with_file_name(prefixed))
+}
+
+fn plugin_path_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_ordinary_path(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+            return false;
+        }
+    }
+    !metadata.is_symlink()
+}
+
+fn read_transaction_file(path: &Path, limit: u64) -> io::Result<Option<String>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !metadata.is_file() || !is_ordinary_path(&metadata) {
+        return Err(io::Error::other("unexpected plugin transaction file type"));
+    }
+    let mut contents = String::new();
+    fs::File::open(path)?.take(limit + 1).read_to_string(&mut contents)?;
+    if contents.len() as u64 > limit {
+        return Err(io::Error::other("plugin transaction file exceeds its size limit"));
+    }
+    Ok(Some(contents))
+}
+
+fn config_plugin_state(codex_home: &Path, target: &Path, key: &str) -> io::Result<(bool, bool)> {
+    let id = PluginId::parse(key).map_err(io::Error::other)?;
+    let matches_component = |actual: Option<&std::ffi::OsStr>, expected: &str| {
+        actual.and_then(std::ffi::OsStr::to_str).is_some_and(|actual| {
+            actual == expected || (cfg!(windows) && actual.eq_ignore_ascii_case(expected))
+        })
+    };
+    if !matches_component(target.file_name(), id.plugin_name())
+        || !matches_component(target.parent().and_then(Path::file_name), id.marketplace_name())
+    {
+        return Err(io::Error::other("plugin transaction config key does not own this target"));
+    }
+    // Read the same user config target as the manager, not merged profile,
+    // project, remote, or policy configuration. This is an observation only:
+    // recovery must never re-enable or clear an independently edited key.
+    let paths = resolve_symlink_write_paths(&codex_home.join(codex_config::CONFIG_TOML_FILE))?;
+    let config = match fs::read_to_string(paths.write_path) {
+        Ok(contents) => contents.parse::<toml::Table>().map_err(io::Error::other)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, false)),
+        Err(err) => return Err(err),
+    };
+    let Some(plugins) = config.get("plugins") else { return Ok((false, false)); };
+    let plugins = plugins.as_table().ok_or_else(|| io::Error::other("invalid plugins table"))?;
+    let Some(entry) = plugins.get(key) else { return Ok((false, false)); };
+    let entry = entry.as_table().ok_or_else(|| io::Error::other("invalid plugin config entry"))?;
+    Ok((true, entry.get("enabled").and_then(toml::Value::as_bool) == Some(true)))
+}
+
+// The caller holds exclusive cache-entry ownership for this entire operation.
+pub(crate) fn recover_plugin_cache_entry(codex_home: &Path, target: &Path) -> io::Result<()> {
+    let path = transaction_record_path(target)?;
+    let Some(contents) = read_transaction_file(&path, MAX_TRANSACTION_RECORD_BYTES)? else {
+        return Ok(());
+    };
+    let record: TransactionRecord = serde_json::from_str(&contents).map_err(io::Error::other)?;
+    let prefix = match record.phase {
+        TransactionPhase::Installing | TransactionPhase::Enabling(_) => INSTALL_TRANSACTION_PREFIX,
+        TransactionPhase::Uninstalling | TransactionPhase::Clearing(_) => UNINSTALL_TRANSACTION_PREFIX,
+    };
+    if !record.directory.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return Err(io::Error::other("invalid plugin transaction directory identity"));
+    }
+    let directory = path.with_file_name(&record.directory);
+    let directory_metadata = fs::symlink_metadata(&directory)?;
+    if !directory_metadata.is_dir() || !is_ordinary_path(&directory_metadata) {
+        return Err(io::Error::other("unexpected plugin transaction directory type"));
+    }
+
+    let target_exists = plugin_path_exists(target)?;
+    match &record.phase {
+        TransactionPhase::Installing | TransactionPhase::Enabling(_) => {
+            recover_install(codex_home, target, &directory, &record, target_exists)?;
+        }
+        TransactionPhase::Uninstalling | TransactionPhase::Clearing(_) => {
+            let backup = directory.join("removed-plugin-root");
+            let backup_exists = plugin_path_exists(&backup)?;
+            if target_exists == backup_exists {
+                return Err(io::Error::other("conflicting plugin removal paths; preserving files"));
+            }
+            if backup_exists {
+                let cleared = match &record.phase {
+                    TransactionPhase::Clearing(key) => !config_plugin_state(codex_home, target, key)?.0,
+                    _ => false,
+                };
+                if !cleared {
+                    fs::rename(&backup, target)?;
+                }
+            }
+        }
+    }
+    // Resolve publication before giving up the record. Recursive cleanup happens
+    // after unlink so an interruption cannot replay a partially deleted backup.
+    fs::remove_file(&path)?;
+    if let Err(err) = fs::remove_dir_all(&directory) {
+        warn!(path = %directory.display(), "failed to dispose of recovered plugin transaction: {err}");
+    }
+    Ok(())
+}
+
+fn recover_install(
+    codex_home: &Path,
+    target: &Path,
+    directory: &Path,
+    record: &TransactionRecord,
+    mut target_exists: bool,
+) -> io::Result<()> {
+    let staged = directory.join("new-plugin-root");
+    let backup = directory.join("previous-plugin-root");
+    let mut staged_exists = plugin_path_exists(&staged)?;
+    let backup_exists = plugin_path_exists(&backup)?;
+    let target_is_regular_dir = target_exists && {
+        let metadata = fs::symlink_metadata(target)?;
+        metadata.is_dir() && is_ordinary_path(&metadata)
+    };
+    if target_is_regular_dir && !staged_exists {
+        let marker = target.join(INSTALL_OWNER_FILE);
+        let owner = read_transaction_file(&marker, MAX_TRANSACTION_RECORD_BYTES)?;
+        let metadata = read_transaction_file(
+            &target.join(PLUGIN_INSTALL_METADATA_FILE), MAX_PLUGIN_INSTALL_METADATA_BYTES as u64,
+        )?;
+        let our_publication = metadata.as_deref()
+            .and_then(|raw| serde_json::from_str::<PluginInstallMetadata>(raw).ok())
+            .is_some_and(|metadata| metadata.publication_id == record.directory);
+        if our_publication && owner.is_none() {
+            // The process already crossed the existing marker-removal boundary.
+            return Ok(());
+        }
+        if our_publication && owner.as_deref() == Some(record.directory.as_str()) {
+            if record.had_previous != backup_exists {
+                return Err(io::Error::other("plugin replacement backup is not in its recorded state"));
+            }
+            if let TransactionPhase::Enabling(key) = &record.phase
+                && config_plugin_state(codex_home, target, key)?.1
+            {
+                // The complete provisional payload is owned by this record
+                // and the manager's configuration step took effect.
+                return fs::remove_file(marker);
+            }
+            fs::rename(target, &staged)?;
+            target_exists = false;
+            staged_exists = true;
+        }
+    }
+    match (target_exists, backup_exists, record.had_previous) {
+        (false, true, true) => fs::rename(backup, target),
+        (true, false, true) if staged_exists => Ok(()), // Before backup rename or after rollback.
+        (false, false, false) if staged_exists => Ok(()),
+        _ => Err(io::Error::other("conflicting plugin installation paths; preserving files")),
     }
 }
 
@@ -482,7 +766,16 @@ impl PluginStore {
     }
 
     pub fn active_plugin_version(&self, plugin_id: &PluginId) -> Option<String> {
+        let _lease = self.lock_committed_plugin(&self.plugin_base_root(plugin_id)).ok()?;
+        self.active_version_under_entry_lock(plugin_id)
+    }
+
+    pub(crate) fn active_version_under_entry_lock(&self, plugin_id: &PluginId) -> Option<String> {
         active_plugin_version_in(self.plugin_base_root(plugin_id).as_path())
+    }
+
+    pub(crate) fn recover_under_entry_lock(&self, target: &Path) -> io::Result<()> {
+        recover_plugin_cache_entry(self.codex_home.as_path(), target)
     }
 
     pub fn active_plugin_root(&self, plugin_id: &PluginId) -> Option<AbsolutePathBuf> {
@@ -491,9 +784,24 @@ impl PluginStore {
     }
 
     fn lock_committed_plugin(&self, base: &AbsolutePathBuf) -> Result<fs::File, PluginStoreError> {
-        let entry_lock = try_read_plugin_cache_entry(base.as_path())
-            .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
-        if base.join(".codex-install-owner").as_path().try_exists()
+        let busy = |err| PluginStoreError::io("plugin cache entry is busy or unavailable", err);
+        let entry_lock = try_read_plugin_cache_entry(base.as_path()).map_err(busy)?;
+        let record = transaction_record_path(base.as_path())
+            .map_err(|err| PluginStoreError::io("failed to locate plugin transaction", err))?;
+        let entry_lock = if plugin_path_exists(&record)
+            .map_err(|err| PluginStoreError::io("failed to inspect plugin transaction", err))?
+        {
+            // Lock upgrades are not atomic. Reread the record under exclusive
+            // ownership, and retain that lease for this first recovered read.
+            drop(entry_lock);
+            let exclusive = try_lock_plugin_cache_entry(base.as_path()).map_err(busy)?;
+            self.recover_under_entry_lock(base.as_path())
+                .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+            exclusive
+        } else {
+            entry_lock
+        };
+        if base.join(INSTALL_OWNER_FILE).as_path().try_exists()
             .map_err(|err| PluginStoreError::io("failed to inspect plugin publication state", err))? {
             return Err(PluginStoreError::Invalid("plugin installation is not committed; reinstall the plugin".to_string()));
         }
@@ -505,11 +813,11 @@ impl PluginStore {
     pub(crate) fn read_plugin(&self, plugin_id: &PluginId) -> Result<PluginReadLease, PluginStoreError> {
         let base = self.plugin_base_root(plugin_id);
         let entry_lock = self.lock_committed_plugin(&base)?;
-        let root = self.active_plugin_root(plugin_id);
+        let root = self.active_version_under_entry_lock(plugin_id)
+            .map(|version| self.plugin_root(plugin_id, &version));
         let metadata_path = base.join(PLUGIN_INSTALL_METADATA_FILE);
         let contents = match fs::File::open(metadata_path.as_path()) {
             Ok(file) => {
-                use std::io::Read;
                 let mut contents = String::new();
                 file.take(MAX_PLUGIN_INSTALL_METADATA_BYTES as u64 + 1).read_to_string(&mut contents)
                     .map_err(|err| PluginStoreError::io("failed to read plugin installation identity", err))?;
@@ -549,15 +857,15 @@ impl PluginStore {
         expected_installation: &str,
         revision: &str,
     ) -> Result<bool, PluginStoreError> {
-        use std::io::Read;
-
         let base = self.plugin_base_root(plugin_id);
         let _entry_lock = match try_lock_plugin_cache_entry(base.as_path()) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) => return Err(PluginStoreError::io("failed to lock plugin provenance", error)),
         };
-        if base.join(".codex-install-owner").as_path().try_exists()
+        self.recover_under_entry_lock(base.as_path())
+            .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+        if base.join(INSTALL_OWNER_FILE).as_path().try_exists()
             .map_err(|err| PluginStoreError::io("failed to inspect plugin publication state", err))?
         {
             return Ok(false);
@@ -614,7 +922,7 @@ impl PluginStore {
         expected_remote_id: Option<&str>,
     ) -> Option<String> {
         let _lease = self.lock_committed_plugin(&self.plugin_base_root(plugin_id)).ok()?;
-        let version = self.active_plugin_version(plugin_id)?;
+        let version = self.active_version_under_entry_lock(plugin_id)?;
         if let Some(stored_id) = self.read_remote_plugin_install_metadata(plugin_id).ok()?
             && Some(stored_id.as_str()) != expected_remote_id
         {
@@ -637,7 +945,7 @@ impl PluginStore {
         &self,
         plugin_id: &PluginId,
     ) -> Result<Option<String>, PluginStoreError> {
-        if !self.is_installed(plugin_id) {
+        if self.active_version_under_entry_lock(plugin_id).is_none() {
             return Ok(None);
         }
         self.read_remote_plugin_install_metadata(plugin_id)
@@ -656,7 +964,7 @@ impl PluginStore {
         plugin_id: &PluginId,
         remote_plugin_id: &str,
     ) -> Result<(), PluginStoreError> {
-        if !self.is_installed(plugin_id) {
+        if self.active_version_under_entry_lock(plugin_id).is_none() {
             return Err(PluginStoreError::Invalid(format!(
                 "cannot write remote identity for uninstalled plugin `{}`",
                 plugin_id.as_key()
@@ -805,6 +1113,12 @@ impl PluginStore {
         extraction: Option<tempfile::TempDir>,
         before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
     ) -> Result<PendingPluginInstall<G>, PluginStoreError> {
+        let target_root = self.plugin_base_root(&plugin_id);
+        if !source_path.as_path().is_dir() && source_path.as_path().starts_with(target_root.as_path()) {
+            // A killed self-replacement may have left the incoming source in
+            // the previous root. Recover it before rejecting the missing path.
+            let _lease = self.lock_committed_plugin(&target_root)?;
+        }
         if !source_path.as_path().is_dir() {
             return Err(PluginStoreError::Invalid(format!(
                 "plugin source path is not a directory: {}",
@@ -812,7 +1126,6 @@ impl PluginStore {
             )));
         }
 
-        let target_root = self.plugin_base_root(&plugin_id);
         replace_plugin_root_atomically(
             source_path.as_path(),
             extraction,
@@ -827,14 +1140,14 @@ impl PluginStore {
 
     pub fn uninstall(&self, plugin_id: &PluginId) -> Result<(), PluginStoreError> {
         self.begin_uninstall(plugin_id)
-            .map(PendingPluginUninstall::commit)
+            .and_then(PendingPluginUninstall::commit)
     }
 
     pub(crate) fn begin_uninstall(
         &self,
         plugin_id: &PluginId,
     ) -> Result<PendingPluginUninstall, PluginStoreError> {
-        stage_plugin_uninstall(self.plugin_base_root(plugin_id).as_path())
+        stage_plugin_uninstall(self, self.plugin_base_root(plugin_id).as_path())
     }
 
     /// Retire only the legacy cache names that cannot identify a modern entry.
@@ -855,7 +1168,7 @@ impl PluginStore {
         }
 
         let path = self.root.join(plugin_id.marketplace_name()).join(legacy_plugin_id);
-        stage_plugin_uninstall(path.as_path()).map(PendingPluginUninstall::commit)
+        stage_plugin_uninstall(self, path.as_path()).and_then(PendingPluginUninstall::commit)
     }
 
     fn remote_plugin_install_metadata_path(&self, plugin_id: &PluginId) -> AbsolutePathBuf {
@@ -932,7 +1245,7 @@ fn plugin_version_for_install_manifest(
 }
 
 pub fn validate_plugin_version_segment(plugin_version: &str) -> Result<(), String> {
-    if [REMOTE_PLUGIN_INSTALL_METADATA_FILE, PLUGIN_INSTALL_METADATA_FILE, ".codex-install-owner"]
+    if [REMOTE_PLUGIN_INSTALL_METADATA_FILE, PLUGIN_INSTALL_METADATA_FILE, INSTALL_OWNER_FILE]
         .iter().any(|reserved| plugin_version.eq_ignore_ascii_case(reserved)) {
         return Err(
             "invalid plugin version: reserved install metadata filename".to_string(),
@@ -1092,8 +1405,11 @@ fn replace_plugin_root_atomically<G>(
     // A source inside our own destination still needs exclusive authority
     // during staging: another publisher could otherwise remove it mid-copy.
     let lock_target = || {
-        try_lock_plugin_cache_entry(target_root)
-            .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))
+        let lock = try_lock_plugin_cache_entry(target_root)
+            .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
+        store.recover_under_entry_lock(target_root)
+            .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+        Ok::<_, PluginStoreError>(lock)
     };
     let self_install = canonical_source.starts_with(&canonical_target)
         || source.starts_with(target_root)
@@ -1193,7 +1509,7 @@ fn replace_plugin_root_atomically<G>(
         ));
     };
     let publication_id = publication_id.to_string_lossy().into_owned();
-    fs::write(staged_root.join(".codex-install-owner"), &publication_id)
+    fs::write(staged_root.join(INSTALL_OWNER_FILE), &publication_id)
         .map_err(|err| PluginStoreError::io("failed to identify staged plugin publication", err))?;
     let metadata = serde_json::to_vec(&PluginInstallMetadata {
         publication_id: publication_id.clone(),
@@ -1210,12 +1526,17 @@ fn replace_plugin_root_atomically<G>(
     // Downloads, extraction and source copying do not hold snapshot authority.
     // Revalidate only after staging, under the per-entry publication lock.
     let publication_guard = before_publication()?;
-    let backup_root = target_root
-        .exists()
-        .then(|| staged_dir.path().join("previous-plugin-root"));
-    if let Some(backup_root) = backup_root.as_ref() {
-        fs::rename(target_root, backup_root)
-            .map_err(|err| PluginStoreError::io("failed to back up plugin cache entry", err))?;
+    let had_previous = plugin_path_exists(target_root)
+        .map_err(|err| PluginStoreError::io("failed to inspect plugin cache entry", err))?;
+    let backup_root = had_previous.then(|| staged_dir.path().join("previous-plugin-root"));
+    let recovery = TransactionRecovery::begin(
+        target_root, staged_dir.path(), TransactionPhase::Installing, had_previous,
+    ).map_err(|err| PluginStoreError::io("failed to record plugin install intent", err))?;
+    if let Some(backup_root) = backup_root.as_ref()
+        && let Err(err) = fs::rename(target_root, backup_root)
+    {
+        recovery.release(&mut Some(staged_dir));
+        return Err(PluginStoreError::io("failed to back up plugin cache entry", err));
     }
 
     let mut transaction = PendingPluginInstall {
@@ -1231,6 +1552,7 @@ fn replace_plugin_root_atomically<G>(
         plugin_source_revision: None,
         _entry_lock: entry_lock,
         transaction_dir: Some(staged_dir),
+        recovery,
     };
     if let Err(err) = fs::rename(&transaction.staged_root, target_root) {
         return Err(PluginStoreError::io(
@@ -1340,9 +1662,11 @@ fn is_unambiguous_legacy_data_root(path: &Path) -> io::Result<bool> {
     Ok(has_legacy_entry)
 }
 
-fn stage_plugin_uninstall(path: &Path) -> Result<PendingPluginUninstall, PluginStoreError> {
+fn stage_plugin_uninstall(store: &PluginStore, path: &Path) -> Result<PendingPluginUninstall, PluginStoreError> {
     let entry_lock = try_lock_plugin_cache_entry(path)
         .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
+    store.recover_under_entry_lock(path)
+        .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1352,6 +1676,7 @@ fn stage_plugin_uninstall(path: &Path) -> Result<PendingPluginUninstall, PluginS
                 transaction_dir: None,
                 committed: false,
                 _entry_lock: entry_lock,
+                recovery: None,
             });
         }
         Err(err) => {
@@ -1374,14 +1699,20 @@ fn stage_plugin_uninstall(path: &Path) -> Result<PendingPluginUninstall, PluginS
             PluginStoreError::io("failed to create plugin uninstall staging directory", err)
         })?;
     let backup_root = transaction_dir.path().join("removed-plugin-root");
-    fs::rename(path, &backup_root)
-        .map_err(|err| PluginStoreError::io("failed to stage plugin cache removal", err))?;
+    let recovery = TransactionRecovery::begin(
+        path, transaction_dir.path(), TransactionPhase::Uninstalling, true,
+    ).map_err(|err| PluginStoreError::io("failed to record plugin uninstall intent", err))?;
+    if let Err(err) = fs::rename(path, &backup_root) {
+        recovery.release(&mut Some(transaction_dir));
+        return Err(PluginStoreError::io("failed to stage plugin cache removal", err));
+    }
     Ok(PendingPluginUninstall {
         target_root: path.to_path_buf(),
         backup_root: Some(backup_root),
         transaction_dir: Some(transaction_dir),
         committed: false,
         _entry_lock: entry_lock,
+        recovery: Some(recovery),
     })
 }
 

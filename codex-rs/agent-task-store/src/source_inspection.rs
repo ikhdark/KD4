@@ -84,7 +84,8 @@ pub(super) async fn assess_selected_tx(
     let mut cited = Vec::new();
     let mut uncited = Vec::new();
     let mut has_policies = false;
-    for criterion in effective_criteria(assignment, attempt.amendment.as_ref()) {
+    let criteria = effective_criteria(assignment, attempt.amendment.as_ref());
+    for criterion in criteria.iter() {
         if selected.is_some_and(|ids| !ids.contains(&criterion.id)) {
             continue;
         }
@@ -142,7 +143,8 @@ async fn assess_selected_with_calls_tx(
     calls: &[ValidationCall],
     selected: Option<&[String]>,
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
-    let criteria = effective_criteria(assignment, attempt.amendment.as_ref()).iter()
+    let effective = effective_criteria(assignment, attempt.amendment.as_ref());
+    let criteria = effective.iter()
         .filter(|criterion| selected.is_none_or(|ids| ids.contains(&criterion.id))
             && criterion.evidence_policy.as_ref()
                 .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly))

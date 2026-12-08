@@ -716,7 +716,12 @@ impl CodexAppsStartupReconnect {
                     let mut live_update_complete = context.live_update_complete.clone();
                     let _ = live_update_complete.wait_for(|complete| *complete).await;
                     if !reconnect.cancel_token.is_cancelled() {
-                        let _ = crate::event_queue::send_event(&context.tx_event, event).await;
+                        crate::event_queue::send_startup_event(
+                            &context.tx_event,
+                            event,
+                            /*explicit_refresh*/ false,
+                        )
+                        .await;
                     }
                 }
             }

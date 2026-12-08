@@ -4,6 +4,8 @@ import queue
 import threading
 import time
 from collections import OrderedDict, deque
+from contextlib import contextmanager
+from typing import Iterator
 from weakref import WeakSet, WeakValueDictionary
 
 from ._goal import _GoalOperationState
@@ -66,6 +68,7 @@ class MessageRouter:
         self._start_reservations: dict[object, str] = {}
         self._speculative_starts: dict[str, dict[str, None]] = {"turn": {}, "login": {}}
         self._turn_notifications: dict[str, _NotificationQueue] = {}
+        self._turn_consumers: dict[str, object] = {}
         self._pending_turn_notifications: dict[str, deque[tuple[Notification, int]]] = {}
         self._abandoned_turns: set[str] = set()
         self._terminal_turns: dict[str, float] = {}
@@ -80,9 +83,16 @@ class MessageRouter:
         self._failure: _StickyFailure | None = None
 
     def _notification_queue(
-        self, *, operation_deadline: bool = True, deadline: float | None = None
+        self,
+        *,
+        operation_deadline: bool = True,
+        deadline: float | None = None,
+        wait_timeout_s: float | None = None,
     ) -> _NotificationQueue:
-        notifications = _NotificationQueue(self._budget, self._notification_timeout_s)
+        notifications = _NotificationQueue(
+            self._budget,
+            self._notification_timeout_s if wait_timeout_s is None else wait_timeout_s,
+        )
         if operation_deadline:
             notifications.deadline = time.monotonic() + self._operation_timeout_s
         if deadline is not None:
@@ -267,11 +277,16 @@ class MessageRouter:
         return self._global_notifications
 
     def register_login(
-        self, login_id: str, *, deadline: float | None = None, reservation: object | None = None
+        self,
+        login_id: str,
+        *,
+        deadline: float | None = None,
+        reservation: object | None = None,
+        wait_timeout_s: float | None = None,
     ) -> None:
         """Register a queue for one interactive login attempt."""
 
-        login_queue = self._notification_queue(deadline=deadline)
+        login_queue = self._notification_queue(deadline=deadline, wait_timeout_s=wait_timeout_s)
         with self._lock:
             self._promote_start("login", login_id, reservation)
             detached = self._detached_logins.get(login_id)
@@ -384,41 +399,72 @@ class MessageRouter:
     ) -> None:
         """Register a queue for a turn stream and replay early events."""
 
+        with self._lock:
+            self._register_turn_locked(turn_id, deadline=deadline, reservation=reservation)
+
+    def _register_turn_locked(
+        self, turn_id: str, *, deadline: float | None = None, reservation: object | None = None
+    ) -> _NotificationQueue:
+        self._promote_start("turn", turn_id, reservation)
+        existing = self._turn_notifications.get(turn_id)
+        if existing is not None:
+            if self._failure is not None and turn_id not in self._terminal_turns:
+                raise self._failure.exception()
+            return existing
         turn_queue = self._notification_queue(operation_deadline=False, deadline=deadline)
         if deadline is None and self._turn_timeout_s is not None:
             turn_queue.deadline = time.monotonic() + self._turn_timeout_s
-        with self._lock:
-            self._promote_start("turn", turn_id, reservation)
-            if turn_id in self._turn_notifications:
-                if self._failure is not None and turn_id not in self._terminal_turns:
-                    raise self._failure.exception()
-                return
-            completed_at = self._terminal_turns.get(turn_id)
-            if completed_at is not None and turn_queue.deadline is not None:
-                if completed_at < turn_queue.deadline:
-                    # The terminal was already retained before route registration.
-                    turn_queue.deadline = None
-                else:
-                    self._terminal_turns.pop(turn_id)
-                    self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
-            if self._failure is not None and turn_id not in self._terminal_turns:
-                raise self._failure.exception()
-            if turn_id in self._abandoned_turns:
-                raise RuntimeError(f"turn {turn_id!r} was abandoned")
-            # A turn can emit events immediately after turn/start, before the
-            # caller receives the TurnHandle and starts streaming. Replay them
-            # before publishing the queue so newer routed events stay behind.
-            self._check_route_capacity("turn", turn_id)
-            for notification, size in self._pending_turn_notifications.pop(turn_id, ()):
-                turn_queue.put_reserved(notification, size)
-            self._turn_notifications[turn_id] = turn_queue
-            if self._failure is not None:
-                turn_queue.fail(self._failure, drain=True)
+        completed_at = self._terminal_turns.get(turn_id)
+        if completed_at is not None and turn_queue.deadline is not None:
+            if completed_at < turn_queue.deadline:
+                # The terminal was already retained before route registration.
+                turn_queue.deadline = None
+            else:
+                self._terminal_turns.pop(turn_id)
+                self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
+        if self._failure is not None and turn_id not in self._terminal_turns:
+            raise self._failure.exception()
+        if turn_id in self._abandoned_turns:
+            raise RuntimeError(f"turn {turn_id!r} was abandoned")
+        # A turn can emit events immediately after turn/start, before the
+        # caller receives the TurnHandle and starts streaming. Replay them
+        # before publishing the queue so newer routed events stay behind.
+        self._check_route_capacity("turn", turn_id)
+        for notification, size in self._pending_turn_notifications.pop(turn_id, ()):
+            turn_queue.put_reserved(notification, size)
+        self._turn_notifications[turn_id] = turn_queue
+        if self._failure is not None:
+            turn_queue.fail(self._failure, drain=True)
+        return turn_queue
 
-    def unregister_turn(self, turn_id: str) -> None:
+    @contextmanager
+    def consume_turn(
+        self, turn_id: str, *, owner: object | None = None, register: bool = True
+    ) -> Iterator[_NotificationQueue]:
+        """Lease one destructive turn stream until its consumer finishes cleanup."""
+        if owner is None:
+            owner = object()
+        with self._lock:
+            if turn_id in self._turn_consumers:
+                raise RuntimeError(f"turn {turn_id!r} already has an active notification consumer")
+            if register:
+                notifications = self._register_turn_locked(turn_id)
+            else:
+                notifications = self._turn_notification_queue_locked(turn_id)
+            self._turn_consumers[turn_id] = owner
+        try:
+            yield notifications
+        finally:
+            with self._lock:
+                self._turn_consumers.pop(turn_id)
+
+    def unregister_turn(self, turn_id: str, *, owner: object | None = None) -> None:
         """Stop retaining events for a turn that the caller will not consume."""
 
         with self._lock:
+            consumer = self._turn_consumers.get(turn_id)
+            if owner is not None and consumer is not None and consumer is not owner:
+                return
             if turn_id in self._speculative_starts["turn"]:
                 # Retiring an unacknowledged route must not create a new
                 # tombstone that owns another operation's reserved slot.
@@ -446,13 +492,17 @@ class MessageRouter:
 
     def next_turn_notification(self, turn_id: str, timeout_s: float | None = None) -> Notification:
         """Block until the next notification for a registered turn."""
-        return self.turn_notification_queue(turn_id).get(timeout=timeout_s)
+        with self.consume_turn(turn_id, register=False) as notifications:
+            return notifications.get(timeout=timeout_s)
 
     def turn_notification_queue(self, turn_id: str) -> _NotificationQueue:
         with self._lock:
-            if self._failure is not None and turn_id not in self._terminal_turns:
-                raise self._failure.exception()
-            turn_queue = self._turn_notifications.get(turn_id)
+            return self._turn_notification_queue_locked(turn_id)
+
+    def _turn_notification_queue_locked(self, turn_id: str) -> _NotificationQueue:
+        if self._failure is not None and turn_id not in self._terminal_turns:
+            raise self._failure.exception()
+        turn_queue = self._turn_notifications.get(turn_id)
         if turn_queue is None:
             raise RuntimeError(f"turn {turn_id!r} is not registered for streaming")
         return turn_queue

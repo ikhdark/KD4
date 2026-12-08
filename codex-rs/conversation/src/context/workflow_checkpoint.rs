@@ -3,6 +3,40 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use sha2::Digest;
 
+const WORKFLOW_INTRO: &str = concat!(
+    "Workflow checkpoint: Reapply these policies from the current base instructions, together ",
+    "with applicable AGENTS.md guidance. These are references, not replacement rules, a deadline, ",
+    "a scope reduction, a completion verdict, or a permission change. Leave finished workers idle ",
+    "unless their remaining scope is still owed.",
+);
+const VERIFICATION_CLOSURE_INTRO: &str = concat!(
+    "Verification-closure checkpoint: Reapply these current authoritative policies before handback. ",
+    "A policy reference is not evidence that its requirement has been satisfied. Optional deployment ",
+    "is not a blocker unless the request requires it; lack of a universal guarantee does not add acceptance criteria.",
+);
+const RETAINED_REMINDER: &str = concat!(
+    "Workflow checkpoint: Reapply the current authoritative policy references above and applicable ",
+    "AGENTS.md guidance. No deadline or change to scope, permissions, or completion status.",
+);
+
+const WORKFLOW_POLICIES: [PolicyReference; 5] = [
+    PolicyReference("scope.requested-outcome"),
+    PolicyReference("scope.in-scope-findings"),
+    PolicyReference("changes.workflow-recovery"),
+    PolicyReference("evidence.reuse"),
+    PolicyReference("review.coverage"),
+];
+const FILE_EDIT_POLICY: PolicyReference = PolicyReference("changes.code-preservation");
+const GUIDANCE_EDIT_POLICY: PolicyReference = PolicyReference("changes.guidance-preservation");
+const VERIFICATION_CLOSURE_POLICIES: [PolicyReference; 6] = [
+    PolicyReference("validation.contract"),
+    PolicyReference("validation.final-source"),
+    PolicyReference("completion.requested-outcome"),
+    PolicyReference("completion.stop-verified-fix"),
+    PolicyReference("completion.reconcile"),
+    PolicyReference("completion.blockers"),
+];
+
 pub struct WorkflowCheckpointActivity {
     pub file_edits_observed: bool,
     pub guidance_edits_observed: bool,
@@ -23,38 +57,35 @@ impl WorkflowCheckpoint {
         // compaction can remove the policy without resetting reminder counters.
         // Exact developer text also avoids treating quoted or partial policy as
         // a surviving copy. Never rewrite a previously sent history item.
-        let mut text = String::new();
-        for template in [
-            include_str!("../../templates/workflow_checkpoint.md"),
-            include_str!("../../templates/verification_closure_checkpoint.md"),
-        ] {
-            for line in template.lines() {
-                if let Some(id) = line.strip_prefix("policy: ") {
-                    Self::reference(&mut text, base_policy, id);
-                } else if let Some(id) = line.strip_prefix("policy-if-file-edits: ") {
-                    if activity.file_edits_observed {
-                        text.push_str("Task activity: file edits observed.\n");
-                    }
-                    if activity.effects_unverified {
-                        text.push_str("Task activity: workspace effects are unverified; possible edits are not confirmed edits.\n");
-                    }
-                    if activity.file_edits_observed || activity.effects_unverified {
-                        Self::reference(&mut text, base_policy, id);
-                    }
-                } else if let Some(id) = line.strip_prefix("policy-if-guidance-edits: ") {
-                    if activity.guidance_edits_observed {
-                        text.push_str("Task activity: documentation/guidance edits observed.\n");
-                    }
-                    // Keep preservation reminders for untracked effects without
-                    // asserting that documentation or guidance was changed.
-                    if activity.guidance_edits_observed || activity.effects_unverified {
-                        Self::reference(&mut text, base_policy, id);
-                    }
-                } else {
-                    text.push_str(line);
-                    text.push('\n');
-                }
-            }
+        // Preserve the full wire text and its exact identity across the
+        // template migration so a retained pre-upgrade copy still counts.
+        let definitions = PolicyDefinitions::from_text(base_policy);
+        let mut text = String::from(WORKFLOW_INTRO);
+        text.push('\n');
+        for policy in WORKFLOW_POLICIES {
+            policy.append_to(&mut text, &definitions);
+        }
+        if activity.file_edits_observed {
+            text.push_str("Task activity: file edits observed.\n");
+        }
+        if activity.effects_unverified {
+            text.push_str("Task activity: workspace effects are unverified; possible edits are not confirmed edits.\n");
+        }
+        if activity.file_edits_observed || activity.effects_unverified {
+            FILE_EDIT_POLICY.append_to(&mut text, &definitions);
+        }
+        if activity.guidance_edits_observed {
+            text.push_str("Task activity: documentation/guidance edits observed.\n");
+        }
+        // Keep preservation reminders for untracked effects without
+        // asserting that documentation or guidance was changed.
+        if activity.guidance_edits_observed || activity.effects_unverified {
+            GUIDANCE_EDIT_POLICY.append_to(&mut text, &definitions);
+        }
+        text.push_str(VERIFICATION_CLOSURE_INTRO);
+        text.push('\n');
+        for policy in VERIFICATION_CLOSURE_POLICIES {
+            policy.append_to(&mut text, &definitions);
         }
         let checkpoint = Self {
             text: text.trim().to_string(),
@@ -66,22 +97,22 @@ impl WorkflowCheckpoint {
                     matches!(part, ContentItem::InputText { text } if text == &full)))
         });
         if retained {
-            Self { text: "Workflow checkpoint: Reapply the current authoritative policy references retained above, together with applicable AGENTS.md guidance. This is not a deadline, scope reduction, permission change, or completion verdict.".to_string() }
+            Self {
+                text: RETAINED_REMINDER.to_string(),
+            }
         } else {
             checkpoint
         }
     }
+}
 
-    fn reference(text: &mut String, base_policy: &str, id: &str) {
-        let start = format!("<!-- policy:{id} -->");
-        let end = format!("<!-- /policy:{id} -->");
-        let body = base_policy
-            .split_once(&start)
-            .and_then(|(_, tail)| tail.split_once(&end).map(|(body, _)| body.trim()));
-        if let Some(body) = body.filter(|body| !body.is_empty())
-            && base_policy.matches(&start).count() == 1
-            && base_policy.matches(&end).count() == 1
-        {
+#[derive(Clone, Copy)]
+struct PolicyReference(&'static str);
+
+impl PolicyReference {
+    fn append_to(self, text: &mut String, definitions: &PolicyDefinitions<'_>) {
+        let Self(id) = self;
+        if let Some(body) = definitions.get(id) {
             // A changed policy changes the full-fragment identity. Historical
             // notices remain append-only and never become a stale policy copy.
             let digest = hex::encode(sha2::Sha256::digest(body.as_bytes()));
@@ -92,6 +123,119 @@ impl WorkflowCheckpoint {
                 "workflow checkpoint policy reference is missing or ambiguous"
             );
             text.push_str(&format!("Unresolved policy reference: {id}; consult the current instructions, not an inferred replacement.\n"));
+        }
+    }
+}
+
+#[derive(Default)]
+struct PolicyDefinition<'a> {
+    starts: usize,
+    ends: usize,
+    body: Option<&'a str>,
+    redundant: bool,
+    conflicting: bool,
+}
+
+#[derive(Default)]
+struct PolicyDefinitions<'a>(std::collections::BTreeMap<&'a str, PolicyDefinition<'a>>);
+
+impl<'a> PolicyDefinitions<'a> {
+    fn from_text(text: &'a str) -> Self {
+        // Inline and fenced examples in an authored override are neither
+        // definitions nor duplicates. Preflight and rendering use this grammar.
+        let mut definitions = Self::default();
+        let mut open = None;
+        let mut fence = None;
+        let mut offset = 0;
+        for raw in text.split_inclusive('\n') {
+            let line_start = offset;
+            offset += raw.len();
+            let line = raw.trim_end();
+            let after_indent = line.trim_start_matches(' ');
+            if line.len() - after_indent.len() <= 3
+                && let Some(marker @ (b'`' | b'~')) = after_indent.bytes().next()
+            {
+                let width = after_indent.bytes().take_while(|&byte| byte == marker).count();
+                if width >= 3 {
+                    match fence {
+                        None => fence = Some((marker, width)),
+                        Some((opened, minimum))
+                            if marker == opened
+                                && width >= minimum
+                                && after_indent[width..].is_empty() =>
+                        {
+                            fence = None;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            if fence.is_some() {
+                continue;
+            }
+            if let Some(id) = line
+                .strip_prefix("<!-- policy:")
+                .and_then(|line| line.strip_suffix(" -->"))
+            {
+                definitions.0.entry(id).or_default().starts += 1;
+                open = Some((id, offset));
+            } else if let Some(id) = line
+                .strip_prefix("<!-- /policy:")
+                .and_then(|line| line.strip_suffix(" -->"))
+            {
+                let entry = definitions.0.entry(id).or_default();
+                entry.ends += 1;
+                if let Some((opened, body_start)) = open.take()
+                    && opened == id
+                {
+                    let body = text[body_start..line_start].trim();
+                    if !body.is_empty() {
+                        if let Some(first) = entry.body {
+                            entry.redundant |= first == body;
+                            entry.conflicting |= first != body;
+                        } else {
+                            entry.body = Some(body);
+                        }
+                    }
+                }
+            }
+        }
+        definitions
+    }
+
+    fn get(&self, id: &str) -> Option<&'a str> {
+        match self.0.get(id) {
+            Some(PolicyDefinition {
+                starts: 1,
+                ends: 1,
+                body,
+                ..
+            }) => *body,
+            _ => None,
+        }
+    }
+}
+
+impl WorkflowCheckpoint {
+    /// Diagnose duplicate top-level definitions without changing policy or admission.
+    pub fn audit_effective_policy(text: &str) {
+        if !text.contains("<!-- policy:") {
+            return;
+        }
+        for (id, definition) in PolicyDefinitions::from_text(text).0 {
+            if id.is_empty()
+                || id.len() > 80
+                || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b".:_-".contains(&c))
+            {
+                continue;
+            }
+            if definition.redundant {
+                tracing::info!(policy_id = id, "instruction preflight: redundant policy id");
+            }
+            if definition.conflicting {
+                tracing::warn!(policy_id = id, "instruction preflight: conflicting policy id");
+            }
         }
     }
 }

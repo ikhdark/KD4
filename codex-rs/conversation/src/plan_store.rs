@@ -4,6 +4,8 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
+use codex_protocol::request_user_input::RequestUserInputQuestion;
+use codex_protocol::request_user_input::RequestUserInputQuestionOption;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -110,6 +112,28 @@ const INVENTORY_ID_PREFIX: &str = "inventory:";
 const DELEGATION_ID_PREFIX: &str = "host-delegation-";
 const APPROVED_PLAN_ID_PREFIX: &str = "approved-plan:";
 
+pub const SCOPE_REDUCTION_QUESTION_PREFIX: &str = "kd4_scope_reduction_";
+const KEEP_SCOPE_LABEL: &str = "Keep original scope";
+const APPROVE_REDUCTION_LABEL: &str = "Approve scope reduction";
+const APPROVE_REDUCTION_INDEX: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeReductionReceipt {
+    source: PlanInputReference,
+    question_id: String,
+}
+
+fn scope_reduction_question_id(
+    revision: &str,
+    selectors: &BTreeSet<String>,
+    targets: &BTreeMap<String, String>,
+) -> String {
+    format!("{SCOPE_REDUCTION_QUESTION_PREFIX}{}", digest_plan_wire(&(
+        "explicit_scope_reduction_v1", revision, selectors, targets,
+    )))
+}
+
 use codex_agent_task_store::{AssignmentId, PlanWorkerProofTarget, VerifiedPlanWorkerProof};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,7 +178,7 @@ enum InventoryStatus {
 
 impl InventoryStatus {
     fn closes(self) -> bool {
-        matches!(self, Self::Verified | Self::NoDefect | Self::NotApplicable)
+        matches!(self, Self::Verified | Self::NoDefect)
     }
 }
 
@@ -222,6 +246,58 @@ pub struct PlanObligationSummary {
 }
 
 impl PlanLineage {
+    fn authorized_supersession(&self, id: &str) -> Option<&serde_json::Value> {
+        let value = self.accepted_supersessions.get(id)?;
+        // Legacy free-text input references never proved a structured decision.
+        let receipt = ScopeReductionReceipt::deserialize(value).ok()?;
+        (receipt.source.input_id.starts_with("msg_user_decision_")
+            && receipt.question_id.strip_prefix(SCOPE_REDUCTION_QUESTION_PREFIX).is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }))
+            .then_some(value)
+    }
+
+    fn requirement_completed(requirement: &PlanRequirement) -> bool {
+        requirement.status == StepStatus::Completed
+            && requirement.superseded_reason.is_none()
+            && !requirement.inventory.as_ref().and_then(|item| item.disposition.as_ref())
+                .is_some_and(|disposition| disposition.status == InventoryStatus::NotApplicable)
+    }
+
+    fn reduction_targets(
+        &self,
+        selectors: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        if selectors.is_empty() || selectors.len() > 32 {
+            return Err("scope reduction requires 1–32 distinct current step or obligation IDs".into());
+        }
+        let mapped = mapped_requirement_ids(&self.step_requirements);
+        let mut targets = BTreeMap::new();
+        for selector in selectors {
+            if !self.step_requirements.contains_key(selector) && mapped.contains(selector.as_str()) {
+                return Err(format!("scope reduction ID {selector:?} is mapped; cite its current checklist step ID"));
+            }
+            let mut active = false;
+            for id in self.step_requirements.get(selector)
+                .map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(selector))
+            {
+                let Some(requirement) = self.requirements.get(id) else { continue };
+                if Self::requirement_completed(requirement) || self.authorized_supersession(id).is_some() {
+                    continue;
+                }
+                if id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|id| id.starts_with(DELEGATION_ID_PREFIX)) {
+                    return Err(format!("host delegation obligation {id:?} must be reconciled by its owner"));
+                }
+                active = true;
+                targets.insert(id.clone(), requirement.text.clone());
+            }
+            if !active {
+                return Err(format!("scope reduction ID {selector:?} has no active original obligations"));
+            }
+        }
+        Ok(targets)
+    }
+
     /// Summary prose is not a transition. Only the checklist owner can retire
     /// an identified or unambiguous legacy anchor, including authorized supersession.
     pub fn compaction_anchor_closed(&self, anchor: &str, superseded: bool) -> bool {
@@ -253,10 +329,9 @@ impl PlanLineage {
         };
         if superseded {
                 requirement.superseded_reason.is_some()
-                    && self.accepted_supersessions.contains_key(id)
+                    && self.authorized_supersession(id).is_some()
             } else {
-                requirement.status == StepStatus::Completed
-                    && requirement.superseded_reason.is_none()
+                Self::requirement_completed(requirement)
             }
     }
 
@@ -272,12 +347,10 @@ impl PlanLineage {
         }
         for (id, requirement) in &self.requirements {
             if requirement.superseded_reason.is_some()
-                && self.accepted_supersessions.contains_key(id)
+                && self.authorized_supersession(id).is_some()
             {
                 summary.superseded += 1;
-            } else if requirement.status == StepStatus::Completed
-                && requirement.superseded_reason.is_none()
-            {
+            } else if PlanLineage::requirement_completed(requirement) {
                 summary.completed += 1;
             } else {
                 summary.unresolved.push(id.clone());
@@ -310,9 +383,9 @@ impl PlanLineage {
         let mut remaining: BTreeMap<_, _> = self.requirements.iter().filter_map(|(id, requirement)| {
             let superseded = requirement.superseded_reason.is_some();
             let closed = if superseded {
-                self.accepted_supersessions.contains_key(id)
+                self.authorized_supersession(id).is_some()
             } else {
-                requirement.status == StepStatus::Completed
+                Self::requirement_completed(requirement)
             };
             // Both consumers project pins and inventory separately.
             (!closed && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX))
@@ -348,9 +421,11 @@ impl PlanLineage {
             }
             let source = requirement.source.as_ref()?;
             let state = if requirement.superseded_reason.is_some()
-                && self.accepted_supersessions.contains_key(id)
+                && self.authorized_supersession(id).is_some()
             {
                 "superseded"
+            } else if requirement.superseded_reason.is_some() {
+                "pending"
             } else {
                 match requirement.status {
                     StepStatus::Pending => "pending",
@@ -480,7 +555,7 @@ impl PlanLineage {
         if let Some(requirement) = &item.worker_evidence {
             row["worker_evidence"] = serde_json::json!(requirement);
         }
-        if let Some(reference) = self.accepted_supersessions.get(id) {
+        if let Some(reference) = self.authorized_supersession(id) {
             row["disposition"] = serde_json::json!({
                 "status": "superseded", "evidence": requirement.superseded_reason, "source": reference,
             });
@@ -567,10 +642,11 @@ impl PlanLineage {
             if !valid_text(&evidence) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid evidence for {id:?}; no changes were made"));
             }
+            let retired = self.authorized_supersession(&key).is_some();
             let Some(requirement) = self.requirements.get_mut(&key) else {
                 return Err(format!("unknown inventory ID {id:?}; no changes were made"));
             };
-            let Some(item) = requirement.inventory.as_mut().filter(|_| requirement.superseded_reason.is_none()) else {
+            let Some(item) = requirement.inventory.as_mut().filter(|_| !retired) else {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
             };
             if item.native_followup && (status.closes() || requirement.status == StepStatus::Completed) {
@@ -585,7 +661,7 @@ impl PlanLineage {
                         .ok_or_else(|| format!("inventory ID {id:?}: the current worker proof does not match the declared criterion; no changes were made"))?;
                     Some(proof.clone())
                 }
-                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect | InventoryStatus::NotApplicable, _) =>
+                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect, _) =>
                     return Err(format!("inventory ID {id:?} requires a previously declared, independently checked worker proof to close; no changes were made")),
                 (_, _, Some(_)) =>
                     return Err(format!("inventory ID {id:?} cannot cite worker proof for this criterion or disposition; no changes were made")),
@@ -600,15 +676,18 @@ impl PlanLineage {
                         return Err(format!("inventory ID {id:?}: retained receipt workload does not match the criterion; no changes were made"));
                     }
                 }
-                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect | InventoryStatus::NotApplicable, _) =>
+                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect, _) =>
                     return Err(format!("inventory ID {id:?} requires a matched native validation receipt to close; no changes were made")),
                 (_, _, Some(_)) =>
                     return Err(format!("inventory ID {id:?} cannot cite a validation receipt for this criterion or disposition; no changes were made")),
                 _ => {}
             }
+            // Re-observing work can settle a legacy unapproved retirement;
+            // it cannot alter an accepted current user decision.
+            requirement.superseded_reason = None;
             requirement.status = match status {
-                InventoryStatus::Verified | InventoryStatus::NoDefect | InventoryStatus::NotApplicable => StepStatus::Completed,
-                InventoryStatus::Blocked | InventoryStatus::Unverified => StepStatus::Pending,
+                InventoryStatus::Verified | InventoryStatus::NoDefect => StepStatus::Completed,
+                InventoryStatus::NotApplicable | InventoryStatus::Blocked | InventoryStatus::Unverified => StepStatus::Pending,
             };
             item.disposition = Some(InventoryDisposition { status, evidence, validation_receipt_id, worker_proof });
         }
@@ -668,7 +747,8 @@ impl PlanLineage {
 
     fn orphan(&self, id: &str, mapped: &HashSet<&str>) -> Option<&PlanRequirement> {
         self.requirements.get(id).filter(|requirement| {
-            (requirement.status != StepStatus::Completed || requirement.superseded_reason.is_some())
+            !Self::requirement_completed(requirement)
+                && self.authorized_supersession(id).is_none()
                 && !mapped.contains(id)
         })
     }
@@ -677,7 +757,6 @@ impl PlanLineage {
         &mut self,
         previous_plan: Option<&UpdatePlanArgs>,
         steps: &[PlanStepArg],
-        superseded: &[SupersededStep],
     ) {
         let previous_ids = previous_plan
             .into_iter()
@@ -723,6 +802,7 @@ impl PlanLineage {
                     ids.push(source.clone());
                 }
             }
+            ids.retain(|id| self.authorized_supersession(id).is_none());
             ids.sort();
             ids.dedup();
             // Inheritance carries old scope; it must not erase newly introduced
@@ -760,27 +840,11 @@ impl PlanLineage {
         self.workflow.clear();
         self.step_revisions
             .retain(|step_id, _| self.step_requirements.contains_key(step_id));
-        // Carrying scope forward reactivates it, rather than leaving a retirement
-        // proposal that restore could mistake for an invalid mapping.
+        // Carrying an unresolved legacy proposal forward resumes that work.
+        // A structured reduction is immutable; its receipts are not deleted.
         for id in self.step_requirements.values().flatten() {
             if let Some(requirement) = self.requirements.get_mut(id) {
                 requirement.superseded_reason = None;
-            }
-            self.accepted_supersessions.remove(id);
-        }
-        let mapped = (!superseded.is_empty())
-            .then(|| mapped_requirement_ids(&self.step_requirements));
-        for dropped in superseded {
-            let ids = previous
-                .get(&dropped.step_id)
-                .map_or_else(|| std::slice::from_ref(&dropped.step_id), Vec::as_slice);
-            for id in ids {
-                // A split requirement may still be represented by another step.
-                if !mapped.as_ref().is_some_and(|mapped| mapped.contains(id.as_str()))
-                    && let Some(requirement) = self.requirements.get_mut(id)
-                {
-                    requirement.superseded_reason = Some(dropped.reason.trim().to_string());
-                }
             }
         }
     }
@@ -845,10 +909,48 @@ impl PlanLineage {
                         continues: Vec::new(),
                     })
                     .collect::<Vec<_>>(),
-                &[],
             );
         }
         lineage
+    }
+
+    /// d49's acceptance ledger was separate from checklist lineage. Preserve
+    /// each original criterion (including the historical evidence contract)
+    /// instead of confusing retired execution machinery with retired work.
+    fn migrate_legacy_acceptance(&mut self, metadata: &BTreeMap<String, serde_json::Value>) {
+        // Process the active version first. A reactivated obligation is not
+        // completed just because a copy appears in the historical archive.
+        for (field, archived) in [("acceptance", false), ("acceptance_history", true)] {
+            let Some(raw) = metadata.get(field) else { continue };
+            let Some(rows) = raw.as_object() else {
+                self.lineage_gap = true;
+                continue;
+            };
+            for (old_id, row) in rows {
+                let Some(original) = row.get("text").and_then(serde_json::Value::as_str) else {
+                    self.lineage_gap = true;
+                    continue;
+                };
+                let (Some(method), Some(origin)) = (row.get("requirement"), row.get("origin")) else {
+                    self.lineage_gap = true;
+                    continue;
+                };
+                let id = format!("legacy-acceptance:{}", digest_plan_wire(&(old_id, origin)));
+                // Only an actual historical verified-final archival completed
+                // the criterion. Retirement formerly accepted free-form text.
+                let completed = archived && row.get("retired_by").is_none_or(serde_json::Value::is_null)
+                    && row.get("evidence_ref").and_then(serde_json::Value::as_str)
+                        .is_some_and(|reference| !reference.is_empty());
+                let text = format!("{original}\nOriginal evidence contract ({old_id}): {method}");
+                self.requirements.entry(id).or_insert(PlanRequirement {
+                    text,
+                    status: if completed { StepStatus::Completed } else { StepStatus::Pending },
+                    source: None,
+                    superseded_reason: None,
+                    inventory: None,
+                });
+            }
+        }
     }
 
     /// Reconcile historical metadata with the owning checklist, retaining
@@ -873,7 +975,6 @@ impl PlanLineage {
                     continues: Vec::new(),
                 })
                 .collect::<Vec<_>>(),
-            &[],
         );
         self.update_statuses(plan);
         self
@@ -906,10 +1007,6 @@ struct PlanState {
     /// inventory and input pins only: checklist rows, step IDs and step
     /// revisions are exactly as the caller read them. Any other change clears it.
     delegation_predecessors: Vec<String>,
-    /// The plan exists only because a host dispatch or steering opened it, and
-    /// the model has added no checklist or pin of its own since. Live state
-    /// only; a resumed plan starts false.
-    host_opened: bool,
 }
 
 /// Retain the caller's pre-delegation revision and a bounded tail of recent revisions.
@@ -968,10 +1065,14 @@ pub struct PlanExecutionSnapshot {
     pub obligations: Arc<PlanObligationSummary>,
     /// Exact owner text for terminal diagnostics, including pinned obligations.
     pub requirement_texts: Arc<BTreeMap<String, String>>,
+    /// IDs explicitly completed by the owner, excluding retired scope.
+    pub completed_requirement_ids: Arc<BTreeSet<String>>,
+    pub retired_requirement_ids: Arc<BTreeSet<String>>,
     pub has_steps: bool,
     /// Historical claims. The acceptance owner must verify them against the live inputs.
     pub validation_receipts: std::sync::Arc<[PlanValidationReceipt]>,
     pub stale_validation_ids: BTreeSet<String>,
+    pub changed_validation_dependencies: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1074,6 +1175,7 @@ pub struct PlanScopeInputs {
     revision: String,
     compacted: bool,
     initial_pins: Vec<PinnedRequirementArg>,
+    reduction: Option<ScopeReductionReceipt>,
 }
 
 impl PlanScopeInputs {
@@ -1096,6 +1198,7 @@ impl PlanScopeInputs {
                 || matches!(item, ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. })
             {
                 inputs.compacted = true;
+                inputs.reduction = None;
                 // Omitted steering must not resurrect a pre-compaction reviewed
                 // revision merely because the remaining input hashes match it.
                 hash.update(b"compacted_scope_inputs");
@@ -1116,6 +1219,22 @@ impl PlanScopeInputs {
                 if let Ok(bytes) = serde_json::to_vec(&decision) {
                     hash.update(Sha256::digest(bytes));
                 }
+                inputs.reduction = None;
+                if let [question] = decision.questions.as_slice()
+                    && question.id.starts_with(SCOPE_REDUCTION_QUESTION_PREFIX)
+                    && decision.selected_option_indexes.get(&question.id) == Some(&APPROVE_REDUCTION_INDEX)
+                    && decision.answers.get(&question.id).is_some_and(|answer| {
+                        matches!(answer.as_slice(), [label] if label == APPROVE_REDUCTION_LABEL)
+                    })
+                {
+                    inputs.reduction = Some(ScopeReductionReceipt {
+                        source: PlanInputReference {
+                            input_id: id.to_string(),
+                            sha256: hex::encode(Sha256::digest(APPROVE_REDUCTION_LABEL.as_bytes())),
+                        },
+                        question_id: question.id.clone(),
+                    });
+                }
                 for answer in decision.answers.values().flatten() {
                     if !answer.trim().is_empty() {
                         inputs.references.push(PlanInputReference {
@@ -1132,6 +1251,7 @@ impl PlanScopeInputs {
             if role != "user" || !crate::event_mapping::is_user_input_item_id(id) {
                 continue;
             }
+            inputs.reduction = None;
             inputs.latest = Some(id.to_string());
             if anchor_turn.is_none() {
                 inputs.initial_pins.clear();
@@ -1216,10 +1336,14 @@ impl PlanScopeInputs {
     }
 
     pub fn reconciliation_value(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "scope_change_refs": self.references,
             "scope_change_reviewed_revision": self.revision,
-        })
+        });
+        if let Some(receipt) = &self.reduction {
+            result["scope_reduction_approval"] = serde_json::json!(receipt.source);
+        }
+        result
     }
 
     /// Errors prioritize the attempted citation and recent accepted input,
@@ -1374,8 +1498,7 @@ impl PlanToolArgs {
             (None, Some(inventory)) if inventory.required.is_empty()
                 && !inventory.dispositions.is_empty()
                 && inventory.dispositions.iter().all(|row| {
-                    matches!(row.status, InventoryStatus::Verified
-                        | InventoryStatus::NoDefect | InventoryStatus::NotApplicable)
+                    row.status.closes()
                 }) => {}
             _ => return None,
         }
@@ -1532,12 +1655,19 @@ impl PlanSnapshotRestoration<'_> {
                 return None;
             }
         }
+        let legacy_revision = legacy_plan_revision_with_lineage(Some(plan), canonical);
+        let mut lineage = Arc::clone(canonical);
+        if response.lineage.legacy_metadata.contains_key("acceptance")
+            || response.lineage.legacy_metadata.contains_key("acceptance_history")
+        {
+            Arc::make_mut(&mut lineage).migrate_legacy_acceptance(&response.lineage.legacy_metadata);
+        }
         Some(RestoredPlanLineage {
-            lineage: Arc::clone(canonical),
+            lineage,
             history_head: None,
             // Pre-upgrade receipts can still name the restored revision until
             // the restored state changes.
-            legacy_revision: Some(legacy_plan_revision_with_lineage(Some(plan), canonical)),
+            legacy_revision: Some(legacy_revision),
         })
     }
 }
@@ -2080,6 +2210,54 @@ impl<'a> StagedPlanUpdate<'a> {
 }
 
 impl PlanStore {
+    /// Have the owner render the actual original requirements to be retired.
+    /// This is a proposal only; publishing the question never changes scope.
+    pub async fn scope_reduction_question(
+        &self,
+        expected_revision: &str,
+        target_ids: Vec<String>,
+    ) -> Result<RequestUserInputQuestion, String> {
+        let current = self.current.lock().await;
+        if current.plan.is_none() || current.revision() != expected_revision {
+            return Err(format!("scope reduction requires the exact current plan revision {}; no changes were made", current.revision()));
+        }
+        let count = target_ids.len();
+        let selectors: BTreeSet<_> = target_ids.into_iter().collect();
+        if selectors.len() != count {
+            return Err("scope reduction IDs must be distinct".into());
+        }
+        let targets = current.lineage.reduction_targets(&selectors)?;
+        let mut effect = String::from(
+            "These original obligations will be retired without being performed or verified. All other obligations remain unchanged:\n"
+        );
+        for (id, text) in &targets {
+            // Never send only a preview or secure approval for concealed scope.
+            // Quote original user/model text so it cannot imitate the two options.
+            let text = serde_json::to_string(text).map_err(|error| error.to_string())?;
+            if effect.len().saturating_add(id.len()).saturating_add(text.len()).saturating_add(6) > 12_000 {
+                return Err("scope reduction is too large to display in full; narrow the proposed reduction; all other work stays open".into());
+            }
+            effect.push_str(&format!("\n[{id}] {text}"));
+        }
+        Ok(RequestUserInputQuestion {
+            id: scope_reduction_question_id(expected_revision, &selectors, &targets),
+            header: "Change scope".into(),
+            question: format!("Should these original obligations be removed from the authorized scope?\n\n{effect}"),
+            is_other: false,
+            is_secret: false,
+            options: Some(vec![
+                RequestUserInputQuestionOption {
+                    label: KEEP_SCOPE_LABEL.into(),
+                    description: "Continue under the existing scope; none of the listed obligations are retired.".into(),
+                },
+                RequestUserInputQuestionOption {
+                    label: APPROVE_REDUCTION_LABEL.into(),
+                    description: "Retire exactly the listed obligations without counting them as completed.".into(),
+                },
+            ]),
+        })
+    }
+
     pub async fn sampling_revision(&self) -> PlanSamplingRevision {
         let current = self.current.lock().await;
         PlanSamplingRevision {
@@ -2140,12 +2318,10 @@ impl PlanStore {
                 ..Approval::default()
             });
             if requirement.superseded_reason.is_some()
-                && current.lineage.accepted_supersessions.contains_key(id)
+                && current.lineage.authorized_supersession(id).is_some()
             {
                 approval.superseded += 1;
-            } else if requirement.status == StepStatus::Completed
-                && requirement.superseded_reason.is_none()
-            {
+            } else if PlanLineage::requirement_completed(requirement) {
                 approval.completed += 1;
             } else {
                 approval.unresolved.push(id);
@@ -2197,6 +2373,12 @@ impl PlanStore {
                     progress_revision,
                     obligations: Arc::new(obligations),
                     requirement_texts: Arc::new(requirement_texts),
+                    completed_requirement_ids: Arc::new(lineage.requirements.iter()
+                        .filter(|(_, requirement)| PlanLineage::requirement_completed(requirement))
+                        .map(|(id, _)| id.clone()).collect()),
+                    retired_requirement_ids: Arc::new(lineage.accepted_supersessions.keys()
+                        .filter(|id| lineage.authorized_supersession(id).is_some())
+                        .cloned().collect()),
                     has_steps: !plan.plan.is_empty(),
                     validation_receipts: lineage.completed_validation_receipts()
                         .map(|(id, requirement, argv, artifact_id)| PlanValidationReceipt {
@@ -2207,6 +2389,7 @@ impl PlanStore {
                         })
                         .collect(),
                     stale_validation_ids: BTreeSet::new(),
+                    changed_validation_dependencies: BTreeSet::new(),
                 })
             })
             .clone()
@@ -2256,17 +2439,27 @@ impl PlanStore {
             let revision = revision.map(str::to_owned);
             Some((snapshot.current_plan, revision, lineage))
         })?;
-        let lineage = lineage.or_else(|| {
-            // An older state may donate lineage for the exact latest revision;
-            // it may not replace the selected plan.
-            if !allow_checkpoint {
-                return None;
+        if let Some(lineage) = lineage {
+            return Some((plan, lineage));
+        }
+        // Carry any older recoverable obligations, but only an exact match
+        // supplies complete lineage authority for the selected checklist.
+        let mut prior = None;
+        if allow_checkpoint {
+            for (_, item) in reverse {
+                let Some(snapshot) = legacy_plan_snapshot_from_item(item) else { continue };
+                if let Some(revision) = revision.as_deref()
+                    && let Some(exact) = snapshot.restoration().full_lineage_for(&plan, Some(revision))
+                {
+                    return Some((plan, exact));
+                }
+                if prior.is_none() && !snapshot.revision.is_empty() {
+                    prior = snapshot.restoration().full_lineage_for(&snapshot.current_plan, Some(&snapshot.revision));
+                }
             }
-            let revision = revision.as_deref()?;
-            reverse.filter_map(|(_, item)| legacy_plan_snapshot_from_item(item))
-                .find_map(|snapshot| snapshot.restoration().full_lineage_for(&plan, Some(revision)))
-        })?;
-        Some((plan, lineage))
+        }
+        let incomplete = RestoredPlanLineage::with_gap(Some(&plan), prior);
+        Some((plan, incomplete))
     }
 
     /// Identifies the rollout-only envelope independently of JSON validity.
@@ -2404,8 +2597,8 @@ impl PlanStore {
             && missing_pins.is_empty()
             && current.lineage.requirements.get(&key).is_some_and(|requirement| {
                 (!native_followup || requirement.inventory.as_ref().is_some_and(|row| row.native_followup))
-                    && (settled.is_none() || requirement.status == StepStatus::Completed
-                        || requirement.superseded_reason.is_some() || requirement.inventory.is_none())
+                    && (settled.is_none() || PlanLineage::requirement_completed(requirement)
+                        || current.lineage.authorized_supersession(&key).is_some() || requirement.inventory.is_none())
             })
         {
             return Ok((id, None));
@@ -2416,6 +2609,7 @@ impl PlanStore {
         for (pin_id, text, source) in missing_pins {
             Arc::make_mut(&mut next.lineage).retain_identified_input(pin_id, text, source);
         }
+        let retired = next.lineage.authorized_supersession(&key).is_some();
         let requirement = Arc::make_mut(&mut next.lineage).requirements.entry(key).or_insert_with(|| PlanRequirement {
             text: format!(
                 "Reconcile delegation from call {call_id:?}: the parent still owns unassigned work and any work left by failed, partial, or canceled attempts."
@@ -2432,10 +2626,11 @@ impl PlanStore {
         // row open. A final export can settle it without rewriting a closed
         // disposition or an accepted supersession.
         if let Some((status, evidence)) = settled
-            && requirement.status != StepStatus::Completed
-            && requirement.superseded_reason.is_none()
+            && !PlanLineage::requirement_completed(requirement)
+            && !retired
             && let Some(item) = requirement.inventory.as_mut()
         {
+            requirement.superseded_reason = None;
             requirement.status = StepStatus::Completed;
             item.disposition = Some(InventoryDisposition {
                 status,
@@ -2471,7 +2666,6 @@ impl PlanStore {
             // An implicit first plan is visible structure, not an unchanged checklist.
             next.checklist_observation = std::sync::Arc::new(());
             next.sampling_owner = None;
-            next.host_opened = true;
         }
         next.last_closure = None;
         let update = PlanStoreUpdate {
@@ -2480,54 +2674,6 @@ impl PlanStore {
             effect: PlanUpdateEffect::StructuralRevision,
         };
         Ok((id, Some(StagedPlanUpdate::new(current, Some(next), update))))
-    }
-
-    /// Close the input pins of a plan the host opened and the model gave no
-    /// checklist or pin of its own, once nothing else is unresolved. Those
-    /// pins are the host's own bookkeeping for a dispatch or a steering
-    /// message; a turn without either holds none. The answer the model has
-    /// just given, with those inputs in its context, is its statement on
-    /// them. Withholding it for a plan update cost a model request each time,
-    /// and ended the turn as incomplete when the model, which had no plan of
-    /// its own, never made one.
-    ///
-    /// Returns `None` for a plan with steps or model pins, a resumed plan, or
-    /// one with open inventory or step debt.
-    pub async fn stage_answered_host_pins(&self) -> Option<StagedPlanUpdate<'_>> {
-        let current = self.current.lock().await;
-        if !current.host_opened {
-            return None;
-        }
-        let plan = current.plan.as_ref().filter(|plan| plan.plan.is_empty())?.clone();
-        let unresolved = current.lineage.obligation_summary(&plan).unresolved;
-        let only_input_pins = !unresolved.is_empty()
-            && unresolved.iter().all(|id| {
-                current.lineage.requirements.get(id).is_some_and(|requirement| {
-                    requirement.source.is_some() && requirement.inventory.is_none()
-                })
-            });
-        if !only_input_pins {
-            return None;
-        }
-        let mut next = current.clone();
-        let lineage = Arc::make_mut(&mut next.lineage);
-        for id in &unresolved {
-            lineage.resolved_requirements.insert(id.clone());
-            if let Some(requirement) = lineage.requirements.get_mut(id) {
-                requirement.status = StepStatus::Completed;
-                requirement.superseded_reason = None;
-            }
-            lineage.accepted_supersessions.remove(id);
-        }
-        next.derived = Default::default();
-        next.sampling_owner = None;
-        next.last_closure = None;
-        let update = PlanStoreUpdate {
-            current: plan,
-            lineage: next.lineage.clone(),
-            effect: PlanUpdateEffect::StructuralRevision,
-        };
-        Some(StagedPlanUpdate::new(current, Some(next), update))
     }
 
     /// Add rows at the same commit boundary as the accepted approval message.
@@ -2624,9 +2770,6 @@ impl PlanStore {
         if next.lineage == current.lineage {
             return Ok(None);
         }
-        if current.plan.is_none() {
-            next.host_opened = true;
-        }
         next.plan = Some(plan.clone());
         next.derived = Default::default();
         next.sampling_owner = None;
@@ -2664,7 +2807,9 @@ impl PlanStore {
         // A revision is an opaque 64-hex identity the caller copies by hand.
         // A 16-character exact prefix still names one revision this owner
         // issued; do not refuse a truncated or mistyped tail as stale.
-        if let Some(expected) = args.expected_revision.as_mut() {
+        if args.superseded.is_empty()
+            && let Some(expected) = args.expected_revision.as_mut()
+        {
             const IDENTIFYING_PREFIX: usize = 16;
             let current_revision = guard.revision();
             let known = expected.get(..IDENTIFYING_PREFIX)
@@ -2702,7 +2847,7 @@ impl PlanStore {
             expected_step_revisions,
             superseded,
             scope_change_instructions,
-            mut scope_change_refs,
+            scope_change_refs,
             scope_change_reviewed_revision,
             resolve,
             scope_inputs,
@@ -2718,6 +2863,11 @@ impl PlanStore {
             return Err("scope changes require a structural plan replacement; no changes were made".into());
         }
         let revision = guard.revision().to_string();
+        if !superseded.is_empty()
+            && (expected_revision.as_deref() != Some(revision.as_str()) || !resolve.is_empty())
+        {
+            return Err(format!("scope retirement requires the exact current plan revision {revision} and cannot be combined with resolve; no changes were made"));
+        }
         let unchanged_since_sampling = sampling_revision
             .as_ref()
             .is_some_and(|sampled| std::sync::Arc::ptr_eq(&sampled.state, &guard.derived));
@@ -2826,11 +2976,6 @@ impl PlanStore {
             return Ok(StagedPlanUpdate::new(guard, None, update));
         }
         let mut current = guard.clone();
-        // A checklist or a pin of its own makes this the model's plan, and it
-        // then closes its own requirements. Settling the host's rows does not.
-        if plan.is_some() || !pin.is_empty() {
-            current.host_opened = false;
-        }
         let mut lineage = std::mem::take(&mut current.lineage);
         // Anchor a checklist to the authentic request, not to its summary.
         // A replacement can start new work after a plan persisted across turns.
@@ -2895,26 +3040,24 @@ impl PlanStore {
                 let explanation = account_for_removed_steps(
                     current.plan.as_ref(), &lineage, &mapped, &plan, &superseded, explanation,
                 )?;
-                Self::authorize_scope_changes(
-                    &lineage, &mapped, &superseded, scope_change_instructions,
-                    &mut scope_change_refs, scope_change_reviewed_revision.as_deref(),
-                    scope_inputs.as_ref(),
+                let reduction = Self::authorize_scope_changes(
+                    &lineage, &revision, &superseded, &scope_change_instructions,
+                    &scope_change_refs, scope_inputs.as_ref(),
                 )?;
-                let previous_requirements = scope_change_refs.keys().map(|step_id| {
-                    let ids = lineage.step_requirements.get(step_id).cloned()
-                        .unwrap_or_else(|| vec![step_id.clone()]);
-                    (step_id.clone(), ids)
-                }).collect::<HashMap<_, _>>();
                 let lineage = Arc::make_mut(&mut lineage);
-                lineage.revise(current.plan.as_ref(), &plan, &superseded);
-                if !scope_change_refs.is_empty() {
+                lineage.revise(current.plan.as_ref(), &plan);
+                if let Some((receipt, targets)) = reduction {
                     let mapped = mapped_requirement_ids(&lineage.step_requirements);
-                    for (step_id, reference) in scope_change_refs {
-                        for id in previous_requirements.get(&step_id).into_iter().flatten() {
-                            if !mapped.contains(id.as_str()) {
-                                lineage.accepted_supersessions.insert(id.clone(), serde_json::json!(reference));
-                            }
+                    if targets.keys().any(|id| mapped.contains(id.as_str())) {
+                        return Err("the replacement still carries some approved retirement targets; no changes were made".into());
+                    }
+                    let receipt = serde_json::to_value(receipt).map_err(|error| error.to_string())?;
+                    for id in targets.into_keys() {
+                        if let Some(requirement) = lineage.requirements.get_mut(&id) {
+                            requirement.superseded_reason = Some("User approved retirement of this exact obligation via request_user_input".into());
                         }
+                        lineage.resolved_requirements.remove(&id);
+                        lineage.accepted_supersessions.insert(id, receipt.clone());
                     }
                 }
                 UpdatePlanArgs {
@@ -2958,6 +3101,9 @@ impl PlanStore {
                 }
             }
             for id in resolve {
+                if lineage.authorized_supersession(&id).is_some() {
+                    return Err(format!("obligation {id:?} was retired by an immutable user decision and cannot be marked completed; no changes were made"));
+                }
                 if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
                     return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));
                 }
@@ -2973,7 +3119,6 @@ impl PlanStore {
                     requirement.status = StepStatus::Completed;
                     requirement.superseded_reason = None;
                 }
-                lineage.accepted_supersessions.remove(&id);
             }
         }
         if let Some(previous) = &current.plan {
@@ -3111,7 +3256,7 @@ impl PlanStore {
             if let Some(row) = state.lineage.requirements.get(*id) {
                 obligations.push(serde_json::json!({
                     "id": id, "status": row.status, "source": row.source,
-                    "superseded": state.lineage.accepted_supersessions.contains_key(*id),
+                    "superseded": state.lineage.authorized_supersession(id).is_some(),
                 }));
             }
         }
@@ -3127,11 +3272,11 @@ impl PlanStore {
             for (id, key) in declarations.chain(dispositions) {
                 if let Some(row) = state.lineage.requirements.get(&key)
                     && let Some(item) = &row.inventory
-                    && seen.insert(key)
+                    && seen.insert(key.clone())
                 {
                     let disposition = item.disposition.as_ref();
                     obligations.push(serde_json::json!({
-                        "inventory_id": id, "active": row.superseded_reason.is_none(), "status": row.status,
+                        "inventory_id": id, "active": state.lineage.authorized_supersession(&key).is_none(), "status": row.status,
                         "disposition_status": disposition.map(|value| value.status),
                     }));
                 }
@@ -3177,55 +3322,33 @@ impl PlanStore {
 
     fn authorize_scope_changes(
         lineage: &PlanLineage,
-        mapped: &HashSet<&str>,
+        revision: &str,
         superseded: &[SupersededStep],
-        instructions: BTreeMap<String, String>,
-        references: &mut BTreeMap<String, PlanInputReference>,
-        reviewed: Option<&str>,
+        instructions: &BTreeMap<String, String>,
+        references: &BTreeMap<String, PlanInputReference>,
         inputs: Option<&PlanScopeInputs>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(ScopeReductionReceipt, BTreeMap<String, String>)>, String> {
         if superseded.is_empty() && instructions.is_empty() && references.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let inputs = inputs.ok_or("scope retirement requires authentic accepted user input; no changes were made")?;
-        for (id, text) in instructions {
-            let sha256 = hex::encode(Sha256::digest(text.as_bytes()));
-            let reference = inputs.references.iter().rev().find(|reference| {
-                reference.sha256 == sha256 && inputs.permits(reference, reviewed)
-            }).ok_or_else(|| format!(
-                "scope change must cite exact accepted user text, reconciled with later input; no changes were made. Available input provenance: {}",
-                inputs.reconciliation(None, Some(&sha256))
-            ))?;
-            if references.get(&id).is_some_and(|existing| existing != reference) {
-                return Err("conflicting scope change text and reference; no changes were made".into());
-            }
-            references.insert(id, reference.clone());
+        if !instructions.is_empty() {
+            return Err("free-form instructions cannot reduce scope; use explicit request_user_input scope_reduction approval; no changes were made".into());
         }
-        let superseded_ids = superseded.iter().map(|entry| entry.step_id.as_str()).collect::<HashSet<_>>();
-        for (id, reference) in references.iter() {
-            if !superseded_ids.contains(id.as_str())
-                || !inputs.permits(reference, reviewed)
-            {
-                return Err(format!(
-                    "scope change references must name superseded entries and authentic accepted input, reconciled with later input; no changes were made. Available input provenance: {}",
-                    inputs.reconciliation(Some(&reference.input_id), Some(&reference.sha256))
-                ));
-            }
+        let refusal = || String::from(
+            "scope retirement requires the latest explicit user choice approving the exact current revision and target IDs through request_user_input scope_reduction; no changes were made"
+        );
+        let selectors: BTreeSet<_> = superseded.iter().map(|entry| entry.step_id.clone()).collect();
+        let targets = lineage.reduction_targets(&selectors)?;
+        let Some(receipt) = inputs.and_then(|inputs| inputs.reduction.as_ref()) else {
+            return Err(refusal());
+        };
+        if receipt.question_id != scope_reduction_question_id(revision, &selectors, &targets)
+            || references.len() != selectors.len()
+            || !selectors.iter().all(|id| references.get(id) == Some(&receipt.source))
+        {
+            return Err(refusal());
         }
-        for entry in superseded {
-            if !references.contains_key(&entry.step_id) {
-                return Err(format!(
-                    "superseded {} requires scope_change_instructions or scope_change_refs citing user authorization; no changes were made. Available input provenance: {}",
-                    quoted_step(&entry.step_id), inputs.reconciliation(None, None)
-                ));
-            }
-            if !lineage.step_requirements.contains_key(&entry.step_id)
-                && lineage.orphan(&entry.step_id, mapped).is_none()
-            {
-                return Err(format!("unknown scope ID {}; no changes were made", entry.step_id));
-            }
-        }
-        Ok(())
+        Ok(Some((receipt.clone(), targets)))
     }
 
     fn status_plan(
@@ -3437,7 +3560,7 @@ fn account_for_removed_steps(
                 return Err("an orphan must be continued or superseded with one non-empty reason, not both; no changes were made".into());
             }
             records.push(format!(
-                "Proposed supersession (unverified) {}: {reason}",
+                "Scope retirement proposal {}: {reason}",
                 quoted_step(&orphan.text)
             ));
             continue;
@@ -3462,7 +3585,7 @@ fn account_for_removed_steps(
             ));
         }
         records.push(format!(
-            "Proposed supersession (unverified) {}: {reason}",
+            "Scope retirement proposal {}: {reason}",
             quoted_step(&original.step)
         ));
     }

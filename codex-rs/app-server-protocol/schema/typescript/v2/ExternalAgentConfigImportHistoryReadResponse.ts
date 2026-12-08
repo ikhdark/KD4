@@ -5,7 +5,6 @@ import type { ExternalAgentConfigImportHistory } from "./ExternalAgentConfigImpo
 
 export type ExternalAgentConfigImportHistoryReadResponse = {
 /**
- * Null if the import has no persisted completion.
- * A pending completion can be read by ID before appearing in history lists.
+ * Null if no persisted completion is available. A pending journal can supply the completion by ID.
  */
 data: ExternalAgentConfigImportHistory | null, };

@@ -14,6 +14,8 @@ use std::sync::atomic::Ordering;
 
 use crate::models::BASE_INSTRUCTIONS_DEFAULT;
 
+mod embedded_policy;
+
 const MAX_BYTES: u64 = 1024 * 1024;
 
 enum Source {
@@ -213,59 +215,29 @@ pub fn default_base_instructions_shared() -> Arc<str> {
 /// snapshot. An authored replacement keeps its own annotations, if any.
 pub fn default_base_policy_shared() -> (Arc<str>, Option<&'static str>) {
     let text = default_base_instructions_shared();
-    let references = Arc::ptr_eq(&text, embedded_prompt()).then(embedded_checkpoint_policy);
+    let references = Arc::ptr_eq(&text, embedded_prompt()).then_some(EMBEDDED_CHECKPOINT_POLICY);
     (text, references)
+}
+
+/// The compiled default needs no filesystem refresh or blocking-pool dispatch.
+/// Even a missing or invalid configured override must take the refresh path.
+pub fn embedded_base_policy_if_not_overridden() -> Option<(Arc<str>, Option<&'static str>)> {
+    match default_source() {
+        Source::Embedded(text) => Some((Arc::clone(text), Some(EMBEDDED_CHECKPOINT_POLICY))),
+        Source::Override(_) => None,
+    }
 }
 
 fn embedded_prompt() -> &'static Arc<str> {
     static EMBEDDED: OnceLock<Arc<str>> = OnceLock::new();
-    EMBEDDED.get_or_init(|| Arc::from(BASE_INSTRUCTIONS_DEFAULT.trim().replace("\r\n", "\n")))
+    EMBEDDED.get_or_init(|| Arc::from(BASE_INSTRUCTIONS_DEFAULT.trim()))
 }
 
-// Build a host-only compatibility view from the same Markdown that supplies
-// the request text. Authored replacements still use their original format.
-fn embedded_checkpoint_policy() -> &'static str {
-    static REFERENCES: OnceLock<String> = OnceLock::new();
-    REFERENCES.get_or_init(|| {
-        let Ok(mapping) = serde_json::from_str::<std::collections::BTreeMap<&str, &str>>(
-            include_str!("prompts/base_instructions/checkpoint_sections.json"),
-        ) else {
-            tracing::warn!("invalid embedded checkpoint section index");
-            return String::new();
-        };
-        let source = embedded_prompt();
-        let mut references = String::new();
-        for (id, heading) in mapping {
-            let title = format!("### {heading}");
-            if source.lines().filter(|line| *line == title).count() != 1 {
-                tracing::warn!(policy_id = id, "embedded checkpoint section is missing or ambiguous");
-                continue;
-            }
-            let body = source
-                .lines()
-                .skip_while(|line| *line != title)
-                .skip(1)
-                .take_while(|line| {
-                    !["# ", "## ", "### "]
-                        .iter()
-                        .any(|prefix| line.starts_with(prefix))
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !body.trim().is_empty() {
-                references.push_str(&format!(
-                    "<!-- policy:{id} -->\n{}\n<!-- /policy:{id} -->\n",
-                    body.trim()
-                ));
-            }
-        }
-        references
-    })
-}
+const EMBEDDED_CHECKPOINT_POLICY: &str = crate::compiled_base_policy!(@render references);
 
-fn default_instructions(mode: RefreshMode) -> Arc<str> {
+fn default_source() -> &'static Source {
     static SOURCE: OnceLock<Source> = OnceLock::new();
-    let source = SOURCE.get_or_init(|| {
+    SOURCE.get_or_init(|| {
         let embedded = Arc::clone(embedded_prompt());
         let override_path = std::env::var_os("CODEX_DEFAULT_INSTRUCTIONS_FILE")
             .map(PathBuf::from)
@@ -280,8 +252,11 @@ fn default_instructions(mode: RefreshMode) -> Arc<str> {
             }),
             None => Source::Embedded(embedded),
         }
-    });
-    match source {
+    })
+}
+
+fn default_instructions(mode: RefreshMode) -> Arc<str> {
+    match default_source() {
         Source::Embedded(text) => Arc::clone(text),
         Source::Override(source) => source.acquire(mode),
     }

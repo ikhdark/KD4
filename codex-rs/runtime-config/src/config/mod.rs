@@ -131,6 +131,7 @@ use crate::config_lock::read_config_lock_from_path;
 use toml::Value as TomlValue;
 use toml_edit::DocumentMut;
 
+mod agent_execution_guidance;
 pub(crate) mod agent_roles;
 mod auth_keyring;
 pub mod edit;
@@ -174,22 +175,16 @@ pub const AGENTS_MD_MAX_BYTES: usize = DEFAULT_PROJECT_DOC_MAX_BYTES; // 32 KiB
 /// `agents.max_threads` is unset.
 pub const DEFAULT_AGENT_MAX_THREADS: Option<usize> = Some(6);
 
-/// Maximum number of concurrently active agents in a multi-agent v2 session,
-/// including `/root`.
-///
-/// The runtime subtracts `/root` before sizing child residency, so the default
-/// permits up to two concurrently resident child agents.
-// Compose role guidance here, including the execution templates;
-// shared audit policy belongs to
-// protocol/src/prompts/base_instructions/default.md.
-const DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT: &str =
-    include_str!("../../templates/agents/root_execution.md");
-const DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT: &str =
-    include_str!("../../templates/agents/worker_execution.md");
+// Role guidance is composed here. Shared base policy is owned by
+// codex_protocol::models::BASE_INSTRUCTIONS_DEFAULT; tool contracts live in
+// codex-rs/tools/src/builtin_specs/multi_agents_spec.rs, and dispatch,
+// authorization and delivery in core's multi_agents_v2 handlers.
+use agent_execution_guidance::ROOT as DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT;
+use agent_execution_guidance::SHARED as DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT;
+use agent_execution_guidance::WORKER as DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT;
+
 const DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "agents";
 const LEGACY_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "collaboration";
-const DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT: &str =
-    include_str!("../../templates/agents/shared_context.md");
 fn default_multi_agent_v2_usage_hint_text(
     usage_hint_text: &str,
     max_concurrency: usize,

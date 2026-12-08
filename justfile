@@ -317,10 +317,10 @@ generate-config-proto-check:
 
 # Regenerate or verify the checked-in exec-server relay protobuf binding.
 generate-exec-server-relay-proto:
-    cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-exec-server --example generate-relay-proto
+    just cargo-lane auto cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-exec-server --example generate-relay-proto; exit $LASTEXITCODE
 
 generate-exec-server-relay-proto-check:
-    cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-exec-server --example generate-relay-proto -- --check
+    just cargo-lane auto cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-exec-server --example generate-relay-proto -- --check; exit $LASTEXITCODE
 
 # Check both checked-in protobuf bindings using their existing freshness checks.
 [windows]
@@ -351,7 +351,7 @@ check-config-schema:
 
 # Regenerate hook schema artifacts through the Rust workspace from any cwd.
 write-hooks-schema:
-    cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-hooks --bin write_hooks_schema_fixtures
+    just cargo-lane auto cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-hooks --bin write_hooks_schema_fixtures; exit $LASTEXITCODE
 
 # Run the argument-comment Dylint checks across codex-rs.
 [no-cd]

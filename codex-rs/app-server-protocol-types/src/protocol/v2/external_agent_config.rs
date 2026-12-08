@@ -247,6 +247,7 @@ pub struct ExternalAgentConfigImportHistoriesListParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ExternalAgentConfigImportHistoriesListResponse {
+    /// First pages attempt bounded recovery of pending history.
     /// Newest timestamps first, then ascending import ID for timestamp ties.
     pub data: Vec<ExternalAgentConfigImportHistorySummary>,
     /// Null when there are no more entries.
@@ -264,8 +265,7 @@ pub struct ExternalAgentConfigImportHistoryReadParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ExternalAgentConfigImportHistoryReadResponse {
-    /// Null if the import has no persisted completion.
-    /// A pending completion can be read by ID before appearing in history lists.
+    /// Null if no persisted completion is available. A pending journal can supply the completion by ID.
     pub data: Option<ExternalAgentConfigImportHistory>,
 }
 
@@ -288,8 +288,8 @@ pub struct ExternalAgentConfigImportProgressNotification {
 pub struct ExternalAgentConfigImportCompletedNotification {
     pub import_id: String,
     pub item_type_results: Vec<ExternalAgentConfigImportTypeResult>,
-    /// False when durable history recovery could not be confirmed. Omitted
-    /// otherwise. This does not change the terminal outcomes of the import.
+    /// False when durable SQLite history was not confirmed. The outcome may still be recoverable by ID from a pending journal.
+    /// Omitted otherwise. This does not change the terminal outcomes of the import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub history_persisted: Option<bool>,

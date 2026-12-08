@@ -96,7 +96,7 @@ impl ToolExecutor<ToolInvocation> for DeclareTurnScopeHandler {
         ]));
         ToolSpec::Function(ResponsesApiTool {
             name: TOOL_NAME.into(),
-            description: "Declare the current turn scope. Derive all four fields from the request, applicable requirements, and work observed so far. Submit a complete snapshot, not a patch. Update it when scope, qualification, affected dependencies, or unresolved decisions change. Use it before dispatching an unresolved question and before completing the turn. This declaration does not ask the user, grant authorization, or count as verification evidence.".into(),
+            description: "Declare working coverage for this turn, not the authoritative scope. Derive all four fields from the request, applicable requirements, and work observed so far. Submit a complete snapshot, not a patch. Update it when cases, qualification intent, dependencies, or decisions change. Use it before dispatching an unresolved question and before completing the turn. Declarations and verification subsets cannot change, settle or supersede original obligations. The declaration does not ask the user, grant authorization, or count as verification evidence.".into(),
             strict: false,
             defer_loading: None,
             parameters,

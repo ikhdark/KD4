@@ -1,6 +1,30 @@
 //! Reconcile operation-local dependencies using guarded native patches.
+//!
+//! The native patch owner, including shell-intercepted patches, runs this
+//! automatically before publishing its result. Explicit moves and unique,
+//! nonempty byte-identical add/delete pairs prove file transitions. A directory
+//! redirect requires a checkout inventory proving the corresponding complete
+//! subtree transition. Only unambiguous checkout-local text references are
+//! edited, using existing patch authority and exact source guards. Historical
+//! records, build outputs, and vendored inputs are excluded; unrelated defects
+//! are reported separately, not repaired here.
+//!
+//! Opaque shell commands remain under ordinary execution admission (including
+//! Cargo). Direct shell writes are outside the native patch boundary, and a
+//! shell mutation warning is not reconciliation evidence.
+//!
+//! KDR owns the isolated, receipt-bound Windows CLI/Code Mode comparisons in
+//! `scripts/harness/tools/dependency_reconciliation_benchmark.rs`. Compare
+//! state and diagnostics before elapsed time. Its `enforcement-rollback`
+//! workload preserves ordinary read-only execution, Cargo, and patch
+//! reconciliation while expecting opaque commands to stay outside the gate.
+//! Qualifying a narrower shell boundary is separate: it must prevent
+//! unmediated source publication without breaking those ordinary workflows.
+//! Passing rollback alone does not qualify such a boundary.
 mod inventory;
 pub(crate) mod completion;
+mod rust_cargo_proof;
+mod rust_interfaces;
 mod transitions;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -67,7 +91,16 @@ impl Reconciliation {
     pub(super) async fn register(
         &mut self, action: &ApplyPatchAction, ctx: &ToolCtx,
     ) -> std::io::Result<Option<completion::Admission>> {
+        if completion::managed(ctx.turn.as_ref()) && !action.is_empty()
+            && self.completion.is_none() && !self.diagnostics.is_empty()
+        {
+            return Err(std::io::Error::other(self.diagnostics.join("; ")));
+        }
         completion::register(ctx.session.as_ref(), ctx.turn.as_ref(), action, self.completion.take()).await
+    }
+
+    pub(super) fn native_diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 
     /// Called by the mutation owner, before publication of the tool's terminal
@@ -79,6 +112,16 @@ impl Reconciliation {
         applied: bool,
         delta: &codex_apply_patch::AppliedPatchDelta,
     ) -> Option<String> {
+        let managed = admission.is_some();
+        if let Some(admission) = admission {
+            match admission.finish(ctx.session.as_ref(), delta, applied, &self.diagnostics).await {
+                Ok(diagnostics) => self.diagnostics.extend(diagnostics),
+                Err(error) => {
+                    tracing::warn!(%error, "managed-patch evidence could not be settled");
+                    self.diagnostics.push("managed-patch evidence could not be settled durably".into());
+                }
+            }
+        }
         let may_have_mutated = !delta.is_exact() || !delta.is_empty();
         if may_have_mutated && !applied {
             self.diagnostics
@@ -99,16 +142,6 @@ impl Reconciliation {
                 _ => self
                     .diagnostics
                     .push("post-commit verification did not complete".into()),
-            }
-        }
-        let managed = admission.is_some();
-        if let Some(admission) = admission {
-            match admission.finish(ctx.session.as_ref(), delta, applied, &self.diagnostics).await {
-                Ok(diagnostics) => self.diagnostics.extend(diagnostics),
-                Err(error) => {
-                    tracing::warn!(%error, "managed-patch evidence could not be settled");
-                    self.diagnostics.push("managed-patch evidence could not be settled durably".into());
-                }
             }
         }
         if !(managed || self.active) || (!may_have_mutated && self.diagnostics.is_empty()) {
@@ -164,7 +197,7 @@ pub(super) async fn prepare(
         _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
         analysis = tokio::time::timeout(NATIVE_DEADLINE, async {
             let root = checkout(&action, ctx, environment).await?;
-            let impact = transitions::derive(&root, &action)?;
+            let impact = transitions::derive(&root, &action, managed)?;
             Ok((root, impact))
         }) => analysis.unwrap_or(Err("checkout or operation analysis timed out")),
     };
@@ -175,7 +208,7 @@ pub(super) async fn prepare(
             return (action, state);
         }
     };
-    if impact.projected.is_empty() {
+    if impact.projected.is_empty() && !managed {
         state.active = false;
         return (action, state);
     }
@@ -189,7 +222,12 @@ pub(super) async fn prepare(
         .changes()
         .values()
         .all(|change| matches!(change, ApplyPatchFileChange::Add { .. }));
-    let (action, legacy_note) = prepare_legacy_moves(action, ctx, environment, cancellation).await;
+    let generated_writes = !has_patch_pre_hook(ctx);
+    let (action, legacy_note) = if generated_writes {
+        prepare_legacy_moves(action, ctx, environment, cancellation).await
+    } else {
+        (action, None)
+    };
     // The optional compatibility planner is not the authority. The
     // native exhaustive inventory independently diagnoses or repairs
     // remaining old spellings; only those results govern completion.
@@ -233,6 +271,7 @@ pub(super) async fn prepare(
     if managed {
         match completion::prepare(
             root.clone(), impact.transitions, std::mem::take(&mut scan.proven_directories),
+            impact.rust_consumers,
         ).await {
             Ok(preparation) => state.completion = Some(preparation),
             Err(reason) => state.diagnostics.push(reason.into()),
@@ -240,7 +279,9 @@ pub(super) async fn prepare(
     }
     let mut candidate = None;
     if !scan.edits.is_empty() {
-        let result = if only_additions {
+        let result = if !generated_writes {
+            Err("a pre-tool hook governs the submitted patch; generated mutations were not admitted")
+        } else if only_additions {
             Err(
                 "operation holds an additions-only workspace lease; generated writes were not authorized",
             )
@@ -280,6 +321,19 @@ pub(super) async fn prepare(
     (candidate.unwrap_or(action), state)
 }
 
+fn has_patch_pre_hook(ctx: &ToolCtx) -> bool {
+    let hooks = ctx.session.hooks();
+    let handler = match ctx.tool_name.to_string().as_str() {
+        "exec_command" => HookToolName::exec_command(),
+        "shell_command" => HookToolName::shell_command(),
+        "apply_patch" => HookToolName::apply_patch(),
+        _ => HookToolName::bash(),
+    };
+    [handler, HookToolName::apply_patch()]
+        .iter()
+        .any(|name| hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases()))
+}
+
 async fn checkout(
     action: &ApplyPatchAction,
     ctx: &ToolCtx,
@@ -296,21 +350,6 @@ async fn checkout(
         )
     {
         return Err("checkout reconciliation requires a local environment with unrestricted reads");
-    }
-    let hooks = ctx.session.hooks();
-    let handler = match ctx.tool_name.to_string().as_str() {
-        "exec_command" => HookToolName::exec_command(),
-        "shell_command" => HookToolName::shell_command(),
-        "apply_patch" => HookToolName::apply_patch(),
-        _ => HookToolName::bash(),
-    };
-    if [handler, HookToolName::apply_patch()]
-        .iter()
-        .any(|name| hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases()))
-    {
-        return Err(
-            "a pre-tool hook governs the submitted patch; generated mutations were not admitted",
-        );
     }
     let cwd = action
         .cwd
@@ -553,9 +592,10 @@ async fn append_edits(
         .map_err(|_| "local environment working directory unavailable")?;
     let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
     let fs = environment.environment.get_filesystem();
+    let case = inventory::CaseKeys::new(root);
     let mut seen = excluded
         .iter()
-        .map(|path| path_key(path))
+        .map(|path| case.path(path))
         .collect::<BTreeSet<_>>();
     let mut guards = String::new();
     // The dependency plan depends on the original operation's exact inputs,
@@ -588,7 +628,7 @@ async fn append_edits(
     for edit in edits {
         if !portable_relative(&edit.path)
             || inventory::is_historical(&edit.path)
-            || !seen.insert(path_key(&edit.path))
+            || !seen.insert(case.path(&edit.path))
             || edit.source_sha256.len() != 64
             || !edit
                 .source_sha256

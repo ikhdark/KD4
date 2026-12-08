@@ -16,8 +16,25 @@ use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
 use codex_protocol::error::UsageLimitReachedError;
 use http::HeaderMap;
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
+
+/// Identify a credential rejection before generic provider-error classification.
+/// The backend sometimes uses HTTP 400, but an ordinary malformed request
+/// must not spend the credential refresh budget.
+pub fn is_http_authentication_failure(
+    status: StatusCode,
+    headers: Option<&HeaderMap>,
+    body: Option<&str>,
+) -> bool {
+    status == StatusCode::UNAUTHORIZED
+        || (status == StatusCode::BAD_REQUEST
+            && (headers.is_some_and(|headers| headers.contains_key(X_OPENAI_AUTHORIZATION_ERROR_HEADER))
+                || body.is_some_and(|body| {
+                    body.contains("Missing bearer or basic authentication in header")
+                })))
+}
 
 pub fn map_api_error(err: ApiError) -> CodexErr {
     match err {
@@ -117,10 +134,19 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                 let websocket_upgrade = url.as_deref().is_some_and(|url| {
                     url.starts_with("ws://") || url.starts_with("wss://")
                 });
-                let retain_status = (websocket_upgrade && status.is_server_error())
+                let authorization_rejection = matches!(
+                    status,
+                    http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
+                );
+                let retain_status = authorization_rejection
+                    || is_http_authentication_failure(status, headers.as_ref(), Some(&body_text))
+                    || (websocket_upgrade && status.is_server_error())
                     || matches!(
                         status,
-                        http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::SERVICE_UNAVAILABLE
+                        http::StatusCode::TOO_MANY_REQUESTS
+                            | http::StatusCode::SERVICE_UNAVAILABLE
+                            | http::StatusCode::NOT_IMPLEMENTED
+                            | http::StatusCode::HTTP_VERSION_NOT_SUPPORTED
                     );
 
                 if let Ok(parsed) = serde_json::from_str::<Value>(&body_text)
@@ -128,12 +154,12 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     && let Some(classified) =
                         crate::responses_stream::classify_provider_error(
                             error,
-                            !matches!(status, http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN),
+                            !authorization_rejection,
                         )
                 {
-                    // Keep transient upgrade rejections in the transport
-                    // retry/fallback path and preserve capacity status metadata.
-                    // Specific provider rejections still take precedence.
+                    // Do not turn an auth or unsupported HTTP rejection into
+                    // a stream retry. Preserve upgrade/capacity status and
+                    // still honor specific provider rejections.
                     if !retain_status
                         || !matches!(
                             &classified,

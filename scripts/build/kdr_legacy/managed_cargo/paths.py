@@ -43,6 +43,8 @@ DEFAULT_PRUNE_KEEP_WARM_PER_BASE = 1
 # consumes settled generations reported by the native KDR retention owner.
 DEFAULT_PRUNE_MAX_AGE_DAYS = 7.0
 LANE_LAST_USED_STAMP = ".lane-last-used"
+LANE_SEED_PENDING = ".lane-seed-pending"
+LANE_SEED_STAGE = ".lane-seed-pending.tmp"
 LANE_RELEASE_TAG = b"final-consumer:"
 CARGO_LANES_ROOT_MARKER = ".codex-cargo-lanes-root"
 CARGO_LANES_ROOT_MARKER_CONTENT = "codex-kd cargo lanes root v1"
@@ -195,6 +197,12 @@ def _is_direct_lane_dir(path: Path) -> bool:
             and not _observation_is_indirect(observation))
 
 
+def lane_seed_pending(path: Path) -> bool:
+    # A reparse point or malformed marker also blocks warmth. Only the native
+    # recovery owner may decide that the observed entry authorizes cleanup.
+    return _lane_path_observation(path / LANE_SEED_PENDING) is not None
+
+
 def _is_warm_lane_dir(path: Path) -> bool:
     # Cargo places configurable profiles at the root or under a target
     # name. Only local Cargo metadata can qualify a lane as warm.
@@ -207,7 +215,7 @@ def _is_warm_lane_dir(path: Path) -> bool:
             # An active Cargo build can replace an output while we rank lanes.
             return
 
-    return _is_direct_lane_dir(path) and any(
+    return _is_direct_lane_dir(path) and not lane_seed_pending(path) and any(
         is_cargo_artifact_dir(child, direct_only=True)
         or any(is_cargo_artifact_dir(profile, direct_only=True) for profile in direct_dirs(child))
         for child in direct_dirs(path)

@@ -150,6 +150,7 @@ pub struct StateRuntime {
     default_provider: String,
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::Mutex<Option<sqlx::SqlitePool>>>,
+    import_history_scan: Arc<tokio::sync::Mutex<Option<tokio::fs::ReadDir>>>,
     logs_pool: Arc<std::sync::OnceLock<SqlitePool>>,
     logs_initialization: Arc<tokio::sync::Mutex<()>>,
     deleted_thread_log_cleanup: Arc<logs::DeletedThreadLogCleanup>,
@@ -326,6 +327,7 @@ impl StateRuntime {
         let runtime = Arc::new(Self {
             pool,
             input_receipts_pool: Default::default(),
+            import_history_scan: Default::default(),
             logs_pool: Arc::new(logs_pool.map_or_else(
                 std::sync::OnceLock::new,
                 std::sync::OnceLock::from,
@@ -420,6 +422,8 @@ impl StateRuntime {
         }
         *enrolled = false;
         drop(enrolled);
+        // Release the directory cursor before closing the state pool.
+        *self.import_history_scan.lock().await = None;
         // Retain lazy-pool custody until the primary pool is closed. An
         // admission cannot initialize a fresh writer after shutdown checked it.
         let input_receipts_pool = self.input_receipts_pool.lock().await;

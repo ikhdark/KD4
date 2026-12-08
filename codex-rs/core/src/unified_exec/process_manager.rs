@@ -2122,6 +2122,9 @@ impl UnifiedExecProcessManager {
         // Direct output has no store consumer or replay cursor. Return the
         // captured response even when its tracked End has not persisted yet.
         if !process_started_alive {
+            if failure.is_none() && !completion_pending {
+                process.settle_cargo_reconciliation(&context.turn, request.tty).await;
+            }
             return match failure {
                 Some(message) => Err(UnifiedExecError::ProcessFailedWithOutput {
                     message,
@@ -3136,6 +3139,7 @@ impl UnifiedExecProcessManager {
         environment: &codex_exec_server::Environment,
         exec_backend: Option<Arc<dyn codex_exec_server::ExecBackend>>,
         pending_spawns: &PendingSpawnRegistration,
+        reconciliation_turn: Option<&crate::session::turn_context::TurnContext>,
     ) -> Result<Arc<UnifiedExecProcess>, ToolError> {
         let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("sandbox_setup");
         let setup_timing = active_tool_dispatch_timing()
@@ -3154,6 +3158,16 @@ impl UnifiedExecProcessManager {
         }
         .map_err(ToolError::Codex)?;
         request.exec_server_env_config = exec_server_env_config;
+        let cargo_probe = if let Some(turn) = reconciliation_turn
+            && !environment.is_remote() && !tty && !pipe_stdin && request.arg0.is_none()
+            && let Ok(cwd) = request.cwd.to_abs_path()
+        {
+            crate::tools::handlers::source_path_repair::completion::begin_cargo_probe(
+                turn, cwd.as_path(), &request.command, &request.env,
+            ).await
+        } else {
+            None
+        };
         drop(setup_timing);
         drop(setup_phase);
         self.open_session_with_prepared_exec_env(
@@ -3168,6 +3182,7 @@ impl UnifiedExecProcessManager {
             pending_spawns,
         )
         .await
+        .inspect(|process| process.attach_cargo_reconciliation_probe(cargo_probe))
         .map_err(|err| match err {
             UnifiedExecError::SandboxDenied { output, .. } => {
                 ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied {

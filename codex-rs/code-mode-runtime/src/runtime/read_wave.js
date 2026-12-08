@@ -50,9 +50,18 @@
   }
 
   Object.defineProperty(globalThis, "spawn_read_wave", {
-    value: async function spawn_read_wave(requests) {
+    value: async function spawn_read_wave(requests, options = {}) {
       if (!Array.isArray(requests) || requests.length < 1 || requests.length > 256)
         throw new TypeError("spawn_read_wave requires 1–256 requests");
+      // One optional worker configuration applies to the whole wave, including
+      // producers shared by multiple rows. Omission keeps native agent defaults.
+      const { model, reasoning_effort } = options;
+      for (const [key, value] of Object.entries({ model, reasoning_effort })) {
+        if (value !== undefined && !nonemptyString(value))
+          throw new TypeError(`spawn_read_wave ${key} must be a nonempty string`);
+      }
+      const config = Object.fromEntries(Object.entries({ model, reasoning_effort })
+        .filter(([, value]) => value !== undefined));
       const ids = new Set(), named = new Map(), rows = [];
       for (const row of requests) {
         const { id, producer, message } = row ?? {};
@@ -84,7 +93,7 @@
       const spawn = tool("spawn_agent");
       const producers = [...messages.keys()];
       const calls = await settleWaveCalls(producers, task_name =>
-        spawn({ task_name, message: messages.get(task_name) }));
+        spawn({ task_name, message: messages.get(task_name), ...config }));
       const admitted = [], unresolved = [];
       for (const [i, call] of calls.entries()) {
         const producer = producers[i];

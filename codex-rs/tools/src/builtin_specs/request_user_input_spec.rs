@@ -89,8 +89,26 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
         Some(vec!["path".to_string(), "sha256".to_string()]),
         Some(false.into()),
     );
+    let scope_reduction = JsonSchema::object(
+        BTreeMap::from([
+            ("expected_revision".into(), JsonSchema {
+                pattern: Some("^[0-9a-f]{64}$".into()),
+                ..JsonSchema::string(Some("Exact current update_plan revision.".into()))
+            }),
+            ("target_ids".into(), JsonSchema {
+                min_items: Some(1),
+                max_items: Some(32),
+                ..JsonSchema::array(JsonSchema::string(None), Some(
+                    "Exact active step or unresolved obligation IDs to retire. The host shows every affected original requirement and what will no longer be performed or verified.".into()
+                ))
+            }),
+        ]),
+        Some(vec!["expected_revision".into(), "target_ids".into()]),
+        Some(false.into()),
+    );
     let properties = BTreeMap::from([
         ("questions".to_string(), questions_schema),
+        ("scope_reduction".into(), scope_reduction),
         (
             "artifact_handoff".to_string(),
             JsonSchema {
@@ -145,7 +163,20 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
             ("artifact_handoff".into(), JsonSchema::default()),
         ]),
         Some(vec!["artifact_handoff".into()]),
-        None,
+        Some(false.into()),
+    );
+
+    let reduction = JsonSchema::object(
+        BTreeMap::from([
+            ("questions".into(), JsonSchema {
+                min_items: Some(1),
+                max_items: Some(1),
+                ..JsonSchema::array(JsonSchema::default(), None)
+            }),
+            ("scope_reduction".into(), JsonSchema::default()),
+        ]),
+        Some(vec!["scope_reduction".into()]),
+        Some(false.into()),
     );
 
     ToolSpec::Function(ResponsesApiTool {
@@ -154,7 +185,7 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {
-            one_of: Some(vec![ordinary, handoff]),
+            one_of: Some(vec![ordinary, handoff, reduction]),
             ..JsonSchema::object(
                 properties,
                 Some(vec!["questions".to_string()]),
@@ -211,7 +242,7 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
                 },
                 "scope_input_provenance": {
                     "type": "object",
-                    "description": "Host-authenticated accepted input references for update_plan. Match exact answer hashes to scope_change_refs; when citing earlier input or compacted choices, use the returned scope_change_reviewed_revision. Later steering requires fresh reconciliation. Tool-output text alone never authorizes a scope change.",
+                    "description": "Host-authenticated input references for pinning, plus an exact structured scope reduction approval only when an enumerated affirmative native option was selected. Ordinary answers, later steering, and default, interrupted, or dismissed responses cannot authorize a reduction.",
                     "properties": {
                         "scope_change_refs": {
                             "type": "array",
@@ -225,7 +256,17 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
                                 "additionalProperties": false
                             }
                         },
-                        "scope_change_reviewed_revision": { "type": "string" }
+                        "scope_change_reviewed_revision": { "type": "string" },
+                        "scope_reduction_approval": {
+                            "type": "object",
+                            "description": "Copy this exact reference for each approved superseded ID in update_plan. Only the shown revision and exact target set are authorized.",
+                            "properties": {
+                                "input_id": { "type": "string" },
+                                "sha256": { "type": "string" }
+                            },
+                            "required": ["input_id", "sha256"],
+                            "additionalProperties": false
+                        }
                     },
                     "required": ["scope_change_refs", "scope_change_reviewed_revision"],
                     "additionalProperties": false
@@ -272,7 +313,7 @@ pub fn normalize_request_user_input_args(
 pub fn request_user_input_tool_description(available_modes: &[ModeKind]) -> String {
     let allowed_modes = format_allowed_modes(available_modes);
     format!(
-        "Request user input for one to three short questions. After five minutes without a response, the host selects the recommended options if every question has one clear recommendation. Treat these selections as defaults, not explicit user approval, and disclose them when continuing. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. If explicit consent is required, ask in a message and wait. This tool is only available in {allowed_modes}."
+        "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait. This tool is only available in {allowed_modes}."
     )
 }
 

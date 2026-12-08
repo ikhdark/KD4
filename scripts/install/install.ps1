@@ -7,7 +7,7 @@ exposes the selected binary on PATH. Codex releases before 0.133.0 are not
 supported. Conflicts with npm, bun, or older standalone installs are handled
 separately.
 .PARAMETER Release
-Version or latest. Defaults to CODEX_RELEASE, then latest.
+Semantic version or latest. Defaults to CODEX_RELEASE, then latest.
 .PARAMETER ReleaseRepository
 GitHub owner/name. Defaults to CODEX_RELEASE_REPOSITORY, then ikhdark/KD4.
 .PARAMETER Uninstall
@@ -39,7 +39,11 @@ $ReleaseApiBase = "https://api.github.com/repos/$ReleaseRepository/releases"
 
 $NonInteractive = $env:CODEX_NON_INTERACTIVE -match "^(?i:1|true|yes)$"
 $InstallMetadataFile = "codex-install.env"
-$MinimumSupportedVersion = [version]"0.133.0"
+$MinimumSupportedVersion = "0.133.0"
+# Match the --release-version contract in scripts/codex_package/cli.py.
+$VersionNumberPattern = '0|[1-9][0-9]*'
+$PrereleaseIdPattern = "$VersionNumberPattern|[0-9]*[A-Za-z-][0-9A-Za-z-]*"
+$ReleaseVersionPattern = "\A(?:$VersionNumberPattern)\.(?:$VersionNumberPattern)\.(?:$VersionNumberPattern)(?:-(?:$PrereleaseIdPattern)(?:\.(?:$PrereleaseIdPattern))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z"
 
 function Get-ReleaseApiUri {
     param(
@@ -131,8 +135,8 @@ function Assert-ValidReleaseVersion {
         [string]$Version
     )
 
-    if ($Version -cne "latest" -and $Version -cnotmatch "^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta)(?:\.[0-9]+)?)?$") {
-        throw "Invalid Codex release version: $Version. Expected latest or x.y.z[-alpha[.N]|-beta[.N]]."
+    if ($Version -cne "latest" -and $Version -cnotmatch $ReleaseVersionPattern) {
+        throw "Invalid Codex release version: $Version. Expected latest or x.y.z[-prerelease][+build]."
     }
 }
 
@@ -141,10 +145,20 @@ function Assert-SupportedReleaseVersion {
         [string]$Version
     )
 
-    $parts = $Version.Split("-", 2)
-    $coreVersion = [version]$parts[0]
-    $isPrereleaseAtMinimum = $coreVersion -eq $MinimumSupportedVersion -and $parts.Length -gt 1
-    if ($coreVersion -lt $MinimumSupportedVersion -or $isPrereleaseAtMinimum) {
+    $coreAndSuffix = $Version.Split([char[]]'-+', 2)
+    $parts = $coreAndSuffix[0].Split('.')
+    $minimumParts = $MinimumSupportedVersion.Split('.')
+    $comparison = 0
+    for ($i = 0; $i -lt $minimumParts.Length; $i++) {
+        # SemVer components need not fit into System.Version's Int32 fields.
+        $comparison = $parts[$i].Length.CompareTo($minimumParts[$i].Length)
+        if ($comparison -eq 0) {
+            $comparison = [string]::CompareOrdinal($parts[$i], $minimumParts[$i])
+        }
+        if ($comparison -ne 0) { break }
+    }
+    $isPrereleaseAtMinimum = $comparison -eq 0 -and $coreAndSuffix.Length -gt 1 -and $Version[$coreAndSuffix[0].Length] -eq '-'
+    if ($comparison -lt 0 -or $isPrereleaseAtMinimum) {
         throw "Unsupported Codex release version: $Version. The standalone installer supports $MinimumSupportedVersion and newer."
     }
 }
@@ -152,14 +166,10 @@ function Assert-SupportedReleaseVersion {
 function Find-ReleaseAssetMetadata {
     param(
         [string]$AssetName,
-        [string]$ResolvedVersion,
-        [object]$ReleaseMetadata = $null
+        [object]$ReleaseMetadata
     )
 
     $release = $ReleaseMetadata
-    if ($null -eq $release) {
-        $release = Invoke-RestMethod -Uri (Get-ReleaseApiUri -RelativePath "tags/rust-v$ResolvedVersion")
-    }
     $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
     if ($null -eq $asset) {
         return $null
@@ -338,6 +348,308 @@ function Invoke-WithInstallLock {
     }
 }
 
+function Invoke-WithSharedActivationLock {
+    param(
+        [scriptblock]$Script,
+        [int]$TimeoutSeconds = 120
+    )
+
+    # User PATH is shared across CODEX_HOME values, output directories and
+    # Windows sessions. Retain the home lock; always acquire it first.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $name = 'Global\OpenAI.Codex.StandaloneInstaller.' + $identity.User.Value
+    } finally {
+        $identity.Dispose()
+    }
+    $mutex = [Threading.Mutex]::new($false, $name)
+    $acquired = $false
+    try {
+        try {
+            $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))
+        } catch [Threading.AbandonedMutexException] {
+            # WaitOne granted the abandoned mutex. Inspect the actual state
+            # under it rather than relying on the abandoned invocation.
+            $acquired = $true
+        }
+        if (-not $acquired) {
+            throw "Timed out after $TimeoutSeconds seconds waiting for the shared Codex activation lock."
+        }
+        & $Script
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Add-BoundedProcessSupportType {
+    if (([System.Management.Automation.PSTypeName]'CodexInstaller.BoundedProcess').Type) {
+        return
+    }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+namespace CodexInstaller
+{
+    public static class BoundedProcess
+    {
+        // Assign the job at creation: no child can run (or survive interruption)
+        // outside the job between CreateProcess and a later manual assignment.
+        private const int JobList = 0x0002000D;
+        private const int HandleList = 0x00020002;
+        private const uint ExtendedStartupInfo = 0x00080000;
+        private const uint NoWindow = 0x08000000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityAttributes
+        {
+            public int Length;
+            public IntPtr SecurityDescriptor;
+            public int InheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo
+        {
+            public int Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute, Flags;
+            public ushort ShowWindow, ReservedSize;
+            public IntPtr ReservedData, Stdin, Stdout, Stderr;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfoEx
+        {
+            public StartupInfo Info;
+            public IntPtr Attributes;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation
+        {
+            public IntPtr Process, Thread;
+            public uint ProcessId, ThreadId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BasicAccounting
+        {
+            public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+            public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, IntPtr info, uint length);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(SafeFileHandle job, int infoClass, out BasicAccounting info, uint length, IntPtr returnLength);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
+        [DllImport("kernel32.dll")]
+        private static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SecurityAttributes sa, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CreateProcessW(string executable, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string workingDirectory, ref StartupInfoEx startup, out ProcessInformation process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint code);
+
+        private static void Check(bool ok)
+        {
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        private static void CheckJobStatus(bool ok)
+        {
+            if (!ok)
+                throw new InvalidOperationException("Could not confirm the Codex installer subprocess job state.", new Win32Exception(Marshal.GetLastWin32Error()));
+        }
+
+        private static bool IsEmpty(SafeFileHandle job)
+        {
+            BasicAccounting info;
+            CheckJobStatus(QueryInformationJobObject(job, 1, out info, (uint)Marshal.SizeOf(typeof(BasicAccounting)), IntPtr.Zero));
+            return info.ActiveProcesses == 0;
+        }
+
+        private static void SetAttribute(IntPtr list, int attribute, IntPtr value, int size)
+        {
+            Check(UpdateProcThreadAttribute(list, 0, new IntPtr(attribute), value, new IntPtr(size), IntPtr.Zero, IntPtr.Zero));
+        }
+
+        private static string QuoteArgument(string argument)
+        {
+            // Windows argv rules include backslashes before quotes and before
+            // the closing quote, e.g. for paths that end in a separator.
+            var quoted = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (char c in argument)
+            {
+                if (c == '\\') { ++slashes; continue; }
+                quoted.Append('\\', c == '"' ? 2 * slashes + 1 : slashes);
+                quoted.Append(c);
+                slashes = 0;
+            }
+            return quoted.Append('\\', 2 * slashes).Append('"').ToString();
+        }
+
+        public static int Run(string executable, string[] arguments, string workingDirectory, string output, bool includeStderr, int timeoutMilliseconds)
+        {
+            var sa = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), InheritHandle = 1 };
+            using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero))
+            {
+                Check(!job.IsInvalid);
+                using (var stdout = CreateFileW(output, 0x40000000, 1, ref sa, 2, 0x80, IntPtr.Zero))
+                {
+                    Check(!stdout.IsInvalid);
+                    using (var nul = CreateFileW("NUL", 0xC0000000, 3, ref sa, 3, 0x80, IntPtr.Zero))
+                    {
+                        Check(!nul.IsInvalid);
+                        return RunInJob(job, stdout, nul, executable, arguments, workingDirectory, includeStderr, timeoutMilliseconds);
+                    }
+                }
+            }
+        }
+
+        private static int RunInJob(SafeFileHandle job, SafeFileHandle stdout, SafeFileHandle nul, string executable, string[] arguments, string workingDirectory, bool includeStderr, int timeoutMilliseconds)
+        {
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Keep all other limits unset.
+            // A 64-bit OS can also run the 32-bit PowerShell host.
+            int limitsSize = IntPtr.Size == 8 ? 144 : 112;
+            var limits = new byte[limitsSize];
+            limits[17] = 0x20; // BasicLimitInformation.LimitFlags = KILL_ON_JOB_CLOSE (0x2000).
+            IntPtr bytes = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref bytes);
+            Check(bytes != IntPtr.Zero);
+            IntPtr attributes = Marshal.AllocHGlobal(bytes);
+            IntPtr handles = IntPtr.Zero;
+            IntPtr jobHandle = IntPtr.Zero;
+            IntPtr limitBuffer = IntPtr.Zero;
+            bool initialized = false;
+            try
+            {
+                limitBuffer = Marshal.AllocHGlobal(limitsSize);
+                Marshal.Copy(limits, 0, limitBuffer, limitsSize);
+                Check(SetInformationJobObject(job, 9, limitBuffer, (uint)limitsSize));
+                Check(InitializeProcThreadAttributeList(attributes, 2, 0, ref bytes));
+                initialized = true;
+                handles = Marshal.AllocHGlobal(2 * IntPtr.Size);
+                jobHandle = Marshal.AllocHGlobal(IntPtr.Size);
+                Marshal.WriteIntPtr(handles, stdout.DangerousGetHandle());
+                Marshal.WriteIntPtr(handles, IntPtr.Size, nul.DangerousGetHandle());
+                Marshal.WriteIntPtr(jobHandle, job.DangerousGetHandle());
+                SetAttribute(attributes, HandleList, handles, 2 * IntPtr.Size);
+                SetAttribute(attributes, JobList, jobHandle, IntPtr.Size);
+
+                var startup = new StartupInfoEx { Attributes = attributes };
+                startup.Info.Size = Marshal.SizeOf(typeof(StartupInfoEx));
+                startup.Info.Flags = 0x100; // STARTF_USESTDHANDLES.
+                startup.Info.Stdin = nul.DangerousGetHandle();
+                startup.Info.Stdout = stdout.DangerousGetHandle();
+                startup.Info.Stderr = includeStderr ? startup.Info.Stdout : startup.Info.Stdin;
+                var command = new StringBuilder(QuoteArgument(executable));
+                foreach (string argument in arguments) command.Append(' ').Append(QuoteArgument(argument));
+
+                ProcessInformation child;
+                var timer = Stopwatch.StartNew();
+                Check(CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, true, ExtendedStartupInfo | NoWindow, IntPtr.Zero, workingDirectory, ref startup, out child));
+                using (var process = new SafeFileHandle(child.Process, true))
+                using (var thread = new SafeFileHandle(child.Thread, true))
+                {
+                    do
+                    {
+                        if (IsEmpty(job))
+                        {
+                            uint code;
+                            Check(GetExitCodeProcess(process, out code));
+                            return unchecked((int)code);
+                        }
+                        Thread.Sleep(20);
+                    } while (timer.ElapsedMilliseconds < timeoutMilliseconds);
+
+                    CheckJobStatus(TerminateJobObject(job, 1));
+                    timer.Restart();
+                    while (!IsEmpty(job))
+                    {
+                        if (timer.ElapsedMilliseconds >= 5000)
+                            throw new InvalidOperationException("Could not confirm termination of the Codex installer subprocess tree: " + executable);
+                        Thread.Sleep(20);
+                    }
+                    throw new TimeoutException("Codex installer subprocess exceeded " + timeoutMilliseconds + " ms: " + executable);
+                }
+            }
+            finally
+            {
+                if (initialized) DeleteProcThreadAttributeList(attributes);
+                Marshal.FreeHGlobal(attributes);
+                Marshal.FreeHGlobal(handles);
+                Marshal.FreeHGlobal(jobHandle);
+                Marshal.FreeHGlobal(limitBuffer);
+            }
+        }
+    }
+}
+'@
+}
+
+function Invoke-BoundedInstallerProcess {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments,
+        [int]$TimeoutSeconds,
+        [switch]$IncludeStderr
+    )
+
+    Add-BoundedProcessSupportType
+    $workingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    $executablePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Executable)
+    return [CodexInstaller.BoundedProcess]::Run($executablePath, $Arguments, $workingDirectory, $nativeOutputPath, $IncludeStderr.IsPresent, $TimeoutSeconds * 1000)
+}
+
+function Invoke-BoundedReleaseRequest {
+    param(
+        [string]$Uri,
+        [string]$OutFile,
+        [int]$TimeoutSeconds = 30
+    )
+
+    # Use the same PowerShell edition for HTTP behavior. The job deadline covers
+    # the complete response, and a timed-out writer cannot retain the file.
+    $shell = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
+    $responsePath = if ($OutFile) { $OutFile } else { Join-Path $tempDir "release.json" }
+    $uri64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Uri))
+    $path64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($responsePath))
+    $literalUri = "([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$uri64')))"
+    $literalPath = "([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$path64')))"
+    $request = if ($OutFile) {
+        "Invoke-WebRequest -UseBasicParsing -Uri $literalUri -OutFile $literalPath"
+    } else {
+        "Invoke-RestMethod -UseBasicParsing -Uri $literalUri | ConvertTo-Json -Depth 100 -Compress | Set-Content -LiteralPath $literalPath -Encoding UTF8"
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(('$ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"; ' + $request)))
+    $requestExit = Invoke-BoundedInstallerProcess -Executable (Join-Path $PSHOME $shell) -Arguments @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) -TimeoutSeconds $TimeoutSeconds -IncludeStderr
+    if ($requestExit -ne 0) {
+        $detail = Get-Content -LiteralPath $nativeOutputPath -Raw
+        throw "Codex release request failed for ${Uri}: $detail"
+    }
+    if (-not $OutFile) {
+        return Get-Content -LiteralPath $responsePath -Raw | ConvertFrom-Json
+    }
+}
+
 function Remove-StaleInstallArtifacts {
     param(
         [string]$ReleasesDir
@@ -350,22 +662,25 @@ function Remove-StaleInstallArtifacts {
 }
 
 function Resolve-Version {
-    param([ref]$ReleaseMetadata)
+    param(
+        [string]$RequestedVersion,
+        [ref]$ReleaseMetadata
+    )
 
-    $normalizedVersion = Normalize-Version -RawVersion $Release
-    Assert-ValidReleaseVersion -Version $normalizedVersion
-    if ($normalizedVersion -ne "latest") {
-        Assert-SupportedReleaseVersion -Version $normalizedVersion
-        return $normalizedVersion
+    if ($RequestedVersion -cne "latest") {
+        return $RequestedVersion
     }
 
-    $release = Invoke-RestMethod -Uri (Get-ReleaseApiUri -RelativePath "latest")
-    if (-not $release.tag_name) {
+    $release = Invoke-BoundedReleaseRequest -Uri (Get-ReleaseApiUri -RelativePath "latest")
+    if ($null -eq $release.PSObject.Properties['tag_name'] -or -not $release.tag_name) {
         Write-Error "Failed to resolve the latest Codex release version."
         exit 1
     }
 
     $resolvedVersion = Normalize-Version -RawVersion $release.tag_name
+    if ($resolvedVersion -ceq "latest") {
+        throw "The latest Codex release did not specify a versioned tag."
+    }
     Assert-ValidReleaseVersion -Version $resolvedVersion
     Assert-SupportedReleaseVersion -Version $resolvedVersion
     if ($null -ne $ReleaseMetadata) {
@@ -383,27 +698,23 @@ function Get-VersionFromBinary {
         return $null
     }
 
-    # Windows PowerShell 5.1 turns redirected native stderr into terminating
-    # errors while $ErrorActionPreference is "Stop"; a stderr warning from a
-    # healthy binary must not discard the version it printed to stdout.
-    $oldErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $versionExitCode = $null
+    # Ignore stderr warnings from a healthy binary. The same bounded probe is
+    # used for installed, cached, staged, and newly visible executables.
     try {
-        $versionOutput = & $CodexPath --version 2>$null
-        $versionExitCode = $LASTEXITCODE
+        $versionExitCode = Invoke-BoundedInstallerProcess -Executable $CodexPath -Arguments @('--version') -TimeoutSeconds 15
     } catch {
+        if ($_.Exception.InnerException -is [InvalidOperationException]) {
+            # Do not treat unconfirmed subprocess cleanup as a cache miss.
+            throw
+        }
+        Write-WarningStep "Could not probe the Codex version at ${CodexPath}: $_"
         return $null
-    } finally {
-        $ErrorActionPreference = $oldErrorActionPreference
     }
-
     if ($versionExitCode -ne 0) {
         return $null
     }
 
-    $versionLine = @($versionOutput) |
-        ForEach-Object { [string]$_ } |
+    $versionLine = Get-Content -LiteralPath $nativeOutputPath |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
         Select-Object -First 1
     if ([string]::IsNullOrWhiteSpace($versionLine)) {
@@ -480,7 +791,7 @@ function Test-OldStandaloneBinLayout {
     return $true
 }
 
-function Move-OldStandaloneBinIfApproved {
+function Confirm-OldStandaloneReplacement {
     param(
         [string]$VisibleBinDir,
         [string]$DefaultVisibleBinDir
@@ -490,10 +801,27 @@ function Move-OldStandaloneBinIfApproved {
         return $null
     }
 
+    $directoryIdentity = Get-InstallDirectoryIdentity -Path $VisibleBinDir
     Write-Step "We found an older Codex install at $VisibleBinDir"
     Write-WarningStep "To continue, Codex needs to update the install at this path."
     if (-not (Prompt-YesNo "Replace it with the current Codex setup now?")) {
         throw "Cannot replace older standalone install without confirmation: $VisibleBinDir"
+    }
+    return $directoryIdentity
+}
+
+function Move-OldStandaloneBinIfApproved {
+    param(
+        [string]$VisibleBinDir,
+        [string]$DefaultVisibleBinDir,
+        [string]$ApprovedDirectoryIdentity
+    )
+
+    if (-not (Test-OldStandaloneBinLayout -VisibleBinDir $VisibleBinDir -DefaultVisibleBinDir $DefaultVisibleBinDir)) {
+        return $null
+    }
+    if (-not $ApprovedDirectoryIdentity -or (Get-InstallDirectoryIdentity -Path $VisibleBinDir) -cne $ApprovedDirectoryIdentity) {
+        throw "The older standalone install at $VisibleBinDir changed. Run the installer again to review it."
     }
 
     $backupDir = "$VisibleBinDir.backup.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).$PID"
@@ -503,7 +831,7 @@ function Move-OldStandaloneBinIfApproved {
 }
 
 function Add-JunctionSupportType {
-    if (([System.Management.Automation.PSTypeName]'CodexInstaller.Junction').Type) {
+    if (([System.Management.Automation.PSTypeName]'CodexInstaller.JunctionV2').Type) {
         return
     }
 
@@ -517,7 +845,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CodexInstaller
 {
-    public static class Junction
+    public static class JunctionV2
     {
         private const uint GENERIC_WRITE = 0x40000000;
         private const uint FILE_SHARE_READ = 0x00000001;
@@ -539,6 +867,28 @@ namespace CodexInstaller
             uint dwCreationDisposition,
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation
+        {
+            public uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh;
+            public uint VolumeSerial, SizeHigh, SizeLow, NumberOfLinks, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
+
+        public static string GetIdentity(string path)
+        {
+            using (SafeFileHandle handle = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                FileInformation info;
+                if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return info.VolumeSerial.ToString("X8") + ":" + info.IndexHigh.ToString("X8") + info.IndexLow.ToString("X8");
+            }
+        }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool DeviceIoControl(
@@ -615,6 +965,14 @@ namespace CodexInstaller
 "@
 }
 
+function Get-InstallDirectoryIdentity {
+    param([string]$Path)
+
+    Add-JunctionSupportType
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    return [CodexInstaller.JunctionV2]::GetIdentity($fullPath)
+}
+
 function Set-JunctionTarget {
     param(
         [string]$LinkPath,
@@ -622,7 +980,8 @@ function Set-JunctionTarget {
     )
 
     Add-JunctionSupportType
-    [CodexInstaller.Junction]::SetTarget($LinkPath, $TargetPath)
+    $fullLinkPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LinkPath)
+    [CodexInstaller.JunctionV2]::SetTarget($fullLinkPath, $TargetPath)
 }
 
 function Test-IsJunction {
@@ -642,11 +1001,14 @@ function Ensure-Junction {
     param(
         [string]$LinkPath,
         [string]$TargetPath,
-        [string]$InstallerOwnedTargetPrefix
+        [string]$InstallerOwnedTargetPrefix,
+        [Parameter(Mandatory = $true)][PSCustomObject]$Snapshot
     )
-
+    $publishedTarget = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetPath)
     if (-not (Test-Path -LiteralPath $LinkPath)) {
-        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+        New-Item -ItemType Junction -Path $LinkPath -Target $publishedTarget | Out-Null
+        $Snapshot.PublishedTarget = $publishedTarget
+        $Snapshot.PublishedIdentity = Get-InstallDirectoryIdentity -Path $LinkPath
         return
     }
 
@@ -658,14 +1020,16 @@ function Ensure-Junction {
                 throw "Refusing to retarget junction at $LinkPath because it is not managed by this installer."
             }
         }
-        if ($existingTarget.Equals($TargetPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($existingTarget.Equals($publishedTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
             return
         }
 
         # Keep the path itself in place and only retarget the junction. That
         # avoids a gap where current or the visible bin path disappears during
         # an update.
-        Set-JunctionTarget -LinkPath $LinkPath -TargetPath $TargetPath
+        Set-JunctionTarget -LinkPath $LinkPath -TargetPath $publishedTarget
+        $Snapshot.PublishedTarget = $publishedTarget
+        $Snapshot.PublishedIdentity = Get-InstallDirectoryIdentity -Path $LinkPath
         return
     }
 
@@ -679,7 +1043,10 @@ function Ensure-Junction {
         }
 
         Remove-Item -LiteralPath $LinkPath -Force
-        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+        $Snapshot.RemovedEmptyDirectory = $true
+        New-Item -ItemType Junction -Path $LinkPath -Target $publishedTarget | Out-Null
+        $Snapshot.PublishedTarget = $publishedTarget
+        $Snapshot.PublishedIdentity = Get-InstallDirectoryIdentity -Path $LinkPath
         return
     }
 
@@ -692,13 +1059,15 @@ function Get-JunctionSnapshot {
     )
 
     if (-not (Test-Path -LiteralPath $Path)) {
-        return [PSCustomObject]@{ Exists = $false; IsJunction = $false; Target = $null }
+        return [PSCustomObject]@{ IsJunction = $false; Target = $null; PublishedTarget = $null; PublishedIdentity = $null; RemovedEmptyDirectory = $false }
     }
 
     $item = Get-Item -LiteralPath $Path -Force
     $isJunction = Test-IsJunction -Path $Path
     return [PSCustomObject]@{
-        Exists = $true
+        PublishedTarget = $null
+        PublishedIdentity = $null
+        RemovedEmptyDirectory = $false
         IsJunction = $isJunction
         Target = if ($isJunction) { [string]$item.Target } else { $null }
     }
@@ -710,18 +1079,26 @@ function Restore-JunctionSnapshot {
         [PSCustomObject]$Snapshot
     )
 
-    if ($Snapshot.IsJunction) {
-        if (-not (Test-IsJunction -Path $Path)) {
-            throw "Cannot restore the prior junction because the path was replaced: $Path"
+    if ($null -ne $Snapshot.PublishedTarget) {
+        # A failed Ensure-Junction is not evidence that we wrote the path.
+        # Even after a successful write, do not undo a different target.
+        $present = Get-JunctionSnapshot -Path $Path
+        if (-not $present.IsJunction -or
+            -not $present.Target.Equals($Snapshot.PublishedTarget, [System.StringComparison]::OrdinalIgnoreCase) -or
+            -not $Snapshot.PublishedIdentity -or
+            (Get-InstallDirectoryIdentity -Path $Path) -cne $Snapshot.PublishedIdentity) {
+            throw "Refusing to roll back a junction that changed after activation: $Path"
         }
-        Set-JunctionTarget -LinkPath $Path -TargetPath $Snapshot.Target
-        return
+        if ($Snapshot.IsJunction) {
+            Set-JunctionTarget -LinkPath $Path -TargetPath $Snapshot.Target
+        } else {
+            Remove-Item -LiteralPath $Path -Force
+        }
     }
-
-    if (Test-IsJunction -Path $Path) {
-        Remove-Item -LiteralPath $Path -Force
-    }
-    if ($Snapshot.Exists -and -not (Test-Path -LiteralPath $Path)) {
+    if ($Snapshot.RemovedEmptyDirectory) {
+        if (Test-Path -LiteralPath $Path) {
+            throw "Refusing to restore an empty directory over an existing path: $Path"
+        }
         New-Item -ItemType Directory -Path $Path | Out-Null
     }
 }
@@ -1130,13 +1507,13 @@ function Maybe-HandleConflictingInstall {
 
 function Test-VisibleCodexCommand {
     param(
-        [string]$VisibleBinDir
+        [string]$VisibleBinDir,
+        [string]$ExpectedVersion
     )
 
     $codexCommand = Join-Path $VisibleBinDir "codex.exe"
-    & $codexCommand --version *> $null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Installed Codex command failed verification: $codexCommand --version"
+    if ((Get-VersionFromBinary -CodexPath $codexCommand) -cne $ExpectedVersion) {
+        throw "Installed Codex command failed verification: $codexCommand --version (expected $ExpectedVersion)"
     }
 }
 
@@ -1185,69 +1562,84 @@ if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_DIR)) {
     $visibleBinDir = $env:CODEX_INSTALL_DIR
 }
 
-# Serialize activation, deletion and PATH updates under one persistent lock.
-Invoke-WithInstallLock -LockPath $lockPath -Script {
 if ($Uninstall) {
-        if (Test-IsJunction -Path $visibleBinDir) {
-            $visibleTarget = [string](Get-Item -LiteralPath $visibleBinDir -Force).Target
-            if (-not (Test-PathIsEqualOrDescendant -CandidatePath $visibleTarget -RootPath $standaloneRoot)) {
-                throw "Refusing to remove a visible bin junction not owned by this installer: $visibleBinDir"
+    Invoke-WithInstallLock -LockPath $lockPath -Script {
+        Invoke-WithSharedActivationLock -Script {
+            if (Test-IsJunction -Path $visibleBinDir) {
+                $visibleTarget = [string](Get-Item -LiteralPath $visibleBinDir -Force).Target
+                if (-not (Test-PathIsEqualOrDescendant -CandidatePath $visibleTarget -RootPath $standaloneRoot)) {
+                    throw "Refusing to remove a visible bin junction not owned by this installer: $visibleBinDir"
+                }
+                Remove-Item -LiteralPath $visibleBinDir -Force
+            } elseif (Test-Path -LiteralPath $visibleBinDir) {
+                throw "Refusing to remove a non-junction visible bin path: $visibleBinDir"
             }
-            Remove-Item -LiteralPath $visibleBinDir -Force
-        } elseif (Test-Path -LiteralPath $visibleBinDir) {
-            throw "Refusing to remove a non-junction visible bin path: $visibleBinDir"
-        }
-        foreach ($ownedPath in @($currentDir, $releasesDir)) {
-            if (Test-Path -LiteralPath $ownedPath) {
-                Remove-Item -LiteralPath $ownedPath -Recurse -Force
+            foreach ($ownedPath in @($currentDir, $releasesDir)) {
+                if (Test-Path -LiteralPath $ownedPath) {
+                    Remove-Item -LiteralPath $ownedPath -Recurse -Force
+                }
+            }
+            # Keep install.lock and its parent: removing them after unlocking could
+            # delete a successor install or let two writers lock different files.
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            $newUserPath = Remove-PathEntry -PathValue $userPath -Entry $visibleBinDir
+            if ($newUserPath -cne $userPath) {
+                [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
             }
         }
-    # Keep install.lock and its parent: removing them after unlocking could
-    # delete a successor install or let two writers lock different files.
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $newUserPath = Remove-PathEntry -PathValue $userPath -Entry $visibleBinDir
-    if ($newUserPath -cne $userPath) {
-        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
     }
     Write-Host "Codex CLI standalone installation removed successfully."
     exit 0
 }
 
-$currentVersion = Get-CurrentInstalledVersion -StandaloneCurrentDir $currentDir
-$tarCommand = Get-NativeTarCommand
-$releaseMetadata = $null
-$resolvedVersion = Resolve-Version -ReleaseMetadata ([ref]$releaseMetadata)
-
-if (-not [string]::IsNullOrWhiteSpace($currentVersion) -and $currentVersion -ne $resolvedVersion) {
-    Write-Step "Updating Codex CLI from $currentVersion to $resolvedVersion"
-} elseif (-not [string]::IsNullOrWhiteSpace($currentVersion)) {
-    Write-Step "Updating Codex CLI"
-} else {
-    Write-Step "Installing Codex CLI"
+$requestedVersion = Normalize-Version -RawVersion $Release
+Assert-ValidReleaseVersion -Version $requestedVersion
+if ($requestedVersion -cne "latest") {
+    Assert-SupportedReleaseVersion -Version $requestedVersion
 }
-Write-Step "Detected platform: $platformLabel"
-Write-Step "Resolved version: $resolvedVersion"
 
-$conflictingInstall = Get-ConflictingInstall -VisibleBinDir $visibleBinDir
-$oldStandaloneBackup = $null
-
-$packageAsset = "codex-package-$target.tar.gz"
-$checksumAsset = "codex-package_SHA256SUMS"
-if ($null -eq $releaseMetadata) {
-    $releaseMetadata = Invoke-RestMethod -Uri (Get-ReleaseApiUri -RelativePath "tags/rust-v$resolvedVersion")
-}
-$packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ResolvedVersion $resolvedVersion -ReleaseMetadata $releaseMetadata
-$checksumMetadata = Find-ReleaseAssetMetadata -AssetName $checksumAsset -ResolvedVersion $resolvedVersion -ReleaseMetadata $releaseMetadata
-if ($null -eq $packageMetadata -or $null -eq $checksumMetadata) {
-    throw "Could not find Codex standalone package release assets for Codex $resolvedVersion."
-}
-$artifactIdentity = Get-ReleaseArtifactIdentity -Repository $ReleaseRepository -PackageMetadata $packageMetadata -ChecksumMetadata $checksumMetadata
-$releaseName = "$resolvedVersion-$target-$artifactIdentity"
-$releaseDir = Join-Path $releasesDir $releaseName
+$installResult = [PSCustomObject]@{ Version = $null }
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
-
+$nativeOutputPath = Join-Path $tempDir "native-output.log"
 try {
+    $conflictingInstall = Get-ConflictingInstall -VisibleBinDir $visibleBinDir
+    # Confirm legacy migration without holding either installer lock. Check
+    # the exact directory again under the shared lock before moving it.
+    $approvedOldDirectory = Confirm-OldStandaloneReplacement -VisibleBinDir $visibleBinDir -DefaultVisibleBinDir $defaultVisibleBinDir
+    Invoke-WithInstallLock -LockPath $lockPath -Script {
+        $currentVersion = Get-CurrentInstalledVersion -StandaloneCurrentDir $currentDir
+        $tarCommand = Get-NativeTarCommand
+        $releaseMetadata = $null
+        $resolvedVersion = Resolve-Version -RequestedVersion $requestedVersion -ReleaseMetadata ([ref]$releaseMetadata)
+        $installResult.Version = $resolvedVersion
+        $packageAsset = "codex-package-$target.tar.gz"
+        $checksumAsset = "codex-package_SHA256SUMS"
+        if ($null -eq $releaseMetadata) {
+            $encodedTag = [Uri]::EscapeDataString("rust-v$resolvedVersion")
+            $releaseMetadata = Invoke-BoundedReleaseRequest -Uri (Get-ReleaseApiUri -RelativePath "tags/$encodedTag")
+        }
+        $packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata
+        $checksumMetadata = Find-ReleaseAssetMetadata -AssetName $checksumAsset -ReleaseMetadata $releaseMetadata
+        if ($null -eq $packageMetadata -or $null -eq $checksumMetadata) {
+            throw "Could not find Codex standalone package release assets for Codex $resolvedVersion."
+        }
+        $artifactIdentity = Get-ReleaseArtifactIdentity -Repository $ReleaseRepository -PackageMetadata $packageMetadata -ChecksumMetadata $checksumMetadata
+        $releaseName = "$resolvedVersion-$target-$artifactIdentity"
+        $releaseDir = Join-Path $releasesDir $releaseName
+
+        if (-not [string]::IsNullOrWhiteSpace($currentVersion) -and $currentVersion -cne $resolvedVersion) {
+            Write-Step "Updating Codex CLI from $currentVersion to $resolvedVersion"
+        } elseif (-not [string]::IsNullOrWhiteSpace($currentVersion)) {
+            Write-Step "Updating Codex CLI"
+        } else {
+            Write-Step "Installing Codex CLI"
+        }
+        Write-Step "Detected platform: $platformLabel"
+        Write-Step "Resolved version: $resolvedVersion"
+
+        # Keep latest selection, release caching, and staging serialized per
+        # home, without holding the user-wide activation lock across requests.
         Remove-StaleInstallArtifacts -ReleasesDir $releasesDir
 
         if (-not (Test-ReleaseIsComplete -ReleaseDir $releaseDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target -ArtifactIdentity $artifactIdentity -PackageMetadata $packageMetadata -ChecksumMetadata $checksumMetadata)) {
@@ -1260,13 +1652,13 @@ try {
             $stagingDir = Join-Path $releasesDir ".staging.$releaseName.$PID"
 
             Write-Step "Downloading Codex CLI"
-            Invoke-WebRequest -Uri $checksumMetadata.Url -OutFile $checksumPath
+            Invoke-BoundedReleaseRequest -Uri $checksumMetadata.Url -OutFile $checksumPath
             Test-ArchiveDigest -ArchivePath $checksumPath -ExpectedDigest $checksumMetadata.Sha256
             $expectedPackageDigest = Get-PackageArchiveDigest -ManifestPath $checksumPath -AssetName $packageAsset
             if ($expectedPackageDigest -cne $packageMetadata.Sha256) {
                 throw 'Release archive digest disagrees with the selected checksum asset.'
             }
-            Invoke-WebRequest -Uri $packageMetadata.Url -OutFile $archivePath
+            Invoke-BoundedReleaseRequest -Uri $packageMetadata.Url -OutFile $archivePath -TimeoutSeconds 300
             Test-ArchiveDigest -ArchivePath $archivePath -ExpectedDigest $expectedPackageDigest
 
             New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
@@ -1274,9 +1666,10 @@ try {
                 Remove-Item -LiteralPath $stagingDir -Recurse -Force
             }
             New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
-            & $tarCommand -xzf $archivePath -C $stagingDir
-            if ($LASTEXITCODE -ne 0) {
-                throw "Extracting the Codex package archive failed with exit code $LASTEXITCODE."
+            $tarExit = Invoke-BoundedInstallerProcess -Executable $tarCommand -Arguments @('-xzf', $archivePath, '-C', $stagingDir) -TimeoutSeconds 300 -IncludeStderr
+            if ($tarExit -ne 0) {
+                $detail = Get-Content -LiteralPath $nativeOutputPath -Raw
+                throw "Extracting the Codex package archive failed with exit code ${tarExit}: $detail"
             }
             if (-not (Test-PackageContentsAreComplete -PackageDir $stagingDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target)) {
                 throw "Downloaded Codex package archive did not contain the expected package layout."
@@ -1311,75 +1704,89 @@ try {
             }
         }
 
-        $currentSnapshot = Get-JunctionSnapshot -Path $currentDir
-        $visibleSnapshot = Get-JunctionSnapshot -Path $visibleBinDir
-        $oldStandaloneBackup = $null
-        try {
-            New-Item -ItemType Directory -Force -Path $standaloneRoot | Out-Null
-            Ensure-Junction -LinkPath $currentDir -TargetPath $releaseDir -InstallerOwnedTargetPrefix $releasesDir
-
-            $visibleParent = Split-Path -Parent $visibleBinDir
-            $currentBinDir = Join-Path $currentDir "bin"
-            New-Item -ItemType Directory -Force -Path $visibleParent | Out-Null
-            $oldStandaloneBackup = Move-OldStandaloneBinIfApproved -VisibleBinDir $visibleBinDir -DefaultVisibleBinDir $defaultVisibleBinDir
-            Ensure-Junction -LinkPath $visibleBinDir -TargetPath $currentBinDir -InstallerOwnedTargetPrefix $standaloneRoot
-            Test-VisibleCodexCommand -VisibleBinDir $visibleBinDir
-        } catch {
-            $activationError = $_
-            if ($null -ne $oldStandaloneBackup -and (Test-Path -LiteralPath $oldStandaloneBackup)) {
-                if (Test-Path -LiteralPath $visibleBinDir) {
-                    Remove-Item -LiteralPath $visibleBinDir -Recurse -Force
-                }
-                Move-Item -LiteralPath $oldStandaloneBackup -Destination $visibleBinDir
-            } else {
-                Restore-JunctionSnapshot -Path $visibleBinDir -Snapshot $visibleSnapshot
-            }
-            Restore-JunctionSnapshot -Path $currentDir -Snapshot $currentSnapshot
-            throw $activationError
-        }
-        # Activation is verified; cleanup failures must not prevent PATH setup.
-        if ($null -ne $oldStandaloneBackup) {
+        Invoke-WithSharedActivationLock -Script {
+            $currentSnapshot = Get-JunctionSnapshot -Path $currentDir
+            $visibleSnapshot = Get-JunctionSnapshot -Path $visibleBinDir
+            $oldStandaloneBackup = $null
             try {
-                Remove-Item -LiteralPath $oldStandaloneBackup -Recurse -Force
+                New-Item -ItemType Directory -Force -Path $standaloneRoot | Out-Null
+                Ensure-Junction -LinkPath $currentDir -TargetPath $releaseDir -InstallerOwnedTargetPrefix $releasesDir -Snapshot $currentSnapshot
+
+                $visibleParent = Split-Path -Parent $visibleBinDir
+                $currentBinDir = Join-Path $currentDir "bin"
+                New-Item -ItemType Directory -Force -Path $visibleParent | Out-Null
+                $oldStandaloneBackup = Move-OldStandaloneBinIfApproved -VisibleBinDir $visibleBinDir -DefaultVisibleBinDir $defaultVisibleBinDir -ApprovedDirectoryIdentity $approvedOldDirectory
+                Ensure-Junction -LinkPath $visibleBinDir -TargetPath $currentBinDir -InstallerOwnedTargetPrefix $standaloneRoot -Snapshot $visibleSnapshot
+                Test-VisibleCodexCommand -VisibleBinDir $visibleBinDir -ExpectedVersion $resolvedVersion
             } catch {
-                Write-Warning "Could not remove the old standalone backup at ${oldStandaloneBackup}: $_" -WarningAction Continue
+                $activationError = $_
+                try {
+                    Restore-JunctionSnapshot -Path $visibleBinDir -Snapshot $visibleSnapshot
+                    if ($null -ne $oldStandaloneBackup -and (Test-Path -LiteralPath $oldStandaloneBackup)) {
+                        if (Test-Path -LiteralPath $visibleBinDir) {
+                            throw "Refusing to restore the older standalone install over an existing path: $visibleBinDir"
+                        }
+                        Move-Item -LiteralPath $oldStandaloneBackup -Destination $visibleBinDir
+                    }
+                } catch {
+                    Write-Warning "Could not roll back the visible Codex path: $_" -WarningAction Continue
+                }
+                try {
+                    Restore-JunctionSnapshot -Path $currentDir -Snapshot $currentSnapshot
+                } catch {
+                    Write-Warning "Could not roll back the current Codex path: $_" -WarningAction Continue
+                }
+                throw $activationError
+            }
+            # Activation is verified; cleanup failures must not prevent PATH setup.
+            if ($null -ne $oldStandaloneBackup) {
+                try {
+                    Remove-Item -LiteralPath $oldStandaloneBackup -Recurse -Force
+                } catch {
+                    Write-Warning "Could not remove the old standalone backup at ${oldStandaloneBackup}: $_" -WarningAction Continue
+                }
+            }
+            try {
+                Remove-OldCompletedReleases -ReleasesDir $releasesDir -ActiveReleaseDir $releaseDir
+            } catch {
+                Write-Warning "Could not prune old completed Codex releases: $_" -WarningAction Continue
+            }
+
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            $prioritizeVisibleBin = $null -ne $conflictingInstall
+            if ($prioritizeVisibleBin) {
+                $newUserPath = Prepend-PathEntry -PathValue $userPath -Entry $visibleBinDir
+                if ($newUserPath -cne $userPath) {
+                    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+                    Write-Step "PATH updated for future PowerShell sessions."
+                } else {
+                    Write-Step "$visibleBinDir is already first on PATH."
+                }
+            } elseif (-not (Path-Contains -PathValue $userPath -Entry $visibleBinDir)) {
+                if ([string]::IsNullOrWhiteSpace($userPath)) {
+                    $newUserPath = $visibleBinDir
+                } else {
+                    $newUserPath = "$visibleBinDir;$userPath"
+                }
+
+                [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+                Write-Step "PATH updated for future PowerShell sessions."
+            } elseif (Path-Contains -PathValue $env:Path -Entry $visibleBinDir) {
+                Write-Step "$visibleBinDir is already on PATH."
+            } else {
+                Write-Step "PATH is already configured for future PowerShell sessions."
             }
         }
-        try {
-            Remove-OldCompletedReleases -ReleasesDir $releasesDir -ActiveReleaseDir $releaseDir
-        } catch {
-            Write-Warning "Could not prune old completed Codex releases: $_" -WarningAction Continue
-        }
+    }
 } finally {
-    Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Optional external package managers can block or prompt. They must not hold
+# either lock now that the standalone command and PATH are committed.
 Maybe-HandleConflictingInstall -Conflict $conflictingInstall
 
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $prioritizeVisibleBin = $null -ne $conflictingInstall
-if ($prioritizeVisibleBin) {
-    $newUserPath = Prepend-PathEntry -PathValue $userPath -Entry $visibleBinDir
-    if ($newUserPath -cne $userPath) {
-        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-        Write-Step "PATH updated for future PowerShell sessions."
-    } else {
-        Write-Step "$visibleBinDir is already first on PATH."
-    }
-} elseif (-not (Path-Contains -PathValue $userPath -Entry $visibleBinDir)) {
-    if ([string]::IsNullOrWhiteSpace($userPath)) {
-        $newUserPath = $visibleBinDir
-    } else {
-        $newUserPath = "$visibleBinDir;$userPath"
-    }
-
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-    Write-Step "PATH updated for future PowerShell sessions."
-} elseif (Path-Contains -PathValue $env:Path -Entry $visibleBinDir) {
-    Write-Step "$visibleBinDir is already on PATH."
-} else {
-    Write-Step "PATH is already configured for future PowerShell sessions."
-}
 
 if ($prioritizeVisibleBin) {
     $env:Path = Prepend-PathEntry -PathValue $env:Path -Entry $visibleBinDir
@@ -1393,8 +1800,7 @@ if ($prioritizeVisibleBin) {
 
 Write-Step "Current PowerShell session: codex"
 Write-Step "Future PowerShell windows: open a new PowerShell window and run: codex"
-Write-Host "Codex CLI $resolvedVersion installed successfully."
-}
+Write-Host "Codex CLI $($installResult.Version) installed successfully."
 
 $codexCommand = Join-Path $visibleBinDir "codex.exe"
 if (Prompt-YesNo "Start Codex now?") {

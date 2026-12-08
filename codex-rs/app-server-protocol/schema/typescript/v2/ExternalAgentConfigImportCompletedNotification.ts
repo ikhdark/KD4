@@ -8,7 +8,7 @@ import type { ExternalAgentConfigImportTypeResult } from "./ExternalAgentConfigI
  */
 export type ExternalAgentConfigImportCompletedNotification = { importId: string, itemTypeResults: Array<ExternalAgentConfigImportTypeResult>,
 /**
- * False when durable history recovery could not be confirmed. Omitted
- * otherwise. This does not change the terminal outcomes of the import.
+ * False when durable SQLite history was not confirmed. The outcome may still be recoverable by ID from a pending journal.
+ * Omitted otherwise. This does not change the terminal outcomes of the import.
  */
 historyPersisted?: boolean, };

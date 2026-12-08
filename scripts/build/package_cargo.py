@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.build import rust_tool_env as shared_rust_tool_env
+from scripts.build.cargo_resources import run_build
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import repository_lock
@@ -454,6 +455,20 @@ def build_ripgrep(
     return binary
 
 
+def portable_target_config(spec: TargetSpec) -> str:
+    # Match the MSVC table in scripts/build/cargo-config.toml. Cargo appends
+    # command-line arrays to that table, so rustc takes the last target-cpu
+    # while retaining the static CRT, stack size and per-target flags.
+    cpu = {
+        "x86_64-pc-windows-msvc": "x86-64",
+        "aarch64-pc-windows-msvc": "generic",
+    }[spec.target]
+    return (
+        """target.'cfg(all(windows, target_env = "msvc"))'.rustflags = """
+        f'["-C", "target-cpu={cpu}"]'
+    )
+
+
 def run_cargo_build(
     cargo: str,
     spec: TargetSpec,
@@ -482,6 +497,8 @@ def run_cargo_build(
         spec.target,
         "--profile",
         profile,
+        "--config",
+        portable_target_config(spec),
     ]
     if build_dir is not None:
         # --target-dir alone does not isolate a configured Cargo build-dir.
@@ -495,8 +512,9 @@ def run_cargo_build(
     print("+", " ".join(cmd))
     start = time.perf_counter()
     try:
-        run_owned(
+        run_build(
             cmd,
+            direct_cargo=Path(cmd[0]).stem.casefold() == "cargo",
             cwd=CODEX_RS_ROOT,
             check=True,
             env=cargo_env,
@@ -850,8 +868,8 @@ def cargo_build_env(
     env.setdefault("RUST_MIN_STACK", DEFAULT_RUST_MIN_STACK)
     if release_version is not None:
         env["CODEX_RELEASE_VERSION"] = release_version
-    # Target rustflags are owned by codex-rs/.cargo/config.toml. Do not
-    # duplicate that policy here; Cargo applies the checked-in target table.
+    # Leave the shared target tables in effect; run_cargo_build appends the
+    # portable CPU to the MSVC table without replacing its other flags.
     if spec.target.endswith("-msvc"):
         linker_env_name = cargo_target_linker_env_name(spec.target)
         if not env.get(linker_env_name):
@@ -1273,6 +1291,8 @@ def build_recipe_fingerprint(
         spec.target,
         "--profile",
         profile,
+        "--config",
+        portable_target_config(spec),
     ]
 
     cargo_identity = command_identity(cargo, "--version", "--verbose", env=effective_env)

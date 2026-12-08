@@ -59,9 +59,17 @@ pub(super) async fn open(
         )
         .await
         .map_err(map_remote_error)?;
-    let batch_len = opened.max_read_block_len
+    let batch_len = opened
+        .max_read_block_len
         .unwrap_or(FILE_READ_CHUNK_SIZE)
-        .clamp(FILE_READ_CHUNK_SIZE, 2 * FILE_READ_CHUNK_SIZE);
+        .min(crate::file_read::MAX_FILE_READ_BLOCK_LEN);
+    if batch_len == 0 {
+        // Registration still owns the opened handle and schedules its close.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{FS_OPEN_METHOD} advertised a zero maximum read block length"),
+        ));
+    }
     Ok(FileSystemReadStream::new(futures::stream::try_unfold(
         (Some(registration), 0_u64, Bytes::new()),
         move |(registration, offset, mut buffered)| async move {
@@ -72,7 +80,11 @@ pub(super) async fn open(
             let Some(registration) = registration else { return Ok(None) };
             // Preserve the old first-block latency and memory bound for
             // consumers that read just a prefix. Grow only on a later poll.
-            let len = if offset == 0 { FILE_READ_CHUNK_SIZE } else { batch_len };
+            let len = if offset == 0 {
+                FILE_READ_CHUNK_SIZE.min(batch_len)
+            } else {
+                batch_len
+            };
             let response: FsReadBlockResponse = registration
                 .client
                 .call_rpc(

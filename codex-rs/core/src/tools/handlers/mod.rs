@@ -1,7 +1,7 @@
 pub(crate) mod agent_jobs;
 pub(crate) mod agent_jobs_spec;
 pub(crate) mod apply_patch;
-mod apply_patch_operations;
+pub(crate) mod apply_patch_operations;
 pub(crate) mod apply_patch_retries;
 pub(crate) mod apply_patch_spec;
 pub(crate) use codex_command_analysis::command_preflight;

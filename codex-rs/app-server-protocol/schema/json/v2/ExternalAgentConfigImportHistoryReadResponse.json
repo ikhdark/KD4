@@ -130,7 +130,7 @@
           "type": "null"
         }
       ],
-      "description": "Null if the import has no persisted completion. A pending completion can be read by ID before appearing in history lists."
+      "description": "Null if no persisted completion is available. A pending journal can supply the completion by ID."
     }
   },
   "title": "ExternalAgentConfigImportHistoryReadResponse",

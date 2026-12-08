@@ -9559,7 +9559,7 @@ class ExternalAgentConfigImportHistoriesListResponse(BaseModel):
     )
     data: Annotated[
         list[ExternalAgentConfigImportHistorySummary],
-        Field(description="Newest timestamps first, then ascending import ID for timestamp ties."),
+        Field(description="First pages attempt bounded recovery of pending history. Newest timestamps first, then ascending import ID for timestamp ties."),
     ]
     next_cursor: Annotated[
         ExternalAgentConfigImportHistorySummary | None,
@@ -13789,7 +13789,7 @@ class ExternalAgentConfigImportCompletedNotification(BaseModel):
         bool | None,
         Field(
             alias="historyPersisted",
-            description="False when durable history recovery could not be confirmed. Omitted otherwise. This does not change the terminal outcomes of the import.",
+            description="False when durable SQLite history was not confirmed. The outcome may still be recoverable by ID from a pending journal. Omitted otherwise. This does not change the terminal outcomes of the import.",
         ),
     ] = None
     import_id: Annotated[str, Field(alias="importId")]
@@ -13817,7 +13817,7 @@ class ExternalAgentConfigImportHistoryReadResponse(BaseModel):
     data: Annotated[
         ExternalAgentConfigImportHistory | None,
         Field(
-            description="Null if the import has no persisted completion. A pending completion can be read by ID before appearing in history lists."
+            description="Null if no persisted completion is available. A pending journal can supply the completion by ID."
         ),
     ] = None
 

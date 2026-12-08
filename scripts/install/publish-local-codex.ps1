@@ -133,9 +133,13 @@ function Get-FileSha256 {
 # Proof, freshness, and local-build inspection helpers.
 
 $script:LocalPublishContentHashCache = @{}
-# Git pathspec of the tracked publish inputs; the build fingerprint and the
-# embedded dirty flag must describe the same files.
-$script:LocalPublishBuildInputPathspec = @("codex-rs", "third_party/notify", "third_party/tungstenite", "third_party/reqwest", "third_party/hyper-util", "third_party/hyper-rustls", "third_party/v8/rusty_v8_*.sha256", "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "scripts/build/common-rust-env.ps1", "justfile")
+# Workspace and vendored roots cover local workspace members, path dependencies
+# and patches. Use this same Git scope for embedded dirty metadata.
+$script:LocalPublishBuildInputPathspec = @(
+    "codex-rs", "third_party", "scripts/build", "scripts/common", ".cargo", "rust-toolchain", "rust-toolchain.toml",
+    "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "justfile",
+    ":(exclude)codex-rs/target", ":(exclude)codex-rs/codex-rs/target", ":(glob,exclude)third_party/*/target/**"
+)
 $script:LocalPublishBuildTargetCache = @{}
 
 function Get-TextSha256 {
@@ -199,12 +203,77 @@ function Get-VerifiedFileHashObservation {
     }
 }
 
+function Get-LocalPublishCargoConfigPaths {
+    param([string]$CodexRs)
+
+    for ($directory = [IO.Path]::GetFullPath($CodexRs); $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
+        Join-Path $directory ".cargo/config"
+        Join-Path $directory ".cargo/config.toml"
+    }
+    $cargoHome = if ($env:CARGO_HOME) {
+        if ([IO.Path]::IsPathRooted($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $CodexRs $env:CARGO_HOME }
+    }
+    elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo" }
+    if ($cargoHome) {
+        Join-Path $cargoHome "config"
+        Join-Path $cargoHome "config.toml"
+    }
+}
+
+function Add-LocalPublishCargoConfigFingerprint {
+    param([string]$Path, [System.Collections.Specialized.OrderedDictionary]$Configs, [switch]$Optional)
+
+    $pathKey = [IO.Path]::GetFullPath($Path)
+    if ($Configs.Contains($pathKey)) { return }
+    if (-not [IO.File]::Exists($pathKey)) {
+        if (-not $Optional -or [IO.Directory]::Exists($pathKey)) {
+            throw "Missing or invalid Cargo configuration input: $pathKey"
+        }
+        $Configs[$pathKey] = "<missing>"
+        return
+    }
+
+    # Resolve include paths from the exact bytes being fingerprinted. Reject
+    # unsupported spellings rather than silently omitting an input.
+    $bytes = [IO.File]::ReadAllBytes($pathKey)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { $Configs[$pathKey] = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant() }
+    finally { $sha256.Dispose() }
+    $contents = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xfeff)
+    $contents = $contents -creplace '(?m)^[ \t]*#[^\r\n]*', ''
+    $key = '[ \t]*(?:include|"include"|''include'')'
+    $pathValue = '(?:"(?<path>[^"\\\r\n]+)"|''(?<path>[^''\r\n]+)'')'
+    $record = '\{\s*path\s*=\s*' + $pathValue + '(?:\s*,\s*optional\s*=\s*(?<optional>true|false))?\s*\}'
+    $item = '(?:' + $pathValue + '|' + $record + ')'
+    $gap = '(?:[ \t\r\n]|#[^\r\n]*)*'
+    $assignment = '(?m)^' + $key + '[ \t]*=[ \t]*(?<items>' + $pathValue +
+        '|\[' + $gap + '(?:' + $item + '(?:' + $gap + ',' + $gap + $item + ')*' + $gap + ',?' + $gap + ')?\])' +
+        '[ \t]*(?:#[^\r\n]*)?\r?$'
+    $declarations = [regex]::Matches($contents, '(?m)^' + $key + '(?=[ \t]*[=.])')
+    $includeEntries = [regex]::Matches($contents, $assignment)
+    if ($declarations.Count -ne $includeEntries.Count -or $contents -cmatch '\\[uU][0-9a-fA-F]') {
+        throw "Cannot establish the Cargo configuration include graph at $pathKey."
+    }
+    foreach ($include in $includeEntries) {
+        # Strip comments without interpreting '#' inside a path string.
+        $items = [regex]::Replace($include.Groups["items"].Value, '"[^"\r\n]*"|''[^''\r\n]*''|#[^\r\n]*',
+            { param($token) if ($token.Value.StartsWith("#")) { "" } else { $token.Value } })
+        foreach ($entry in [regex]::Matches($items, '(?:' + $record + '|' + $pathValue + ')')) {
+            $includePath = $entry.Groups["path"].Value
+            if (-not [IO.Path]::IsPathRooted($includePath)) {
+                $includePath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($pathKey), $includePath)
+            }
+            Add-LocalPublishCargoConfigFingerprint -Path $includePath -Configs $Configs -Optional:($entry.Groups["optional"].Value -ceq "true")
+        }
+    }
+}
+
 function Get-LocalPublishBuildRecipeFingerprint {
     param([string]$RepoRoot)
 
     $codexRs = Join-Path $RepoRoot "codex-rs"
     $identity = [ordered]@{
-        schemaVersion = 4
+        schemaVersion = 5
         command = "cargo build -p codex-cli -p codex-code-mode-host --profile <profile>"
         noSccache = [bool]$NoSccache
         cargo = $null
@@ -232,21 +301,23 @@ function Get-LocalPublishBuildRecipeFingerprint {
                 [pscustomobject]@{ Name = "rustc"; Command = "rustc"; Arguments = @("-Vv") },
                 [pscustomobject]@{ Name = "linker"; Command = $linkerPath; Arguments = @("--version") }
             )) {
-            $command = if ([string]::IsNullOrWhiteSpace($tool.Command)) {
-                $null
+            $commandPath = if ($tool.Name -eq "cargo") {
+                Get-CodexRustCargoPath
             }
-            else {
-                Get-Command $tool.Command -ErrorAction SilentlyContinue
+            elseif (-not [string]::IsNullOrWhiteSpace($tool.Command)) {
+                $application = Get-Command $tool.Command -CommandType Application -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                if ($null -ne $application) { $application.Path }
             }
-            if ($null -eq $command) {
+            if (-not $commandPath) {
                 $identity[$tool.Name] = @{ status = "unavailable" }
                 continue
             }
             $toolArguments = @($tool.Arguments)
-            $output = @(& $command.Source @toolArguments 2>$null)
+            $output = @(& $commandPath @toolArguments 2>$null)
             # Hash serialization must be stable across PowerShell processes.
             $identity[$tool.Name] = [ordered]@{
-                path = [IO.Path]::GetFullPath($command.Source)
+                path = [IO.Path]::GetFullPath($commandPath)
                 versionSha256 = Get-TextSha256 -Value ($output -join "`n")
             }
         }
@@ -294,7 +365,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
                 # Downloads are pinned to this same checksum by the build.
                 # This permits initial cache population without treating it as
                 # source drift; without checksum metadata we fail closed.
-                Get-RustyV8ExpectedChecksum -RepoRoot $RepoRoot -Version $cache.Version -ArchiveName $cache.Name
+                $cache.ExpectedChecksum
             }
             $identity.nativeArchive = [ordered]@{ selector = $cache.Url; sha256 = $archiveHash }
         }
@@ -312,25 +383,9 @@ function Get-LocalPublishBuildRecipeFingerprint {
             }
         }
     }
-    # Cargo merges every ancestor .cargo config and CARGO_HOME's config into the
-    # build; only codex-rs/.cargo is covered by the tracked input scan.
-    $configDirectories = [System.Collections.Generic.List[string]]::new()
-    for ($directory = [IO.Path]::GetFullPath($codexRs); -not [string]::IsNullOrEmpty($directory); $directory = [IO.Path]::GetDirectoryName($directory)) {
-        $configDirectories.Add((Join-Path $directory ".cargo"))
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
-        $configDirectories.Add($env:CARGO_HOME)
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        $configDirectories.Add((Join-Path $env:USERPROFILE ".cargo"))
-    }
-    foreach ($configDirectory in $configDirectories) {
-        foreach ($configName in @("config.toml", "config")) {
-            $configPath = [IO.Path]::GetFullPath((Join-Path $configDirectory $configName))
-            if (Test-Path -LiteralPath $configPath -PathType Leaf) {
-                $identity.cargoConfig[$configPath.ToLowerInvariant()] = Get-FileSha256 -Path $configPath
-            }
-        }
+    # Follow Cargo's include graph from the same discovery roots as the child.
+    foreach ($configPath in (Get-LocalPublishCargoConfigPaths -CodexRs $codexRs)) {
+        Add-LocalPublishCargoConfigFingerprint -Path $configPath -Configs $identity.cargoConfig -Optional
     }
     return Get-TextSha256 -Value ($identity | ConvertTo-Json -Depth 6 -Compress)
 }
@@ -715,31 +770,6 @@ function Format-UtcTimestamp {
 }
 
 
-function Test-LocalPublishBuildRelevantPath {
-    param(
-        [string]$Path
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        return $false
-    }
-
-    $normalized = $Path.Trim('"') -replace "\\", "/"
-    return (
-        $normalized -like "codex-rs/*" -or
-        $normalized -like "third_party/notify/*" -or
-        $normalized -like "third_party/tungstenite/*" -or
-        $normalized -like "third_party/reqwest/*" -or
-        $normalized -like "third_party/hyper-util/*" -or
-        $normalized -like "third_party/hyper-rustls/*" -or
-        $normalized -eq "justfile" -or
-        $normalized -eq "scripts/install/publish-local-codex.ps1" -or
-        $normalized -eq "scripts/install/publish-local-codex-pgo.ps1" -or
-        $normalized -eq "scripts/build/common-rust-env.ps1"
-    ) -and
-    $normalized -notlike "codex-rs/target/*"
-}
-
 function Invoke-GitNulDelimitedList {
     param(
         [string]$GitPath,
@@ -872,10 +902,7 @@ function Get-LocalPublishBuildInputSnapshot {
 
     $relevantPaths = [System.Collections.Generic.List[string]]::new()
     foreach ($inputPath in $inputPaths) {
-        $normalized = ([string]$inputPath) -replace "\\", "/"
-        if (Test-LocalPublishBuildRelevantPath -Path $normalized) {
-            $relevantPaths.Add($normalized)
-        }
+        $relevantPaths.Add(([string]$inputPath -replace "\\", "/"))
     }
 
     [string[]]$sortedPaths = @($relevantPaths.ToArray())
@@ -889,7 +916,7 @@ function Get-LocalPublishBuildInputSnapshot {
     [long]$sourceBytes = 0
     try {
         $recipeFingerprint = Get-LocalPublishBuildRecipeFingerprint -RepoRoot $RepoRoot
-        $prefixBytes = $utf8.GetBytes("codex-local-publish-inputs-v4`nhead=$(([string]$headCommit[0]).Trim())`nrecipe=$recipeFingerprint`n")
+        $prefixBytes = $utf8.GetBytes("codex-local-publish-inputs-v5`nhead=$(([string]$headCommit[0]).Trim())`nrecipe=$recipeFingerprint`n")
         [void]$sha256.TransformBlock($prefixBytes, 0, $prefixBytes.Length, $prefixBytes, 0)
         $previousPath = $null
         foreach ($normalized in $sortedPaths) {
@@ -901,6 +928,9 @@ function Get-LocalPublishBuildInputSnapshot {
             $path = [IO.Path]::Combine($RepoRoot, ($normalized -replace "/", [IO.Path]::DirectorySeparatorChar))
             $fileInfo = [System.IO.FileInfo]::new($path)
             if (-not $fileInfo.Exists) {
+                # A Gitlink is not a deleted file; the parent index cannot
+                # establish what is in that worktree.
+                if ([IO.Directory]::Exists($path)) { return $null }
                 $missingBytes = $utf8.GetBytes("missing:$($pathBytes.Length):$normalized`n")
                 [void]$sha256.TransformBlock($missingBytes, 0, $missingBytes.Length, $missingBytes, 0)
                 $deletedWriteUtc = [DateTime]::UtcNow
@@ -935,6 +965,7 @@ function Get-LocalPublishBuildInputSnapshot {
         }
     }
     catch {
+        Write-Verbose "Publish input snapshot unavailable: $($_.Exception.Message)"
         return $null
     }
     finally {
@@ -2048,7 +2079,8 @@ function Get-DesktopEnvironmentRoutingSnapshot {
 
 function Restore-DesktopEnvironmentRouting {
     param(
-        [object]$Snapshot
+        [object]$Snapshot,
+        [switch]$SkipPath
     )
 
     $failures = [System.Collections.Generic.List[string]]::new()
@@ -2073,15 +2105,17 @@ function Restore-DesktopEnvironmentRouting {
             )
         }
     }
-    try {
-        Set-PathEnvironmentVariableForTarget `
-            -Value $Snapshot.Path `
-            -Target $Snapshot.EnvironmentTarget
-    }
-    catch {
-        $failures.Add(
-            "$($Snapshot.EnvironmentTarget) Path: $($_.Exception.Message)"
-        )
+    if (-not $SkipPath) {
+        try {
+            Set-PathEnvironmentVariableForTarget `
+                -Value $Snapshot.Path `
+                -Target $Snapshot.EnvironmentTarget
+        }
+        catch {
+            $failures.Add(
+                "$($Snapshot.EnvironmentTarget) Path: $($_.Exception.Message)"
+            )
+        }
     }
 
     if ($Snapshot.EnvironmentTarget -eq "User") {
@@ -2162,6 +2196,111 @@ namespace CodexPublish {
     return $sendResult -ne [IntPtr]::Zero
 }
 
+function Get-DesktopRoutingJournalPath {
+    # User routing outlives a choice of InstallDir. Keep one per-user
+    # participant record so the next publisher can recover its owning bundle.
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not $localAppData) { throw "Could not locate LocalApplicationData for Desktop routing recovery." }
+    $root = Join-Path $localAppData "CodexLocalPublish"
+    $path = Join-Path $root "desktop-routing.transaction.json"
+    foreach ($candidate in @($root, $path)) {
+        if ((Test-Path -LiteralPath $candidate) -and
+            ((Get-Item -LiteralPath $candidate -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing Desktop routing journal through a reparse point: $candidate"
+        }
+    }
+    return $path
+}
+
+function Get-DesktopUserRoutingValue {
+    param([Microsoft.Win32.RegistryKey]$Key, [string]$Name)
+
+    if ($null -eq $Key) { return [pscustomobject]@{ Value = $null; Kind = $null } }
+    $value = $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    return [pscustomobject]@{ Value = $value; Kind = if ($null -ne $value) { $Key.GetValueKind($Name).ToString() } }
+}
+
+function Test-DesktopRoutingValueEqual {
+    param([object]$First, [object]$Second)
+    return $First.Kind -ceq $Second.Kind -and [object]::Equals($First.Value, $Second.Value)
+}
+
+function Set-DesktopUserRoutingValue {
+    param([Microsoft.Win32.RegistryKey]$Key, [string]$Name, [object]$State)
+    if ($null -eq $State.Value) { $Key.DeleteValue($Name, $false) }
+    else { $Key.SetValue($Name, $State.Value, [Microsoft.Win32.RegistryValueKind]$State.Kind) }
+    $Key.Flush()
+}
+
+function Read-CodexDesktopRoutingJournal {
+    $path = Get-DesktopRoutingJournalPath
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $record = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($record.SchemaVersion -ne 1 -or [string]$record.TransactionId -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $record.BundleJournalPath -isnot [string] -or -not [IO.Path]::IsPathRooted($record.BundleJournalPath) -or
+        $record.Entries -isnot [array] -or $record.Entries.Count -notin (1..4) -or
+        ($record.Armed -isnot [int] -and $record.Armed -isnot [long]) -or
+        $record.Armed -lt 0 -or $record.Armed -gt $record.Entries.Count) {
+        throw "Invalid Desktop routing journal: $path"
+    }
+    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $record.Entries) {
+        if ($entry.Name -cnotin @("CODEX_CLI_PATH", "CODEX_HOME", "CODEX_SQLITE_HOME", "Path") -or -not $names.Add($entry.Name) -or
+            $entry.After.Kind -cne $(if ($entry.Name -ceq "Path") { "ExpandString" } else { "String" }) -or
+            $entry.After.Value -isnot [string] -or
+            ($null -eq $entry.Before.Value -and $null -ne $entry.Before.Kind) -or
+            ($null -ne $entry.Before.Value -and ($entry.Before.Value -isnot [string] -or $entry.Before.Kind -cnotin @("String", "ExpandString")))) {
+            throw "Invalid Desktop routing journal entry: $path"
+        }
+    }
+    $record.JournalPath = $path
+    return $record
+}
+
+function Restore-CodexDesktopUserRouting {
+    param([object]$Record)
+
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    $restored = 0
+    try {
+        for ($i = $Record.Armed - 1; $i -ge 0; $i -= 1) {
+            $entry = $Record.Entries[$i]
+            # Don't clobber a later user edit. The package mutex serializes
+            # publishers; compare immediately before each restore.
+            if (Test-DesktopRoutingValueEqual (Get-DesktopUserRoutingValue $key $entry.Name) $entry.After) {
+                Set-DesktopUserRoutingValue $key $entry.Name $entry.Before
+                $restored += 1
+            }
+        }
+    }
+    finally { if ($null -ne $key) { $key.Dispose() } }
+    Write-ProofLine "desktopUserRoutingRollback" "$restored value(s) restored"
+    # A previous recovery may have restored the values but not yet notified Desktop.
+    try {
+        Write-ProofLine "desktopRoutingRollbackBroadcast" $(if (Send-EnvironmentChangedBroadcast) { "sent" } else { "failed" })
+    }
+    catch {
+        Write-ProofLine "desktopRoutingRollbackBroadcast" "failed: $($_.Exception.Message)"
+    }
+}
+
+function Save-CodexDesktopUserRouting {
+    param([object]$Transaction, [object[]]$Entries)
+
+    $routingPath = Get-DesktopRoutingJournalPath
+    if (Test-Path -LiteralPath $routingPath) {
+        throw "A Desktop routing transaction still needs recovery: $routingPath"
+    }
+    # The bundle journal already exists. Its Committed phase is also the
+    # commit point for this per-user participant's registry writes.
+    $record = [pscustomobject]@{
+        SchemaVersion = 1; TransactionId = $Transaction.TransactionId; JournalPath = $routingPath
+        BundleJournalPath = $Transaction.JournalPath; Entries = $Entries; Armed = 0
+    }
+    Write-CodexPublishTransactionJournal -Transaction $record
+    return $record
+}
+
 function Sync-DesktopLocalCliRouting {
     param(
         [string]$TargetPath,
@@ -2171,7 +2310,9 @@ function Sync-DesktopLocalCliRouting {
         [switch]$DryRun,
         [ValidateSet("User", "Process")]
         [string]$EnvironmentTarget,
-        [ref]$Result
+        [ref]$Result,
+        [ref]$Transaction,
+        [string]$BundleJournalPath
     )
 
     Write-ProofLine "desktopLocalCliRouting" "enabled"
@@ -2185,10 +2326,19 @@ function Sync-DesktopLocalCliRouting {
     Write-ProofLine "desktopCliPathEnvTarget" $TargetPath
     Write-ProofLine "desktopCliPathEnvScope" $EnvironmentTarget
 
-    $currentCliPath = [System.Environment]::GetEnvironmentVariable(
-        "CODEX_CLI_PATH",
-        $EnvironmentTarget
-    )
+    $userBefore = @{}
+    if ($EnvironmentTarget -eq "User") {
+        $readKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
+        try {
+            foreach ($name in @("CODEX_CLI_PATH", "CODEX_HOME", "CODEX_SQLITE_HOME", "Path")) {
+                $userBefore[$name] = Get-DesktopUserRoutingValue $readKey $name
+            }
+        }
+        finally { if ($null -ne $readKey) { $readKey.Dispose() } }
+    }
+    $currentCliPath = if ($EnvironmentTarget -eq "User") { $userBefore.CODEX_CLI_PATH.Value } else {
+        [System.Environment]::GetEnvironmentVariable("CODEX_CLI_PATH", "Process")
+    }
     $cliPathAlreadyCurrent = [string]::Equals(
         (Normalize-PathForEnvironmentComparison -Path $currentCliPath),
         (Normalize-PathForEnvironmentComparison -Path $TargetPath),
@@ -2196,10 +2346,9 @@ function Sync-DesktopLocalCliRouting {
     )
     Write-ProofLine "desktopCliPathEnvBefore" $(if ([string]::IsNullOrWhiteSpace($currentCliPath)) { "<unset>" } else { $currentCliPath })
 
-    $currentLocalCodexHome = [System.Environment]::GetEnvironmentVariable(
-        "CODEX_HOME",
-        $EnvironmentTarget
-    )
+    $currentLocalCodexHome = if ($EnvironmentTarget -eq "User") { $userBefore.CODEX_HOME.Value } else {
+        [System.Environment]::GetEnvironmentVariable("CODEX_HOME", "Process")
+    }
     $localCodexHomeAlreadyCurrent = [string]::Equals(
         (Normalize-PathForEnvironmentComparison -Path $currentLocalCodexHome),
         (Normalize-PathForEnvironmentComparison -Path $LocalCodexHome),
@@ -2207,10 +2356,9 @@ function Sync-DesktopLocalCliRouting {
     )
     Write-ProofLine "localCodexHomeBefore" $(if ([string]::IsNullOrWhiteSpace($currentLocalCodexHome)) { "<unset>" } else { $currentLocalCodexHome })
 
-    $currentLocalCodexSqliteHome = [System.Environment]::GetEnvironmentVariable(
-        "CODEX_SQLITE_HOME",
-        $EnvironmentTarget
-    )
+    $currentLocalCodexSqliteHome = if ($EnvironmentTarget -eq "User") { $userBefore.CODEX_SQLITE_HOME.Value } else {
+        [System.Environment]::GetEnvironmentVariable("CODEX_SQLITE_HOME", "Process")
+    }
     $localCodexSqliteHomeAlreadyCurrent = [string]::Equals(
         (Normalize-PathForEnvironmentComparison -Path $currentLocalCodexSqliteHome),
         (Normalize-PathForEnvironmentComparison -Path $LocalCodexSqliteHome),
@@ -2218,25 +2366,77 @@ function Sync-DesktopLocalCliRouting {
     )
     Write-ProofLine "localCodexSqliteHomeBefore" $(if ([string]::IsNullOrWhiteSpace($currentLocalCodexSqliteHome)) { "<unset>" } else { $currentLocalCodexSqliteHome })
 
-    if ($cliPathAlreadyCurrent -and $localCodexHomeAlreadyCurrent -and $localCodexSqliteHomeAlreadyCurrent) {
+    $cliChanged = -not ($cliPathAlreadyCurrent -and $localCodexHomeAlreadyCurrent -and $localCodexSqliteHomeAlreadyCurrent)
+    $pathBefore = if ($EnvironmentTarget -eq "User") { $userBefore.Path.Value } else {
+        Get-PathEnvironmentVariableForTarget -Target "Process"
+    }
+    $pathResult = Remove-PathListEntry -PathValue $pathBefore -EntryToRemove $InstallDir
+    if (-not $DryRun -and $EnvironmentTarget -eq "User" -and ($cliChanged -or $pathResult.RemovedCount -gt 0)) {
+        $expected = [ordered]@{}
+        if ($cliChanged) {
+            $expected["CODEX_CLI_PATH"] = $TargetPath
+            $expected["CODEX_HOME"] = $LocalCodexHome
+            $expected["CODEX_SQLITE_HOME"] = $LocalCodexSqliteHome
+        }
+        if ($pathResult.RemovedCount -gt 0) { $expected["Path"] = $pathResult.Value }
+        $entries = @(
+            foreach ($name in $expected.Keys) {
+                $before = $userBefore[$name]
+                if ($null -ne $before.Value -and ($before.Value -isnot [string] -or $before.Kind -cnotin @("String", "ExpandString"))) {
+                    throw "Cannot preserve the existing User $name registry value type for Desktop routing rollback."
+                }
+                $after = [pscustomobject]@{
+                    Value = [string]$expected[$name]
+                    Kind = if ($name -ceq "Path") { "ExpandString" } else { "String" }
+                }
+                if (-not (Test-DesktopRoutingValueEqual $before $after)) {
+                    [pscustomobject]@{ Name = $name; Before = $before; After = $after }
+                }
+            }
+        )
+        if ($entries.Count -gt 0) {
+            if ($null -eq $Transaction.Value) {
+                $Transaction.Value = New-CodexRuntimeBundleTransaction -JournalPath $BundleJournalPath -InstallDir $InstallDir -RoutingOnly
+            }
+            $record = Save-CodexDesktopUserRouting -Transaction $Transaction.Value -Entries $entries
+            $writeKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+            try {
+                foreach ($entry in $entries) {
+                    if (-not (Test-DesktopRoutingValueEqual (Get-DesktopUserRoutingValue $writeKey $entry.Name) $entry.Before)) {
+                        throw "User $($entry.Name) changed while preparing Desktop routing. Rerun the publisher."
+                    }
+                    # Journal this specific write only after confirming its prior
+                    # value; never restore work we did not get as far as arming.
+                    $record.Armed += 1
+                    Write-CodexPublishTransactionJournal -Transaction $record
+                    Set-DesktopUserRoutingValue $writeKey $entry.Name $entry.After
+                }
+            }
+            finally { $writeKey.Dispose() }
+        }
+    }
+
+    if (-not $cliChanged) {
         Write-ProofLine "desktopCliPathEnvAction" "already current"
     }
     elseif ($DryRun) {
         Write-ProofLine "desktopCliPathEnvAction" "would set"
     }
     else {
-        Set-EnvironmentVariableForTarget `
-            -Name "CODEX_CLI_PATH" `
-            -Value $TargetPath `
-            -Target $EnvironmentTarget
-        Set-EnvironmentVariableForTarget `
-            -Name "CODEX_HOME" `
-            -Value $LocalCodexHome `
-            -Target $EnvironmentTarget
-        Set-EnvironmentVariableForTarget `
-            -Name "CODEX_SQLITE_HOME" `
-            -Value $LocalCodexSqliteHome `
-            -Target $EnvironmentTarget
+        if ($EnvironmentTarget -eq "Process") {
+            Set-EnvironmentVariableForTarget `
+                -Name "CODEX_CLI_PATH" `
+                -Value $TargetPath `
+                -Target $EnvironmentTarget
+            Set-EnvironmentVariableForTarget `
+                -Name "CODEX_HOME" `
+                -Value $LocalCodexHome `
+                -Target $EnvironmentTarget
+            Set-EnvironmentVariableForTarget `
+                -Name "CODEX_SQLITE_HOME" `
+                -Value $LocalCodexSqliteHome `
+                -Target $EnvironmentTarget
+        }
         Write-ProofLine "desktopCliPathEnvAction" "set"
     }
 
@@ -2255,8 +2455,6 @@ function Sync-DesktopLocalCliRouting {
             -Target "Process"
     }
 
-    $pathBefore = Get-PathEnvironmentVariableForTarget -Target $EnvironmentTarget
-    $pathResult = Remove-PathListEntry -PathValue $pathBefore -EntryToRemove $InstallDir
     Write-ProofLine "desktopUserPathLocalBin" $InstallDir
     Write-ProofLine "desktopUserPathLocalBinScope" $EnvironmentTarget
     if ($pathResult.RemovedCount -eq 0) {
@@ -2266,9 +2464,9 @@ function Sync-DesktopLocalCliRouting {
         Write-ProofLine "desktopUserPathLocalBinAction" "would remove $($pathResult.RemovedCount) entr$(if ($pathResult.RemovedCount -eq 1) { 'y' } else { 'ies' })"
     }
     else {
-        Set-PathEnvironmentVariableForTarget `
-            -Value $pathResult.Value `
-            -Target $EnvironmentTarget
+        if ($EnvironmentTarget -eq "Process") {
+            Set-PathEnvironmentVariableForTarget -Value $pathResult.Value -Target "Process"
+        }
         Write-ProofLine "desktopUserPathLocalBinAction" "removed $($pathResult.RemovedCount) entr$(if ($pathResult.RemovedCount -eq 1) { 'y' } else { 'ies' })"
     }
 
@@ -2852,7 +3050,7 @@ function Get-GitBuildDirty {
 
     # Dirty means the publish inputs differ from HEAD, so a binary reused by an
     # unchanged build fingerprint still reports the flag a rebuild would embed.
-    $pathspec = @($script:LocalPublishBuildInputPathspec) + @(":(exclude)codex-rs/target")
+    $pathspec = @($script:LocalPublishBuildInputPathspec)
     # Keep Windows PowerShell 5.1 safe around redirected native Git stderr.
     $oldErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -3113,7 +3311,76 @@ function Get-RustyV8ArchiveCacheInfo {
     $cachePath = Join-Path $cacheRoot (ConvertTo-RustyV8CacheFileName -Url $archiveUrl)
     $shortCachePath = Join-Path $cacheRoot (ConvertTo-RustyV8CacheFileName -Url "v$Version/$archiveName")
     if (Test-Path -LiteralPath $shortCachePath -PathType Leaf) { $cachePath = $shortCachePath }
-    return [pscustomobject]@{ Path = [IO.Path]::GetFullPath($cachePath); Name = $archiveName; Url = $archiveUrl; Version = $Version }
+    $expectedChecksum = Get-RustyV8ExpectedChecksum -RepoRoot $RepoRoot -Version $Version -ArchiveName $archiveName
+    $pinnedCachePath = Join-Path $cacheRoot "codex-$Version-$Target-$expectedChecksum.lib.gz"
+    # If a legacy cache slot is occupied by other bytes, an explicit seed can
+    # publish a content-addressed sibling without changing what a reader opened.
+    try {
+        if ((Get-FileSha256 -Path $pinnedCachePath) -ceq $expectedChecksum) { $cachePath = $pinnedCachePath }
+    }
+    catch [IO.IOException] { }
+    catch [UnauthorizedAccessException] { }
+    return [pscustomobject]@{
+        Path = [IO.Path]::GetFullPath($cachePath); Name = $archiveName; Url = $archiveUrl; Version = $Version
+        ExpectedChecksum = $expectedChecksum; PinnedPath = $pinnedCachePath
+    }
+}
+
+function Set-RustyV8ArchiveSeedSelection {
+    param([object]$Cache, [string]$SourcePath, [hashtable]$Selection)
+
+    $checksum = $Cache.ExpectedChecksum
+    $cacheRoot = [IO.Path]::GetDirectoryName($Cache.Path)
+    [void][IO.Directory]::CreateDirectory($cacheRoot)
+    $stagedPath = Join-Path $cacheRoot "codex-seed-$([Guid]::NewGuid().ToString('N')).lib.gz"
+    $ownsStagedPath = $false
+    try {
+        $destination = [IO.File]::Open($stagedPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $ownsStagedPath = $true
+        try {
+            $source = [IO.File]::OpenRead($SourcePath)
+            try { $source.CopyTo($destination) }
+            finally { $source.Dispose() }
+            $destination.Flush($true)
+        }
+        finally { $destination.Dispose() }
+        Assert-RustyV8ArchiveChecksum -Path $stagedPath -ExpectedChecksum $checksum
+
+        # Move is a same-directory, no-overwrite rename. An overlapping seeder
+        # may win; consume its file only after checking it against the same pin.
+        foreach ($candidate in @($Cache.Path, $Cache.PinnedPath) | Select-Object -Unique) {
+            if (-not [IO.File]::Exists($candidate)) {
+                try {
+                    [IO.File]::Move($stagedPath, $candidate)
+                    $ownsStagedPath = $false
+                    $Selection.Path = $candidate
+                    return
+                }
+                catch [IO.IOException] {
+                    # Occupied, or the shared name cannot be installed safely.
+                    # Neither case permits replacing a file another build can read.
+                }
+                catch [UnauthorizedAccessException] {
+                    # Keep the already verified private input if the slot is protected.
+                }
+            }
+            try {
+                if ((Get-FileSha256 -Path $candidate) -ceq $checksum) {
+                    $Selection.Path = $candidate
+                    return
+                }
+            }
+            catch [IO.IOException] { }
+            catch [UnauthorizedAccessException] { }
+        }
+
+        $Selection.Path = $stagedPath
+        $Selection.CleanupPath = $stagedPath
+        $ownsStagedPath = $false
+    }
+    finally {
+        if ($ownsStagedPath) { [IO.File]::Delete($stagedPath) }
+    }
 }
 
 function Assert-RustyV8ArchiveReadyForPublish {
@@ -3164,10 +3431,7 @@ function Assert-RustyV8ArchiveReadyForPublish {
     Write-ProofLine "v8ArchiveVersion" $v8Version
     Write-ProofLine "v8ArchiveUrl" $archiveUrl
     Write-ProofLine "v8ArchiveCachePath" $cachePath
-    $expectedChecksum = Get-RustyV8ExpectedChecksum `
-        -RepoRoot $RepoRoot `
-        -Version $v8Version `
-        -ArchiveName $archiveName
+    $expectedChecksum = $cache.ExpectedChecksum
 
     if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
         # CLI selection wins over inherited archive and mirror selectors. The
@@ -3183,26 +3447,27 @@ function Assert-RustyV8ArchiveReadyForPublish {
         }
 
         Assert-RustyV8ArchiveChecksum -Path $resolvedArchivePath -ExpectedChecksum $expectedChecksum
-        if ($DryRun) {
-            if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
-                Write-ProofLine "v8ArchiveStatus" "cached"
-            }
-            else {
-                Write-ProofLine "v8ArchiveStatus" "input-present"
-                Write-ProofLine "v8ArchiveCacheAction" "would seed from $resolvedArchivePath"
-            }
+        $cacheMatches = $resolvedArchivePath -ieq $cachePath
+        if (-not $cacheMatches) {
+            try { $cacheMatches = (Get-FileSha256 -Path $cachePath) -ceq $expectedChecksum }
+            catch [IO.IOException] { }
+            catch [UnauthorizedAccessException] { }
+        }
+        if ($cacheMatches) {
+            Write-ProofLine "v8ArchiveStatus" "cached"
+            Write-ProofLine "v8ArchiveCacheAction" "reused $cachePath"
+            $Selection.Path = $cachePath
+        }
+        elseif ($DryRun) {
+            Write-ProofLine "v8ArchiveStatus" "input-present"
+            Write-ProofLine "v8ArchiveCacheAction" "would seed from $resolvedArchivePath"
             return
         }
-
-        if (-not (Test-Path -LiteralPath (Split-Path -Parent $cachePath) -PathType Container)) {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $cachePath) -Force | Out-Null
+        else {
+            Set-RustyV8ArchiveSeedSelection -Cache $cache -SourcePath $resolvedArchivePath -Selection $Selection
+            Write-ProofLine "v8ArchiveStatus" $(if ($Selection.CleanupPath) { "private verified input" } else { "cached" })
+            Write-ProofLine "v8ArchiveCacheAction" "selected $($Selection.Path) from $resolvedArchivePath"
         }
-
-        Copy-Item -LiteralPath $resolvedArchivePath -Destination $cachePath -Force
-        Assert-RustyV8ArchiveChecksum -Path $cachePath -ExpectedChecksum $expectedChecksum
-        Write-ProofLine "v8ArchiveCacheAction" "seeded from $resolvedArchivePath"
-        Write-ProofLine "v8ArchiveStatus" "cached"
-        $Selection.Path = $cachePath
         $Selection.Sha256 = $expectedChecksum
         return
     }
@@ -3272,13 +3537,15 @@ function Format-CargoCommandForProof {
 
 function Invoke-CargoForPublish {
     param(
+        [string]$RepoRoot,
         [string[]]$CommandArgs,
         [string]$FailureDescription,
         [hashtable]$Observation
     )
 
-    $program = $CommandArgs[0]
-    $programArgs = @($CommandArgs | Select-Object -Skip 1)
+    $processOwner = Join-Path $RepoRoot "scripts\common\process_owner.py"
+    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $argvPath = [IO.Path]::GetTempFileName()
     # Windows PowerShell 5.1 promotes redirected native stderr to terminating
     # errors under Stop. Cargo writes normal progress to stderr, so enforce the
     # native exit code explicitly while allowing that progress stream through.
@@ -3286,7 +3553,11 @@ function Invoke-CargoForPublish {
     $ErrorActionPreference = "Continue"
     $exitCode = 1
     try {
-        & $program @programArgs | ForEach-Object {
+        # Pass literal Cargo argv, including embedded quotes, through the
+        # shared process owner without a PowerShell argument round-trip.
+        $argvJson = ConvertTo-Json -InputObject @($CommandArgs) -Compress
+        [IO.File]::WriteAllText($argvPath, $argvJson, [Text.UTF8Encoding]::new($false))
+        & $python -B $processOwner --parent-pid $PID --command-json $argvPath | ForEach-Object {
             if ($_ -notlike '{"reason":*') { Write-Output $_; return }
             $message = $_ | ConvertFrom-Json
             if ($message.reason -ne "compiler-artifact" -or -not $message.executable) { return }
@@ -3302,6 +3573,7 @@ function Invoke-CargoForPublish {
     }
     finally {
         $ErrorActionPreference = $oldErrorActionPreference
+        [IO.File]::Delete($argvPath)
     }
     if ($exitCode -ne 0) {
         throw "$FailureDescription failed with exit code $exitCode."
@@ -3350,18 +3622,20 @@ function Get-LocalPublishCargoObservation {
     for ($directory = $CodexRs; $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
         $directories += $directory
     }
-    $cargoHome = if ($env:CARGO_HOME) {
-        if ([IO.Path]::IsPathRooted($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $CodexRs $env:CARGO_HOME }
-    } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo" }
-    $configPaths = @(
-        foreach ($directory in $directories) {
-            foreach ($name in @(".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml")) { Join-Path $directory $name }
+    foreach ($path in (Get-LocalPublishCargoConfigPaths -CodexRs $CodexRs)) {
+        Add-LocalPublishCargoConfigFingerprint -Path $path -Configs $configs -Optional
+    }
+    foreach ($key in @($configs.Keys)) {
+        if ($configs[$key] -ceq "<missing>") { $configs.Remove($key) }
+    }
+    foreach ($directory in $directories) {
+        foreach ($name in @("rust-toolchain", "rust-toolchain.toml")) {
+            $path = Join-Path $directory $name
+            if (Test-Path -LiteralPath $path -PathType Leaf) { $configs[$path] = Get-FileSha256 -Path $path }
         }
-        if ($cargoHome) { Join-Path $cargoHome "config"; Join-Path $cargoHome "config.toml" }
-        if ($ConfigPath) { $ConfigPath }
-    )
-    foreach ($path in $configPaths) {
-        if (Test-Path -LiteralPath $path -PathType Leaf) { $configs[$path] = Get-FileSha256 -Path $path }
+    }
+    if ($ConfigPath) {
+        Add-LocalPublishCargoConfigFingerprint -Path $ConfigPath -Configs $configs
     }
     $compiler = if ($env:RUSTC) { $env:RUSTC } elseif ($env:CARGO_BUILD_RUSTC) { $env:CARGO_BUILD_RUSTC } else { "rustc" }
     $oldErrorActionPreference = $ErrorActionPreference
@@ -3378,7 +3652,7 @@ function Get-LocalPublishCargoObservation {
         foreach ($name in $environment.Keys) {
             if (-not $target -or $name -ne "CARGO_TARGET_$($target.Replace('-', '_'))_LINKER") { continue }
             $linker = $environment[$name]
-            $tool = Get-Command $linker -CommandType Application -ErrorAction SilentlyContinue
+            $tool = Get-Command $linker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($null -ne $tool) {
                 $version = @(& $tool.Source --version 2>$null) -join "`n"
                 $linkers[$name] = @{ path = $tool.Source; sha256 = Get-FileSha256 -Path $tool.Source; version = if ($LASTEXITCODE -eq 0) { $version } }
@@ -3440,6 +3714,7 @@ function Invoke-CodexBuild {
     if ($Profile -in @("rebuild", "release", "pgo")) {
         Write-ProofLine "linkerOptimization" "Windows MSVC: /OPT:REF, /OPT:ICF"
     }
+    $selectedV8Archive = @{ Path = $null; Sha256 = $null; CleanupPath = $null }
     try {
         if ($cargoConfigLines.Count -gt 0) {
             if ($DryRun) {
@@ -3459,9 +3734,15 @@ function Invoke-CodexBuild {
         $codexRs = Join-Path $RepoRoot "codex-rs"
         $buildName = Get-LocalPublishBuildName -Profile $Profile
         $publishTargetDir = Join-Path $codexRs "target\publish-$buildName"
-        $buildCommandArgs = @(Add-CargoTargetDirArgument -CommandArgs (@("cargo") + $buildArgs) -TargetDir $publishTargetDir)
+        Push-Location -LiteralPath $codexRs
+        try { $cargoPath = Get-CodexRustCargoPath }
+        finally { Pop-Location }
+        if (-not $cargoPath) {
+            if (-not $DryRun) { throw "No Cargo executable found: KD4 Cargo is not installed and Cargo is not on PATH." }
+            $cargoPath = "cargo"
+        }
+        $buildCommandArgs = @(Add-CargoTargetDirArgument -CommandArgs (@($cargoPath) + $buildArgs) -TargetDir $publishTargetDir)
         $buildCommand = Format-CargoCommandForProof -CommandArgs $buildCommandArgs
-        $selectedV8Archive = @{ Path = $null; Sha256 = $null }
         Assert-RustyV8ArchiveReadyForPublish `
             -RepoRoot $RepoRoot `
             -Profile $Profile `
@@ -3524,10 +3805,9 @@ function Invoke-CodexBuild {
             Write-ProofLine "cargoTargetDir" $publishTargetDir
             Push-Location -LiteralPath $codexRs
             $locationPushed = $true
-            $buildCommandArgs[0] = (Get-Command $buildCommandArgs[0] -CommandType Application -ErrorAction Stop).Source
             $observation = Get-LocalPublishCargoObservation -RepoRoot $RepoRoot -CodexRs $codexRs -Profile $Profile -Pgo $pgo `
                 -ConfigPath $publishCargoConfigPath -ConfigLines $cargoConfigLines -CommandArgs $buildCommandArgs -TargetDir $publishTargetDir
-            Invoke-CargoForPublish -CommandArgs $buildCommandArgs -FailureDescription "cargo build" -Observation $observation
+            Invoke-CargoForPublish -RepoRoot $RepoRoot -CommandArgs $buildCommandArgs -FailureDescription "cargo build" -Observation $observation
             foreach ($path in $observation.Context.configs.Keys) {
                 if ((Get-FileSha256 -Path $path) -cne $observation.Context.configs[$path]) {
                     throw "Cargo configuration changed during the local publish build; no build receipt was written: $path"
@@ -3555,6 +3835,10 @@ function Invoke-CodexBuild {
         }
     }
     finally {
+        if ($selectedV8Archive.CleanupPath) {
+            try { [IO.File]::Delete($selectedV8Archive.CleanupPath) }
+            catch { Write-Warning "Could not remove private V8 seed $($selectedV8Archive.CleanupPath): $($_.Exception.Message)" }
+        }
         if ($null -ne $publishCargoConfigPath) {
             Remove-Item -LiteralPath $publishCargoConfigPath -ErrorAction SilentlyContinue
         }
@@ -3572,7 +3856,13 @@ function Write-CodexPublishTransactionJournal {
     New-Item -ItemType Directory -Path (Split-Path -Parent $journalPath) -Force | Out-Null
     try {
         $utf8WithoutBom = [Text.UTF8Encoding]::new($false)
-        [IO.File]::WriteAllText($temporaryPath, ($Transaction | ConvertTo-Json -Depth 8), $utf8WithoutBom)
+        $bytes = $utf8WithoutBom.GetBytes(($Transaction | ConvertTo-Json -Depth 8))
+        $stream = [IO.File]::Open($temporaryPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        }
+        finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $journalPath -PathType Leaf) {
             [IO.File]::Replace($temporaryPath, $journalPath, $replacementBackupPath, $false)
         }
@@ -3596,7 +3886,8 @@ function New-CodexRuntimeBundleTransaction {
         [string]$InstallDir,
         [object[]]$Entries,
         [AllowNull()]
-        [object]$BuildReceipt
+        [object]$BuildReceipt,
+        [switch]$RoutingOnly
     )
 
     $installFullPath = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
@@ -3628,8 +3919,12 @@ function New-CodexRuntimeBundleTransaction {
         HadPreviousInstall = (Test-Path -LiteralPath $installFullPath -PathType Container)
         Entries = @()
     }
+    # A routing-only transaction shares the same commit point but never
+    # stages, deactivates, or removes the already current runtime bundle.
+    if ($RoutingOnly) { $transaction.Phase = "Prepared" }
     # Persist ownership before creating any substantial preparation residue.
     Write-CodexPublishTransactionJournal -Transaction $transaction
+    if ($RoutingOnly) { return $transaction }
     try {
         $installPrefix = $installFullPath + [IO.Path]::DirectorySeparatorChar
         $managedTargets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -3773,11 +4068,17 @@ function Activate-CodexRuntimeBundleTransaction {
 }
 
 function Complete-CodexRuntimeBundleTransaction {
-    param([object]$Transaction)
+    param([object]$Transaction, [ref]$Committed)
 
     $Transaction.Phase = "Committed"
     Write-CodexPublishTransactionJournal -Transaction $Transaction
+    $Committed.Value = $true
     try {
+        $routingRecord = Read-CodexDesktopRoutingJournal
+        if ($null -ne $routingRecord) {
+            Assert-CodexDesktopRoutingJournalOwner -Record $routingRecord -Transaction $Transaction
+            Remove-Item -LiteralPath $routingRecord.JournalPath -Force
+        }
         if (Test-Path -LiteralPath $Transaction.RollbackRoot -PathType Container) {
             Remove-Item -LiteralPath $Transaction.RollbackRoot -Recurse -Force
         }
@@ -3794,14 +4095,23 @@ function Complete-CodexRuntimeBundleTransaction {
     Write-ProofLine "bundleTransaction" "committed: $($Transaction.TransactionId)"
 }
 
+function Assert-CodexDesktopRoutingJournalOwner {
+    param([object]$Record, [object]$Transaction)
+
+    if ($Record.TransactionId -cne [string]$Transaction.TransactionId -or
+        [IO.Path]::GetFullPath($Record.BundleJournalPath) -ine [IO.Path]::GetFullPath($Transaction.JournalPath)) {
+        throw "Desktop routing transaction does not match its owning runtime bundle journal: $($Record.JournalPath)"
+    }
+}
+
 function Recover-CodexRuntimeBundleTransaction {
-    param([string]$JournalPath, [switch]$Force)
+    param([string]$JournalPath, [switch]$Force, [object]$DesktopRouting)
 
     if (-not (Test-Path -LiteralPath $JournalPath -PathType Leaf)) {
         return $false
     }
     try {
-        $transaction = Get-Content -LiteralPath $JournalPath -Raw | ConvertFrom-Json
+        $transaction = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json
     }
     catch {
         throw "Cannot recover pending runtime bundle transaction; journal is unreadable: $JournalPath. $($_.Exception.Message)"
@@ -3810,6 +4120,9 @@ function Recover-CodexRuntimeBundleTransaction {
         throw "Cannot recover pending runtime bundle transaction; journal schema is invalid: $JournalPath"
     }
     $transaction.JournalPath = $JournalPath
+    if ($null -ne $DesktopRouting) {
+        Assert-CodexDesktopRoutingJournalOwner -Record $DesktopRouting -Transaction $transaction
+    }
     # The journal is persisted input, not authority over arbitrary siblings.
     # Validate every destructive target before even rewriting the journal,
     # including the committed-cleanup path.
@@ -3884,6 +4197,9 @@ function Recover-CodexRuntimeBundleTransaction {
         }
         Assert-CodexProcessesMayBeStopped -Processes $recoveryProcesses -Force:$Force
     }
+    if ($null -ne $DesktopRouting -and $originalPhase -ne "Committed") {
+        Restore-CodexDesktopUserRouting -Record $DesktopRouting
+    }
     if ($originalPhase -notin @("Committed", "RolledBack") -and -not $preparationOnly) {
         $transaction.Phase = "Recovering"
         Write-CodexPublishTransactionJournal -Transaction $transaction
@@ -3913,6 +4229,11 @@ function Recover-CodexRuntimeBundleTransaction {
     if (Test-Path -LiteralPath $failedRoot -PathType Container) {
         Remove-Item -LiteralPath $failedRoot -Recurse -Force
     }
+    # Remove the participant first, so a crash cannot leave a routing
+    # record whose bundle commit point is no longer recoverable.
+    if ($null -ne $DesktopRouting) {
+        Remove-Item -LiteralPath $DesktopRouting.JournalPath -Force
+    }
     Remove-Item -LiteralPath $JournalPath -Force
     if ($preparationOnly) {
         Write-ProofLine "bundleTransactionRecovery" "discarded unactivated preparation: $($transaction.TransactionId)"
@@ -3924,6 +4245,16 @@ function Recover-CodexRuntimeBundleTransaction {
         Write-ProofLine "bundleTransactionRecovery" "rolled back: $($transaction.TransactionId)"
     }
     return $true
+}
+
+function Recover-PendingDesktopRoutingTransaction {
+    param([switch]$Force)
+
+    $record = Read-CodexDesktopRoutingJournal
+    if ($null -ne $record -and
+        -not (Recover-CodexRuntimeBundleTransaction -JournalPath $record.BundleJournalPath -DesktopRouting $record -Force:$Force)) {
+        throw "Missing runtime bundle journal for Desktop routing recovery: $($record.BundleJournalPath)"
+    }
 }
 
 function Initialize-CodexBackupRoot {
@@ -4171,6 +4502,14 @@ if ($BuildOnly -and $SkipBuild) {
     throw "-BuildOnly cannot be combined with -SkipBuild."
 }
 
+# Don't make recovery of a previous User routing change depend on a
+# successful build, or on the new invocation choosing the same InstallDir.
+if (-not $BuildOnly -and -not $DryRun -and (Test-Path -LiteralPath (Get-DesktopRoutingJournalPath))) {
+    $recoveryLock = Enter-CodexLocalPublishMutex
+    try { Recover-PendingDesktopRoutingTransaction -Force:$Force }
+    finally { Exit-CodexLocalPublishMutex -Lock $recoveryLock }
+}
+
 $buildLease = $null
 try {
 if (-not $DryRun) {
@@ -4318,6 +4657,7 @@ Write-ProofLine "targetPath" $targetPath
 Write-ProofLine "codeModeHostTargetPath" $codeModeHostTargetPath
 Write-ProofLine "targetKind" "local CLI/TUI payload used by Codex Desktop; launching it directly opens a terminal."
 $publishLock = $null
+$publishTransaction = $null
 $desktopRoutingSnapshot = $null
 $publishCommitted = $false
 $restartFailure = $null
@@ -4325,10 +4665,12 @@ try {
 if (-not $DryRun) {
     $publishLock = Enter-CodexLocalPublishMutex
     Write-ProofLine "publishLock" "acquired"
+    Recover-PendingDesktopRoutingTransaction -Force:$Force
     [void](Recover-CodexRuntimeBundleTransaction -JournalPath $publishTransactionJournalPath -Force:$Force)
 }
-elseif (Test-Path -LiteralPath $publishTransactionJournalPath -PathType Leaf) {
-    throw "A pending runtime bundle transaction requires recovery before dry-run proof: $publishTransactionJournalPath"
+elseif ((Test-Path -LiteralPath $publishTransactionJournalPath -PathType Leaf) -or
+    (Test-Path -LiteralPath (Get-DesktopRoutingJournalPath))) {
+    throw "A pending runtime bundle or Desktop routing transaction requires recovery before dry-run proof."
 }
 
 $targetBeforeSha256 = Get-FileSha256 $targetPath
@@ -4568,63 +4910,70 @@ $desktopRoutingResult = [pscustomobject]@{
     Changed = $false
     RestartRequired = $false
 }
-if ($ConfigureDesktopLocalCli) {
-    if ($skipBuildBlockedByStaleSource -and -not $DryRun) {
-        Write-ProofLine "desktopLocalCliRouting" "skipped: source build stale"
-    }
-    else {
-        if (-not $DryRun) {
-            $desktopRoutingSnapshot = Get-DesktopEnvironmentRoutingSnapshot `
-                -EnvironmentTarget $DesktopCliEnvironmentTarget
+$syncDesktopRouting = {
+    if ($ConfigureDesktopLocalCli) {
+        if ($skipBuildBlockedByStaleSource -and -not $DryRun) {
+            Write-ProofLine "desktopLocalCliRouting" "skipped: source build stale"
         }
-        Sync-DesktopLocalCliRouting `
-            -TargetPath $targetPath `
-            -InstallDir $InstallDir `
-            -LocalCodexHome $LocalCodexHome `
-            -LocalCodexSqliteHome $LocalCodexSqliteHome `
-            -DryRun:$DryRun `
-            -EnvironmentTarget $DesktopCliEnvironmentTarget `
-            -Result ([ref]$desktopRoutingResult)
+        else {
+            if (-not $DryRun) {
+                $desktopRoutingSnapshot = Get-DesktopEnvironmentRoutingSnapshot -EnvironmentTarget Process
+            }
+            Sync-DesktopLocalCliRouting `
+                -TargetPath $targetPath `
+                -InstallDir $InstallDir `
+                -LocalCodexHome $LocalCodexHome `
+                -LocalCodexSqliteHome $LocalCodexSqliteHome `
+                -DryRun:$DryRun `
+                -EnvironmentTarget $DesktopCliEnvironmentTarget `
+                -Result ([ref]$desktopRoutingResult) `
+                -Transaction ([ref]$publishTransaction) `
+                -BundleJournalPath $publishTransactionJournalPath
+        }
     }
 }
 
-$desktopRuntimeProofUnavailable = $false
-if ($RestartDesktopIfNeeded -and -not $RestartDesktop) {
-    $RestartDesktop = $binaryChanged -or $frontendChanged -or $desktopRoutingResult.RestartRequired
-    if (-not $RestartDesktop -and -not $DryRun) {
-        $desktopRuntimeProofFailure = $null
-        $runtimeMatches = Test-DesktopRuntimeProof `
-            -TargetPath $targetPath `
-            -LocalCodexHome $LocalCodexHome `
-            -FailureReason ([ref]$desktopRuntimeProofFailure) `
-            -ProofUnavailable ([ref]$desktopRuntimeProofUnavailable)
-        # Unknown GUI ownership is not evidence that a restart is needed. Do not
-        # interrupt an otherwise unchanged Desktop merely to repeat that unknown.
-        $RestartDesktop = -not $runtimeMatches -and -not $desktopRuntimeProofUnavailable
-        if ($desktopRuntimeProofUnavailable) {
-            Write-ProofLine "desktopRuntimeProof" "unverified: $desktopRuntimeProofFailure"
+$decideDesktopRestart = {
+    $desktopRuntimeProofUnavailable = $false
+    if ($RestartDesktopIfNeeded -and -not $RestartDesktop) {
+        $RestartDesktop = $binaryChanged -or $frontendChanged -or $desktopRoutingResult.RestartRequired
+        if (-not $RestartDesktop -and -not $DryRun) {
+            $desktopRuntimeProofFailure = $null
+            $runtimeMatches = Test-DesktopRuntimeProof `
+                -TargetPath $targetPath `
+                -LocalCodexHome $LocalCodexHome `
+                -FailureReason ([ref]$desktopRuntimeProofFailure) `
+                -ProofUnavailable ([ref]$desktopRuntimeProofUnavailable)
+            # Unknown GUI ownership is not evidence that a restart is needed. Do not
+            # interrupt an otherwise unchanged Desktop merely to repeat that unknown.
+            $RestartDesktop = -not $runtimeMatches -and -not $desktopRuntimeProofUnavailable
+            if ($desktopRuntimeProofUnavailable) {
+                Write-ProofLine "desktopRuntimeProof" "unverified: $desktopRuntimeProofFailure"
+            }
+        }
+        if (-not $RestartDesktop) {
+            if ($desktopRuntimeProofUnavailable) {
+                Write-ProofLine "desktopRestart" "not requested: GUI activation is unverified"
+            }
+            else {
+                Write-ProofLine "desktopRestart" "skipped: current runtime or dry-run no-op"
+            }
         }
     }
-    if (-not $RestartDesktop) {
-        if ($desktopRuntimeProofUnavailable) {
-            Write-ProofLine "desktopRestart" "not requested: GUI activation is unverified"
+    if ($RestartDesktop) {
+        # Probe at the actual restart gate; never reuse ancestry across a gate.
+        $restartTurnHostProcess = Get-CodexTurnHostProcess -BundlePaths $bundleTargetPaths
+        if ($null -ne $restartTurnHostProcess) {
+            $RestartDesktop = $false
+            $turnHostProof = "Codex thread $env:CODEX_THREAD_ID runs under pid=$($restartTurnHostProcess.Id) ($($restartTurnHostProcess.Path))"
+            Write-ProofLine "desktopRestart" "deferred: $turnHostProof; restart Codex Desktop after this turn"
         }
-        else {
-            Write-ProofLine "desktopRestart" "skipped: current runtime or dry-run no-op"
-        }
-    }
-}
-if ($RestartDesktop) {
-    # Probe at the actual restart gate; never reuse ancestry across a gate.
-    $restartTurnHostProcess = Get-CodexTurnHostProcess -BundlePaths $bundleTargetPaths
-    if ($null -ne $restartTurnHostProcess) {
-        $RestartDesktop = $false
-        $turnHostProof = "Codex thread $env:CODEX_THREAD_ID runs under pid=$($restartTurnHostProcess.Id) ($($restartTurnHostProcess.Path))"
-        Write-ProofLine "desktopRestart" "deferred: $turnHostProof; restart Codex Desktop after this turn"
     }
 }
 
 if ($DryRun) {
+    . $syncDesktopRouting
+    . $decideDesktopRestart
     $staleSourceBuildFailureMessage = $null
     if ($skipBuildBlockedByStaleSource) {
         Write-ProofLine "replace" "not run: source build stale"
@@ -4648,6 +4997,9 @@ if ($DryRun) {
 }
 
 if ($skipBuildBlockedByStaleSource) {
+    if ($ConfigureDesktopLocalCli) {
+        Write-ProofLine "desktopLocalCliRouting" "skipped: source build stale"
+    }
     Write-ProofLine "replace" "blocked: source build stale"
     Write-ProofLine "restartRequired" "unknown until rebuild"
     if ($sourceBuildStampInvalidated) {
@@ -4685,6 +5037,11 @@ elseif ($runningTargetProcesses.Count -gt 0 -and $AllowRunningTarget) {
 }
 
 if (-not $binaryChanged) {
+    . $syncDesktopRouting
+    . $decideDesktopRestart
+    if ($null -ne $publishTransaction) {
+        Complete-CodexRuntimeBundleTransaction -Transaction $publishTransaction -Committed ([ref]$publishCommitted)
+    }
     Write-ProofLine "replace" "skipped: target already current"
     Write-ProofLine "targetSha256" $targetBeforeSha256
     Write-ProofLine "codeModeHostTargetSha256" $codeModeHostTargetBeforeSha256
@@ -4711,7 +5068,6 @@ if (-not $binaryChanged) {
     exit 0
 }
 
-$publishTransaction = $null
 $publishGateDecision = $null
 if ($sourceBuildFreshnessProvenByStamp) {
     $publishGateDecision = Get-AutoSkipBuildDecision `
@@ -4797,25 +5153,18 @@ try {
         Write-ProofLine "codeModeHostBackupSha256" $codeModeHostTargetBeforeSha256
         Write-ProofLine "codeModeHostRollbackCommand" "Copy-Item -LiteralPath `"$codeModeHostBackupPath`" -Destination `"$codeModeHostTargetPath`" -Force"
     }
+    # The target passed native version and digest checks. Join any permanent
+    # route change to the still-uncommitted bundle before Desktop can restart.
+    . $syncDesktopRouting
+    . $decideDesktopRestart
     Write-ProofLine "restartRequired" "true"
     Write-ProofLine "restart" "Restart Codex Desktop from the Start menu or desktopAppLaunchCommand; do not launch targetPath directly."
 
-
-    Complete-CodexRuntimeBundleTransaction -Transaction $publishTransaction
+    Complete-CodexRuntimeBundleTransaction -Transaction $publishTransaction -Committed ([ref]$publishCommitted)
 }
 catch {
-    $publishError = $_.Exception
-    Write-ProofLine "rollback" "requested: $($publishError.Message)"
-    if ($null -ne $publishTransaction -and (Test-Path -LiteralPath $publishTransactionJournalPath -PathType Leaf)) {
-        try {
-            [void](Recover-CodexRuntimeBundleTransaction -JournalPath $publishTransactionJournalPath -Force:$Force)
-            Write-ProofLine "bundleTransactionRecovery" "rolled back: $($publishTransaction.TransactionId)"
-        }
-        catch {
-            throw "Publish failed: $($publishError.Message) Transaction recovery also failed: $($_.Exception.Message)"
-        }
-    }
-    throw $publishError
+    Write-ProofLine "rollback" "requested: $($_.Exception.Message)"
+    throw
 }
 
 $publishCommitted = $true
@@ -4864,13 +5213,24 @@ if ($null -ne $restartFailure) {
 }
 catch {
     $publishError = $_.Exception
-    if ((-not $publishCommitted) -and $null -ne $desktopRoutingSnapshot) {
-        try {
-            Restore-DesktopEnvironmentRouting -Snapshot $desktopRoutingSnapshot
+    $rollbackFailures = [System.Collections.Generic.List[string]]::new()
+    if (-not $publishCommitted) {
+        if ($null -ne $publishTransaction -and (Test-Path -LiteralPath $publishTransactionJournalPath -PathType Leaf)) {
+            try {
+                $routingRecord = Read-CodexDesktopRoutingJournal
+                [void](Recover-CodexRuntimeBundleTransaction -JournalPath $publishTransactionJournalPath -DesktopRouting $routingRecord -Force:$Force)
+            }
+            catch { $rollbackFailures.Add("Transaction recovery: $($_.Exception.Message)") }
         }
-        catch {
-            throw "Publish failed: $($publishError.Message) Desktop routing rollback also failed: $($_.Exception.Message)"
+        if ($null -ne $desktopRoutingSnapshot) {
+            try {
+                Restore-DesktopEnvironmentRouting -Snapshot $desktopRoutingSnapshot -SkipPath:($DesktopCliEnvironmentTarget -eq "User")
+            }
+            catch { $rollbackFailures.Add("Process routing rollback: $($_.Exception.Message)") }
         }
+    }
+    if ($rollbackFailures.Count -gt 0) {
+        throw "Publish failed: $($publishError.Message). $($rollbackFailures -join '; ')"
     }
     throw $publishError
 }

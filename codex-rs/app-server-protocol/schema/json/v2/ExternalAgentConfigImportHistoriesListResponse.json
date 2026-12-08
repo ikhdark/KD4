@@ -23,7 +23,7 @@
   },
   "properties": {
     "data": {
-      "description": "Newest timestamps first, then ascending import ID for timestamp ties.",
+      "description": "First pages attempt bounded recovery of pending history. Newest timestamps first, then ascending import ID for timestamp ties.",
       "items": {
         "$ref": "#/definitions/ExternalAgentConfigImportHistorySummary"
       },

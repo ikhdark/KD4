@@ -28,6 +28,7 @@ import re
 import shutil
 import stat
 import struct
+import tempfile
 import time
 import uuid
 from collections.abc import Collection, Iterator, Mapping
@@ -35,7 +36,9 @@ from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from scripts.common.process_owner import check_operation, OperationDeadlineExceeded
+from scripts.build.managed_cargo.paths import BUILD_ROOT, LANE_SEED_PENDING, LANE_SEED_STAGE
+from scripts.common.atomic_json import write_json_atomic
+from scripts.common.process_owner import check_operation, OperationDeadlineExceeded, run_finite
 
 # V2 templates can contain artifacts reused after unsafe generated-output relocation.
 SEED_FORMAT = 3
@@ -54,6 +57,7 @@ LINK_SUFFIXES = frozenset({".rlib", ".rmeta", ".dll", ".exe", ".pdb", ".lib", ".
 SKIP_NAMES = frozenset({
     ".lane-active.lock", ".lane-last-used", ".lane-cleanup-unconfirmed",
     ".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", ".rust-test-runner.lock",
+    LANE_SEED_PENDING, LANE_SEED_STAGE,
 })
 SKIP_DIRS = frozenset({"test-runner-logs"})
 _CARGO_ARTIFACT_TREES = frozenset({".fingerprint", "build", "deps", "examples", "incremental"})
@@ -1151,16 +1155,65 @@ def _remove_seed_entry(path: Path) -> None:
         path.unlink()
 
 
-def clear_partial_seed(lane: Path, mirror: Path, mirror_state_path: Path) -> None:
-    """Return a failed seed to a cold lane, or refuse to build over residue."""
-    for child in list(lane.iterdir()) if lane.exists() else []:
-        if child.name not in SKIP_NAMES:
-            _remove_seed_entry(child)
-    _remove_seed_entry(mirror)
-    mirror_state_path.unlink(missing_ok=True)
+NATIVE_RECOVERY_SOURCE = Path(__file__).with_name("lane_seed_recovery.rs")
 
 
-def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Path) -> dict[str, object]:
+@contextmanager
+def seed_recovery(env: Mapping[str, str], cwd: Path, lane: Path):
+    """Load the native gate into the existing lane owner, never a child owner."""
+    import _ctypes
+    import ctypes
+
+    compiler = shutil.which("rustc.exe", path=env.get("PATH"))
+    if compiler is None:
+        raise OSError("legacy Cargo lane seed recovery requires an installed rustc.exe")
+    if not NATIVE_RECOVERY_SOURCE.is_file() or NATIVE_RECOVERY_SOURCE.is_symlink():
+        raise OSError(f"missing or indirect lane seed recovery source: {NATIVE_RECOVERY_SOURCE}")
+    # An installed adapter may live in read-only site-packages. Its caller
+    # already owns this managed lane root; no writes to the package are needed.
+    if NATIVE_RECOVERY_SOURCE.parent.name == "kdr_build_shared":
+        local = lane.parent / ".local"
+    else:
+        local = BUILD_ROOT.parent
+    _direct_chain(local.parent)
+    scratch = local / "scratch"
+    for directory in (local, scratch):
+        directory.mkdir(exist_ok=True)
+        _direct_directory(directory)
+    with tempfile.TemporaryDirectory(prefix="lane-seed-", dir=scratch) as directory:
+        library = Path(directory) / "kdr_lane_seed_recovery.dll"
+        result = run_finite(
+            [compiler, "--edition=2024", "--crate-type=cdylib", "-C", "panic=abort",
+             str(NATIVE_RECOVERY_SOURCE), "-o", str(library)],
+            cwd=cwd, env=env, timeout=120,
+        )
+        if result.returncode != 0:
+            raise OSError(f"could not compile native lane seed recovery: {result.stdout.strip()}")
+        native = ctypes.WinDLL(str(library))
+        try:
+            dispatch = native.kdr_lane_seed_recovery
+            dispatch.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_size_t,
+                                 ctypes.c_wchar_p, ctypes.c_size_t]
+            dispatch.restype = ctypes.c_uint32
+
+            def advance(action: str, lane: Path, state: Path) -> None:
+                lane, state = str(lane), str(state)
+                lane_len = len(lane.encode("utf-16-le", errors="surrogatepass")) // 2
+                state_len = len(state.encode("utf-16-le", errors="surrogatepass")) // 2
+                code = dispatch({"recover": 0, "begin": 1, "commit": 2}[action],
+                                lane, lane_len, state, state_len)
+                if code:
+                    error = ctypes.WinError(code)
+                    raise OSError(error.errno, f"native lane seed {action}: {error.strerror}; mirror state {state}",
+                                  lane, code)
+
+            yield advance
+        finally:
+            _ctypes.FreeLibrary(native._handle)
+
+
+def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Path,
+              gate) -> dict[str, object]:
     """Populate a cold lane; the caller holds the lane reservation and template lease."""
     check_operation()
     started = time.perf_counter()
@@ -1172,6 +1225,7 @@ def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Pa
         old: new for old, new in ((record["sourceTarget"], str(lane)), (record["sourceMirror"], str(mirror)))
         if os.path.normcase(old) != os.path.normcase(new)
     }
+    gate("begin", lane, mirror_state_path)
     for child in list(lane.iterdir()) if lane.exists() else []:
         check_operation()
         if child.name in SKIP_NAMES:
@@ -1185,8 +1239,9 @@ def seed_lane(*, template: Path, lane: Path, mirror: Path, mirror_state_path: Pa
     check_operation()
     state = dict(record["mirrorState"])
     state["targetDir"] = str(lane)
-    mirror_state_path.write_text(json.dumps(state), encoding="utf-8")
+    write_json_atomic(mirror_state_path, state)
     invalidated = _invalidate(lane, set(stats["invalidUnits"]))
+    gate("commit", lane, mirror_state_path)
     return {"template": str(template), "templateCreatedNs": record["createdNs"],
             "sourceTarget": record["sourceTarget"], **{k: v for k, v in stats.items() if k != "invalidUnits"},
             "invalidatedUnits": invalidated, "seedMs": round((time.perf_counter() - started) * 1000, 1)}

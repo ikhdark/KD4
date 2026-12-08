@@ -757,7 +757,9 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
     fn handle(&self, mut invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolPayload::Custom { input } = &invocation.payload else {
-                return self.handle_call(invocation, &mut false).await.map(boxed_tool_output);
+                return Err(FunctionCallError::RespondToModel(
+                    "apply_patch handler received unsupported payload".to_string(),
+                ));
             };
             let original = input.clone();
             let (declared_id, patch) = apply_patch_operations::split(input)?;
@@ -787,7 +789,8 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 invocation.payload = ToolPayload::Custom { input: patch };
                 let cancellation = invocation.cancellation_token.clone();
                 let mut cancelled_waiting_for_workspace = false;
-                let result = match handler.handle_call(invocation, &mut cancelled_waiting_for_workspace).await {
+                let checkpoint = operation.native_checkpoint(operation_id.clone());
+                let result = match handler.handle_call(invocation, &mut cancelled_waiting_for_workspace, checkpoint).await {
                     Err(FunctionCallError::Structured(failure)) if !cancellation.is_cancelled() => {
                         Ok(ApplyPatchToolOutput::from_delta(
                             failure.message.clone(), false, &Default::default(), operation_id.clone(), None,
@@ -842,6 +845,7 @@ impl ApplyPatchHandler {
         &self,
         invocation: ToolInvocation,
         cancelled_waiting_for_workspace: &mut bool,
+        checkpoint: apply_patch_operations::NativeCheckpoint,
     ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
         let ToolInvocation {
             session,
@@ -1072,6 +1076,7 @@ impl ApplyPatchHandler {
                                 turn_environment.environment_id.clone(),
                             ).with_captured_environment(turn_environment);
                             let req = ApplyPatchRequest {
+                                native_checkpoint: Some(checkpoint),
                                 cancellation_token,
                                 turn_environment: turn_environment.clone(),
                                 action: apply.action,
@@ -1525,6 +1530,10 @@ async fn run_owned_patch(
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime =
             ApplyPatchRuntime::with_workspace_operation_permit(workspace_operation_permit);
+        let admission = admission.map(Arc::new);
+        if let Some(admission) = &admission {
+            runtime.set_reconciliation(Arc::clone(admission), reconciliation.native_diagnostics());
+        }
         let mutation_in_progress = runtime.mutation_in_progress();
         let out = {
             let execution = orchestrate_patch(&mut orchestrator, &mut runtime, &req, &tool_ctx);
@@ -1607,6 +1616,9 @@ async fn run_owned_patch(
         ) {
             Some(ToolFailure::new(ToolFailureCode::PermissionDenied, "Patch execution was denied by the active permission policy."))
         } else { runtime.failure().cloned() };
+        runtime.release_reconciliation();
+        let admission = admission.map(|admission| Arc::try_unwrap(admission)
+            .unwrap_or_else(|_| unreachable!("native patch attempt retained a completed admission")));
         let mut reconciliation_note = reconciliation.finish(
             &tool_ctx,
             admission,
@@ -1882,6 +1894,7 @@ pub(crate) async fn intercept_apply_patch(
                     )
                     .with_captured_environment(&turn_environment);
                     let req = ApplyPatchRequest {
+                        native_checkpoint: None,
                         cancellation_token,
                         turn_environment,
                         action: apply.action,

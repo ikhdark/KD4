@@ -438,6 +438,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
                     req.turn_environment.environment.as_ref(),
                     Some(req.turn_environment.exec_backend()),
                     &pending_spawns,
+                    (!req.shell_wrapper_is_owned).then_some(ctx.turn.as_ref()),
                 ),
             )
             .await;

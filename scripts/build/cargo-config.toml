@@ -13,7 +13,8 @@
 # these tables outright and silently drops the 8 MiB stack and static CRT. Add
 # flags with CARGO_TARGET_<TRIPLE>_RUSTFLAGS instead; Cargo joins it with them.
 # Native CPU tuning is detected at build time and applies to all Windows profiles.
-# These builds target this machine, not portable distribution or cross-compilation.
+# Ordinary builds target this machine. The package builder appends a portable
+# CPU to the MSVC table without changing these local defaults.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static", "-C", "target-cpu=native"]
 

@@ -715,10 +715,21 @@ async fn handle_request_user_input(
     let call_id = event.call_id;
     let id = event.turn_id;
     let parent_call_id = delegate_parent_interaction_id();
-    let args = RequestUserInputArgs {
+    let mut args = RequestUserInputArgs {
         questions: event.questions,
         auto_resolution_ms: None,
     };
+    // A question emitted by a delegated runtime cannot authorize the parent
+    // plan. Preserve ordinary forwarding and translate its wire IDs back only
+    // for the child; the accepted parent input uses the non-authority IDs.
+    let mut forwarded_scope_ids = Vec::new();
+    for question in &mut args.questions {
+        if question.id.starts_with(crate::plan_store::SCOPE_REDUCTION_QUESTION_PREFIX) {
+            let delegated_id = format!("delegated_{}_{}", parent_call_id, question.id);
+            let original = std::mem::replace(&mut question.id, delegated_id.clone());
+            forwarded_scope_ids.push((delegated_id, original));
+        }
+    }
     let response_fut = async {
         parent_session
             .request_user_input_with_outcome(
@@ -731,7 +742,7 @@ async fn handle_request_user_input(
             .ok()
             .flatten()
     };
-    let response = await_user_input_with_cancel(
+    let mut response = await_user_input_with_cancel(
         response_fut,
         parent_session,
         &parent_ctx.sub_id,
@@ -739,6 +750,11 @@ async fn handle_request_user_input(
         cancel_token,
     )
     .await;
+    for (forwarded, original) in forwarded_scope_ids {
+        if let Some(answer) = response.answers.remove(&forwarded) {
+            response.answers.insert(original, answer);
+        }
+    }
     let answer = codex.submit(Op::UserInputAnswer {
         id,
         call_id: Some(call_id),

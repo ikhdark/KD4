@@ -62,7 +62,11 @@ pub(super) async fn read_ranges(
         && !result.value()["unchanged"].as_bool().unwrap_or(false)
     {
         crate::session::turn_execution::record_complete_obligation_read(
-            invocation, &args.path, uri, environment_id, complete_primary_read,
+            invocation,
+            &args.path,
+            uri,
+            environment_id,
+            complete_primary_read.then(|| result.value()["readback_sha256"].as_str()).flatten(),
         ).await;
     }
     Ok(result)

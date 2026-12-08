@@ -1,3 +1,17 @@
+//! Local `thread/search` discovery and cursor continuation.
+//!
+//! Without a cursor, discovery searches the current collection and can surface
+//! matching rollout or catalog errors. A bounded continuation retains excerpts
+//! and their original sort positions; it rechecks current identity, logical
+//! rollout location, source, and archive visibility only for candidates needed
+//! to fill the requested page. Removals or moves can shorten or empty the page.
+//! Use a fresh search to discover new matches and newly arising off-page errors.
+//!
+//! Legacy positional cursors still work. A window cursor carries a canonical
+//! position for fallback after the window is exhausted, evicted, or lost on
+//! restart. Fallback searches the current collection, so source changes can
+//! affect ordering as with positional pagination.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -253,19 +267,7 @@ async fn search_threads_inner(
         if let Some(snapshot) = scope.as_deref()
             .and_then(|scope| store.search_snapshots.get(id, offset, scope, fallback))
         {
-            if let Some(page) = continue_snapshot(store, &params, id, offset, &snapshot, observation).await? {
-                return Ok(page);
-            }
-            // No surviving rows in the rest of this bounded window. Resume
-            // after it in this request; telemetry must describe this as a fresh
-            // scan, not as a hit that skipped discovery and reconciliation.
-            if let Some(observation) = observation.as_mut() {
-                observation.snapshot_hit = false;
-            }
-            SearchObservation::advance(observation, None);
-            position = snapshot.entries.last().map(|entry| entry.cursor.as_str()).or(position);
-            let position = position.map(str::to_owned);
-            return search_threads_fresh(store, params, position, scope, observation).await;
+            return continue_snapshot(store, &params, id, offset, &snapshot, observation).await;
         }
     }
     let position = position.map(str::to_owned);
@@ -451,6 +453,7 @@ async fn search_threads_fresh(
         return Ok(ThreadSearchPage {
             items: Vec::new(),
             next_cursor: None,
+            stop_refill_at_window_boundary: false,
         });
     }
     let canonical_created_at = params.sort_key == ThreadSortKey::CreatedAt
@@ -547,7 +550,11 @@ async fn search_threads_fresh(
     };
     SearchObservation::advance(observation, None);
 
-    Ok(ThreadSearchPage { items, next_cursor })
+    Ok(ThreadSearchPage {
+        items,
+        next_cursor,
+        stop_refill_at_window_boundary: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -667,7 +674,7 @@ async fn continue_snapshot(
     offset: usize,
     snapshot: &Arc<SearchSnapshot>,
     observation: &mut Option<SearchObservation>,
-) -> ThreadStoreResult<Option<ThreadSearchPage>> {
+) -> ThreadStoreResult<ThreadSearchPage> {
     let mut items = Vec::new();
     let mut names = HashMap::new();
     let mut resolved = HashSet::new();
@@ -722,15 +729,19 @@ async fn continue_snapshot(
     let mut next_cursor = (inspected < snapshot.entries.len()).then(|| {
         encode_snapshot_cursor(id, last_offset, &snapshot.entries[last_offset - 1].cursor)
     });
-    if next_cursor.is_none() && snapshot.has_later {
-        if items.is_empty() {
-            return Ok(None);
-        }
+    let stop_refill_at_window_boundary = next_cursor.is_none() && snapshot.has_later;
+    if stop_refill_at_window_boundary {
+        // Even an empty retained page must stop at the window boundary.
+        // The next request can discover beyond it using the canonical cursor.
         next_cursor = snapshot.entries.last().map(|entry| entry.cursor.clone());
     }
     set_thread_search_result_names(store, &mut items, names, resolved).await?;
     SearchObservation::advance(observation, None);
-    Ok(Some(ThreadSearchPage { items, next_cursor }))
+    Ok(ThreadSearchPage {
+        items,
+        next_cursor,
+        stop_refill_at_window_boundary,
+    })
 }
 
 async fn hydrate_snapshot_entry(

@@ -11,6 +11,9 @@ use std::io;
 use std::time::Duration;
 use tokio::time::Instant;
 
+use crate::auth_body::BoundedAuthBodyError;
+use crate::auth_body::DEVICE_AUTH_BODY_LIMIT;
+use crate::auth_body::bounded_auth_response;
 use crate::default_client::create_raw_auth_client_pool;
 use crate::pkce::PkceCodes;
 use crate::server::ServerOptions;
@@ -140,7 +143,10 @@ async fn request_user_code(
         )));
     }
 
-    let body = resp.text().await.map_err(std::io::Error::other)?;
+    let resp = bounded_auth_response(resp, "device user-code", DEVICE_AUTH_BODY_LIMIT)
+        .await
+        .map_err(io::Error::other)?;
+    let body = resp.text().await.map_err(io::Error::other)?;
     serde_json::from_str(&body).map_err(std::io::Error::other)
     }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "device code request timed out after 30 seconds"))?
 }
@@ -178,19 +184,19 @@ async fn poll_token_attempt(
 
     let status = resp.status();
     if status.is_success() {
-        // Reqwest preserves the serde error as the direct source for a complete but
-        // invalid JSON response. Retry interrupted body reads, not schema failures.
-        return match resp.json().await {
-            Ok(code) => Ok(PollOutcome::Authorized(code)),
-            Err(error)
-                if !std::error::Error::source(&error)
-                    .is_some_and(|source| source.is::<serde_json::Error>())
-                    && !is_permanent_connection_error(&error) =>
-            {
-                Ok(PollOutcome::Transient(None))
+        // Retry interrupted body reads, but not oversized or invalid JSON.
+        let resp = match bounded_auth_response(resp, "device poll", DEVICE_AUTH_BODY_LIMIT).await {
+            Ok(resp) => resp,
+            Err(BoundedAuthBodyError::Read(error)) if !is_permanent_connection_error(&error) => {
+                return Ok(PollOutcome::Transient(None));
             }
-            Err(error) => Err(io::Error::other(error)),
+            Err(error) => return Err(io::Error::other(error)),
         };
+        return resp
+            .json()
+            .await
+            .map(PollOutcome::Authorized)
+            .map_err(io::Error::other);
     }
 
     let retry_after = || RetryAfter::from_headers(resp.headers());

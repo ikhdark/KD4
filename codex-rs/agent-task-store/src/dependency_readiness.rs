@@ -144,7 +144,7 @@ impl LocalAgentTaskStore {
         }
         let (receipt, receipt_body) = load_receipt_tx(transaction, &attempt)
             .await?
-            .filter(|(receipt, _)| receipt.status.is_success())
+            .filter(|(receipt, _)| receipt.completes_current_contract(&assignment, &attempt))
             .ok_or_else(|| {
                 StoreError::InvalidAssignment(
                     "plan worker proof requires a successful sealed receipt".into(),
@@ -160,8 +160,8 @@ impl LocalAgentTaskStore {
         let invalid = |detail: &str| {
             StoreError::CriterionResultsInvalid(format!("{}: {detail}", target.criterion_id))
         };
-        let mut criteria = effective_criteria(&assignment, attempt.amendment.as_ref())
-            .iter()
+        let effective = effective_criteria(&assignment, attempt.amendment.as_ref());
+        let mut criteria = effective.iter()
             .filter(|criterion| criterion.id == target.criterion_id);
         let criterion = criteria
             .next()
@@ -343,7 +343,9 @@ impl AcceptanceSubscription {
                     )));
                 }
             }
-            let receipt = load_receipt_tx(&mut transaction, &attempt).await?.map(|(receipt, _)| receipt);
+            let receipt = load_receipt_tx(&mut transaction, &attempt).await?
+                .map(|(receipt, _)| receipt)
+                .filter(|receipt| receipt.supports_current_contract(&assignment, &attempt));
             let (assessed, observes_live_source) = source_inspection::assess_selected_tx(
                 &mut transaction, &assignment, &attempt,
                 receipt.as_ref().map_or(&[], |receipt| receipt.criterion_results.as_slice()),

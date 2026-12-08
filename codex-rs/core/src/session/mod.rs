@@ -1577,57 +1577,28 @@ struct DelegationDispatch {
     examined_attempt: Option<codex_agent_task_store::AttemptId>,
 }
 
-/// How a terminal assignment closes the coverage row opened for it.
-enum DelegationSettlement {
-    /// The worker's own receipt reconciles the delegated work.
-    Completed(String),
-    /// The parent withdrew the delegation before it had any effect.
-    Withdrawn(String),
-}
-
-/// Evidence for closing a coverage row: the store sealed a completed typed
-/// receipt for the current attempt with every criterion passed, or the parent
-/// abandoned an attempt that had patched nothing. Anything else stays open.
-fn delegation_settlement(
-    task: &codex_agent_task_store::AgentTask,
-    patched_nothing: bool,
-) -> Option<DelegationSettlement> {
-    use codex_agent_task_store::AgentStatusClaim;
+/// Only a completed, accepted receipt can reconcile a launched delegation.
+/// Abandonment releases the attempt, not the parent's original work.
+fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<String> {
     use codex_agent_task_store::AssignmentAdmissionOrigin;
-    use codex_agent_task_store::AttemptState;
-    use codex_agent_task_store::CriterionStatus;
-    if task.current_attempt.state == AttemptState::Abandoned {
-        return patched_nothing.then(|| {
-            DelegationSettlement::Withdrawn(format!(
-                "The parent abandoned assignment {} attempt {} before it changed any file; its scope stays with the parent's own requirements.",
-                task.assignment.assignment_id, task.current_attempt.attempt_id,
-            ))
-        });
-    }
+    use codex_agent_task_store::GateStatus;
+
     let receipt = task.receipt.as_ref()?;
     let complete = task.assignment.admission_origin == AssignmentAdmissionOrigin::Typed
-        && task.current_attempt.state == AttemptState::Completed
-        && receipt.attempt_id == task.current_attempt.attempt_id
-        && receipt.status == AgentStatusClaim::Completed
-        && receipt.blockers.is_empty()
-        && !receipt.criterion_results.is_empty()
-        && receipt.criterion_results.len() >= task.assignment.acceptance_criteria.len()
-        && receipt
-            .criterion_results
-            .iter()
-            .all(|result| result.status == CriterionStatus::Passed);
+        && task.current_contract_is_completed()
+        && task.gates.iter().all(|gate| matches!(gate.status, GateStatus::Passed | GateStatus::Waived));
     if !complete {
         return None;
     }
     let summary = receipt.summary.trim();
     let end = summary.char_indices().nth(600).map_or(summary.len(), |(offset, _)| offset);
-    Some(DelegationSettlement::Completed(format!(
+    Some(format!(
         "Worker assignment {} attempt {} sealed a completed receipt with all {} criteria passed. {}",
         receipt.assignment_id,
         receipt.attempt_id,
         receipt.criterion_results.len(),
         &summary[..end],
-    )))
+    ))
 }
 
 async fn thread_title_from_thread_store(
@@ -3578,6 +3549,14 @@ impl Session {
         turn_context: &TurnContext,
         event: &EventMsg,
     ) -> Option<(AgentStatus, bool)> {
+        // Replacement is authoritative for this turn, not for the typed
+        // assignment. A diagnostic from the replaced turn must not turn this
+        // event into a failed handoff for its still-active assignment.
+        if matches!(event, EventMsg::TurnAborted(aborted)
+            if aborted.reason == codex_protocol::protocol::TurnAbortReason::Replaced)
+        {
+            return agent_status_from_event(event).map(|status| (status, false));
+        }
         match turn_context.terminal_error.lock().await.as_ref() {
             Some(error) => Some((AgentStatus::Errored(error.message.clone()), true)),
             None => agent_status_from_event(event).map(|status| (status, false)),
@@ -5001,9 +4980,16 @@ impl Session {
         } = pending;
         // Apply the same interruption rule before native decisions and tool delivery.
         match response.disposition.as_ref() {
-            Some(
-                RequestUserInputDisposition::Interrupted | RequestUserInputDisposition::TransportError,
-            ) => {
+            Some(RequestUserInputDisposition::TransportError) => {
+                // Delivery failed for this request. No user decision or
+                // user-authorized turn interruption occurred.
+                response.interrupted = true;
+                response.answers.clear();
+                let _in_flight = in_flight;
+                let _ = tx_response.send(Ok(UserInputOutcome::Response(response)));
+                return;
+            }
+            Some(RequestUserInputDisposition::Interrupted) => {
                 response.interrupted = true;
             }
             Some(RequestUserInputDisposition::Answered) if response.interrupted => {
@@ -8044,51 +8030,59 @@ impl Session {
             if !task.current_attempt.state.is_terminal() {
                 continue;
             }
-            let patched_nothing = coordinator
-                .attempt_written_paths(task.current_attempt.attempt_id)
-                .is_some_and(|paths| paths.is_empty());
-            let Some(settlement) = delegation_settlement(&task, patched_nothing) else {
-                let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = open.iter_mut().find(|entry| entry.coverage_id == dispatch.coverage_id) {
-                    entry.examined_attempt = Some(task.current_attempt.attempt_id);
+            if delegation_settlement(&task).is_none() {
+                // A verdict can settle a soft gate on this same attempt.
+                // An abandoned or failed attempt never earns that retry.
+                let may_settle = task.current_attempt.state == codex_agent_task_store::AttemptState::Completed
+                    && task.gates.iter().any(|gate| gate.status == codex_agent_task_store::GateStatus::Pending);
+                if !may_settle {
+                    let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = open.iter_mut().find(|entry| entry.coverage_id == dispatch.coverage_id) {
+                        entry.examined_attempt = Some(task.current_attempt.attempt_id);
+                    }
                 }
                 continue;
-            };
+            }
             let session = Arc::clone(self);
             let staged_dispatch = dispatch.clone();
+            let expected_attempt = task.current_attempt.attempt_id;
             let settled = self.terminal_tasks.spawn(async move {
                 let store = &session.services.plan_store;
                 let _publication = store.publication_guard().await;
                 let (_history, _inputs) = session
                     .plan_scope_inputs_for_turn(Some(&staged_dispatch.turn_id))
                     .await?;
-                let (_id, staged) = match &settlement {
-                    DelegationSettlement::Completed(evidence) => store
-                        .stage_delegation_coverage(
-                            &staged_dispatch.turn_id,
-                            &staged_dispatch.call_id,
-                            Default::default(),
-                            Some(evidence),
-                        )
-                        .await?,
-                    DelegationSettlement::Withdrawn(evidence) => store
-                        .stage_unlaunched_delegation(
-                            &staged_dispatch.turn_id,
-                            &staged_dispatch.call_id,
-                            evidence,
-                        )
-                        .await?,
+                // Re-observe the exact accepted attempt after publication and
+                // history waits. A superseding correction or stale source
+                // must not settle the original parent's durable row.
+                let observed = session.services.agent_control.task_coordinator()
+                    .get_agent_task(staged_dispatch.assignment_id, Some(0))
+                    .await.map_err(std::io::Error::other)?;
+                if observed.current_attempt.attempt_id != expected_attempt {
+                    return Ok(false);
+                }
+                let Some(evidence) = delegation_settlement(&observed) else {
+                    return Ok(false);
                 };
+                let (_id, staged) = store
+                    .stage_delegation_coverage(
+                        &staged_dispatch.turn_id,
+                        &staged_dispatch.call_id,
+                        Default::default(),
+                        Some(&evidence),
+                    )
+                    .await?;
                 if let Some(staged) = staged {
                     session.persist_rollout_items_then_sync(&[
                         RolloutItem::ResponseItem(staged.snapshot_item()),
                     ]).await?;
                     staged.commit_published();
                 }
-                Ok::<_, std::io::Error>(())
+                Ok::<_, std::io::Error>(true)
             }).await.map_err(std::io::Error::other).and_then(|result| result);
             match settled {
-                Ok(()) => dispatches
+                Ok(false) => {}
+                Ok(true) => dispatches
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8110,20 +8104,12 @@ impl Session {
             return;
         };
         let sender = self.thread_id.to_string();
-        let ready = match store.pending_followup_settlements(&root, &sender).await {
-            Ok(ready) => ready,
-            Err(error) => {
-                warn!(%error, "follow-up coverage left open: exact settlement evidence is unavailable");
-                return;
-            }
-        };
-        if ready.is_empty() {
-            return;
-        }
         let session = Arc::clone(self);
         let result = self.terminal_tasks.spawn(async move {
             let plan = &session.services.plan_store;
             let _publication = plan.publication_guard().await;
+            let ready = store.pending_followup_settlements(&root, &sender)
+                .await.map_err(std::io::Error::other)?;
             for settlement in ready {
                 if let Some(evidence) = settlement.evidence {
                     // Restore the sender's plan as of the original delegated turn.
@@ -8147,37 +8133,6 @@ impl Session {
         }).await.map_err(std::io::Error::other).and_then(|result| result);
         if let Err(error) = result {
             warn!(%error, "durable follow-up coverage settlement failed");
-        }
-    }
-
-    /// Closes the input pins of a plan only the host ever wrote, at the
-    /// boundary where the model has answered with those inputs in context.
-    /// `answered_epoch` is the user-intent epoch that answer was sampled
-    /// under; input incorporated since then has not been answered, so its pin
-    /// stays open. Checked again under the history gate that orders steering.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Order the plan publication with steering"
-    )]
-    pub(crate) async fn settle_answered_host_pins(self: &Arc<Self>, answered_epoch: u64) {
-        let session = Arc::clone(self);
-        let settled = self.terminal_tasks.spawn(async move {
-            let store = &session.services.plan_store;
-            let _publication = store.publication_guard().await;
-            let (_history, _inputs) = session.plan_scope_inputs().await?;
-            if !session.input_queue.is_current_user_intent(answered_epoch) {
-                return Ok(());
-            }
-            if let Some(staged) = store.stage_answered_host_pins().await {
-                session.persist_rollout_items_then_sync(&[
-                    RolloutItem::ResponseItem(staged.snapshot_item()),
-                ]).await?;
-                staged.commit_published();
-            }
-            Ok::<_, std::io::Error>(())
-        }).await.map_err(std::io::Error::other).and_then(|result| result);
-        if let Err(error) = settled {
-            warn!(%error, "host-opened input pins could not be settled");
         }
     }
 

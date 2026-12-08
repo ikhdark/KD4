@@ -1394,7 +1394,11 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 && let Some(uri) = output.value()["canonical_uri"].as_str()
             {
                 crate::session::turn_execution::record_complete_obligation_read(
-                    &invocation, &args.path, uri, &environment_id, complete_obligation_read,
+                    &invocation,
+                    &args.path,
+                    uri,
+                    &environment_id,
+                    complete_obligation_read.then(|| output.value()["source_sha256"].as_str()).flatten(),
                 ).await;
             }
             Ok(boxed_tool_output(output))

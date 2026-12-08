@@ -103,14 +103,18 @@ impl SessionTask for RegularTask {
                             guard = plan_store.publication_guard() => guard,
                         };
                         if let Some(mut plan) = plan_store.execution_snapshot().await
-                            && !plan.validation_receipts.is_empty()
+                            && ctx.config.features.enabled(codex_features::Feature::Kd4Runtime)
+                            && ctx.collaboration_mode.mode != codex_protocol::config_types::ModeKind::Plan
+                            && ctx.extension_data.get::<crate::agent::task_coordinator::AuthoredReceiptSealed>().is_none()
                         {
-                            tokio::select! {
-                                biased;
-                                _ = cancellation_token.cancelled() => return Err(codex_protocol::error::CodexErr::TurnAborted),
-                                () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
+                            if !plan.validation_receipts.is_empty() {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancellation_token.cancelled() => return Err(codex_protocol::error::CodexErr::TurnAborted),
+                                    () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
+                                }
                             }
-                            if !plan.stale_validation_ids.is_empty() {
+                            if !plan.obligations.unresolved.is_empty() {
                                 drop(publication);
                                 turn_result.accepted_final_message = None;
                                 turn_result.surfaced_result = None;
@@ -118,21 +122,32 @@ impl SessionTask for RegularTask {
                                 turn_result.reconciled_final_epoch = None;
                                 ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
                                 let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
-                                for id in &plan.stale_validation_ids {
-                                    let gap = format!("Declared plan requirement {id} is unresolved: retained native validation no longer matches the current inputs.");
+                                for id in &plan.obligations.unresolved {
+                                    let reason = if plan.stale_validation_ids.contains(id) {
+                                        "retained native validation no longer matches the current inputs"
+                                    } else {
+                                        "the owning plan still records this requirement as open"
+                                    };
+                                    let gap = format!("Declared plan requirement {id} is unresolved: {reason}.");
                                     if !assessment.verification_gaps.contains(&gap) {
                                         assessment.verification_gaps.push(gap);
                                     }
                                 }
-                                if let Some(disposition) = assessment.task_disposition.as_mut() {
-                                    disposition.plan_revision = Some(plan.revision.clone());
-                                    disposition.request_state = "incomplete".into();
-                                    disposition.terminal_action = "stopped_with_unresolved_obligations".into();
-                                    disposition.unmet_obligations = plan.obligations.unresolved.clone();
-                                }
+                                let disposition = assessment.task_disposition.get_or_insert_with(||
+                                    codex_protocol::protocol::TurnTaskDisposition {
+                                        schema_version: 1, plan_revision: None, input_revision: None,
+                                        mutation_revision: 0, request_state: String::new(),
+                                        artifact_state: "semantic_acceptance_unverified".into(),
+                                        terminal_action: String::new(), unmet_obligations: Vec::new(),
+                                        evidence_refs: Vec::new(), authority: "live plan publication guard".into(),
+                                    });
+                                disposition.plan_revision = Some(plan.revision.clone());
+                                disposition.request_state = "incomplete".into();
+                                disposition.terminal_action = "stopped_with_unresolved_obligations".into();
+                                disposition.unmet_obligations = plan.obligations.unresolved.clone();
                                 crate::session::turn::emit_status_affecting_turn_error(
                                     &sess, &ctx,
-                                    "Work stopped incomplete: retained native validation changed before final publication.",
+                                    "Work remains incomplete: the live plan has unresolved requirements at final publication.",
                                 ).await;
                                 return Ok(turn_result);
                             }

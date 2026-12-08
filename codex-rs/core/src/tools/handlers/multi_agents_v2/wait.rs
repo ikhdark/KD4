@@ -2338,6 +2338,7 @@ fn authoritative_wait_signal(
         "owner": snapshot.owner,
         "state_revision": snapshot.state_revision,
         "receipt_identity": receipt_identity,
+        "assignment_ids": states.iter().map(|state| &state.assignment_id).collect::<Vec<_>>(),
     });
     if disposition == "terminal"
         && let Some(message) = surfaceable_message.filter(|message| !message.trim().is_empty())

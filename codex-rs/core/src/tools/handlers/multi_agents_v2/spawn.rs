@@ -1654,7 +1654,7 @@ fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String
         "declared_changes": [{"path": "<repository-relative path>", "summary": "<change>"}],
     });
     format!(
-        "\n\nComplete submit_agent_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; an amendment replaces the criterion IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; omit evidence_ref and validation_call_ids):\n{arguments}"
+        "\n\nComplete submit_agent_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; omit evidence_ref and validation_call_ids):\n{arguments}"
     )
 }
 

@@ -7,8 +7,8 @@ const REQUIRED_EVENT_QUEUE_CAPACITY: usize = 1024;
 pub const EVENT_QUEUE_CAPACITY: usize = REQUIRED_EVENT_QUEUE_CAPACITY + 1;
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
 
-// Serialize the empty-check and optional offer across all MCP senders. Required
-// senders never take this lock; contended optional offers can simply be dropped.
+// Serialize advisory admission checks across MCP senders. Required senders
+// never take this lock; contended tool progress offers can simply be dropped.
 static OPTIONAL_EVENT_ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Count serialized payload without allocating another representation.
@@ -63,6 +63,33 @@ pub(crate) fn offer_optional_event(sender: &Sender<Event>, event: Event) {
     if sender.is_empty() {
         let _ = sender.try_send(event);
     }
+}
+
+/// Explicit refresh notifications are correlated with a request and retain
+/// required delivery. Background startup status is advisory; it must neither
+/// wait for queue space nor end the thread's event stream.
+pub(crate) async fn send_startup_event(sender: &Sender<Event>, event: Event, explicit_refresh: bool) {
+    if explicit_refresh {
+        let _ = send_event(sender, event).await;
+        return;
+    }
+
+    if !event_fits_budget(&event) {
+        return;
+    }
+
+    // Leave headroom in the thread queue for required events. This lock is
+    // never held across an await or event serialization.
+    let _admission = OPTIONAL_EVENT_ADMISSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if sender
+        .capacity()
+        .is_some_and(|capacity| capacity > 1 && sender.len() >= capacity - 1)
+    {
+        return;
+    }
+    let _ = sender.try_send(event);
 }
 
 #[derive(Debug, thiserror::Error)]

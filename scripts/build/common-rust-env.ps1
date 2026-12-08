@@ -173,6 +173,24 @@ function Ensure-CodexRustSccacheServer {
     Set-CodexRustDirectCompilerEnvironment
 }
 
+function Get-CodexRustCargoPath {
+    # Use the installed dispatcher, not cargo-real.exe: the dispatcher applies
+    # Rustup's toolchain selection even when the caller has an older PATH.
+    $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else {
+        [Environment]::GetFolderPath("ProgramFiles")
+    }
+    if ($programFiles) {
+        $dispatcher = Join-Path $programFiles "KD4 Cargo\cargo.exe"
+        if (Test-Path -LiteralPath $dispatcher -PathType Leaf) {
+            return $dispatcher
+        }
+    }
+
+    $application = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $application) { return $application.Path }
+}
+
 function Get-CodexRustLldLinkPath {
     $lldLink = Get-Command lld-link -ErrorAction SilentlyContinue
     if ($null -ne $lldLink) {

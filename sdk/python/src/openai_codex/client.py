@@ -91,6 +91,10 @@ def _is_control_request(method: str, params: JsonObject | None) -> bool:
     )
 
 _LOGGER = logging.getLogger(__name__)
+# Mirrors MAX_DEVICE_CODE_LIFETIME in codex-login. The native token exchange
+# can take another 30 seconds; allow 30 more for publication and delivery.
+_DEVICE_CODE_COMPLETION_TIMEOUT_S = 15 * 60 + 30 + 30
+
 # Display-only mirrors/progress. Never relax item, delta, usage, account,
 # lifecycle, terminal or error validation: those carry authoritative evidence.
 _RECOVERABLE_NOTIFICATION_METHODS = frozenset({
@@ -956,8 +960,18 @@ class CodexClient:
                     response_root,
                     ChatgptLoginAccountResponse | ChatgptDeviceCodeLoginAccountResponse,
                 ):
+                    deadline = operation.deadline
+                    wait_timeout_s = None
+                    if isinstance(response_root, ChatgptDeviceCodeLoginAccountResponse):
+                        # The issuer's code lifetime is separate from the start RPC,
+                        # and the response does not carry the issuer's exact expiry.
+                        wait_timeout_s = _DEVICE_CODE_COMPLETION_TIMEOUT_S
+                        deadline = time.monotonic() + wait_timeout_s
                     router.register_login(
-                        response_root.login_id, deadline=operation.deadline, reservation=reservation,
+                        response_root.login_id,
+                        deadline=deadline,
+                        reservation=reservation,
+                        wait_timeout_s=wait_timeout_s,
                     )
                 return response
             finally:
@@ -1448,18 +1462,18 @@ class CodexClient:
         """Block on the routed turn stream until the matching completion arrives."""
         operation = getattr(self._operation_local, "current", None)
         router = operation.router if operation is not None else self._router
-        router.register_turn(turn_id)
-        try:
-            while True:
-                notification = router.next_turn_notification(turn_id)
-                if (
-                    notification.method == "turn/completed"
-                    and isinstance(notification.payload, TurnCompletedNotification)
-                    and notification.payload.turn.id == turn_id
-                ):
-                    return notification.payload
-        finally:
-            router.unregister_turn(turn_id)
+        with router.consume_turn(turn_id) as notifications:
+            try:
+                while True:
+                    notification = notifications.get()
+                    if (
+                        notification.method == "turn/completed"
+                        and isinstance(notification.payload, TurnCompletedNotification)
+                        and notification.payload.turn.id == turn_id
+                    ):
+                        return notification.payload
+            finally:
+                router.unregister_turn(turn_id)
 
     def wait_for_login_completed(
         self,
@@ -1491,32 +1505,33 @@ class CodexClient:
         """Yield text deltas; failed turns raise, interrupted turns end normally."""
         started, origin = self._turn_start_owned(thread_id, text, params=params)
         turn_id = started.turn.id
-        completed = False
-        try:
-            while True:
-                notification = origin.router.next_turn_notification(turn_id)
-                if (
-                    notification.method == "item/agentMessage/delta"
-                    and isinstance(notification.payload, AgentMessageDeltaNotification)
-                    and notification.payload.turn_id == turn_id
-                ):
-                    yield notification.payload
-                    continue
-                if (
-                    notification.method == "turn/completed"
-                    and isinstance(notification.payload, TurnCompletedNotification)
-                    and notification.payload.turn.id == turn_id
-                ):
-                    completed = True
-                    _raise_for_failed_turn(notification.payload.turn)
-                    break
-        finally:
+        with origin.router.consume_turn(turn_id, register=False) as notifications:
+            completed = False
             try:
-                if cancel_on_close and not completed:
-                    with self._operation(rpc_control=True, expected_epoch=origin.epoch):
-                        self.turn_interrupt(thread_id, turn_id)
+                while True:
+                    notification = notifications.get()
+                    if (
+                        notification.method == "item/agentMessage/delta"
+                        and isinstance(notification.payload, AgentMessageDeltaNotification)
+                        and notification.payload.turn_id == turn_id
+                    ):
+                        yield notification.payload
+                        continue
+                    if (
+                        notification.method == "turn/completed"
+                        and isinstance(notification.payload, TurnCompletedNotification)
+                        and notification.payload.turn.id == turn_id
+                    ):
+                        completed = True
+                        _raise_for_failed_turn(notification.payload.turn)
+                        break
             finally:
-                origin.router.unregister_turn(turn_id)
+                try:
+                    if cancel_on_close and not completed:
+                        with self._operation(rpc_control=True, expected_epoch=origin.epoch):
+                            self.turn_interrupt(thread_id, turn_id)
+                finally:
+                    origin.router.unregister_turn(turn_id)
 
     def _coerce_notification(self, method: str, params: object) -> Notification:
         params_dict = params if isinstance(params, dict) else {}
@@ -1526,6 +1541,13 @@ class CodexClient:
             return Notification(method=method, payload=UnknownNotification(params=params_dict))
 
         try:
+            # This authoritative outcome is a JSON Boolean, not a coercible
+            # Python value. Keep public model construction and other wire fields unchanged.
+            if (
+                model is AccountLoginCompletedNotification
+                and type(params_dict.get("success")) is not bool
+            ):
+                raise ValueError("login completion success must be a JSON Boolean")
             payload = model.model_validate(params_dict)
         except Exception as exc:  # noqa: BLE001
             if method in _RECOVERABLE_NOTIFICATION_METHODS and isinstance(params, dict):

@@ -2,6 +2,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
@@ -758,13 +759,40 @@ pub struct EffectiveTaskContract {
 }
 
 impl Assignment {
+    /// Original typed obligations retain their identity and policy; corrections
+    /// can append new criteria. The original assignment is never rewritten.
     pub fn effective_criteria<'a>(
         &'a self,
         amendment: Option<&'a AttemptAmendment>,
-    ) -> &'a [AcceptanceCriterion] {
-        amendment
-            .and_then(|value| value.acceptance_criteria.as_deref())
-            .unwrap_or(&self.acceptance_criteria)
+    ) -> Cow<'a, [AcceptanceCriterion]> {
+        let Some(correction) = amendment.and_then(|value| value.acceptance_criteria.as_deref())
+        else {
+            return Cow::Borrowed(&self.acceptance_criteria);
+        };
+        if self.admission_origin != AssignmentAdmissionOrigin::Typed
+            || correction.starts_with(&self.acceptance_criteria)
+        {
+            return Cow::Borrowed(correction);
+        }
+
+        // Old amendment rows used replacement semantics. Restore the original
+        // order and policy even when reading an unmodified historical row.
+        let mut criteria = self.acceptance_criteria.clone();
+        criteria.extend(correction.iter().filter(|candidate| {
+            !self.acceptance_criteria.iter().any(|original| original.id == candidate.id)
+        }).cloned());
+        Cow::Owned(criteria)
+    }
+
+    fn effective_task_text(&self, original: &str, correction: Option<&str>) -> String {
+        match correction {
+            None => original.to_owned(),
+            Some(value) if self.admission_origin != AssignmentAdmissionOrigin::Typed => value.to_owned(),
+            Some(value) if value == original => original.to_owned(),
+            Some(value) => format!(
+                "{original}\n\nCorrection (additional; original requirements still apply):\n{value}"
+            ),
+        }
     }
 
     pub fn effective_contract(
@@ -772,15 +800,13 @@ impl Assignment {
         amendment: Option<&AttemptAmendment>,
     ) -> EffectiveTaskContract {
         EffectiveTaskContract {
-            objective: amendment
-                .and_then(|value| value.objective.as_ref())
-                .unwrap_or(&self.objective)
-                .clone(),
-            acceptance_criteria: self.effective_criteria(amendment).to_vec(),
-            stop_condition: amendment
-                .and_then(|value| value.stop_condition.as_ref())
-                .unwrap_or(&self.stop_condition)
-                .clone(),
+            objective: self.effective_task_text(
+                &self.objective, amendment.and_then(|value| value.objective.as_deref()),
+            ),
+            acceptance_criteria: self.effective_criteria(amendment).into_owned(),
+            stop_condition: self.effective_task_text(
+                &self.stop_condition, amendment.and_then(|value| value.stop_condition.as_deref()),
+            ),
         }
     }
 }
@@ -816,14 +842,41 @@ impl AttemptAmendment {
         Ok(())
     }
 
-    pub(crate) fn validate_for_assignment(&self, assignment: &Assignment) -> StoreResult<()> {
+    pub(crate) fn preserve_assignment_contract(&mut self, assignment: &Assignment) -> StoreResult<()> {
         self.validate()?;
+        if assignment.admission_origin == AssignmentAdmissionOrigin::Typed
+            && let Some(criteria) = self.acceptance_criteria.as_ref()
+        {
+            for candidate in criteria {
+                if let Some(original) = assignment.acceptance_criteria.iter()
+                    .find(|original| original.id == candidate.id)
+                    && original != candidate
+                {
+                    return Err(StoreError::InvalidAssignment(format!(
+                        "correction cannot change original criterion {} or its evidence policy; use a new criterion id for an addition",
+                        candidate.id
+                    )));
+                }
+            }
+            self.acceptance_criteria = Some(assignment.effective_criteria(Some(self)).into_owned());
+        }
         crate::require_write_contract(assignment, Some(self))?;
         // Include inherited policies from assignments admitted by older runtimes.
-        for criterion in assignment.effective_criteria(Some(self)) {
+        for criterion in assignment.effective_criteria(Some(self)).iter() {
             criterion.validate_evidence_binding(&assignment.required_evidence)?;
         }
         Ok(())
+    }
+
+    fn previously_preserved_contract(&self, assignment: &Assignment) -> bool {
+        // A legacy implementation treated any of these fields as replacement.
+        // For a pre-fix seal, determine whether the original fields actually
+        // remained in force when the worker made its claim.
+        self.objective.as_ref().is_none_or(|value| value == &assignment.objective)
+            && self.stop_condition.as_ref().is_none_or(|value| value == &assignment.stop_condition)
+            && self.acceptance_criteria.as_ref().is_none_or(|criteria| {
+                assignment.acceptance_criteria.iter().all(|original| criteria.contains(original))
+            })
     }
 }
 
@@ -1190,6 +1243,10 @@ pub struct AgentReceipt {
     pub assignment_id: AssignmentId,
     pub attempt_id: AttemptId,
     pub status: AgentStatusClaim,
+    /// Host admission provenance for a seal made under additive typed semantics.
+    /// Old immutable receipts omit it; they are checked against their original contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_amendment_contract: Option<bool>,
     pub summary: String,
     pub criterion_results: Vec<CriterionResult>,
     pub declared_changes: Vec<DeclaredChange>,
@@ -1211,6 +1268,43 @@ pub struct AgentReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_source_manifest: Option<crate::SourceManifest>,
     pub sealed_at: DateTime<Utc>,
+}
+
+impl AgentReceipt {
+    /// The caller supplies its current attempt, not an exact historical lookup.
+    pub fn supports_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
+        self.assignment_id == assignment.assignment_id
+            && current.assignment_id == self.assignment_id
+            && current.attempt_id == self.attempt_id
+            && current.sealed_at == Some(self.sealed_at)
+            && !matches!(current.state, AttemptState::Abandoned | AttemptState::Violated)
+            && !matches!(self.status, AgentStatusClaim::Abandoned | AgentStatusClaim::Violated)
+            && (assignment.admission_origin != AssignmentAdmissionOrigin::Typed
+                || self.preserved_amendment_contract == Some(true)
+                || current.amendment.as_ref().is_none_or(|amendment| {
+                    amendment.previously_preserved_contract(assignment)
+                }))
+    }
+
+    /// Check the immutable claim against the whole current typed contract.
+    /// Consumers that require live-evidence applicability must verify that separately.
+    pub fn completes_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
+        if current.state != AttemptState::Completed
+            || self.status != AgentStatusClaim::Completed
+            || !self.blockers.is_empty()
+            || !self.supports_current_contract(assignment, current)
+        {
+            return false;
+        }
+        let criteria = assignment.effective_criteria(current.amendment.as_ref());
+        !criteria.is_empty()
+            && self.criterion_results.len() == criteria.len()
+            && criteria.iter().all(|criterion| {
+                self.criterion_results.iter().any(|result| {
+                    result.criterion_id == criterion.id && result.status == CriterionStatus::Passed
+                })
+            })
+    }
 }
 
 /// Bounded result of evaluating the generic productivity deadline against owned operations.
@@ -1475,16 +1569,42 @@ impl AgentTask {
     /// Explicit source policies use the host's acquisition applicability at
     /// this read. Other criteria retain their existing reported-result meaning.
     pub fn criterion_is_satisfied(&self, id: &str) -> bool {
-        if self.assignment.effective_criteria(self.current_attempt.amendment.as_ref()).iter()
-            .find(|criterion| criterion.id == id)
-            .and_then(|criterion| criterion.evidence_policy.as_ref())
-            .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly)
-        {
-            return self.criterion_assessments.iter()
-                .any(|assessment| assessment.criterion_id == id && assessment.satisfied);
+        let Some(receipt) = self.receipt.as_ref().filter(|receipt| {
+            receipt.supports_current_contract(&self.assignment, &self.current_attempt)
+        }) else {
+            return false;
+        };
+        let criteria = self.assignment.effective_criteria(self.current_attempt.amendment.as_ref());
+        let Some(criterion) = criteria.iter().find(|criterion| criterion.id == id) else {
+            return false;
+        };
+        if Self::criterion_requires_owner_evidence(criterion) {
+            return self.criterion_has_applicable_evidence(id);
         }
-        self.receipt.as_ref().is_some_and(|receipt| receipt.criterion_results.iter()
-            .any(|result| result.criterion_id == id && result.status == CriterionStatus::Passed))
+        receipt.criterion_results.iter()
+            .any(|result| result.criterion_id == id && result.status == CriterionStatus::Passed)
+    }
+
+    fn criterion_requires_owner_evidence(criterion: &AcceptanceCriterion) -> bool {
+        criterion.evidence_policy.as_ref()
+            .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly)
+    }
+
+    fn criterion_has_applicable_evidence(&self, id: &str) -> bool {
+        self.criterion_assessments.iter()
+            .any(|assessment| assessment.criterion_id == id && assessment.satisfied)
+    }
+
+    /// Covers the current receipt, live criterion assessments and prerequisite
+    /// authority. Consumers still apply their own review/verification gates.
+    pub fn current_contract_is_completed(&self) -> bool {
+        self.dependency_blockers.is_empty()
+            && self.receipt.as_ref().is_some_and(|receipt| {
+                receipt.completes_current_contract(&self.assignment, &self.current_attempt)
+                    && self.assignment.effective_criteria(self.current_attempt.amendment.as_ref())
+                        .iter().all(|criterion| !Self::criterion_requires_owner_evidence(criterion)
+                            || self.criterion_has_applicable_evidence(&criterion.id))
+            })
     }
 }
 

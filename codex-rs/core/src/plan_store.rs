@@ -9,6 +9,7 @@ pub(crate) use codex_conversation::plan_store::{
     PlanToolArgs,
     PlanToolResponse,
     PlanUpdateEffect,
+    SCOPE_REDUCTION_QUESTION_PREFIX,
     checklist_completion_authority,
     plan_response_from_tool_output,
     plan_revision_with_lineage,

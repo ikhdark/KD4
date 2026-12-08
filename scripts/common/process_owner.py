@@ -622,12 +622,32 @@ def main(argv=None):
         try:
             runner = run_owned
             resource_options = {}
-            if args.cargo_resources:
-                # Admission waits in arrival order; a busy pool is never a refusal.
+            program = Path(command[0]).stem.casefold()
+            direct_cargo = False
+            if not args.cargo_resources and os.name == "nt" and program == "cargo":
+                from scripts.build.cargo_resources import (
+                    _DIRECT_CARGO_BUILDS,
+                    _DIRECT_CARGO_SHORTHANDS,
+                    _direct_cargo_subcommand_index,
+                )
+
+                index = _direct_cargo_subcommand_index(command)
+                if index is not None:
+                    name = command[index]
+                    direct_cargo = _DIRECT_CARGO_SHORTHANDS.get(name, name) in _DIRECT_CARGO_BUILDS
+            if args.cargo_resources or direct_cargo:
+                # Direct build recipes always enter admission. Existing opt-in
+                # callers also use this path for opaque wrappers and keep their
+                # explicit cold/warm classification.
                 from scripts.build.cargo_resources import run_build
+
                 runner = run_build
-                resource_options = {"cold": args.cargo_cold, "lane_wait_ms": args.lane_wait_ms}
-            elif Path(command[0]).stem.casefold() in {"cargo", "rustup", "rustc", "rustdoc"}:
+                resource_options = {
+                    "cold": args.cargo_cold or direct_cargo,
+                    "lane_wait_ms": args.lane_wait_ms,
+                    "direct_cargo": direct_cargo,
+                }
+            elif program in {"cargo", "rustup", "rustc", "rustdoc"}:
                 from scripts.build.rust_build_status import _cargo_subcommand_index
 
                 resource_options["creationflags"] = compiler_creation_flags(

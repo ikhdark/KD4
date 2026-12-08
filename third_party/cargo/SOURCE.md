@@ -10,6 +10,9 @@ material and is **not** a build input. Do not use it to build Cargo.
 - The build prints the source directory, verified archive digest, executable identity, and executable SHA-256. Build artifacts, cache, and staging are under `.scratch/`. The build itself does not edit PATH or Rustup.
 
 The machine installation uses `C:\Program Files\KD4 Cargo` on Windows.
+The KD4 local publisher uses the installed `cargo.exe` dispatcher by absolute
+path, even if the caller's PATH still resolves to stock Cargo. If the dispatcher
+is not installed, the publisher uses the first Cargo application on PATH.
 The dispatcher uses the caller's Rustup for toolchain selection and starts the
 adjacent source-built `cargo-real.exe`. For recovery, invoke the original
 Rustup `cargo.exe` proxy by absolute path, or remove the KD4 Cargo directory

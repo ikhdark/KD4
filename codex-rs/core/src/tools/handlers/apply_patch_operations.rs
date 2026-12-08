@@ -60,7 +60,54 @@ pub(super) struct Operation {
     reservation_bytes: usize,
     journal_key: String,
     payload_path: PathBuf,
+    checkpoint_path: PathBuf,
+    checkpoint_seal_key: String,
 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct NativeCheckpoint {
+    path: PathBuf,
+    seal_key: String,
+    operation_id: String,
+}
+
+impl NativeCheckpoint {
+    pub(crate) async fn publish(
+        &self,
+        output: &str,
+        applied: bool,
+        delta: &codex_apply_patch::AppliedPatchDelta,
+        environment: &str,
+        failure: Option<codex_protocol::tool_failure::ToolFailure>,
+    ) -> Result<(), FunctionCallError> {
+        let mut receipt = crate::tools::context::ApplyPatchToolOutput::from_delta(
+            output.to_owned(), applied, delta, self.operation_id.clone(), Some(environment.to_owned()),
+        );
+        if let Some(failure) = failure {
+            receipt = receipt.with_failure(failure);
+        }
+        let mut receipt = receipt.structured_result();
+        receipt["receipt_boundary"] = json!("native_patch_settlement");
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.store(&receipt)).await
+            .map_err(|error| unknown(format!("Native patch checkpoint owner failed: {error}")))?
+    }
+
+    fn store(self, receipt: &Value) -> Result<(), FunctionCallError> {
+        let bytes = sealed_inline_receipt(receipt, &self.seal_key)?;
+        if bytes.len() >= MAX_JOURNAL_BYTES {
+            return Err(unknown("Native patch checkpoint exceeds its retention bound; do not reapply."));
+        }
+        let parent = self.path.parent().ok_or_else(receipt_identity_error)?;
+        let failed = |e| unknown(format!("Native patch checkpoint could not be confirmed: {e}. Do not reapply."));
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
+        temporary.write_all(&bytes).and_then(|()| temporary.as_file().sync_all())
+            .map_err(failed)?;
+        temporary.persist_noclobber(&self.path).map_err(|error| failed(error.error))?;
+        Ok(())
+    }
+}
+
 
 fn unknown(message: impl Into<String>) -> FunctionCallError {
     FunctionCallError::structured(ToolFailure::new(ToolFailureCode::UncertainEffects, message))
@@ -146,6 +193,7 @@ pub(super) fn begin(
         .map_err(|e| unknown(format!("Patch receipt directory unavailable: {e}")))?;
     let path = directory.join(&key);
     let payload_path = path.with_extension("receipt-v1");
+    let checkpoint_path = path.with_extension("native-v1");
     let patch = mutation_binding_text(&binding.patch)?;
 
     let open = || OpenOptions::new().read(true).append(true).open(&path);
@@ -155,6 +203,7 @@ pub(super) fn begin(
             // Initialize and lock the unpublished inode. Another opener can
             // never find the name before the full reservation is present.
             let digest = normalized_binding_hash(id, &patch, &binding.environments)?;
+            let checkpoint_seal_key = native_receipt_key(&key, &digest);
             let reservation = json!({
                 "version":3, "operation_id":id, "binding_sha256":digest,
                 "terminal_integrity":"sha256-v1",
@@ -175,6 +224,8 @@ pub(super) fn begin(
                         reservation_bytes: bytes.len(),
                         journal_key: key,
                         payload_path,
+                        checkpoint_path,
+                        checkpoint_seal_key,
                     }));
                 }
                 Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -186,20 +237,27 @@ pub(super) fn begin(
         Err(error) => return Err(unknown(format!("Cannot recover patch operation {id}: {error}"))),
     };
     file.try_lock().map_err(|_| unknown(format!("Patch operation {id} is owned by a live mutation task. Recover this identity after its owner settles; do not submit another patch.")))?;
-    // Bounded receipt acquisition. A torn/malformed journal always fails closed.
+    // The reservation must be complete. A single interrupted terminal append
+    // can use the independently published native checkpoint, never the torn
+    // bytes; do not rewrite either historical record during lookup.
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_JOURNAL_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| unknown(format!("Cannot read patch receipt: {e}")))?;
-    if bytes.len() > MAX_JOURNAL_BYTES || !bytes.ends_with(b"\n") {
-        return Err(unknown(format!(
-            "Patch operation {id} has an incomplete receipt; reconcile through its mutation owner. Do not reapply."
-        )));
+    let reservation_end = bytes.iter().position(|byte| *byte == b'\n')
+        .filter(|_| bytes.len() <= MAX_JOURNAL_BYTES)
+        .ok_or_else(|| unknown(format!(
+            "Patch operation {id} has an incomplete reservation. Do not reapply."
+        )))?;
+    let (reservation, tail) = (&bytes[..reservation_end], &bytes[reservation_end + 1..]);
+    let torn_terminal = !tail.is_empty() && !tail.ends_with(b"\n");
+    if torn_terminal && tail.contains(&b'\n') {
+        return Err(receipt_identity_error());
     }
-    let mut records = bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty());
+    let mut records = tail.split(|b| *b == b'\n').filter(|line| !line.is_empty());
     let mut original: Value =
-        serde_json::from_slice(records.next().unwrap_or_default()).map_err(|e| {
+        serde_json::from_slice(reservation).map_err(|e| {
             unknown(format!(
                 "Patch operation {id} has an unreadable reservation: {e}"
             ))
@@ -227,26 +285,47 @@ pub(super) fn begin(
             ),
         )));
     }
-    let terminal_bytes = records.next().ok_or_else(|| unknown(format!(
-        "Patch operation {id} has a durable pending reservation but no terminal receipt. Its effects are unknown; reconcile through the mutation owner, never apply it again.")))?;
+    let terminal_bytes = match (!torn_terminal).then(|| records.next()).flatten() {
+        Some(bytes) => bytes,
+        None => match File::open(checkpoint_path) {
+            Ok(file) => {
+                if !require_seal {
+                    return Err(receipt_identity_error());
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_JOURNAL_BYTES as u64).read_to_end(&mut bytes)
+                    .map_err(|error| unknown(format!("Cannot read native patch checkpoint: {error}. Do not reapply.")))?;
+                if bytes.len() >= MAX_JOURNAL_BYTES {
+                    return Err(receipt_identity_error());
+                }
+                let mut receipt: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| receipt_identity_error())?;
+                let digest = original["binding_sha256"].as_str().ok_or_else(receipt_identity_error)?;
+                verify_inline_receipt(&mut receipt, &bytes, &native_receipt_key(&key, digest))?;
+                if receipt["operation_id"] != id
+                    || !receipt["success"].is_boolean()
+                    || receipt["receipt_boundary"] != "native_patch_settlement"
+                {
+                    return Err(receipt_identity_error());
+                }
+                return Ok(Admission::Recovered(receipt));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(unknown(format!(
+                    "Patch operation {id} has a durable pending reservation but no terminal receipt. Its effects are unknown; reconcile through the mutation owner, never apply it again."
+                )));
+            }
+            Err(error) => return Err(unknown(format!("Cannot open native patch checkpoint: {error}. Do not reapply."))),
+        },
+    };
     let receipt: Value = serde_json::from_slice(terminal_bytes)
         .map_err(|e| unknown(format!("Patch receipt is incomplete: {e}")))?;
     if records.next().is_some() || receipt["operation_id"] != id {
         return Err(receipt_identity_error());
     }
     let mut receipt = receipt;
-    if let Some(seal) = receipt
-        .as_object_mut()
-        .and_then(|value| value.remove(INLINE_RECEIPT_INTEGRITY))
-    {
-        let seal = seal.as_str().filter(|seal| seal.len() == 64)
-            .ok_or_else(receipt_identity_error)?;
-        let suffix = inline_receipt_suffix(seal);
-        let payload = terminal_bytes.strip_suffix(suffix.as_bytes())
-            .ok_or_else(receipt_identity_error)?;
-        if seal != inline_receipt_sha256(&key, payload) {
-            return Err(receipt_identity_error());
-        }
+    if receipt.get(INLINE_RECEIPT_INTEGRITY).is_some() {
+        verify_inline_receipt(&mut receipt, terminal_bytes, &key)?;
     } else if receipt["receipt_storage"] == RECEIPT_STORAGE {
         receipt = read_receipt_payload(&payload_path, &receipt)?;
     } else if require_seal {
@@ -376,7 +455,41 @@ fn inline_receipt_sha256(key: &str, payload: &[u8]) -> String {
     hex::encode(digest.finalize())
 }
 
+fn native_receipt_key(journal_key: &str, binding_digest: &str) -> String {
+    format!("native-v1:{journal_key}:{binding_digest}")
+}
+
+fn verify_inline_receipt(receipt: &mut Value, bytes: &[u8], key: &str) -> Result<(), FunctionCallError> {
+    let seal = receipt.as_object_mut().and_then(|value| value.remove(INLINE_RECEIPT_INTEGRITY))
+        .ok_or_else(receipt_identity_error)?;
+    let seal = seal.as_str().filter(|seal| seal.len() == 64).ok_or_else(receipt_identity_error)?;
+    let suffix = inline_receipt_suffix(seal);
+    let payload = bytes.strip_suffix(suffix.as_bytes()).ok_or_else(receipt_identity_error)?;
+    if seal != inline_receipt_sha256(key, payload) {
+        return Err(receipt_identity_error());
+    }
+    Ok(())
+}
+
+fn sealed_inline_receipt(receipt: &Value, key: &str) -> Result<Vec<u8>, FunctionCallError> {
+    let mut bytes = serde_json::to_vec(receipt).map_err(|error| unknown(error.to_string()))?;
+    if bytes.pop() != Some(b'}') {
+        return Err(receipt_identity_error());
+    }
+    let seal = inline_receipt_sha256(key, &bytes);
+    bytes.extend_from_slice(inline_receipt_suffix(&seal).as_bytes());
+    Ok(bytes)
+}
+
 impl Operation {
+    pub(super) fn native_checkpoint(&self, operation_id: String) -> NativeCheckpoint {
+        NativeCheckpoint {
+            path: self.checkpoint_path.clone(),
+            seal_key: self.checkpoint_seal_key.clone(),
+            operation_id,
+        }
+    }
+
     pub(super) fn finish(mut self, receipt: &Value) -> Result<(), FunctionCallError> {
         let mut bytes = serde_json::to_vec(receipt).map_err(|e| unknown(e.to_string()))?;
         let unconfirmed = |e| unknown(format!("Patch settled but durable receipt publication was not confirmed: {e}. Do not reapply; recover the same operation identity."));
@@ -405,6 +518,13 @@ impl Operation {
         }
         bytes.push(b'\n');
         self.journal.write_all(&bytes).and_then(|()| self.journal.sync_all())
-            .map_err(unconfirmed)
+            .map_err(unconfirmed)?;
+        // The ordinary receipt has priority, including after a crash here.
+        if let Err(error) = std::fs::remove_file(&self.checkpoint_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "could not retire superseded native patch checkpoint");
+        }
+        Ok(())
     }
 }

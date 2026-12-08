@@ -1912,11 +1912,8 @@ impl AgentTaskCoordinator {
                 "typed agent {agent_path}, attempt {}, stopped with execution outcome {outcome:?} without submitting a receipt: {summary}", binding.attempt_id
             ),
             criterion_results: task
-                .current_attempt
-                .amendment
-                .as_ref()
-                .and_then(|amendment| amendment.acceptance_criteria.as_deref())
-                .unwrap_or(&task.assignment.acceptance_criteria)
+                .assignment
+                .effective_criteria(task.current_attempt.amendment.as_ref())
                 .iter()
                 .map(|criterion| CriterionResult {
                     evidence_ref: None,

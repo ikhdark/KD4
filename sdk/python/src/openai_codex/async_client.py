@@ -555,7 +555,8 @@ class AsyncCodexClient:
 
     async def next_turn_notification(self, turn_id: str) -> Notification:
         """Wait for the next notification routed to one turn."""
-        return await self._sync._router.turn_notification_queue(turn_id).get_async()
+        with self._sync._router.consume_turn(turn_id, register=False) as notifications:
+            return await notifications.get_async()
 
     async def next_goal_notification(self, state: _GoalOperationState) -> Notification:
         """Wait for the next notification in a logical goal turn."""
@@ -583,18 +584,18 @@ class AsyncCodexClient:
     async def wait_for_turn_completed(self, turn_id: str) -> TurnCompletedNotification:
         """Wait for the completion notification routed to one turn."""
         router = self._sync._router
-        router.register_turn(turn_id)
-        try:
-            while True:
-                notification = await router.turn_notification_queue(turn_id).get_async()
-                if (
-                    notification.method == "turn/completed"
-                    and isinstance(notification.payload, TurnCompletedNotification)
-                    and notification.payload.turn.id == turn_id
-                ):
-                    return notification.payload
-        finally:
-            router.unregister_turn(turn_id)
+        with router.consume_turn(turn_id) as notifications:
+            try:
+                while True:
+                    notification = await notifications.get_async()
+                    if (
+                        notification.method == "turn/completed"
+                        and isinstance(notification.payload, TurnCompletedNotification)
+                        and notification.payload.turn.id == turn_id
+                    ):
+                        return notification.payload
+            finally:
+                router.unregister_turn(turn_id)
 
     async def stream_text(
         self,
@@ -607,32 +608,33 @@ class AsyncCodexClient:
         """Yield text deltas; failed turns raise, interrupted turns end normally."""
         started, origin = await self._turn_start_owned(thread_id, text, params)
         turn_id = started.turn.id
-        completed = False
-        try:
-            while True:
-                notification = await origin.router.turn_notification_queue(turn_id).get_async()
-                if (
-                    notification.method == "item/agentMessage/delta"
-                    and isinstance(notification.payload, AgentMessageDeltaNotification)
-                    and notification.payload.turn_id == turn_id
-                ):
-                    yield notification.payload
-                    continue
-                if (
-                    notification.method == "turn/completed"
-                    and isinstance(notification.payload, TurnCompletedNotification)
-                    and notification.payload.turn.id == turn_id
-                ):
-                    completed = True
-                    _raise_for_failed_turn(notification.payload.turn)
-                    break
-        finally:
+        with origin.router.consume_turn(turn_id, register=False) as notifications:
+            completed = False
             try:
-                if cancel_on_close and not completed:
-                    await self._run_sync(
-                        lambda: self._sync.turn_interrupt(thread_id, turn_id),
-                        expected_epoch=origin.epoch,
-                        control=True,
-                    )
+                while True:
+                    notification = await notifications.get_async()
+                    if (
+                        notification.method == "item/agentMessage/delta"
+                        and isinstance(notification.payload, AgentMessageDeltaNotification)
+                        and notification.payload.turn_id == turn_id
+                    ):
+                        yield notification.payload
+                        continue
+                    if (
+                        notification.method == "turn/completed"
+                        and isinstance(notification.payload, TurnCompletedNotification)
+                        and notification.payload.turn.id == turn_id
+                    ):
+                        completed = True
+                        _raise_for_failed_turn(notification.payload.turn)
+                        break
             finally:
-                origin.router.unregister_turn(turn_id)
+                try:
+                    if cancel_on_close and not completed:
+                        await self._run_sync(
+                            lambda: self._sync.turn_interrupt(thread_id, turn_id),
+                            expected_epoch=origin.epoch,
+                            control=True,
+                        )
+                finally:
+                    origin.router.unregister_turn(turn_id)

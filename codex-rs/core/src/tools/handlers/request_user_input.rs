@@ -1,4 +1,5 @@
 use crate::FunctionCallError;
+use crate::plan_store::SCOPE_REDUCTION_QUESTION_PREFIX;
 use crate::state::UserInputOutcome;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
@@ -24,7 +25,7 @@ use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 
-const RECOMMENDED_ANSWER_TIMEOUT_MS: u64 = 5 * 60 * 1_000;
+const ARTIFACT_PICKER_TIMEOUT_MS: u64 = 5 * 60 * 1_000;
 
 pub struct RequestUserInputHandler {
     pub available_modes: Vec<ModeKind>,
@@ -65,9 +66,26 @@ impl RequestUserInputHandler {
             return Err(FunctionCallError::RespondToModel(message));
         }
 
-        let (args, handoff) = parse_tool_args(arguments)?;
+        let (args, handoff, scope_reduction) = parse_tool_args(arguments)?;
         let mut args =
             normalize_request_user_input_args(args).map_err(FunctionCallError::RespondToModel)?;
+        if args.questions.iter().any(|question| question.id.starts_with(SCOPE_REDUCTION_QUESTION_PREFIX)) {
+            return Err(scope_reduction_error("the generated question ID namespace is reserved"));
+        }
+        let reduction_question = if let Some(reduction) = scope_reduction {
+            if handoff.is_some() || args.questions.len() != 1
+                || turn.session_source.is_non_root_agent()
+                || !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
+                || invocation.source != ToolCallSource::Direct
+            {
+                return Err(scope_reduction_error("requires one declared question in a direct root KD4 tool call and cannot be combined with artifact handoff"));
+            }
+            Some(session.services.plan_store.scope_reduction_question(
+                &reduction.expected_revision, reduction.target_ids,
+            ).await.map_err(|error| scope_reduction_error(&error))?)
+        } else {
+            None
+        };
         let offered = if let Some(artifacts) = handoff.as_ref() {
             if mode != ModeKind::Default || turn.session_source.is_non_root_agent()
                 || invocation.source != ToolCallSource::Direct
@@ -112,13 +130,19 @@ impl RequestUserInputHandler {
         let decision_admission = crate::session::turn_execution::declarations::admit_questions(
             &invocation, &args.questions,
         ).map_err(FunctionCallError::RespondToModel)?;
+        // A user-owned decision stays pending even if no plan has been
+        // recorded. Keep the dedicated artifact picker's lifecycle separate.
+        let auto_resolution_ms = offered.as_ref().map(|_| ARTIFACT_PICKER_TIMEOUT_MS);
         let questions = args.questions.clone();
+        if let Some(question) = &reduction_question {
+            args.questions = vec![question.clone()];
+        }
         let response = session
             .request_user_input_with_optional_dismissal(
                 turn.as_ref(),
                 invocation.call_id.clone(),
                 args,
-                Some(RECOMMENDED_ANSWER_TIMEOUT_MS),
+                auto_resolution_ms,
                 /*allow_dismissal*/ offered.is_some(),
             )
             .await
@@ -135,12 +159,18 @@ impl RequestUserInputHandler {
 
         let response = match response {
             UserInputOutcome::Response(response) => {
-                // An owner-settled choice answers the declaration, not the task.
-                // Legacy/partial replies without a usable answer stay unresolved.
+                // A returned scope question settles the interaction only.
+                // Refusal, timeout and free text leave the original work in
+                // force; they do not authorize an unstructured second question.
+                // Generic legacy/partial replies retain their prior behavior.
                 decision_admission.settle(&questions, |id| {
-                    !response.interrupted && response.answers.get(id).is_some_and(|answer| {
-                        answer.answers.iter().any(|value| !value.trim().is_empty())
-                    })
+                    if reduction_question.is_some() {
+                        !response.interrupted
+                    } else {
+                        !response.interrupted && response.answers.get(id).is_some_and(|answer| {
+                            answer.answers.iter().any(|value| !value.trim().is_empty())
+                        })
+                    }
                 });
                 response
             }
@@ -167,18 +197,31 @@ impl RequestUserInputHandler {
             let (_guard, inputs) = session.plan_scope_inputs().await.map_err(|error| {
                 FunctionCallError::Fatal(format!("failed to reconcile native input provenance: {error}"))
             })?;
-            content["scope_input_provenance"] = inputs.reconciliation_value();
+            let mut provenance = inputs.reconciliation_value();
+            if !reduction_question.as_ref().is_some_and(|question| {
+                selected_option(question, &response) == Some(1)
+            }) && let Some(fields) = provenance.as_object_mut()
+            {
+                fields.remove("scope_reduction_approval");
+            }
+            content["scope_input_provenance"] = provenance;
         }
 
         // The native index is for dispatch only; preserve the ordinary provider
         // response shape and the accepted-input provenance for legacy callers.
         if let Some(answers) = content["answers"].as_object_mut() {
+            if let Some(question) = &reduction_question
+                && let Some(answer) = answers.remove(&question.id)
+                && let [declared] = questions.as_slice()
+            {
+                answers.insert(declared.id.clone(), answer);
+            }
             for answer in answers.values_mut().filter_map(serde_json::Value::as_object_mut) {
                 answer.remove("selectedOptionIndex");
             }
         }
         if let (Some(artifacts), Some((question, offered))) = (handoff, offered) {
-            if let Some(index) = selected_artifact(&question, &response) {
+            if let Some(index) = selected_option(&question, &response) {
                 let verified = observe_artifacts(&invocation, &artifacts).await;
                 if let Some(verified) = verified.filter(|current| same_artifacts(&offered, current)) {
                     let artifact = &verified[index];
@@ -218,28 +261,48 @@ struct ArtifactBinding {
 
 type ArtifactBindings = [ArtifactBinding; 2];
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeReductionBinding {
+    expected_revision: String,
+    target_ids: Vec<String>,
+}
+
+fn scope_reduction_error(message: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("Scope reduction not authorized: {message}"))
+}
+
 fn handoff_error(message: &str) -> FunctionCallError {
     FunctionCallError::RespondToModel(format!("No artifact selected: {message}"))
 }
 
 fn parse_tool_args(
     arguments: &str,
-) -> Result<(RequestUserInputArgs, Option<ArtifactBindings>), FunctionCallError> {
+) -> Result<(RequestUserInputArgs, Option<ArtifactBindings>, Option<ScopeReductionBinding>), FunctionCallError> {
     let mut value: serde_json::Value = parse_arguments(arguments)?;
-    let Some(artifact_handoff) = value.as_object_mut().and_then(|args| args.remove("artifact_handoff")) else {
-        return parse_user_input_with_header_fallback(arguments).map(|args| (args, None));
+    let Some(fields) = value.as_object_mut() else {
+        return parse_user_input_with_header_fallback(arguments).map(|args| (args, None, None));
     };
-    let artifact_handoff: ArtifactBindings = serde_json::from_value(artifact_handoff)
-        .map_err(|_| handoff_error("expected exactly two path and SHA-256 bindings"))?;
-    if !artifact_handoff.iter().all(|artifact| {
-        std::path::Path::new(&artifact.path).is_absolute()
-            && artifact.sha256.len() == 64
-            && artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-    }) {
-        return Err(handoff_error("expected two absolute paths and 64-hex SHA-256 values"));
+    let reduction = fields.remove("scope_reduction").map(|value| {
+        serde_json::from_value(value).map_err(|_| scope_reduction_error("expected an exact revision and target IDs"))
+    }).transpose()?;
+    let artifact_handoff = fields.remove("artifact_handoff").map(|value| {
+        let artifacts: ArtifactBindings = serde_json::from_value(value)
+            .map_err(|_| handoff_error("expected exactly two path and SHA-256 bindings"))?;
+        if !artifacts.iter().all(|artifact| {
+            std::path::Path::new(&artifact.path).is_absolute()
+                && artifact.sha256.len() == 64
+                && artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err(handoff_error("expected two absolute paths and 64-hex SHA-256 values"));
+        }
+        Ok(artifacts)
+    }).transpose()?;
+    if reduction.is_none() && artifact_handoff.is_none() {
+        return parse_user_input_with_header_fallback(arguments).map(|args| (args, None, None));
     }
     parse_user_input_with_header_fallback(&value.to_string())
-        .map(|args| (args, Some(artifact_handoff)))
+        .map(|args| (args, artifact_handoff, reduction))
 }
 
 async fn observe_artifacts(
@@ -268,7 +331,7 @@ fn same_artifacts(offered: &[FileChecksum; 2], verified: &[FileChecksum; 2]) -> 
     })
 }
 
-fn selected_artifact(
+fn selected_option(
     question: &RequestUserInputQuestion,
     response: &RequestUserInputResponse,
 ) -> Option<usize> {

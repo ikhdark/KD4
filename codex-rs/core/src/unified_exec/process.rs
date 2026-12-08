@@ -458,6 +458,7 @@ pub(crate) struct UnifiedExecProcess {
     state_rx: watch::Receiver<ProcessState>,
     terminal_completion: StdMutex<Option<TerminalCompletionReceiver>>,
     native_validation_proof: std::sync::OnceLock<crate::validation_task::ExecCompilationProof>,
+    cargo_reconciliation_probe: std::sync::Mutex<Option<crate::tools::handlers::source_path_repair::completion::CargoProbe>>,
     output_shutdown: CancellationToken,
     raw_output_artifact: Option<Arc<Mutex<RawOutputArtifact>>>,
     raw_output_target: Option<RawOutputArtifact>,
@@ -658,6 +659,7 @@ impl UnifiedExecProcess {
             state_rx,
             terminal_completion: StdMutex::new(None),
             native_validation_proof: std::sync::OnceLock::new(),
+            cargo_reconciliation_probe: std::sync::Mutex::new(None),
             output_shutdown: CancellationToken::new(),
             raw_output_target: raw_output_artifact.clone(),
             raw_output_artifact: raw_output_artifact.map(|artifact| Arc::new(Mutex::new(artifact))),
@@ -1257,6 +1259,27 @@ impl UnifiedExecProcess {
                     }
                 }
         }).await.unwrap_or(false)
+    }
+
+    pub(crate) fn attach_cargo_reconciliation_probe(
+        &self,
+        probe: Option<crate::tools::handlers::source_path_repair::completion::CargoProbe>,
+    ) {
+        *self.cargo_reconciliation_probe.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+
+    pub(super) async fn settle_cargo_reconciliation(
+        &self,
+        turn: &crate::session::turn_context::TurnContext,
+        tty: bool,
+    ) {
+        let probe = self.cargo_reconciliation_probe.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(probe) = probe && self.native_validation_passed() {
+            let output = self.snapshot_tool_output(tty).await;
+            probe.settle(turn, self.environment_receipt(), output).await;
+        }
     }
 
     pub(super) fn native_validation_passed(&self) -> bool {

@@ -78,7 +78,7 @@ Return only the applicable JSON object, with no markdown fence or extra prose. T
 
 /// Canonical shared policy followed by the review-specific profile and output contract.
 pub const REVIEW_PROMPT: &str = concat!(
-    include_str!("../../protocol/src/prompts/base_instructions/default.md"),
+    codex_protocol::compiled_base_policy!(),
     "\n\n",
     review_model_guidance!(),
 );

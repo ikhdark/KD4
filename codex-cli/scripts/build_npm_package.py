@@ -22,6 +22,8 @@ from scripts.codex_package.layout import validate_package_dir  # noqa: E402
 from scripts.codex_package.targets import NPM_TARGETS  # noqa: E402
 from scripts.codex_package.targets import PACKAGE_VARIANTS  # noqa: E402
 from scripts.codex_package.targets import TARGET_SPECS  # noqa: E402
+from scripts.common.generated_output_lock import repository_lock  # noqa: E402
+from scripts.common.process_owner import check_operation, run_owned  # noqa: E402
 
 CODEX_SDK_ROOT = REPO_ROOT / "sdk" / "typescript"
 CODEX_NPM_NAME = "@openai/codex"
@@ -352,7 +354,7 @@ def run_command(
     cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None
 ) -> None:
     print("+", " ".join(cmd), flush=True)
-    subprocess.run([resolve_tool(cmd[0]), *cmd[1:]], cwd=cwd, env=env, check=True)
+    run_owned([resolve_tool(cmd[0]), *cmd[1:]], cwd=cwd, env=env, check=True)
 
 
 def stage_codex_sdk_sources(staging_dir: Path) -> None:
@@ -364,20 +366,33 @@ def stage_codex_sdk_sources(staging_dir: Path) -> None:
         file=sys.stderr,
         flush=True,
     )
-    # Keep dependency lifecycle scripts, but give the explicit build below sole
-    # ownership of SDK output even when install's prepare lifecycle is enabled.
-    run_command(
-        ["pnpm", "install", "--frozen-lockfile"],
-        cwd=package_root,
-        env={**os.environ, "CODEX_SDK_SKIP_PREPARE": "1"},
-    )
-    run_command(["pnpm", "run", "build"], cwd=package_root)
+    with tempfile.TemporaryDirectory(prefix="sdk-build-", dir=staging_dir) as build_dir:
+        dist_src = Path(build_dir).resolve() / "dist"
+        # pnpm still installs into the shared workspace. Do not let a second
+        # stager relink dependencies while this one builds. Native package work
+        # and ordinary SDK builds need not share the staging output directory.
+        with repository_lock(
+            REPO_ROOT / "_build" / "locks" / "npm-sdk-staging.lock",
+            "npm SDK staging",
+            "SDK workspace dependencies",
+            timeout=60 * 60,
+            check_cancelled=check_operation,
+        ):
+            # Keep dependency lifecycles but build only once, into private output.
+            run_command(
+                ["pnpm", "install", "--frozen-lockfile"],
+                cwd=package_root,
+                env={**os.environ, "CODEX_SDK_SKIP_PREPARE": "1"},
+            )
+            run_command(
+                ["pnpm", "run", "build"],
+                cwd=package_root,
+                env={**os.environ, "CODEX_SDK_STAGE_OUT_DIR": str(dist_src)},
+            )
 
-    dist_src = package_root / "dist"
-    if not dist_src.exists():
-        raise RuntimeError("codex-sdk build did not produce a dist directory.")
-
-    shutil.copytree(dist_src, staging_dir / "dist")
+        if not dist_src.is_dir():
+            raise RuntimeError("codex-sdk build did not produce a dist directory.")
+        shutil.copytree(dist_src, staging_dir / "dist")
 
     readme_src = package_root / "README.md"
     if readme_src.exists():

@@ -54,6 +54,10 @@ use crate::auth::storage::same_managed_oauth_predecessor;
 use crate::auth::storage::with_ephemeral_auth_entry;
 use crate::auth::storage::with_ephemeral_auth_store;
 use crate::auth::util::try_parse_error_message;
+use crate::auth_body::BoundedAuthBodyError;
+use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
+use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
+use crate::auth_body::bounded_auth_response;
 use crate::default_client::validate_default_client_configuration;
 use crate::outbound_proxy::AuthRouteConfig;
 use crate::token_data::IdTokenInfo;
@@ -1749,10 +1753,21 @@ async fn request_chatgpt_token_refresh(
 
     let status = response.status();
     if status.is_success() {
+        let response =
+            bounded_auth_response(response, "OAuth token refresh", OAUTH_TOKEN_BODY_LIMIT)
+                .await
+                .map_err(std::io::Error::other)?;
         let value = response.json::<Value>().await.map_err(std::io::Error::other)?;
         return RefreshResponse::from_json(value).map_err(Into::into);
     }
-    let body = response.text().await.unwrap_or_default();
+    // Do not classify a permanent rejection or token rotation from a partial
+    // body. Keep status-based classification and safe diagnostics.
+    let (body, oversized) =
+        match bounded_auth_response(response, "OAuth refresh error", OAUTH_ERROR_BODY_LIMIT).await {
+            Ok(response) => (response.text().await.unwrap_or_default(), false),
+            Err(BoundedAuthBodyError::TooLarge { .. }) => (String::new(), true),
+            Err(BoundedAuthBodyError::Read(_)) => (String::new(), false),
+        };
     tracing::error!("Failed to refresh token: {status}");
     let code = extract_refresh_token_error_code(&body).map(|code| code.to_ascii_lowercase());
     let reason = match code.as_deref() {
@@ -1788,7 +1803,11 @@ async fn request_chatgpt_token_refresh(
             ),
         })
     } else {
-        let message = try_parse_error_message(&body);
+        let message = if oversized {
+            "OAuth endpoint rejected the request (response body exceeded the byte limit)".to_owned()
+        } else {
+            try_parse_error_message(&body)
+        };
         Err(std::io::Error::other(format!("Failed to refresh token: {status}: {message}")).into())
     }
 }
