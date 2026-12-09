@@ -4,7 +4,8 @@
 //! return a concrete direct or proxy decision. On Windows, a configured PAC
 //! URL takes precedence over automatic discovery, then static settings.
 //! Only the first system result is used; a failure never activates another
-//! setting, candidate, or transport default.
+//! setting, candidate, or transport default. Discovery that finds no PAC file
+//! is not a result, so static settings or a direct route apply, as in Windows.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

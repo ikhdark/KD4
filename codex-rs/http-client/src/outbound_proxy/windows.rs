@@ -93,12 +93,15 @@ pub(super) fn resolve(
     };
 
     // Select exactly one configured source before resolution. Failure from that
-    // source never activates a lower-priority configuration.
+    // source never activates a lower-priority configuration. As in Windows itself,
+    // automatic detection that discovers no PAC file supplies no configuration.
     if let Some(pac_url) = ie_config.auto_config_url.as_deref() {
         return resolve_with_pac_url(request_url, pac_url, is_cancelled);
     }
-    if ie_config.auto_detect {
-        return resolve_with_auto_detect(request_url, is_cancelled);
+    if ie_config.auto_detect
+        && let Some(decision) = resolve_with_auto_detect(request_url, is_cancelled)
+    {
+        return decision;
     }
     if let Some(proxy) = ie_config.static_proxy.as_deref() {
         if ie_config.proxy_bypass.as_deref()
@@ -132,10 +135,12 @@ fn resolve_with_pac_url(
     resolve_with_winhttp_options(request_url, options, is_cancelled)
 }
 
+/// Returns `None` when WPAD discovers no PAC file on this network. A PAC file
+/// that was discovered but cannot be downloaded or run remains unavailable.
 fn resolve_with_auto_detect(
     request_url: &str,
     is_cancelled: &dyn Fn() -> bool,
-) -> SystemProxyDecision {
+) -> Option<SystemProxyDecision> {
     let options = WINHTTP_AUTOPROXY_OPTIONS {
         dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
         dwAutoDetectFlags: WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
@@ -144,7 +149,15 @@ fn resolve_with_auto_detect(
         dwReserved: 0,
         fAutoLogonIfChallenged: FALSE,
     };
-    resolve_with_winhttp_options(request_url, options, is_cancelled)
+    let request_url = wide_null(request_url);
+    // WPAD stays anonymous, so this is the one lookup the auto-logon path makes.
+    match with_shared_winhttp_session(|session| {
+        winhttp_proxy_result(session, &request_url, &options, is_cancelled)
+    }) {
+        Ok(result) => Some(result.decision()),
+        Err(ERROR_WINHTTP_AUTODETECTION_FAILED) => None,
+        Err(error) => Some(SystemProxyDecision::Unavailable { failure: classify_winhttp_error(error) }),
+    }
 }
 
 fn resolve_with_winhttp_options(
